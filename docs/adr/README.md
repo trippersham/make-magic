@@ -13,3 +13,4 @@ govern and surfaced by `.claude/rules/adr-*.md`.
 | # | Title | Status |
 |---|---|---|
 | [0001](0001-trunk-based-flow-and-releases.md) | Trunk-based flow and releases | Accepted |
+| [0002](0002-commit-records-the-change.md) | The commit records the change; the PR records the process | Accepted |
