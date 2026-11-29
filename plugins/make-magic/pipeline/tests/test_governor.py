@@ -93,6 +93,23 @@ def _run(fn: Callable[..., MatchResult], specs: list[MatchSpec], **kw: object) -
     return run_matchups(_MockEngine(fn), _INSTALL, specs, **kw)  # type: ignore[arg-type]
 
 
+@pytest.fixture(autouse=True)
+def _ample_admission_resources(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the governor's live RAM/disk probes to ample values for every test.
+
+    The governor gates each spawn on ``free_ram_gib()`` / ``free_disk_gib()``
+    against a floor and backs off when the host is tight, so a test that drives
+    real ``run_matchups`` reads whatever RAM/disk the machine happens to have.
+    On a loaded host those readings fall below the floor and the governor admits
+    zero work — a correct runtime behaviour that makes these unit tests depend
+    on an uncontrolled resource. Pinning the probes keeps admission deterministic
+    and host-independent. Tests that assert floor/back-off behaviour set their
+    own probe values, which override this fixture.
+    """
+    monkeypatch.setattr(gov, 'free_ram_gib', lambda: 1024.0)
+    monkeypatch.setattr(gov, 'free_disk_gib', lambda _p=None: 1024.0)
+
+
 # --------------------------------------------------------------------------- #
 # derive_pool_size — pure math: min(hard_cap, cores-2, mem_budget), floor >= 1
 # --------------------------------------------------------------------------- #
