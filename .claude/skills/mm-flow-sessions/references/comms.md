@@ -32,9 +32,9 @@ This deployment is single-user (`OMNIGENT_USER_ID=local`); every session is owne
 | **Read tail** | `sys_session_get_history` | 1 REST call | the cheap read |
 | **Read detail** | `sys_session_get_info` | ~3 REST calls | workspace/status/model/parent — **never loop this** |
 | **Rename** | `sys_session_rename` | 1–2 calls | top-level only; built to carry issue numbers in the title |
-| **Close** | `sys_session_close` | — | **tombstone only, tree-scoped** — does *not* stop the runner or hide the session |
+| **Close** | `sys_session_close` | — | **archives + reaps eligible SUB-AGENT children in the caller's spawn tree** (PATCHes `archived:true` → the server's `_spawn_archive_stop` stops the harness/tmux/bridge); guarded to sub-agents, so it does *not* reach a **top-level working session** |
 
-**Archive ≠ close.** Real cleanup is an owner-only REST `PATCH` — it lives in the `mm-finish-session` skill, which archives a session the map here identifies.
+**Close reaches only the caller's sub-agent tree; a top-level working session is out of its scope.** Archiving one of those durable working sessions is the owner-only REST `PATCH` that lives in the `mm-finish-session` skill, which archives a session the map here identifies. (That `PATCH` is authenticated as the session owner; `local_server.sig` is a config-signature sidecar for server-reuse drift detection, **not** an auth token — see `mm-finish-session` for the full archive mechanism.)
 
 ## The cost contract (the #102 fix, non-negotiable)
 
@@ -44,7 +44,7 @@ One `sys_session_list` pass per poll (paginate via cursor); match on `title` + `
 **Why:** the original hourly sweep died at session 68/102 by looping `get_info` over ~100 sessions — O(n²) context growth tripped the `$1` cost DENY before any real work. `workspace` and labels are **not** in the cheap list row (only `get_info` has them), which is exactly why looping `get_info` is tempting and exactly why it must never happen across the full list.
 </cost-contract>
 
-**Cheap discovery that respects the contract:** page `sys_session_list` → filter to `runner_online == true` (a handful, not ~100) → `get_info` *only those*. `created_by_session_id == steward` identifies the steward's own workers straight from the row; `title` classifies most others without `get_info`. Offline sessions are never `get_info`'d.
+**Cheap discovery that respects the contract:** page `sys_session_list` → from the cheap rows plus prior state select the `get_info` candidates up front — **new** sessions only, `runner_online == true` only, and **not already examined** (an `examined_at` cursor) → `get_info` *only those*, under **one** bounded budget for the whole pass. `created_by_session_id == steward` identifies the steward's own workers straight from the row (recognised as ours, no probe); `title` classifies most others without `get_info`. **Offline sessions are never `get_info`'d** — they are neither bucketed blind nor queued.
 
 <cost-contract-proof>
 **Proven on the real set (Phase 1.4).** One list pass over the live session set (**137 sessions**, 2 paginated `sys_session_list` calls, `has_more` → false) fed the classifier; `get_info` was called on **exactly the 8 `runner_online == true` sessions** to read `workspace` (which the cheap row lacks) — **no `get_info` loop across the 137**. That loop is the thing that killed the original sweep at session 68/102. The classifier structurally *cannot* breach the contract: its only action on an unclassified session is a bounded, read-only `get_info` (default cap `max_examine=8`, `runner_online` first), and it has **no code path** that emits `sys_session_message` / `get_history` / `send` (unit-tested: `test_classifier_never_emits_a_session_query_action`). Routine routing reads the persisted map with **zero** list/MCP calls (`./session_map.py counts`).
@@ -61,8 +61,8 @@ The relationship is **many-to-many in practice**: one session often touches seve
 
 `sys_session_list` / `sys_session_get_info` are **omnigent MCP tools the agent calls**, not a CLI — a plain script cannot reach them. So the gather and the classify are split: the **agent** does the MCP reads, and `scripts/session_map.py` is a **pure, offline** classifier + store. This keeps the cost contract enforceable in one place (the agent owns every MCP call; the classifier can only ever *request* a bounded `get_info`).
 
-1. **Agent:** one `sys_session_list` pass (paginate via `page.next_cursor`); collect the cheap rows (`conversation_id`, `title`, `status`, `runner_online`, `created_by_session_id`).
-2. **Agent:** `get_info` only the `runner_online == true` handful to fill `workspace`; write rows to a JSON file (`SessionRow` shape).
+1. **Agent:** one `sys_session_list` pass (paginate via `page.next_cursor`); collect the cheap rows with the **actual** producer field names — `session_id`, `title`, `status`, `runner_online`, `created_by_session_id`. The live rows key the id on **`session_id`** (not `conversation_id`) and may carry a **null** `runner_online`; the classifier's `SessionRow` adapter accepts the `session_id` alias and reads a null `runner_online` as offline, so the real shape is consumed as-is and one odd row never drops the batch.
+2. **Agent:** `get_info` only the bounded **new / online / not-yet-examined** handful to fill `workspace` (one budget per pass; offline sessions are never probed); write rows to a JSON file (`SessionRow` shape).
 3. **Agent (free, already-read git/gh state):** collect passive `GitSignal`s — `#N` / `Closes #N` / `Part of #N` from commits, branch names, and PRs on each worktree — to a JSON file. Never query a session for this.
 4. **Script:** `./session_map.py classify --rows rows.json --git git.json` loads prior buckets + edges from the DuckDB store, classifies (sticky), persists, and prints counts. `--dry-run` previews; `--json` emits the full `Classification`. `./session_map.py counts` reads the persisted map with zero MCP calls.
 
@@ -92,8 +92,9 @@ The roll-up still notes "N new ad-hoc sessions auto-unmapped" so the human can c
 <edge-confidence-caveat>
 **IMPORTANT — title-derived edges are lower-confidence than git/PR-derived edges.** The classifier mines `#N` from the session `title` (`extract_issue_refs`), and a title like `event-decomposition probe (#83 smell#2)` yields issues `{83, 2}` — `smell#2` matches `#\d+`, so the `#2` edge is a **spurious false positive**. This is acceptable for a *rebuildable cache* (GitHub is the source of truth and will correct it), but Phase-3 intake/comms **routing must treat `source='title'` edges as provisional** and prefer corroboration from `git-commit` / `branch` / `pr` edges (which ride the `#N` / `Closes #N` / `Part of #N` that `mm-change` requires on real commits, branches, and PRs). Known convergence follow-ups, deferred, not yet built:
 
-- a **title-pattern allowlist** so the ~25 identical `make-magic stack hygiene sweep (OBSERVE)` scheduled-task sessions (one shared title, no `#N`, no cheap-row workspace) auto-classify to a non-issue bucket instead of each burning a bounded `get_info` slot;
-- an **`examined_at` cursor** so offline sessions already examined in a prior sweep are not re-queued — without it the long offline tail (workspace unknown + no passive signal) converges over many sweeps, not one.
+- a **title-pattern allowlist** so the ~25 identical `make-magic stack hygiene sweep (OBSERVE)` scheduled-task sessions (one shared title, no `#N`, no cheap-row workspace) auto-classify to a non-issue bucket instead of, when online, each burning a bounded `get_info` slot.
+
+**Built (codex M8 fix):** offline unknown-workspace sessions are **never** queued for `get_info` at all (not just bounded), and an **`examined_at` cursor** keeps a later sweep from re-queuing an online session a prior sweep already probed — so only new, online, not-yet-examined candidates consume the one per-pass budget.
 </edge-confidence-caveat>
 
 ## Do / do not

@@ -4,12 +4,12 @@ This is the **sweep half** of the hygiene valve — the board-wide detect/propos
 
 The sweep is **bounded by a hard per-run cap and an incremental cursor**, so it can never run away.
 
-> Built in Phase 3 — the merged-PR reconciliation is a TDD-built script bundled with the steward; closure and ticket-filing delegate to existing rae-flow skills. The REST shim the finish action uses is confirmed (design §7) but lives in `mm-finish-session`.
+> Built in Phase 3 — the merged-PR reconciliation is a TDD-built script bundled with the steward; closure and ticket-filing delegate to existing rae-flow skills. The archive mechanism the finish action uses lives in `mm-finish-session`: `sys_session_close` for the steward's own spawned sessions (works today) and an owner-authenticated PATCH for foreign/human sessions (auth channel still an open Phase-3 question).
 
 ## The sweep's three detect/propose actions
 
 1. **Propose closure of verifiably-done work** — reconcile merged PRs ↔ open issues (`Closes #N`) and **propose** closure. Closing an issue is human-gated, so this ships in propose-mode; the sweep never closes.
-2. **Detect a Done card's mapped session and hand it off** — when a card hits Done, its mapped session (from the `mm-flow-sessions` map) is a known, closeable target. The sweep **routes it to `mm-finish-session`**, which reconciles and archives it. This solves the 102-accumulated-sessions problem from the *issue* side, not by blind enumeration.
+2. **Detect a Done card's mapped session and hand it off** — when a card hits Done, its mapped session (from the `mm-flow-sessions` map) is a **candidate** to finish, not an automatically closeable target. The map is **many-to-many**: the same session can own this Done issue *and* other active, already-ticketed work, so archiving it would stop a live runner. The sweep therefore only **routes it to `mm-finish-session`**, which must confirm **session-wide completion or a handoff** — corroborated against git/PR state, not the card title — **before** it archives. The one permitted metadata read cannot see work that lives only in the session's conversation history, so an ambiguous session is surfaced to the human, not archived. This solves the 102-accumulated-sessions problem from the *issue* side, not by blind enumeration.
 3. **Flag stale branches / sessions** to the human — surfacing only, folded into the next roll-up (`references/rollup.md`). Abandoned session/branch work that needs filing is also routed to `mm-finish-session` (which reuses `/executing`'s discovery-to-ticket flow); the sweep only flags it.
 
 <never-auto-close>

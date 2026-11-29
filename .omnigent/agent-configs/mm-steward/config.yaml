@@ -10,9 +10,17 @@ description: The make-magic backlog steward — chief-of-staff flow governor for
 
 executor:
   type: omnigent
+  # The model pin is a TOP-LEVEL executor field, NOT executor.config.model. The native
+  # claude launcher reads spec.executor.model (runner/native/orchestration.py
+  # `_claude_native_model_from_spec`, ~:7702) with NO config fallback — the codex path is
+  # the only one that falls back to executor.config["model"] — and AgentDef conversion
+  # rejects a spec whose executor.model is None ("requires a model (set executor.model)",
+  # spec/omnigent.py:146). A pin under config therefore NEVER applies ("native launch pin
+  # None"). The parser sources executor.model from the `executor.model` YAML key
+  # (spec/types.py `ExecutorSpec.model`); `harness` stays under config.
+  model: claude-opus-5-5          # PROVISIONAL (design §9b): pending the opus-vs-codex-sol-6.2 bake-off, sequenced last
   config:
     harness: claude-native        # DECIDED (design §9a): watchable/takeoverable desk
-    model: claude-opus-5-5        # PROVISIONAL (design §9b): pending the opus-vs-codex-sol-6.2 bake-off, sequenced last
     # permission_mode intentionally omitted: research (omnigent-session-model.md Q3) classifies it as an
     # OWNER-gated launch/PATCH knob, not an AgentDef executor field; the claude-native desk prompts
     # interactively by default, which is correct for a propose-mode steward. Unattended override-lane
@@ -35,25 +43,33 @@ guardrails:
   ask_timeout: 86400
   policies:
     # Each policy is {type: function, function: {path, arguments}} — the real schema from the polly
-    # example (resources/examples/polly/config.yaml). The catastrophic DENY set (force-push, rm -rf /,
-    # hard-reset to a remote ref) always applies; the steward is propose-mode and never pushes/merges,
-    # so ordinary push-gating is largely moot here (gate_pushes:false mirrors the design §9d intent).
+    # example (resources/examples/polly/config.yaml). Two tiers (policies/builtins/orchestration.py
+    # `blast_radius`): the catastrophic DENY set (force-push, rm -rf /, hard-reset to a remote ref)
+    # ALWAYS applies, and `gate_pushes` controls the SECOND, recoverable-but-outward tier — ordinary
+    # `git push`, `gh pr merge`, `rm -rf <path>`, infra deploy/destroy. `gate_pushes: false` turns
+    # that whole tier OFF (merge/push ALLOWed with no prompt; docstring: "use only for trusted
+    # unattended batch runs"). A propose-mode steward that MUST never push/merge needs the gate ON, so
+    # `gate_pushes: true`: the recoverable-outward tier returns the default `risky_action: ASK`, which
+    # routes a push/merge/deploy through the human-approval gate rather than enacting it silently.
     blast_radius:
       type: function
       function:
         path: omnigent.inner.nessie.policies.blast_radius
         arguments:
-          gate_pushes: false
-    # #102 runaway protection at the mechanism layer: cap per-turn fan-out AND count sys_session_create
-    # (spawn:true lets the steward launch children) so an uncounted create can't bypass the fan-out cap.
-    # dispatch_tools is load-bearing — omitting it is what would let a create slip the cap.
+          gate_pushes: true
+    # #102 runaway protection at the mechanism layer: cap per-turn fan-out AND count every tool that
+    # dispatches/starts a turn — sys_session_create (spawn:true lets the steward launch children),
+    # sys_session_send, AND sys_session_message (peer messages start turns too, so omitting it lets a
+    # fan-out of peer messages slip the cap). `dispatch_tools` is the real arg name
+    # (policies/builtins/orchestration.py `spawn_bounds`, default ("sys_session_send",)); it counts a
+    # tool_call whose name is in the set, so every turn-starting verb must be listed.
     spawn_bounds:
       type: function
       function:
         path: omnigent.inner.nessie.policies.spawn_bounds
         arguments:
           max_dispatches_per_turn: 6
-          dispatch_tools: [sys_session_send, sys_session_create]
+          dispatch_tools: [sys_session_send, sys_session_create, sys_session_message]
 
 # Per-run COST cap is applied at SPAWN time, not as a static bundle guardrail: `cost_budget` is a
 # sys_session_create / sys_session_send factory param ({max_cost_usd and/or ask_thresholds_usd},

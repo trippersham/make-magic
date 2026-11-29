@@ -10,7 +10,7 @@ When a card parks at a gate, or trips `blocked`/`stalled`, the steward proposes 
 
 1. the board **label** that names the state (`blocked`, `needs-info`, `stalled`);
 2. the **assignee** who owns the decision (proposed — assigning a *person* is human-gated, so this ships in propose-mode);
-3. **one escalation comment** on the ticket: the human-readable "what this is waiting on," in plain language, plus a **link to the working session** so the human can jump straight in;
+3. **one escalation comment** on the ticket: the human-readable "what this is waiting on," in plain language, plus a **pointer to the work the human can actually open from a public ticket** — the native PR or branch dev-link, or failing that the working **branch name**. **Never the session's `conversation_id`:** the session binding is local-only (see `mm-flow-sessions` `references/comms.md`), so on this **public** GPL repo a `conversation_id` in a ticket comment both leaks a local-only identifier and resolves to nothing for anyone but this host. The PR/branch link is the public, durable way back into the work;
 
 then **folds the item into the next roll-up** (`references/rollup.md`) so the human sees it batched, not as a notification.
 
@@ -52,7 +52,7 @@ These two are constantly confused; keep them distinct.
 | Do | Do not |
 |---|---|
 | Escalate freely — it is never gated by flow health | Move the card to a different Status as part of escalating |
-| Post one escalation comment (with a session link), then batch it into the roll-up | Fire a separate notification per escalation |
+| Post one escalation comment (with a PR/branch dev-link, or the branch name), then batch it into the roll-up | Fire a separate notification per escalation, or put the local-only `conversation_id` in a public ticket comment |
 | Let unresolved pressure rise in the roll-up over successive standups | Re-escalate a still-stalled issue by appending more comments to its ticket thread |
 | Honor the one-in-flight expedite cap | Let the steward set `expedite` itself to jump a queue (that is human-gated re-prioritization) |
 | Pause the aging clock while `blocked`/`needs-info` is set | Escalate on calendar age before the debounced stall signal fires |

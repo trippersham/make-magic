@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import duckdb
 import pytest
 
 import flow_store as fs
@@ -266,6 +267,7 @@ def test_events_from_status_poll_is_idempotent_on_unchanged_updatedat(con):
             "item_node_id": "N1",
             "issue_number": 10,
             "status": "Inbox",
+            "status_updated_at": "2026-01-02T00:00:00Z",
             "updated_at": "2026-01-02T00:00:00Z",
         },
     ]
@@ -275,6 +277,236 @@ def test_events_from_status_poll_is_idempotent_on_unchanged_updatedat(con):
     fs.upsert_events(con, evs2)  # same updatedAt => same raw_id => no new row
     n = con.execute("SELECT COUNT(*) FROM flow_event WHERE kind='status'").fetchone()[0]
     assert n == 1
+
+
+def test_status_poll_identity_ignores_issue_updatedat(con):
+    # B1: the poll identity + interval start must come from the Status field's
+    # OWN updatedAt, NOT the issue's. An unrelated issue edit bumps the issue
+    # updatedAt but leaves the status unchanged; it must NOT append a new event
+    # nor reset aging.
+    poll1 = [
+        {
+            "item_node_id": "N1",
+            "issue_number": 10,
+            "status": "In Progress",
+            "status_updated_at": "2026-01-05T00:00:00Z",
+            "updated_at": "2026-01-05T00:00:00Z",
+        }
+    ]
+    # Same status, but the ISSUE was edited later (updated_at advances).
+    poll2 = [
+        {
+            "item_node_id": "N1",
+            "issue_number": 10,
+            "status": "In Progress",
+            "status_updated_at": "2026-01-05T00:00:00Z",
+            "updated_at": "2026-01-09T00:00:00Z",
+        }
+    ]
+    fs.upsert_events(con, fs.events_from_status_poll(poll1))
+    fs.upsert_events(con, fs.events_from_status_poll(poll2))
+    n = con.execute("SELECT COUNT(*) FROM flow_event WHERE kind='status'").fetchone()[0]
+    assert n == 1  # the issue edit did not forge a second status fact
+    (start, gross) = con.execute(
+        "SELECT state_start, gross_secs FROM aging_wip WHERE item_node_id='N1'"
+    ).fetchone()
+    assert str(start) == "2026-01-05 00:00:00"  # aging anchored to the status move
+    assert gross == pytest.approx(5 * DAY)  # Jan5 -> frozen now Jan10
+
+
+def test_adjacent_unchanged_state_collapses_to_one_interval(con):
+    # B1: re-stamping the SAME state (status field updatedAt moved, value did
+    # not) must collapse into one interval starting at the FIRST observation,
+    # not reset aging at the later one.
+    fs.upsert_events(
+        con,
+        [
+            _status("N1", "2026-01-05 00:00:00", "In Progress", "s1"),
+            _status("N1", "2026-01-08 00:00:00", "In Progress", "s2"),
+        ],
+    )
+    rows = con.execute(
+        "SELECT state_start, gross_secs FROM aging_wip WHERE item_node_id='N1'"
+    ).fetchall()
+    assert len(rows) == 1  # one collapsed interval, not two
+    start, gross = rows[0]
+    assert str(start) == "2026-01-05 00:00:00"
+    assert gross == pytest.approx(5 * DAY)  # Jan5 -> Jan10, NOT reset to Jan8
+
+
+def test_aging_non_negative_on_non_utc_connection():
+    # M1: steward_now() must use one UTC basis so a non-UTC DuckDB session does
+    # not produce negative ages. No pinned macro here — exercise the default.
+    from datetime import UTC, datetime, timedelta
+
+    c = fs.connect(":memory:")
+    try:
+        c.execute("SET TimeZone='America/New_York'")
+        start = (datetime.now(UTC) - timedelta(hours=1)).replace(tzinfo=None)
+        fs.upsert_events(
+            c,
+            [
+                fs.FlowEvent(
+                    card_id=1,
+                    item_node_id="N1",
+                    event_ts=start,
+                    kind="status",
+                    to_state="In Progress",
+                    source="poll",
+                    raw_id="s1",
+                )
+            ],
+        )
+        (gross,) = c.execute(
+            "SELECT gross_secs FROM aging_wip WHERE item_node_id='N1'"
+        ).fetchone()
+        assert gross >= 0
+        assert gross == pytest.approx(3600, abs=120)  # ~1 hour, not 1h - 5h
+    finally:
+        c.close()
+
+
+def test_tied_timestamp_status_events_preserve_insertion_order(con):
+    # M2: two status facts with the SAME timestamp must resolve by source
+    # insertion order (a monotonic sequence), not arbitrarily.
+    fs.upsert_events(
+        con,
+        [
+            _status("N1", "2026-01-05 00:00:00", "In Progress", "s1"),
+            _status("N1", "2026-01-05 00:00:00", "Done", "s2"),
+        ],
+    )
+    (state,) = con.execute(
+        "SELECT state FROM status_interval WHERE item_node_id='N1' AND is_current"
+    ).fetchone()
+    assert state == "Done"  # last inserted wins
+
+
+def test_tied_timestamp_reversed_insertion_is_stable(con):
+    fs.upsert_events(
+        con,
+        [
+            _status("N1", "2026-01-05 00:00:00", "Done", "s1"),
+            _status("N1", "2026-01-05 00:00:00", "In Progress", "s2"),
+        ],
+    )
+    (state,) = con.execute(
+        "SELECT state FROM status_interval WHERE item_node_id='N1' AND is_current"
+    ).fetchone()
+    assert state == "In Progress"  # last inserted wins, stably
+
+
+def test_throughput_counts_distinct_completion_not_reobservations(con):
+    # M4: re-observing Done must not inflate throughput.
+    fs.upsert_events(
+        con,
+        [
+            _status("A", "2026-01-05 00:00:00", "In Progress", "s0"),
+            _status("A", "2026-01-06 00:00:00", "Done", "s1"),
+            # a later re-poll re-stamps Done with a new identity/timestamp
+            _status("A", "2026-01-07 00:00:00", "Done", "s2"),
+        ],
+    )
+    rows = con.execute("SELECT done_count FROM throughput").fetchall()
+    assert sum(r[0] for r in rows) == 1  # one completed item, not two
+
+
+def test_cycle_time_no_negative_on_reopen(con):
+    # M5: an out-of-order first Done before the active start must not yield a
+    # negative cycle; match completion to the corresponding (following) start.
+    fs.upsert_events(
+        con,
+        [
+            _status("R1", "2026-01-01 00:00:00", "Done", "s0"),  # stray early Done
+            _status("R1", "2026-01-01 00:00:10", "In Progress", "s1"),
+            _status("R1", "2026-01-01 00:01:20", "Done", "s2"),  # real completion
+        ],
+    )
+    (gross,) = con.execute(
+        "SELECT gross_secs FROM cycle_time WHERE item_node_id='R1'"
+    ).fetchone()
+    assert gross == pytest.approx(70.0)  # 00:00:10 -> 00:01:20, never negative
+
+
+def test_cfd_samples_each_item_once_per_day(con):
+    # M3: the CFD must sample each item once at a daily cutoff, not count every
+    # interval touching a day (which double-counts a same-day move + re-poll).
+    fs.upsert_events(
+        con,
+        [
+            _status("C1", "2026-01-05 00:00:00", "Inbox", "s1"),
+            _status("C1", "2026-01-06 00:00:00", "In Progress", "s2"),
+            _status("C1", "2026-01-07 00:00:00", "Done", "s3"),
+            _status("C1", "2026-01-07 06:00:00", "Done", "s4"),  # re-observation
+        ],
+    )
+    per_day = con.execute(
+        "SELECT day, SUM(cards) FROM cfd GROUP BY day ORDER BY day"
+    ).fetchall()
+    # exactly one item sampled on every day of the spine
+    assert all(total == 1 for _, total in per_day)
+
+
+def test_cleared_status_departure_closes_open_interval(con):
+    # M6: when a verified poll shows a previously-open item cleared/removed, a
+    # departure fact must close the interval so it stops being a stall candidate.
+    fs.upsert_events(con, [_status("D1", "2026-01-05 00:00:00", "In Progress", "s1")])
+    assert fs.open_item_ids(con) == ["D1"]
+    # next complete poll no longer lists D1 (card removed / status cleared)
+    deps = fs.events_from_departures(
+        fs.open_item_ids(con), board_rows=[], poll_ts="2026-01-09T00:00:00Z"
+    )
+    fs.upsert_events(con, deps)
+    assert (
+        con.execute("SELECT * FROM aging_wip WHERE item_node_id='D1'").fetchall() == []
+    )
+
+
+def test_departure_not_emitted_while_item_still_present(con):
+    fs.upsert_events(con, [_status("D2", "2026-01-05 00:00:00", "In Progress", "s1")])
+    board = [{"item_node_id": "D2", "status": "In Progress"}]
+    deps = fs.events_from_departures(
+        fs.open_item_ids(con), board_rows=board, poll_ts="2026-01-09T00:00:00Z"
+    )
+    assert deps == []
+
+
+def test_sql_and_view_connections_are_read_only(tmp_path):
+    # M10: the query CLI claims read-only; its connection must refuse writes.
+    db = str(tmp_path / "flow.duckdb")
+    fs.connect(db).close()  # init writable once
+    ro = fs.connect_readonly(db)
+    try:
+        with pytest.raises(duckdb.Error):
+            ro.execute("CREATE TABLE review_canary(n INTEGER)")
+    finally:
+        ro.close()
+
+
+def test_view_name_restricted_to_known_identifiers():
+    # M10: `view` must only accept supported view identifiers, never arbitrary
+    # SQL spliced into the FROM clause.
+    with pytest.raises(ValueError):
+        fs.check_view_name("flow_event; DROP TABLE flow_event")
+    assert fs.check_view_name("aging_wip") == "aging_wip"
+
+
+def test_events_from_labels_skips_unresolved_without_node_map(con):
+    # m3: with no project-item mapping, a label must be skipped rather than
+    # stored under the issue-number string (which raw_id idempotency then locks
+    # in, blocking later repair).
+    timeline = {
+        "10": [
+            {
+                "__typename": "LabeledEvent",
+                "id": "LE1",
+                "createdAt": "2026-01-03T00:00:00Z",
+                "label": {"name": "blocked"},
+            }
+        ]
+    }
+    evs = fs.events_from_labels(timeline, item_node_by_number={})
+    assert evs == []
 
 
 def test_events_from_labels_parses_blocked_only(con):

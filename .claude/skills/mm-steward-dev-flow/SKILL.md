@@ -29,7 +29,7 @@ These actions are **permanently human-gated — never autonomous, at any autonom
 <rationale>
 **Why:** these are either irreversible or they *are* the human's judgment — merging, closing, choosing what matters next, committing a person's time. An agent that enacts them directly removes the human's last check and cannot be safely rolled back. This mirrors `mm-change`, where the author never merges and a separate reviewer merges on a green `ci-ok`: a second actor is the final check before `main`. The decide/act split also makes the #102 runaway impossible — the reasoning pass that could loop expensively never has write authority.
 
-**Do instead:** set the board field/label/assignee + a one-line status on the card, fold the item into the next roll-up, and let the human accept. Proposing is always allowed; enacting a human-only action is never.
+**Do instead:** *propose* the board field/label change, the assignee, and a one-line status on the card; a human (or the thin apply-step, once that action type has graduated) enacts it, and the item folds into the next roll-up. Setting an **assignee** in particular is a human-only action — the steward proposes it, never sets it autonomously. Proposing is always allowed; enacting a human-only action is never.
 </rationale>
 
 <override-exemption>
@@ -108,7 +108,7 @@ Thresholds are **configuration, not code** — WIP limits, per-stage SLEs, the o
 ## The three valves
 
 <valves>
-**Escalate valve (always allowed, never moves the card).** When a card parks at a gate or trips `blocked`/`stalled`, the steward sets the board field/label + assignee + a one-line status on the card (per-card truth lives on the board) and folds the item into the next roll-up. `escalate` ≠ `expedite`: escalation asks a human to decide; expedite overrides WIP and is capped at one in flight.
+**Escalate valve (always allowed, never moves the card).** When a card parks at a gate or trips `blocked`/`stalled`, the steward *proposes* the board label + assignee + a one-line status on the card (per-card truth lives on the board; the assignee is a proposal because assigning a person is human-only) and folds the item into the next roll-up. `escalate` ≠ `expedite`: escalation asks a human to decide; expedite overrides WIP and is capped at one in flight.
 
 **Intake valve (gated on flow health).** Pull raw Inbox issues forward — groom → propose prioritization → draft plan → park at the next soft gate (or, for override-eligible items, drive to In Review) — **only when the governor says downstream has pull capacity.** Never log-jam the top.
 

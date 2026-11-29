@@ -78,13 +78,14 @@ query($project: ID!, $cursor: String) {
           id
           updatedAt
           fieldValueByName(name: "__STATUS_FIELD__") {
-            ... on ProjectV2ItemFieldSingleSelectValue { name }
+            ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt }
           }
           content {
             ... on Issue {
               number
               updatedAt
-              labels(first: 20) { nodes { name } }
+              repository { nameWithOwner }
+              labels(first: 50) { nodes { name } }  # label cap; paginate if an issue exceeds this (m2)
               assignees(first: 10) { nodes { login } }
               linkedBranches(first: 5) { nodes { ref { name } } }
               closedByPullRequestsReferences(first: 5) { nodes { number headRefName } }
@@ -134,8 +135,17 @@ def _nodes(obj: Any, *path: str) -> list[dict[str, Any]]:
     return cur.get("nodes") or []
 
 
-def normalize_board(response: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten a ProjectV2 items payload into board rows (issues only)."""
+def normalize_board(
+    response: dict[str, Any], repo: str | None = None
+) -> list[dict[str, Any]]:
+    """Flatten a ProjectV2 items payload into board rows (issues only).
+
+    `repo` (nameWithOwner), when given, filters rows to that repository so a
+    multi-repo board cannot collide two repos' issue numbers in `node_map`
+    (m2). `status_updated_at` carries the Status single-select field's OWN
+    `updatedAt`, which the store uses as the status-event identity and interval
+    start so an unrelated issue edit cannot reset aging (B1).
+    """
     items = (((response.get("data") or {}).get("node") or {}).get("items") or {}).get(
         "nodes"
     ) or []
@@ -144,24 +154,33 @@ def normalize_board(response: dict[str, Any]) -> list[dict[str, Any]]:
         content = it.get("content")
         if not content or "number" not in content:
             continue  # draft item / non-issue content: skip
+        item_repo = (content.get("repository") or {}).get("nameWithOwner")
+        if repo is not None and item_repo != repo:
+            continue  # foreign repo: keep it out of this board's rows (m2)
         fv = it.get("fieldValueByName")
         status = fv.get("name") if fv else None
+        status_updated_at = fv.get("updatedAt") if fv else None
         labels = [n["name"] for n in _nodes(content, "labels")]
         assignees = [n["login"] for n in _nodes(content, "assignees")]
         prs = _nodes(content, "closedByPullRequestsReferences")
         linked_pr = prs[0]["number"] if prs else None
-        branches = _nodes(content, "linkedBranches")
-        if branches:
-            linked_branch = branches[0]["ref"]["name"]
-        elif prs:
+        # LinkedBranch.ref is nullable (live schema): guard None, then fall back
+        # to the closing PR's head branch (M11).
+        linked_branch = None
+        for b in _nodes(content, "linkedBranches"):
+            ref = b.get("ref")
+            if ref and ref.get("name"):
+                linked_branch = ref["name"]
+                break
+        if linked_branch is None and prs:
             linked_branch = prs[0].get("headRefName")
-        else:
-            linked_branch = None
         rows.append(
             {
                 "issue_number": content["number"],
                 "item_node_id": it["id"],
+                "repo": item_repo,
                 "status": status,
+                "status_updated_at": status_updated_at,
                 "labels": labels,
                 "assignees": assignees,
                 "linked_pr": linked_pr,
@@ -217,7 +236,7 @@ def read_board(project_id: str | None = None) -> list[dict[str, Any]]:
     cursor: str | None = None
     while True:
         resp = _graphql(_BOARD_QUERY, {"project": project_id, "cursor": cursor})
-        rows.extend(normalize_board(resp))
+        rows.extend(normalize_board(resp, repo=REPO))
         page = (((resp.get("data") or {}).get("node") or {}).get("items") or {}).get(
             "pageInfo"
         ) or {}

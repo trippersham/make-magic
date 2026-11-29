@@ -1,0 +1,11 @@
+# `claude plugin eval` run artifacts (reports, aggregate JSON, kept sandboxes).
+results/
+# scaffold-generated artifacts, if a case is ever run directly in-repo
+.uv-cache/
+.uv-python/
+.venv/
+run-classifier.sh
+session_map.py
+flow.duckdb
+rows*.json
+git.json

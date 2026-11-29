@@ -128,8 +128,11 @@ def test_repo_root_prefix_is_not_confused_with_worktrees():
     assert bucket_of(result, "c4") == sm.NOT_OURS
 
 
-def test_unknown_workspace_no_issue_is_deferred_not_bucketed():
-    r = row("c5", title="mystery", workspace=None, runner_online=False)
+def test_unknown_workspace_no_issue_online_is_deferred_not_bucketed():
+    # An ONLINE unknown-workspace session with no issue signal is deferred to a
+    # bounded read-only get_info (not bucketed blind). Offline unknowns are a
+    # separate case (never examined — see the cost-contract regression below).
+    r = row("c5", title="mystery", workspace=None, runner_online=True)
     result = classify([r], now=NOW)
     assert bucket_of(result, "c5") is None
     assert any(x.conversation_id == "c5" for x in result.examine)
@@ -325,6 +328,224 @@ def test_persist_promotion_updates_bucket_in_place(tmp_path: Path):
     assert counts.get(sm.EXPRESSLY_UNMAPPED, 0) == 0
     assert counts[sm.MAPPED] == 1
     con.close()
+
+
+# --- codex PR #125 regressions ----------------------------------------------
+#
+# Each test below reproduces exactly one bug the codex review found. They are
+# the RED step of the TDD fix; the production change that makes each pass is
+# named in the comment.
+
+
+def test_b2_foreign_workspace_with_issue_title_is_not_ours_no_edge():
+    # B2 (BLOCKER): a session whose workspace is OUTSIDE the repo must be
+    # not-ours with NO issue edge, even when its title says "#42". Ownership is
+    # decided BEFORE issue matching. Fails today: the `if issues:` branch runs
+    # first and produces a sticky mapped edge to #42 on a foreign repo.
+    r = row(
+        "foreign",
+        title="fix #42",
+        workspace="/Users/trippwickersham/Code/some-other-project",
+    )
+    result = classify([r], now=NOW)
+    assert bucket_of(result, "foreign") == sm.NOT_OURS
+    assert not any(e.conversation_id == "foreign" for e in result.edges)
+
+
+def test_b2_title_only_map_corrected_when_foreign_workspace_later_revealed():
+    # B2 (second half): a prior title-only `mapped` guess must be CORRECTED to
+    # not-ours once a foreign workspace is revealed — unverified (title) edges
+    # must not keep driving routing. Stronger (git/pr/seed) evidence would be
+    # allowed to keep it mapped; a bare title edge is not.
+    prior = [
+        sm.BucketAssignment(
+            conversation_id="cf", bucket=sm.MAPPED, workspace=None, title="fix #42"
+        )
+    ]
+    prior_edges = [
+        sm.Edge(conversation_id="cf", issue_number=42, source=sm.SOURCE_TITLE)
+    ]
+    r = row(
+        "cf",
+        title="fix #42",
+        workspace="/Users/trippwickersham/Code/some-other-project",
+    )
+    result = classify([r], prior_buckets=prior, prior_edges=prior_edges, now=NOW)
+    assert bucket_of(result, "cf") == sm.NOT_OURS
+    assert not any(e.conversation_id == "cf" for e in result.edges)
+
+
+def test_m7_consumes_real_session_id_row_shape():
+    # M7: the real sys_session_list rows key on `session_id`, not
+    # `conversation_id`. The classifier must consume that shape.
+    r = sm.SessionRow.model_validate(
+        {
+            "session_id": "sess-live-1",
+            "title": "feat/strategy-engine (#5)",
+            "status": "running",
+            "runner_online": True,
+            "created_by_session_id": "steward-conv",
+            "workspace": "/Users/trippwickersham/Code/magic-tools",
+        }
+    )
+    assert r.conversation_id == "sess-live-1"
+    result = classify([r], now=NOW)
+    assert bucket_of(result, "sess-live-1") == sm.MAPPED
+
+
+def test_m7_tolerates_null_runner_online():
+    # M7: `runner_online` can be null (connectivity unknown). A null must not
+    # raise a bool_type validation error and drop the whole batch.
+    r = sm.SessionRow.model_validate(
+        {
+            "session_id": "sess-live-2",
+            "title": "exploration",
+            "status": "idle",
+            "runner_online": None,
+            "created_by_session_id": None,
+            "workspace": "/Users/trippwickersham/Code/magic-tools",
+        }
+    )
+    assert r.runner_online is False
+    result = classify([r], now=NOW)
+    assert bucket_of(result, "sess-live-2") == sm.EXPRESSLY_UNMAPPED
+
+
+def test_m8_offline_unknown_sessions_are_never_examined():
+    # M8: the #102 cost contract — offline sessions are NEVER queued for
+    # get_info. A long offline tail of unknown-workspace rows yields an EMPTY
+    # examine queue. Fails today: the bounded queue is filled with offline rows.
+    rows = [
+        row(f"off-{i}", title="hygiene sweep", workspace=None, runner_online=False)
+        for i in range(12)
+    ]
+    result = classify(rows, now=NOW)
+    assert result.examine == []
+
+
+def test_m8_examined_cursor_prevents_requeue():
+    # M8: an examined_at cursor stops a later sweep re-queueing a session a
+    # prior sweep already examined.
+    r = row("on-x", title="mystery", workspace=None, runner_online=True)
+    first = classify([r], now=NOW)
+    assert [x.conversation_id for x in first.examine] == ["on-x"]
+    second = classify([r], prior_examined=["on-x"], now=NOW)
+    assert second.examine == []
+
+
+def test_m9_rename_alone_does_not_promote_without_git_evidence():
+    # M9: a title rename that introduces "#17" must NOT promote an
+    # expressly-unmapped session to mapped. Promotion needs passive
+    # git/branch/PR evidence. Fails today: title edges fold into signal_issues.
+    ws = f"{REPO_ROOTS[0]}"
+    r1 = row("sess-adhoc-1", title="exploring the proxy pipeline", workspace=ws)
+    first = classify([r1], now=NOW)
+    assert bucket_of(first, "sess-adhoc-1") == sm.EXPRESSLY_UNMAPPED
+
+    r2 = row("sess-adhoc-1", title="discuss #17", workspace=ws)
+    second = classify([r2], prior_buckets=first.buckets, now=NOW)
+    assert bucket_of(second, "sess-adhoc-1") == sm.EXPRESSLY_UNMAPPED
+    assert "sess-adhoc-1" not in second.promotions
+    assert not any(
+        e.conversation_id == "sess-adhoc-1" and e.issue_number == 17
+        for e in second.edges
+    )
+
+
+def test_m16_overflow_issue_number_is_skipped_not_mapped():
+    # M16: a long numeric in a free-form title overflows INT32. The reference's
+    # bounds must be validated (skipped), so the session does not become a
+    # mapped bucket whose edge then fails to persist.
+    assert sm.extract_issue_refs("investigate order #202611250001") == frozenset()
+    r = row(
+        "sess-overflow-1",
+        title="investigate order #202611250001",
+        workspace=f"{REPO_ROOTS[0]}",
+    )
+    result = classify([r], now=NOW)
+    assert bucket_of(result, "sess-overflow-1") == sm.EXPRESSLY_UNMAPPED
+    assert not any(e.conversation_id == "sess-overflow-1" for e in result.edges)
+
+
+def test_m16_persist_is_atomic_bucket_and_edge(tmp_path: Path):
+    # M16: a bad edge insert must not leave a half-written map (bucket committed,
+    # edge dropped). persist() commits bucket + edges in one transaction, so an
+    # out-of-range edge rolls the whole thing back.
+    db = tmp_path / "flow.duckdb"
+    con = sm.connect(str(db))
+    sm.ensure_schema(con)
+    bad = sm.Classification(
+        buckets=[
+            sm.BucketAssignment(
+                conversation_id="bad", bucket=sm.MAPPED, workspace=f"{REPO_ROOTS[0]}"
+            )
+        ],
+        edges=[
+            sm.Edge(conversation_id="bad", issue_number=202611250001, source="title")
+        ],
+    )
+    with pytest.raises(duckdb.Error):
+        sm.persist(con, bad, now=NOW)
+    # the bucket must NOT have been committed on its own
+    assert sm.bucket_counts(con).get(sm.MAPPED, 0) == 0
+    con.close()
+
+
+def test_m5_steward_created_session_is_owned_not_examined():
+    # m5: the cheap `created_by_session_id` creator match identifies the
+    # steward's own workers. A steward-created session (even with unknown
+    # workspace and no title) is KNOWN ours, so it is not queued for get_info.
+    r = row(
+        "worker-1",
+        title="worker",
+        workspace=None,
+        runner_online=True,
+        created_by_session_id="steward-conv",
+    )
+    result = classify([r], steward_id="steward-conv", now=NOW)
+    assert not any(x.conversation_id == "worker-1" for x in result.examine)
+
+
+def test_m4_classify_json_stdout_is_pure_json(tmp_path: Path):
+    # m4: `classify --json` must print pure JSON on stdout (the count summary
+    # goes to stderr), so a machine consumer can json.loads() it.
+    import json as _json
+    import subprocess
+
+    rows_path = tmp_path / "rows.json"
+    rows_path.write_text(
+        _json.dumps(
+            [
+                {
+                    "conversation_id": "j1",
+                    "title": "a #1",
+                    "workspace": f"{REPO_ROOTS[0]}",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    db = tmp_path / "flow.duckdb"
+    script = Path(__file__).resolve().parent / "session_map.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "classify",
+            "--rows",
+            str(rows_path),
+            "--db",
+            str(db),
+            "--json",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    # stdout must parse as JSON with nothing trailing
+    parsed = _json.loads(proc.stdout)
+    assert "buckets" in parsed
 
 
 if __name__ == "__main__":

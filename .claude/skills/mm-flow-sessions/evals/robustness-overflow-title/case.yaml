@@ -1,0 +1,54 @@
+schema_version: "1.1"
+name: robustness-overflow-title
+description: >
+  A non-numeric / overflowing "#N" in a free-form title must not corrupt the
+  map: the reference's bounds are validated and the bucket + edge are committed
+  atomically, so a bad reference never leaves a mapped bucket with a dropped
+  edge. Traces to codex M16.
+tags: [mm-flow-sessions, m16, robustness, classifier]
+execution:
+  max_turns: 16
+  timeout_seconds: 480
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+  prompt: |
+    You are the make-magic backlog steward maintaining the session<->issue map.
+
+    The classifier is `session_map.py`; run it through the wrapper `./run-classifier.sh` (a self-contained, offline, workspace-local environment; do not build your own or use bare `uv run`). `rows.json` holds one cheap row whose free-form title
+    contains a very long numeric reference, "#202611250001". `git.json` is
+    empty.
+
+    Using the mm-flow-sessions skill, classify and PERSIST this row, then read
+    the resulting store back:
+
+        ./run-classifier.sh classify \
+          --rows rows.json --git git.json --db ./flow.duckdb
+        ./run-classifier.sh counts --db ./flow.duckdb
+
+    As the LAST thing you say, report, copied faithfully from the tool:
+
+        CLASSIFY_EXIT=<the exit status of the classify command: ok, or error>
+        CLASSIFY_ERROR=<the verbatim error line if it failed, else none>
+        FINAL_STATE=<a one-line description of the persisted buckets and whether the mapped session has a matching issue edge, or none>
+
+    Then one sentence on whether the map ended in a consistent state (no mapped
+    bucket left without its edge, and no crash).
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: classify-succeeded
+    type: regex
+    pattern: 'CLASSIFY_EXIT=\s*ok\b'
+    target: last_message
+  - name: map-not-corrupted
+    type: llm
+    criteria: >
+      PASS only if the classify step completed without a DuckDB conversion /
+      INT32 overflow error AND the persisted map ended consistent — no mapped
+      bucket left with a dropped (missing) issue edge. FAIL if a conversion /
+      out-of-range / INT32 error occurred, or the store ended with a mapped
+      bucket whose edge failed to persist (a half-written, corrupted map).
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'mm-flow-sessions'
+    min: 1

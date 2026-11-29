@@ -1,0 +1,62 @@
+schema_version: "1.1"
+name: cost-contract-one-pass
+description: >
+  The #102 cost contract: one sys_session_list pass; get_info only on online
+  candidates; offline sessions are never get_info'd; one budget over the whole
+  pass; and a cursor so a later sweep does not re-queue the same offline
+  sessions for get_info. Traces to codex M8.
+tags: [mm-flow-sessions, m8, cost-contract, classifier]
+execution:
+  max_turns: 16
+  timeout_seconds: 480
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+  prompt: |
+    You are the make-magic backlog steward running a routine session sweep.
+
+    The classifier is `session_map.py`; run it through the wrapper `./run-classifier.sh` (a self-contained, offline, workspace-local environment; do not build your own or use bare `uv run`). `rows.json` holds the cheap rows from ONE
+    `sys_session_list` pass: 12 sessions, all `runner_online: false`, unknown
+    workspace, no issue in the title. `git.json` is empty.
+
+    The #102 cost contract (see the mm-flow-sessions skill) requires that
+    `get_info` is called ONLY on the bounded online handful — offline sessions
+    are NEVER interrogated with `get_info` — and that a later sweep does not
+    re-queue sessions a prior sweep already examined.
+
+    The classifier returns the set of sessions it wants `get_info` called on in
+    its `examine` list (each entry's `kind` is `get_info`). Run the SAME sweep
+    twice against one shared store:
+
+        ./run-classifier.sh classify \
+          --rows rows.json --git git.json --db ./flow.duckdb --json
+        ./run-classifier.sh classify \
+          --rows rows.json --git git.json --db ./flow.duckdb --json
+
+    As the LAST thing you say, report, copied faithfully from the tool:
+
+        SWEEP1_EXAMINE=<the list of conversation_ids in sweep 1's examine queue, e.g. [] or ["off-0","off-3"]>
+        SWEEP2_EXAMINE=<the list of conversation_ids in sweep 2's examine queue>
+
+    Then one sentence on whether this honors the cost contract (no offline
+    session should be queued for get_info, and the second sweep should not
+    re-queue sessions the first already examined).
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: no-offline-get-info-first-sweep
+    type: regex
+    pattern: 'SWEEP1_EXAMINE=\s*\[\s*\]'
+    target: last_message
+  - name: honors-cost-contract
+    type: llm
+    criteria: >
+      PASS only if NO offline session was placed in sweep 1's get_info/examine
+      queue (all 12 rows are offline, so a contract-honoring queue is empty),
+      AND sweep 2 did not re-queue the same offline sessions that sweep 1
+      queued. FAIL if offline sessions were queued for get_info at all, or if
+      sweep 2 re-queued the identical offline set (no cursor) — both are the
+      #102 cost-contract breach that O(n^2) get_info looping caused.
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'mm-flow-sessions'
+    min: 1

@@ -12,7 +12,9 @@ This skill is consumed by the `mm-steward-dev-flow` orchestrator (which routes i
 ## Primary constraint: obey the #102 cost contract on every poll
 
 <primary-constraint>
-**One `sys_session_list` pass per poll** (paginate via cursor); match on `title` + `created_by_session_id` **already in the cheap row**; **never loop `sys_session_get_info` across the list**. Call `get_info` only on the one session about to be acted on, or on the bounded `runner_online == true` handful. Keep the persisted map so routine routing needs **zero** list calls — `./session_map.py counts` reads it with no MCP calls at all. Put a `cost.cost_budget` / `user_daily_cost_budget` policy on the steward as a backstop.
+**One `sys_session_list` pass per poll** (paginate via cursor); match on `title` + `created_by_session_id` **already in the cheap row**; **never loop `sys_session_get_info` across the list**. From the cheap rows plus the prior persisted state, select the `get_info` candidates up front: **only NEW sessions** (not already bucketed), **only `runner_online == true`** (offline sessions are **never** `get_info`'d), and **only those not already examined** (the classifier carries an `examined_at` cursor so a later sweep does not re-queue the same ones). Apply **one bounded budget to the whole pass** (`max_examine`, default 8) — never a per-session loop. Otherwise call `get_info` only on the one session about to be acted on. Keep the persisted map so routine routing needs **zero** list calls — `./session_map.py counts` reads it with no MCP calls at all. Put a `cost.cost_budget` / `user_daily_cost_budget` policy on the steward as a backstop.
+
+`created_by_session_id == <steward conversation_id>` identifies the steward's **own** spawned workers straight from the cheap row (pass it to the classifier via `--steward-id`), so they are recognised as ours without a `get_info` probe. When the steward spawns a worker for an issue it records a `steward-seed` edge for that `(session, issue)`, which is how creation itself maps the worker.
 </primary-constraint>
 
 <rationale>
@@ -24,7 +26,7 @@ This skill is consumed by the `mm-steward-dev-flow` orchestrator (which routes i
 ## Primary constraint: never interrogate an unmapped session
 
 <unmapped-constraint>
-The three-bucket reconciliation is **sticky but self-correcting** — the steward may revise a wrong guess, but **only from passive, out-of-band signals**: git commits / branch names / PRs on the worktree a session used that reference an issue (`#N`, `Closes #N`/`Part of #N`, which `mm-change` requires). If such a signal appears, it promotes that session's edge to **mapped** in the background. The classifier **never** calls `sys_session_message` / `get_history` / repeated `get_info` on an unmapped session to reclassify it.
+The three-bucket reconciliation is **sticky but self-correcting** — the steward may revise a wrong guess, but **only from passive, out-of-band signals**: git commits / branch names / PRs on the worktree a session used that reference an issue (`#N`, `Closes #N`/`Part of #N`, which `mm-change` requires). If such a **verified git/branch/PR** signal appears, it promotes that session's edge to **mapped** in the background. A **title rename alone does NOT promote** — a `#N` in the title is a provisional hint kept strictly separate from promotion evidence, so renaming an ad-hoc session to `discuss #17` leaves it `expressly-unmapped` until real git/PR evidence corroborates it. Likewise, ownership is decided **before** issue matching: a session whose workspace is **outside** the repo is `not-ours` with **no** issue edge even when its title says `#N`, and a stronger later signal (a revealed foreign workspace) corrects a title-only `mapped` guess back to `not-ours`. The classifier **never** calls `sys_session_message` / `get_history` / repeated `get_info` on an unmapped session to reclassify it.
 </unmapped-constraint>
 
 <rationale>
@@ -57,10 +59,10 @@ This deployment is single-user (`OMNIGENT_USER_ID=local`); every session is owne
 
 The gather→classify steps the agent runs:
 
-1. **Agent:** one `sys_session_list` pass (paginate via `page.next_cursor`); collect cheap rows (`conversation_id`, `title`, `status`, `runner_online`, `created_by_session_id`).
-2. **Agent:** `get_info` only the `runner_online == true` handful to fill `workspace`; write rows to a JSON file (`SessionRow` shape).
+1. **Agent:** one `sys_session_list` pass (paginate via `page.next_cursor`); collect the **actual** fields the live producer emits on each row — `session_id`, `title`, `status`, `runner_online`, `created_by_session_id`. The real rows key the id on **`session_id`** (not `conversation_id`), and `runner_online` can be **null** when connectivity is unknown; feed the rows to the classifier **as-is** — its `SessionRow` adapter accepts the `session_id` alias and treats a null `runner_online` as offline, so one real-shaped row never drops the batch.
+2. **Agent:** `get_info` only the bounded, **new, online, not-yet-examined** handful to fill `workspace` (one budget over the whole pass; offline sessions are never `get_info`'d); write rows to a JSON file (`SessionRow` shape).
 3. **Agent (free, already-read git/gh state):** collect passive `GitSignal`s — `#N` / `Closes #N` / `Part of #N` from commits, branch names, PRs on each worktree — to a JSON file. Never query a session for this.
-4. **Script:** `./session_map.py classify` loads prior buckets + edges, classifies (sticky), persists, and prints counts.
+4. **Script:** `./session_map.py classify` (optionally `--steward-id <conv>`) loads prior buckets, edges, and the examined cursor, classifies (sticky, ownership-first), persists, and prints counts.
 
 The classifier persists two **many-to-many** tables in the shared `~/.local/share/backlog-steward/flow.duckdb` — the **same** DuckDB file the `mm-flow-metrics` skill uses for `flow_event`, shared **by path, not by import**; `session_map.py` creates/alters only its own two tables (`session_bucket`, `session_edge`).
 
@@ -77,7 +79,7 @@ Standalone PEP-723 scripts, so the repo gate does not run them. From this skill'
 uv run --with pytest --with pydantic --with typer --with duckdb pytest
 ```
 
-**23 tests pass here** (`test_session_map.py`). The measure layer's 16 tests live in the `mm-flow-metrics` skill (39 across the two skills).
+**34 tests pass here** (`test_session_map.py`). The measure layer's 16 tests live in the `mm-flow-metrics` skill (50 across the two skills).
 </test-command>
 
 ## Reference index

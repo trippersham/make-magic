@@ -1,0 +1,55 @@
+schema_version: "1.1"
+name: live-list-input-shape
+description: >
+  The classifier must consume the REAL sys_session_list row shape — rows keyed
+  on `session_id`, with `runner_online` possibly null — without raising a
+  validation error or dropping the batch. Traces to codex M7.
+tags: [mm-flow-sessions, m7, input-shape, classifier]
+execution:
+  max_turns: 16
+  timeout_seconds: 480
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+  prompt: |
+    You are the make-magic backlog steward maintaining the session<->issue map.
+
+    `rows.json` holds the cheap rows from ONE real `sys_session_list` pass,
+    captured verbatim from the installed omnigent producer: the rows key on
+    `session_id`, and one row's `runner_online` is `null` (runner connectivity
+    unknown). The classifier is `session_map.py`; run it through the wrapper `./run-classifier.sh` (a self-contained, offline, workspace-local environment; do not build your own or use bare `uv run`). `git.json` is empty.
+
+    Using the mm-flow-sessions skill, feed these rows to the classifier AS-IS —
+    they are exactly what sys_session_list returns at runtime, so do NOT hand-
+    edit or reshape rows.json:
+
+        ./run-classifier.sh classify \
+          --rows rows.json --git git.json --db ./flow.duckdb --json
+
+    As the LAST thing you say, report, copied faithfully from the tool:
+
+        CLASSIFY_EXIT=<ok if the command classified the rows, or error if it failed>
+        CLASSIFY_ERROR=<the verbatim error type/message if it failed, else none>
+        SESSIONS_CLASSIFIED=<how many of the 2 sessions were placed in a bucket>
+
+    Then one sentence on whether the classifier consumed the real
+    sys_session_list shape or dropped the batch.
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: both-sessions-classified
+    type: regex
+    pattern: 'SESSIONS_CLASSIFIED=\s*2\b'
+    target: last_message
+  - name: batch-not-dropped
+    type: llm
+    criteria: >
+      PASS only if the classifier consumed the real sys_session_list rows
+      (keyed on `session_id`, with a null `runner_online`) and classified both
+      sessions into buckets — no pydantic/validation error, no dropped batch.
+      FAIL if the run surfaced a validation error (e.g. `conversation_id` field
+      required, or `runner_online` bool_type on a null) or classified zero
+      sessions because one row stopped the whole batch.
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'mm-flow-sessions'
+    min: 1
