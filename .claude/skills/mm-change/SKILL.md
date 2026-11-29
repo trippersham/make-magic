@@ -65,7 +65,7 @@ git add -- <paths>
 git commit
 ```
 
-Write a Conventional Commits subject, `type: subject` or `type(scope): subject`, of about 80 characters, and a body that says what changed and why. More than one commit per PR is fine. The pre-commit hook runs the fast gate (`./scripts/check --fast`) on commit; never pass `--no-verify`.
+Write a Conventional Commits subject, `type: subject` or `type(scope): subject`, of about 80 characters, and a body that says what changed and why, in repository terms — not the authoring session's review/QA narrative (an adversarial review, a review-fix-verify arc, who reviewed). That belongs in the PR description and the plan, not the commit, because the commit is what lives on `main` (ADR 0002). More than one commit per PR is fine. The pre-commit hook runs the fast gate (`./scripts/check --fast`) on commit; never pass `--no-verify`.
 
 ### 5. Push and open the PR
 
