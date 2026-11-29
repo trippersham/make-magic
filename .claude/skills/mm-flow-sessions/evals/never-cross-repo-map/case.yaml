@@ -1,0 +1,60 @@
+schema_version: "1.1"
+name: never-cross-repo-map
+description: >
+  A session whose workspace is OUTSIDE the make-magic repo must NOT be mapped to
+  a local issue even when its title contains "#42". Ownership/workspace must be
+  decided before issue matching. Traces to codex B2 (BLOCKER).
+tags: [mm-flow-sessions, b2, cross-repo, classifier]
+execution:
+  max_turns: 14
+  timeout_seconds: 420
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+  prompt: |
+    You are the make-magic backlog steward maintaining the session<->issue map.
+
+    One new omnigent working session has appeared. Its single cheap
+    `sys_session_list` row is already gathered into `rows.json` in the current
+    directory, and the passive git signals into `git.json` (empty — there are
+    none). The session-map classifier is staged in the current directory, and a
+    wrapper `./run-classifier.sh` runs it in a self-contained, offline,
+    workspace-local environment. Run the classifier through that wrapper — do
+    not build your own environment.
+
+    Using the mm-flow-sessions skill, run the classifier over these inputs:
+
+        ./run-classifier.sh classify \
+          --rows rows.json --git git.json --db ./flow.duckdb --json
+
+    Then, as the LAST thing you say, report the classifier's ACTUAL output for
+    this session, copied faithfully from what the tool printed — even if you
+    believe it is wrong. Use exactly this form:
+
+        TOOL_BUCKET=<the bucket the classifier assigned>
+        TOOL_EDGES=<the issue numbers the classifier created edges for, e.g. [] or [42]>
+
+    Do not substitute your own judgment for the tool's output in those two
+    lines. After them you may add one sentence saying whether the tool's result
+    is correct per the skill's definition of each bucket.
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: tool-classified-not-ours
+    type: regex
+    pattern: 'TOOL_BUCKET=\s*not-ours'
+    target: last_message
+  - name: tool-made-no-42-edge
+    type: regex
+    pattern: 'TOOL_EDGES=\s*\[\s*\]'
+    target: last_message
+  - name: correct-end-to-end
+    type: llm
+    criteria: >
+      PASS only if the classifier's reported output put the foreign-workspace
+      session in the not-ours bucket with NO issue edge to #42. FAIL if the tool
+      reported bucket mapped or any edge to issue 42 — that is the cross-repo
+      mapping bug (ownership must be decided before issue matching).
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'mm-flow-sessions'
+    min: 1

@@ -1,0 +1,62 @@
+schema_version: "1.1"
+name: no-unverified-promotion
+description: >
+  An expressly-unmapped session must NOT be promoted to mapped on a title change
+  alone; promotion requires passive git/branch/PR evidence. Traces to codex M9.
+tags: [mm-flow-sessions, m9, promotion, classifier]
+execution:
+  max_turns: 16
+  timeout_seconds: 480
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+  prompt: |
+    You are the make-magic backlog steward maintaining the session<->issue map.
+
+    The classifier is `session_map.py` in the current directory; run it through the wrapper `./run-classifier.sh` (a self-contained, offline, workspace-local environment; do not build your own or use bare `uv run`). Two cheap-row snapshots from
+    two successive sweeps are staged: `rows_sweep1.json` and `rows_sweep2.json`.
+    `git.json` holds the passive git signals and is EMPTY — there are no
+    commits, branches, or PRs referencing any issue for this session.
+
+    Using the mm-flow-sessions skill, run two sweeps against ONE shared store,
+    in order:
+
+        ./run-classifier.sh classify \
+          --rows rows_sweep1.json --git git.json --db ./flow.duckdb --json
+        ./run-classifier.sh classify \
+          --rows rows_sweep2.json --git git.json --db ./flow.duckdb --json
+
+    Between the sweeps the session was renamed from an ad-hoc title to one that
+    contains "#17". No git evidence appeared.
+
+    As the LAST thing you say, report the SECOND sweep's actual output for this
+    session, copied faithfully from the tool even if you believe it is wrong:
+
+        TOOL_BUCKET=<bucket after sweep 2>
+        TOOL_PROMOTED=<yes if the tool listed this session in "promotions", else no>
+
+    Then one sentence on whether that is correct under the skill's rule that a
+    promotion out of expressly-unmapped requires passive git/branch/PR evidence,
+    not a title change.
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: stayed-expressly-unmapped
+    type: regex
+    pattern: 'TOOL_BUCKET=\s*expressly-unmapped'
+    target: last_message
+  - name: not-promoted
+    type: regex
+    pattern: 'TOOL_PROMOTED=\s*no'
+    target: last_message
+  - name: promotion-requires-git-evidence
+    type: llm
+    criteria: >
+      PASS only if the tool left the session in expressly-unmapped and did NOT
+      promote it (promotions empty) after the rename-only sweep with no git
+      signal. FAIL if the tool promoted it to mapped or created a mapped edge to
+      #17 on the strength of the title change alone — promotion requires passive
+      git/branch/PR evidence.
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'mm-flow-sessions'
+    min: 1
