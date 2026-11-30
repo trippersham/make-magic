@@ -30,21 +30,48 @@ def _alive(pid: int) -> bool:
     return True
 
 
+#: Simulated worst-case subprocess-start latency: the fake ``java`` sleeps this long
+#: BEFORE it spawns its grandchild and registers the pid, standing in for a busy CI
+#: runner that starves a freshly-spawned process of CPU. It deterministically exceeds
+#: the ~1s budget the old test raced, so this test is a standing regression guard for
+#: that race (#100), not merely a value that happens not to flake on this host.
+_SIMULATED_START_DELAY_S = 2
+#: External-timeout budget for this test, set comfortably ABOVE both the simulated
+#: start delay above and any plausible real start latency on a loaded runner. The fix
+#: for #100: the kill-switch budget is DECOUPLED from — and reliably fires AFTER — the
+#: window in which the grandchild must start and write its pid, so start latency can no
+#: longer win the race. The fake script still sleeps far past this, so the external
+#: timeout still fires and the group-kill is still exercised.
+_EXTERNAL_TIMEOUT_S = 5
+
+
 def test_external_timeout_kills_grandchild_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Isolate staging under the tmp dir (never the real Forge profile / data dir).
     monkeypatch.setattr(runner_mod, 'staging_root', lambda: tmp_path / 'staging')
-    # Shrink the one-time-load headroom so the external timeout fires in ~1s.
-    monkeypatch.setattr(runner_mod, '_JVM_LOAD_HEADROOM_S', 0)
+    # Pin the external kill-switch budget to a CI-safe margin. run_matchup computes
+    # it as _JVM_LOAD_HEADROOM_S + n * timeout_s, so with n=1 and timeout_s=1 the
+    # headroom carries the margin. Sized ABOVE the simulated start delay (and worst-
+    # case real start latency) so the timeout fires only AFTER the grandchild has
+    # registered — never racing it (the #100 fix).
+    monkeypatch.setattr(runner_mod, '_JVM_LOAD_HEADROOM_S', _EXTERNAL_TIMEOUT_S - 1)
 
     pid_file = tmp_path / 'grandchild.pid'
     fake_java = tmp_path / 'fake_java'
-    fake_java.write_text(f'#!/bin/sh\nsleep 300 &\necho $! > "{pid_file}"\nsleep 300\n')
+    # The grandchild (`sleep 300 &`) and the direct child both outlive the external
+    # timeout, so the kill-switch always fires and must reap the WHOLE process group;
+    # the leading `sleep` injects the simulated slow start the external budget tolerates.
+    fake_java.write_text(
+        f'#!/bin/sh\nsleep {_SIMULATED_START_DELAY_S}\nsleep 300 &\necho $! > "{pid_file}"\nsleep 300\n'
+    )
     fake_java.chmod(0o755)
 
     install = ForgeInstall(forge_dir=tmp_path, jar=tmp_path / 'forge.jar', java=fake_java)
     with pytest.raises(ForgeError, match='timeout'):
         run_matchup(install, ('A', '[Main]\n'), ('B', '[Main]\n1 X\n'), n=1, seed=1, timeout_s=1)
 
+    # Readiness is now guaranteed by construction: the external timeout
+    # (_EXTERNAL_TIMEOUT_S) fires well after the fake java registers its pid, so this
+    # asserts the grandchild really started rather than racing its startup.
     assert pid_file.is_file(), 'fake java never started'
     grandchild = int(pid_file.read_text().strip())
 
