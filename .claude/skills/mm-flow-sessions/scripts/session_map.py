@@ -61,8 +61,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -104,6 +104,29 @@ MAX_ISSUE = 2_147_483_647
 # later foreign-workspace reveal (codex B2 / M9).
 VERIFIED_SOURCES = frozenset({*GIT_SOURCE.values(), SOURCE_STEWARD_SEED})
 
+# --- session-liveness stall (B3) --------------------------------------------
+
+# The funnel stage whose cards the liveness-stall signal watches. A dormant
+# session behind a card in ANY other stage is not a stall (it is not the
+# steward's active WIP).
+IN_PROGRESS_STATUS = "In Progress"
+
+# Labels that PAUSE the clock: a blocked / needs-info card is deliberately
+# parked, so its backing session going quiet is NOT a stall. Mirrors the
+# governor's ``PAUSE_LABELS`` (duplicated, not imported — the governor is a
+# sibling skill and this module stays import-clean).
+PAUSE_LABELS: frozenset[str] = frozenset({"blocked", "needs-info"})
+
+# How long a session may go without a turn before it is dormant. A default for
+# callers that do not pass one; the signal is fixture-tested with explicit
+# windows.
+DEFAULT_DORMANT_AFTER = timedelta(hours=24)
+
+# Per-card liveness verdicts.
+LIVENESS_LIVE = "live"
+LIVENESS_DORMANT = "dormant"
+LIVENESS_NO_SESSION = "no-session"
+
 
 # --- data models -------------------------------------------------------------
 
@@ -135,6 +158,11 @@ class SessionRow(BaseModel):
     created_by_session_id: str | None = None
     workspace: str | None = None
     archived: bool = False
+    # Wall-clock of the session's last turn. The liveness-stall signal (B3)
+    # judges dormancy by THIS, never by ``status`` (which flips to idle between
+    # turns — the stack-hygiene lesson). A cheap-row field; ``None`` when the
+    # producer did not supply it.
+    last_activity_at: datetime | None = None
 
     @field_validator("runner_online", mode="before")
     @classmethod
@@ -149,19 +177,33 @@ class GitSignal(BaseModel):
     Gathered free from commits / branch name / PRs (which ``mm-change``
     requires to carry ``#N`` / ``Closes #N`` / ``Part of #N``). Never obtained
     by querying a session.
+
+    ``dev_link`` is the native, human-visible GitHub dev-link anchor for a
+    ``branch``/``pr`` signal — a branch ref or a PR URL/number. It is the
+    durable, portable binding (the thing ``mm-change`` requires on real commits,
+    branches, and PRs), as opposed to the local-only ``conversation_id``; a bare
+    ``commit`` or a title match carries no dev-link.
     """
 
     workspace: str
     issue_numbers: frozenset[int]
     kind: str  # 'commit' | 'branch' | 'pr'
+    dev_link: str | None = None
 
 
 class Edge(BaseModel):
-    """A many-to-many (session, issue) edge."""
+    """A many-to-many (session, issue) edge.
+
+    ``dev_link`` records the native PR/branch dev-link this edge rode in on (a
+    branch ref or PR URL/number), the public-surface anchor for the binding. It
+    is NEVER the local-only ``conversation_id`` — that stays inside the DuckDB
+    cache. ``source='title'`` and bare-commit edges have no dev-link.
+    """
 
     conversation_id: str
     issue_number: int
     source: str
+    dev_link: str | None = None
 
 
 class BucketAssignment(BaseModel):
@@ -238,7 +280,12 @@ def _git_edges_for(
             source = GIT_SOURCE.get(sig.kind, sig.kind)
             for issue in sig.issue_numbers:
                 edges.append(
-                    Edge(conversation_id=conv, issue_number=issue, source=source)
+                    Edge(
+                        conversation_id=conv,
+                        issue_number=issue,
+                        source=source,
+                        dev_link=sig.dev_link,
+                    )
                 )
     return edges
 
@@ -448,6 +495,127 @@ def classify(
     return result
 
 
+# --- session-liveness stall signal (B3, pure) --------------------------------
+
+
+class CardLiveness(BaseModel):
+    """One In-Progress card's session-liveness verdict.
+
+    ``liveness`` is ``live`` (>=1 mapped session with recent activity),
+    ``dormant`` (mapped sessions exist but ALL are quiet past the window — the
+    stall signal), or ``no-session`` (In-Progress with no mapped session at
+    all). ``live_sessions`` / ``dormant_sessions`` carry the conversation_ids
+    behind the verdict (for the roll-up; they stay inside the local cache).
+    """
+
+    issue_number: int
+    status: str
+    liveness: str
+    live_sessions: list[str] = Field(default_factory=list)
+    dormant_sessions: list[str] = Field(default_factory=list)
+
+
+class LivenessReport(BaseModel):
+    cards: list[CardLiveness] = Field(default_factory=list)
+
+    @property
+    def stalled(self) -> list[CardLiveness]:
+        """The liveness-stall signal: In-Progress cards whose every mapped
+        session has gone dormant. This is what the governor / roll-up surface."""
+        return [c for c in self.cards if c.liveness == LIVENESS_DORMANT]
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Read a tz-naive timestamp as UTC so a comparison never raises."""
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def session_liveness(
+    board_rows: Sequence[Mapping[str, object]],
+    edges: Sequence[Edge],
+    session_rows: Sequence[SessionRow],
+    *,
+    now: datetime,
+    dormant_after: timedelta = DEFAULT_DORMANT_AFTER,
+    in_progress_status: str = IN_PROGRESS_STATUS,
+    pause_labels: frozenset[str] = PAUSE_LABELS,
+) -> LivenessReport:
+    """Derive the per-card session-liveness verdicts (the #131-deferred stall).
+
+    PURE: no I/O, no MCP calls — it reads already-gathered board rows, the
+    session<->issue edge map, and the cheap session rows (carrying
+    ``last_activity_at``). ONE pass over the board (the edge- and
+    activity-lookups are built once up front), so there is NO ``get_info`` loop.
+
+    Rules (load-bearing):
+      - Only ``in_progress_status`` cards are judged — a dormant session behind a
+        card elsewhere in the funnel is not the steward's active WIP.
+      - A paused card (``blocked`` / ``needs-info``) is NEVER aged and never even
+        appears in the report — parity with the governor's clock pause, so the
+        liveness signal does not re-add aging the governor deliberately stops.
+      - Dormancy is judged by ``last_activity_at`` ONLY, never ``status`` (which
+        flips to idle between turns). A session with no ``last_activity_at`` (or
+        gone from the list) cannot prove liveness, so it counts as dormant.
+      - A card is ``dormant`` (the stall) only when it has mapped sessions and
+        EVERY one is dormant; a single live session keeps it ``live``.
+      - Only a VERIFIED (non-``title``) edge counts a session toward a card (m1):
+        a spurious title ``#N`` (``smell#2`` -> ``#2``) is provisional per the
+        confidence model and must never attach a session to an unrelated card
+        and surface a false stall. A card backed only by title edges reads as
+        ``no-session`` — parity with ``finish_session``'s provisional treatment.
+    """
+    issue_to_convs: dict[int, list[str]] = {}
+    for e in edges:
+        if e.source == SOURCE_TITLE:
+            continue  # provisional: a title #N never counts toward liveness (m1)
+        convs = issue_to_convs.setdefault(e.issue_number, [])
+        if e.conversation_id not in convs:
+            convs.append(e.conversation_id)
+    activity_by_conv: dict[str, datetime | None] = {
+        r.conversation_id: r.last_activity_at for r in session_rows
+    }
+    cutoff = now - dormant_after
+
+    report = LivenessReport()
+    for row in board_rows:
+        if row.get("status") != in_progress_status:
+            continue
+        labels = row.get("labels") or []
+        if pause_labels.intersection(labels):
+            continue  # paused: clock is stopped, never a liveness stall
+
+        issue = row.get("issue_number")
+        convs = issue_to_convs.get(issue, []) if issue is not None else []
+        if not convs:
+            report.cards.append(
+                CardLiveness(
+                    issue_number=issue,  # type: ignore[arg-type]
+                    status=in_progress_status,
+                    liveness=LIVENESS_NO_SESSION,
+                )
+            )
+            continue
+
+        live: list[str] = []
+        dormant: list[str] = []
+        for conv in convs:
+            la = activity_by_conv.get(conv)
+            if la is not None and _as_utc(la) >= cutoff:
+                live.append(conv)
+            else:
+                dormant.append(conv)
+        report.cards.append(
+            CardLiveness(
+                issue_number=issue,  # type: ignore[arg-type]
+                status=in_progress_status,
+                liveness=LIVENESS_LIVE if live else LIVENESS_DORMANT,
+                live_sessions=live,
+                dormant_sessions=dormant,
+            )
+        )
+    return report
+
+
 # --- persistence (DuckDB) ----------------------------------------------------
 
 
@@ -477,12 +645,16 @@ def ensure_schema(con: duckdb.DuckDBPyConnection) -> None:
             conversation_id TEXT NOT NULL,
             issue_number    INTEGER NOT NULL,
             source          TEXT NOT NULL,
+            dev_link        TEXT,
             first_seen      TIMESTAMP NOT NULL,
             last_seen       TIMESTAMP NOT NULL,
             PRIMARY KEY (conversation_id, issue_number, source)
         )
         """
     )
+    # Additive migration for a store created before the dev-link column existed
+    # (the edge map is a rebuildable cache, but this avoids a needless rebuild).
+    con.execute("ALTER TABLE session_edge ADD COLUMN IF NOT EXISTS dev_link TEXT")
     # The examined-at cursor (codex M8): conversation_ids already probed with a
     # bounded get_info, so a later sweep does not re-queue them.
     con.execute(
@@ -531,12 +703,14 @@ def persist(
             con.execute(
                 """
                 INSERT INTO session_edge
-                    (conversation_id, issue_number, source, first_seen, last_seen)
-                VALUES (?, ?, ?, ?, ?)
+                    (conversation_id, issue_number, source, dev_link,
+                     first_seen, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT (conversation_id, issue_number, source) DO UPDATE SET
+                    dev_link  = COALESCE(excluded.dev_link, session_edge.dev_link),
                     last_seen = excluded.last_seen
                 """,
-                [e.conversation_id, e.issue_number, e.source, ts, ts],
+                [e.conversation_id, e.issue_number, e.source, e.dev_link, ts, ts],
             )
         for conv in classification.examined:
             con.execute(
@@ -572,9 +746,12 @@ def load_buckets(con: duckdb.DuckDBPyConnection) -> list[BucketAssignment]:
 
 def load_edges(con: duckdb.DuckDBPyConnection) -> list[Edge]:
     rows = con.execute(
-        "SELECT conversation_id, issue_number, source FROM session_edge"
+        "SELECT conversation_id, issue_number, source, dev_link FROM session_edge"
     ).fetchall()
-    return [Edge(conversation_id=r[0], issue_number=r[1], source=r[2]) for r in rows]
+    return [
+        Edge(conversation_id=r[0], issue_number=r[1], source=r[2], dev_link=r[3])
+        for r in rows
+    ]
 
 
 def load_examined(con: duckdb.DuckDBPyConnection) -> list[str]:
