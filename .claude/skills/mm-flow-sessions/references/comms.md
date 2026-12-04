@@ -2,7 +2,7 @@
 
 How the steward spawns, drives, reads, and reconciles working sessions — and how it keeps its own context clean doing so. Workers **and** the steward's own helpers both ride **omnigent**, which keeps the skill harness- and model-agnostic (not bound to Claude Code's `Task`/`SendMessage`). Source of truth: the installed package at `/Users/trippwickersham/.local/share/uv/tools/omnigent/`; local server at `127.0.0.1:6767`.
 
-The **session↔issue map is built (Phase 1.4)**: `scripts/session_map.py` is the pure classifier plus DuckDB persistence (the three sticky buckets, the many-to-many edges, the cost contract encoded). What is **> Built in Phase 3** is the active comms *around* that map — spawning, driving, and relaying sessions (`sys_session_create` / `sys_session_message` / `sys_session_send`), and the archive action (the archive shim lives in the `mm-finish-session` skill). The `sys_session_*` lifecycle calls below are proven (design §12) but not yet wrapped in scripts; do not invent flags for them.
+The **session↔issue map is built (Phase 1.4)**: `scripts/session_map.py` is the pure classifier plus DuckDB persistence (the three sticky buckets, the many-to-many edges, the cost contract encoded). What is **> Built in Phase 3** is the active comms *around* that map — spawning, driving, and relaying sessions (`sys_session_create` / `sys_session_message` / `sys_session_send`), and the archive action (`sys_session_update(session_id, archived=true)`, whose full reconcile→file→archive mechanism lives in the `mm-finish-session` skill). The `sys_session_*` lifecycle calls below are proven (design §12) but not yet wrapped in scripts; do not invent flags for them.
 
 ## Identity: run as `local` (decided)
 
@@ -32,9 +32,42 @@ This deployment is single-user (`OMNIGENT_USER_ID=local`); every session is owne
 | **Read tail** | `sys_session_get_history` | 1 REST call | the cheap read |
 | **Read detail** | `sys_session_get_info` | ~3 REST calls | workspace/status/model/parent — **never loop this** |
 | **Rename** | `sys_session_rename` | 1–2 calls | top-level only; built to carry issue numbers in the title |
-| **Close** | `sys_session_close` | — | **archives + reaps eligible SUB-AGENT children in the caller's spawn tree** (PATCHes `archived:true` → the server's `_spawn_archive_stop` stops the harness/tmux/bridge); guarded to sub-agents, so it does *not* reach a **top-level working session** |
+| **Archive** | `sys_session_update(session_id, archived=true)` | 1 REST call | **the universal archive** — archives ANY session the `local` user owns (own-spawned, human-created, or orphaned), stops its runner, and unpins it; verified live. The full mechanism lives in `mm-finish-session` |
+| **Close (name slot)** | `sys_session_close` | — | tombstones a **child** in the caller's spawn tree to free its `(agent, title)` name slot — **not** the archive path; does not stop a runner and never reaches a top-level working session |
 
-**Close reaches only the caller's sub-agent tree; a top-level working session is out of its scope.** Archiving one of those durable working sessions is the owner-only REST `PATCH` that lives in the `mm-finish-session` skill, which archives a session the map here identifies. (That `PATCH` is authenticated as the session owner; `local_server.sig` is a config-signature sidecar for server-reuse drift detection, **not** an auth token — see `mm-finish-session` for the full archive mechanism.)
+**`sys_session_update(session_id, archived=true)` is the universal archive.** It archives ANY session the `local` user owns — own-spawned, human-created, or orphaned — stops its runner, and unpins it (verified live this session, including on an orphaned session that `sys_session_close` had refused). It is the MCP verb the hygiene valve and the `mm-finish-session` skill use to close out a session the map here identifies; **no raw REST `PATCH` and no `local_server.sig` are involved.** `sys_session_close`, by contrast, only tombstones a child in the caller's spawn tree to free its `(agent, title)` name slot — it does not stop a runner and is out of scope for a top-level working session. The full archive mechanism (the reconcile→file→archive order, the `delete_worktree=false` default, the per-run cap) lives in the `mm-finish-session` skill's `finishing.md`.
+
+## Active comms: the working-session lifecycle
+
+> Built in Phase 3 — the active comms around the map: how a working session is created, driven, read, reconciled, and archived. The `sys_session_*` calls are proven (design §12); they are documented procedure plus an injected I/O seam (they cannot be unit-tested without the live tools), while the gather→classify loop they feed is the pure, tested `scripts/session_map.py`.
+
+A working session runs on one of two lanes. The lane is decided when the session is created and never switched mid-flight.
+
+### Autonomous lane — the steward creates and owns the session
+
+For an override-eligible item (the economic soft-gate override, design §3/§8) the steward drives the work itself:
+
+1. **Create** with `sys_session_create`, `placement="same_host"` (a durable, top-level working session — **not** a sub-agent of the steward), titled to carry the issue number(s) so a later sweep classifies it from the cheap row without a `get_info`.
+2. **Model + policy:** the brain model is `claude-opus-5-5` (the bake-off pick). Create the session with **`approval_policy=never`** and **`sandbox_mode=workspace-write`** — unattended work must never prompt-bomb a human, and the sandbox bounds its writes to the workspace (the prompt-bomb lesson). A `cost.cost_budget` / `user_daily_cost_budget` policy is the unattended-safety backstop; sandbox/cost policies are independent of identity.
+3. **Seed** the first turn (`message`, 1–8000 chars) with the issue and the **approved plan** — the session starts with everything it needs, hands-off.
+4. **Drive** with `sys_session_message` (same-owner peer; poll `sys_session_get_history` for the reply). **Read** the tail with `get_history`, never a `get_info` loop.
+5. **Reconcile** through the map: the session's commits/branch/PR carry `#N` / `Closes #N` / `Part of #N` (which `mm-change` requires), so the edge is rebuilt from the native dev-link — which is also recorded on the edge (`Edge.dev_link`), never the local-only `conversation_id`.
+6. **Archive** when the session is finished session-wide via `sys_session_update(session_id, archived=true)` (the `mm-finish-session` skill owns the reconcile→file→archive order).
+
+### Human-primary lane — the steward only messages, never drives
+
+For the normal path the human opens and drives the session. The steward **stages** everything (the plan on the card, context ready) and then:
+
+- **Only `sys_session_message`s** the session — for a check-in or to relay a board change. It **never** opens or drives a human-created session, and never `sys_session_send`s it (that verb is child-of-caller only). Because identity is `local`, the steward *can* message a session the human created (design §7); messaging is not driving.
+- **Reads** the same way — `get_history` tail, under the cost contract — and reconciles it into the map exactly like any other session: passive git/PR signals only, never an interrogation.
+
+### The gather→classify loop (references `session_map.py`)
+
+Both lanes feed the same reconciliation loop, already built and tested in `scripts/session_map.py`: the **agent** makes the MCP reads (one `sys_session_list` pass; bounded `get_info` only on new/online/not-yet-examined rows) and the **pure classifier** sorts the cheap rows into the three sticky buckets, mines the many-to-many edges (now carrying the native PR/branch `dev_link`), and emits a bounded, read-only `examine` queue — it has no code path that interrogates a session. See "The session↔issue map" and "The cost contract" below; the split is what keeps the contract enforceable in one place.
+
+### Session-liveness (the stall signal the roll-up surfaces)
+
+The same cheap row carries `last_activity_at`. `session_map.session_liveness(board_rows, edges, session_rows, now, dormant_after)` is a pure, one-pass predicate that judges each **In-Progress** card's backing session: `live` (a mapped session had a turn within the window), `dormant` (the stall — every mapped session has gone quiet), or `no-session`. It judges by `last_activity_at` **only**, never `status` (which flips to idle between turns), and it **never** ages a `blocked` / `needs-info` card (parity with the governor's clock pause). `report.stalled` is the signal the governor / roll-up surface — a dormant session is flagged to the human, never auto-driven.
 
 ## The cost contract (the #102 fix, non-negotiable)
 

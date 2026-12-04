@@ -36,7 +36,7 @@ References:
 from __future__ import annotations
 
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -546,6 +546,269 @@ def test_m4_classify_json_stdout_is_pure_json(tmp_path: Path):
     # stdout must parse as JSON with nothing trailing
     parsed = _json.loads(proc.stdout)
     assert "buckets" in parsed
+
+
+# --- B2: edges carry the native PR/branch dev-link --------------------------
+#
+# The durable, portable, human-visible binding is GitHub's native PR/branch <->
+# issue dev-link, NEVER the local-only conversation_id. The edge records that
+# dev-link (a PR URL / number or a branch ref) as its public-surface anchor; the
+# conversation_id stays local to the DuckDB cache.
+
+
+def test_pr_signal_carries_dev_link_onto_edge():
+    ws = f"{REPO_ROOTS[1]}/wt-pr"
+    r = row("d1", title="work", workspace=ws)
+    sig = sm.GitSignal(
+        workspace=ws,
+        issue_numbers={41},
+        kind="pr",
+        dev_link="https://github.com/trippersham/make-magic/pull/41",
+    )
+    result = classify([r], git_signals=[sig], now=NOW)
+    edge = next(
+        e for e in result.edges if e.conversation_id == "d1" and e.issue_number == 41
+    )
+    assert edge.dev_link == "https://github.com/trippersham/make-magic/pull/41"
+
+
+def test_branch_signal_carries_branch_ref_as_dev_link():
+    ws = f"{REPO_ROOTS[1]}/wt-br"
+    r = row("d2", title="work", workspace=ws)
+    sig = sm.GitSignal(
+        workspace=ws,
+        issue_numbers={7},
+        kind="branch",
+        dev_link="feat/mm-steward-phase3",
+    )
+    result = classify([r], git_signals=[sig], now=NOW)
+    edge = next(
+        e for e in result.edges if e.conversation_id == "d2" and e.issue_number == 7
+    )
+    assert edge.dev_link == "feat/mm-steward-phase3"
+
+
+def test_title_edge_has_no_dev_link():
+    r = row("d3", title="feat/thing (#45)", workspace=f"{REPO_ROOTS[0]}")
+    result = classify([r], now=NOW)
+    edge = next(e for e in result.edges if e.issue_number == 45)
+    assert edge.source == sm.SOURCE_TITLE
+    assert edge.dev_link is None
+
+
+def test_dev_link_persists_round_trip(tmp_path: Path):
+    db = tmp_path / "flow.duckdb"
+    ws = f"{REPO_ROOTS[0]}"
+    r = row("d4", title="work", workspace=ws)
+    sig = sm.GitSignal(workspace=ws, issue_numbers={88}, kind="pr", dev_link="PR#88")
+    result = classify([r], git_signals=[sig], now=NOW)
+    con = sm.connect(str(db))
+    sm.ensure_schema(con)
+    sm.persist(con, result, now=NOW)
+    edges = sm.load_edges(con)
+    edge = next(e for e in edges if e.conversation_id == "d4" and e.issue_number == 88)
+    assert edge.dev_link == "PR#88"
+    con.close()
+
+
+def test_dev_link_not_clobbered_by_a_later_null_link(tmp_path: Path):
+    # A known dev-link must survive a later re-classify that produces the same
+    # (conversation, issue, source) edge without a link (COALESCE on upsert), so
+    # the public binding is not lost on a sweep where the PR signal was absent.
+    db = tmp_path / "flow.duckdb"
+    ws = f"{REPO_ROOTS[0]}"
+    r = row("d5", title="work", workspace=ws)
+    con = sm.connect(str(db))
+    sm.ensure_schema(con)
+    first = classify(
+        [r],
+        git_signals=[
+            sm.GitSignal(workspace=ws, issue_numbers={9}, kind="pr", dev_link="PR#9")
+        ],
+        now=NOW,
+    )
+    sm.persist(con, first, now=NOW)
+    second = classify(
+        [r],
+        git_signals=[sm.GitSignal(workspace=ws, issue_numbers={9}, kind="pr")],
+        now=NOW,
+    )
+    sm.persist(con, second, now=NOW)
+    edge = next(e for e in sm.load_edges(con) if e.issue_number == 9)
+    assert edge.dev_link == "PR#9"
+    con.close()
+
+
+# --- B3: session-liveness stall signal (pure; deferred from #131) ------------
+#
+# Given session rows (with last_activity_at), the session<->issue map (edges),
+# and board rows, derive which In-Progress cards are backed by a DORMANT session
+# vs a live one. Dormancy is judged by last_activity_at, NEVER by `status` (which
+# flips to idle between turns — the stack-hygiene lesson). Paused cards
+# (blocked/needs-info) are never aged. One list pass; no get_info loop.
+
+IN_PROGRESS = "In Progress"
+
+
+def board_card(number: int, status: str, labels: list[str] | None = None) -> dict:
+    return {
+        "issue_number": number,
+        "item_node_id": f"ITEM_{number}",
+        "status": status,
+        "labels": labels or [],
+    }
+
+
+def sess(conv: str, last_activity: datetime | None, **kw: object) -> sm.SessionRow:
+    return sm.SessionRow(conversation_id=conv, last_activity_at=last_activity, **kw)  # type: ignore[arg-type]
+
+
+def edge(conv: str, issue: int) -> sm.Edge:
+    return sm.Edge(conversation_id=conv, issue_number=issue, source="pr")
+
+
+def test_liveness_dormant_session_in_progress_card_is_a_stall():
+    board = [board_card(50, IN_PROGRESS)]
+    edges = [edge("s50", 50)]
+    rows = [sess("s50", NOW - timedelta(hours=48))]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    stalled = report.stalled
+    assert [c.issue_number for c in stalled] == [50]
+    assert stalled[0].liveness == sm.LIVENESS_DORMANT
+    assert stalled[0].dormant_sessions == ["s50"]
+
+
+def test_liveness_recently_active_session_is_not_a_stall():
+    board = [board_card(51, IN_PROGRESS)]
+    edges = [edge("s51", 51)]
+    rows = [sess("s51", NOW - timedelta(hours=1))]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.stalled == []
+    card = next(c for c in report.cards if c.issue_number == 51)
+    assert card.liveness == sm.LIVENESS_LIVE
+    assert card.live_sessions == ["s51"]
+
+
+def test_liveness_blocked_card_is_never_a_stall():
+    # A blocked In-Progress card with a long-dormant session must NOT be aged
+    # and must not even appear in the report (parity with the governor's
+    # PAUSE_LABELS clock pause).
+    board = [board_card(52, IN_PROGRESS, labels=["blocked"])]
+    edges = [edge("s52", 52)]
+    rows = [sess("s52", NOW - timedelta(days=5))]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.stalled == []
+    assert 52 not in [c.issue_number for c in report.cards]
+
+
+def test_liveness_needs_info_card_is_never_a_stall():
+    board = [board_card(53, IN_PROGRESS, labels=["needs-info"])]
+    edges = [edge("s53", 53)]
+    rows = [sess("s53", NOW - timedelta(days=5))]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.stalled == []
+    assert 53 not in [c.issue_number for c in report.cards]
+
+
+def test_liveness_judged_by_activity_not_status():
+    # The session status reads "idle" (it flips idle between turns), but its
+    # last_activity_at is recent -> live, NOT a stall. Dormancy must come from
+    # last_activity_at alone.
+    board = [board_card(54, IN_PROGRESS)]
+    edges = [edge("s54", 54)]
+    rows = [sess("s54", NOW - timedelta(minutes=5), status="idle")]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.stalled == []
+    assert (
+        next(c for c in report.cards if c.issue_number == 54).liveness
+        == sm.LIVENESS_LIVE
+    )
+
+
+def test_liveness_one_live_session_keeps_a_multi_session_card_live():
+    board = [board_card(55, IN_PROGRESS)]
+    edges = [edge("a", 55), edge("b", 55)]
+    rows = [
+        sess("a", NOW - timedelta(days=3)),
+        sess("b", NOW - timedelta(minutes=10)),
+    ]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.stalled == []
+    card = next(c for c in report.cards if c.issue_number == 55)
+    assert card.liveness == sm.LIVENESS_LIVE
+    assert card.live_sessions == ["b"]
+    assert card.dormant_sessions == ["a"]
+
+
+def test_liveness_in_progress_card_with_no_session_is_flagged_no_session():
+    board = [board_card(56, IN_PROGRESS)]
+    report = sm.session_liveness(
+        board, [], [], now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.stalled == []
+    assert (
+        next(c for c in report.cards if c.issue_number == 56).liveness
+        == sm.LIVENESS_NO_SESSION
+    )
+
+
+def test_liveness_only_considers_in_progress_cards():
+    board = [
+        board_card(57, "Ready for Execution"),
+        board_card(58, "Done"),
+        board_card(59, "In Review"),
+    ]
+    edges = [edge("s57", 57), edge("s58", 58), edge("s59", 59)]
+    rows = [
+        sess("s57", NOW - timedelta(days=9)),
+        sess("s58", NOW - timedelta(days=9)),
+        sess("s59", NOW - timedelta(days=9)),
+    ]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.cards == []
+    assert report.stalled == []
+
+
+def test_liveness_session_missing_activity_is_treated_as_dormant():
+    # A mapped session with no last_activity_at (unknown) cannot prove liveness,
+    # so it is dormant — the conservative "flag for the human" choice.
+    board = [board_card(60, IN_PROGRESS)]
+    edges = [edge("s60", 60)]
+    rows = [sess("s60", None)]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert [c.issue_number for c in report.stalled] == [60]
+
+
+def test_liveness_naive_activity_timestamp_is_coerced_to_utc():
+    # last_activity_at may arrive tz-naive from the producer; a naive timestamp
+    # must not raise on comparison, it is read as UTC.
+    board = [board_card(61, IN_PROGRESS)]
+    edges = [edge("s61", 61)]
+    rows = [sess("s61", datetime(2026, 11, 25, 11, 55, 0))]  # naive, 5 min before NOW
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.stalled == []
+    assert (
+        next(c for c in report.cards if c.issue_number == 61).liveness
+        == sm.LIVENESS_LIVE
+    )
 
 
 if __name__ == "__main__":
