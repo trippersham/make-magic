@@ -39,11 +39,14 @@ The three Phase-C pieces:
   `/managing-backlog`; the DECISION (what is unfiled, where it lands) is here.
 
   C3 — `archive_eligibility` + `plan_finish` + `apply_finish`. The eligibility
-  guard (review M13): a session is archivable ONLY when it is session-WIDE
-  complete — every mapped issue landed (corroborated by a merged PR) or safely
-  ticketed on the board, with no unfiled WIP — and a session still owning active
-  in-flight work is NOT archived. Corroboration PREFERS PR/branch edges over
-  title edges (a title `#N` can be a spurious false positive — comms.md). The
+  guard (review M13 + adversarial B1/M1): a session is archivable ONLY when it is
+  session-WIDE complete — the backing session is NOT live (`session_is_live`),
+  every mapped issue landed (corroborated by a merged PR) or safely ticketed on
+  the board, with no unfiled WIP — and a session still owning active in-flight
+  work is NOT archived. An unlanded issue ABSENT from the board snapshot is
+  UNKNOWN, never assumed parked (B1); a session with recent activity is never
+  eligible however its cards' stages read (M1). Corroboration PREFERS PR/branch
+  edges over title edges (a title `#N` can be a spurious false positive — comms.md). The
   finish action sequences reconcile -> file -> archive -> update-board for ONE
   session; `apply_finish` enacts the archive only on the human's accept, and the
   guard is absolute (an ineligible session is never archived, even on accept).
@@ -284,16 +287,31 @@ def archive_eligibility(
     merged_closures: frozenset[int],
     *,
     has_unfiled_work: bool,
+    session_is_live: bool = False,
 ) -> ArchiveEligibility:
-    """The pure archive guard (C3 / review M13).
+    """The pure archive guard (C3 / review M13 + adversarial B1/M1).
 
-    Eligible ONLY when the session is session-WIDE complete: no unfiled WIP, and
-    every mapped issue is either landed (in `merged_closures` — PR corroboration)
-    or parked/ticketed on the board (not in an `ACTIVE_STAGES` stage). A trusted
-    (non-title) edge to an active, unlanded issue BLOCKS — that is live work
-    whose runner archiving would stop. A title-only such edge is provisional:
-    surfaced, never blocking (comms.md's spurious-`#N` caveat; GitHub corrects
-    it). The guard PREFERS PR/branch corroboration over the card title.
+    Eligible ONLY when the session is session-WIDE complete: the session is NOT
+    live, there is no unfiled WIP, and every mapped issue is either landed (in
+    `merged_closures` — PR corroboration) or parked/ticketed on the board (not in
+    an `ACTIVE_STAGES` stage). A trusted (non-title) edge to an active, unlanded
+    issue BLOCKS — that is live work whose runner archiving would stop. A
+    title-only such edge is provisional: surfaced, never blocking (comms.md's
+    spurious-`#N` caveat; GitHub corrects it). The guard PREFERS PR/branch
+    corroboration over the card title.
+
+    An UNLANDED issue ABSENT from the board snapshot is UNKNOWN state, not
+    evidence of parking (B1): an open issue with a branch not yet on the board,
+    or a scoped/stale read. A trusted edge to such an absent issue blocks; a
+    title-only edge is provisional. The session-wide-complete verdict is never
+    returned when an issue has no board evidence of parking.
+
+    `session_is_live` is the orchestrator-resolved liveness of the backing
+    session (from `session_map.session_liveness` / `last_activity_at` + the
+    dormancy window — consume-not-detect, so this module stays import-clean).
+    Board status is unreliable in the window before the PROPOSE move to In
+    Progress is accepted, so a session with RECENT activity can NEVER be eligible
+    regardless of any mapped card's stage (M1): archiving it stops a live runner.
     """
     blocking: list[int] = []
     provisional: list[int] = []
@@ -301,14 +319,22 @@ def archive_eligibility(
         if number in merged_closures:
             continue  # landed — corroborated by a merged PR
         card = cards_by_number.get(number)
-        if card is None or card.get("status") not in ACTIVE_STAGES:
+        if card is None:
+            # B1: an absent card for a non-landed issue is UNKNOWN, not parked.
+            trusted = _is_trusted(number, edges)
+            (blocking if trusted else provisional).append(number)
+            continue
+        if card.get("status") not in ACTIVE_STAGES:
             continue  # parked / handed-off to the board (ticketed) — safe
         if _is_trusted(number, edges):
             blocking.append(number)
         else:
             provisional.append(number)
 
-    if has_unfiled_work:
+    if session_is_live:
+        reason = "session is live (recent activity); a live runner is never archived"
+        eligible = False
+    elif has_unfiled_work:
         reason = "unfiled work must be ticketed before archiving (file-first)"
         eligible = False
     elif blocking:
@@ -354,12 +380,17 @@ def plan_finish(
     work: SessionWork,
     cards_by_number: dict[int, BoardRow],
     prs: list[PullRequest],
+    *,
+    session_is_live: bool = False,
 ) -> FinishPlan:
     """Build the finish plan for one session (pure): reconcile -> file -> guard.
 
     Reconcile proposes closure of the session's verifiably-done mapped issues;
     file detects unfiled WIP; the guard decides archive eligibility with the
-    unfiled-work result folded in. Nothing is enacted — `apply_finish` does that.
+    unfiled-work result folded in. `session_is_live` (the orchestrator-resolved
+    backing-session liveness) is threaded straight to the guard so a session with
+    recent activity is never eligible, whatever its cards' stages (M1). Nothing
+    is enacted — `apply_finish` does that.
     """
     session_issues = {e.issue_number for e in work.edges}
     session_cards = [
@@ -372,6 +403,7 @@ def plan_finish(
         cards_by_number,
         merged_closed_issues(prs),
         has_unfiled_work=file_ticket is not None,
+        session_is_live=session_is_live,
     )
     return FinishPlan(
         conversation_id=work.conversation_id,

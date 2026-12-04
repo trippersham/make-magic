@@ -106,7 +106,7 @@ def is_override_eligible(
     _ = card  # the subject row; bars are injected, not detected from it
     return (
         estimate in _OVERRIDE_ESTIMATES
-        and not protected
+        and protected is False
         and open_questions == 0
         and downstream_capacity is True
     )

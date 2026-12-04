@@ -558,9 +558,16 @@ def session_liveness(
         gone from the list) cannot prove liveness, so it counts as dormant.
       - A card is ``dormant`` (the stall) only when it has mapped sessions and
         EVERY one is dormant; a single live session keeps it ``live``.
+      - Only a VERIFIED (non-``title``) edge counts a session toward a card (m1):
+        a spurious title ``#N`` (``smell#2`` -> ``#2``) is provisional per the
+        confidence model and must never attach a session to an unrelated card
+        and surface a false stall. A card backed only by title edges reads as
+        ``no-session`` — parity with ``finish_session``'s provisional treatment.
     """
     issue_to_convs: dict[int, list[str]] = {}
     for e in edges:
+        if e.source == SOURCE_TITLE:
+            continue  # provisional: a title #N never counts toward liveness (m1)
         convs = issue_to_convs.setdefault(e.issue_number, [])
         if e.conversation_id not in convs:
             convs.append(e.conversation_id)

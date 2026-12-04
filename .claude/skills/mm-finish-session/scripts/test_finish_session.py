@@ -323,3 +323,89 @@ def test_apply_finish_falsy_but_not_false_propose_mode_is_not_an_accept() -> Non
     report = fs.apply_finish(_eligible_plan(), writer, propose_mode=None)
     assert report.archived is False
     assert writer.archived == []
+
+
+# =============================================== B1: absent card is UNKNOWN state
+def test_absent_card_for_a_trusted_edge_blocks_not_safe() -> None:
+    # B1: a trusted (branch) edge to #7 whose card is MISSING from the board
+    # snapshot (an open issue with a branch not yet on the board, or a scoped /
+    # stale read) is UNKNOWN state — NOT evidence of parking/ticketing. It must
+    # block, never be lumped in with "parked/ticketed = safe".
+    edges = [edge(7, "branch")]
+    result = fs.archive_eligibility(edges, {}, frozenset(), has_unfiled_work=False)
+    assert result.eligible is False
+    assert result.blocking_issues == [7]
+    # The session-wide-complete reason must never be emitted with no board
+    # evidence of parking.
+    assert "landed or ticketed" not in result.reason
+
+
+def test_absent_card_for_a_title_edge_is_provisional_not_blocking() -> None:
+    # B1 complement: a title-only edge to an absent card is low-confidence, so it
+    # is surfaced as provisional but never blocks (GitHub remains the truth).
+    edges = [edge(2, "title")]
+    result = fs.archive_eligibility(edges, {}, frozenset(), has_unfiled_work=False)
+    assert result.blocking_issues == []
+    assert result.provisional_active == [2]
+
+
+def test_absent_card_for_a_landed_trusted_edge_is_still_safe() -> None:
+    # An absent card whose work landed (merged PR) is corroborated as done and
+    # never blocks — the absent-card guard only fires for UNLANDED issues.
+    edges = [edge(7, "branch")]
+    result = fs.archive_eligibility(edges, {}, frozenset({7}), has_unfiled_work=False)
+    assert result.eligible is True
+
+
+def test_absent_card_live_trusted_work_is_never_archived_on_accept() -> None:
+    # B1 end-to-end: a session owning a live trusted branch on #7 that is absent
+    # from the board snapshot must not be archived even on a human accept — the
+    # guard blocks and ZERO writer calls are made. The git signal carries #7, so
+    # the work is filed (not unfiled); the only reason for ineligibility is #7.
+    work = session(edges=[edge(7, "branch")], signals=[git("branch", issues={7})])
+    plan = fs.plan_finish(work, {}, [])
+    assert plan.file_ticket is None
+    assert plan.eligibility.eligible is False
+    assert plan.eligibility.blocking_issues == [7]
+    writer = SpyArchiveWriter()
+    report = fs.apply_finish(plan, writer, propose_mode=False)
+    assert report.archived is False
+    assert writer.archived == []
+
+
+# ============================================= M1: session liveness gates archive
+def test_a_live_session_is_never_eligible_even_when_cards_look_parked() -> None:
+    # M1: board status is unreliable in the normal window before the PROPOSE move
+    # to In Progress is accepted. A LIVE session (recent activity) working a card
+    # still at Ready for Execution must NEVER be archived — a live runner. Board
+    # stage alone would call this parked/safe; liveness overrides it.
+    edges = [edge(8, "branch")]
+    cards = {8: card(8, status="Ready for Execution")}
+    result = fs.archive_eligibility(
+        edges, cards, frozenset(), has_unfiled_work=False, session_is_live=True
+    )
+    assert result.eligible is False
+
+
+def test_a_dormant_session_with_everything_landed_stays_eligible() -> None:
+    # The complement: liveness only ever gates. A dormant session whose mapped
+    # issues all landed is still session-wide complete and eligible.
+    edges = [edge(42, "pr")]
+    cards = {42: card(42, status="In Review")}
+    result = fs.archive_eligibility(
+        edges, cards, frozenset({42}), has_unfiled_work=False, session_is_live=False
+    )
+    assert result.eligible is True
+
+
+def test_plan_finish_threads_session_liveness_into_the_guard() -> None:
+    # M1 end-to-end: a live session working a Ready-for-Execution card is not
+    # eligible and is never archived on accept, no matter the card's stage.
+    work = session(edges=[edge(8, "branch")], signals=[git("branch", issues={8})])
+    cards = {8: card(8, status="Ready for Execution")}
+    plan = fs.plan_finish(work, cards, [], session_is_live=True)
+    assert plan.eligibility.eligible is False
+    writer = SpyArchiveWriter()
+    report = fs.apply_finish(plan, writer, propose_mode=False)
+    assert report.archived is False
+    assert writer.archived == []

@@ -795,6 +795,41 @@ def test_liveness_session_missing_activity_is_treated_as_dormant():
     assert [c.issue_number for c in report.stalled] == [60]
 
 
+def test_liveness_title_only_edge_does_not_count_toward_a_card():
+    # m1: session_liveness must require a VERIFIED (non-title) edge to count a
+    # session toward a card. A spurious title `#N` (provisional per the module's
+    # confidence model) must not attach a dormant session to an unrelated
+    # In-Progress card and surface a FALSE stall. With only a title edge, the
+    # card has no verified session -> no-session, never a dormant stall.
+    board = [board_card(70, IN_PROGRESS)]
+    edges = [sm.Edge(conversation_id="s70", issue_number=70, source=sm.SOURCE_TITLE)]
+    rows = [sess("s70", NOW - timedelta(hours=48))]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert report.stalled == []
+    assert (
+        next(c for c in report.cards if c.issue_number == 70).liveness
+        == sm.LIVENESS_NO_SESSION
+    )
+
+
+def test_liveness_verified_edge_still_counts_alongside_a_title_edge():
+    # The complement: a verified (pr/branch/commit/steward-seed) edge still
+    # drives the verdict even when a spurious title edge is also present.
+    board = [board_card(71, IN_PROGRESS)]
+    edges = [
+        sm.Edge(conversation_id="s71", issue_number=71, source=sm.SOURCE_TITLE),
+        edge("s71v", 71),  # source='pr' (verified)
+    ]
+    rows = [sess("s71v", NOW - timedelta(hours=48))]
+    report = sm.session_liveness(
+        board, edges, rows, now=NOW, dormant_after=timedelta(hours=24)
+    )
+    assert [c.issue_number for c in report.stalled] == [71]
+    assert report.stalled[0].dormant_sessions == ["s71v"]
+
+
 def test_liveness_naive_activity_timestamp_is_coerced_to_utc():
     # last_activity_at may arrive tz-naive from the producer; a naive timestamp
     # must not raise on comparison, it is read as UTC.

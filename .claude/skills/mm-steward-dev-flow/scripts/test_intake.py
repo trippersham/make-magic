@@ -94,6 +94,38 @@ def test_override_eligibility_decision_table(
     assert intake.is_override_eligible(card(1), **signals) is expected, label
 
 
+@pytest.mark.parametrize("protected", [None, 0, "", [], "no"])
+def test_override_bar2_fails_closed_on_non_false_protected(protected: Any) -> None:
+    # M2: bar 2 must mirror bar 4's strict `is True` discipline. An unknown-
+    # protection input (`None`) — or any non-`False` value — fails CLOSED: only a
+    # resolved, definitely-reversible path (`protected is False`) clears the bar.
+    # `not protected` wrongly treated None/0/""/[] as reversible.
+    assert (
+        intake.is_override_eligible(
+            card(1),
+            estimate="S",
+            open_questions=0,
+            downstream_capacity=True,
+            protected=protected,
+        )
+        is False
+    )
+
+
+def test_override_bar2_clears_only_on_protected_exactly_false() -> None:
+    # The sole value that clears bar 2 is a resolved `protected is False`.
+    assert (
+        intake.is_override_eligible(
+            card(1),
+            estimate="S",
+            open_questions=0,
+            downstream_capacity=True,
+            protected=False,
+        )
+        is True
+    )
+
+
 def test_override_requires_every_bar_not_just_a_majority() -> None:
     # Three of four passing is still a reject — the bar is conjunctive.
     assert (
