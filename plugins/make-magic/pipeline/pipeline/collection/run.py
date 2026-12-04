@@ -2156,6 +2156,8 @@ def _compare(argv: list[str]) -> None:
         cohort=cohort,
         engine_diff=engine_diff,
         intent_diff=intent_diff,
+        a_combos={'n_win_combos': dump_a.n_win_combos, 'core_combos': dump_a.core_combos},
+        b_combos={'n_win_combos': dump_b.n_win_combos, 'core_combos': dump_b.core_combos},
     )
     if args.json:
         print(json.dumps(payload, indent=2))

@@ -34,6 +34,42 @@ def _dump(tag: str = 'x') -> DeckDump:
     )
 
 
+def test_dump_cache_version_is_3() -> None:
+    """The combo-surfacing extraction change bumps the version (v2 -> v3)."""
+    assert DUMP_CACHE_VERSION == 3
+
+
+def test_deck_dump_carries_combo_projection_roundtrip(tmp_path) -> None:
+    """DeckDump now carries n_win_combos + a small core_combos projection; JSONL round-trips."""
+    dump = DeckDump(
+        semantic_dump={'attributes': ['combo']},
+        degree_axes={},
+        power_profile={},
+        curve={},
+        n_win_combos=2,
+        core_combos=[
+            {'label': 'Win the game', 'win_kind': 'rule', 'requires': ['Demonic Consultation', "Thassa's Oracle"]},
+            {'label': 'Infinite mill', 'win_kind': 'card', 'requires': ['Brain Freeze', 'Underworld Breach']},
+        ],
+    )
+    deck = _deck([{'name': 'Sol Ring', 'oracle_id': '1'}])
+    record = make_record('combo-deck', 'Combo Deck', deck, dump)
+    persist(record, tmp_path)
+    got = load_cache(tmp_path).get('combo-deck')
+    assert got is not None
+    assert got.dump.n_win_combos == 2
+    assert got.dump.core_combos[0]['requires'] == ['Demonic Consultation', "Thassa's Oracle"]
+    assert record.dump_version == DUMP_CACHE_VERSION
+
+
+def test_deck_dump_from_dict_defaults_combo_fields_backward_safe() -> None:
+    """A legacy record (no combo keys) rehydrates to the safe defaults (sibling reads this)."""
+    legacy = {'semantic_dump': {}, 'degree_axes': {}, 'power_profile': {}, 'curve': {}}
+    dump = DeckDump.from_dict(legacy)
+    assert dump.n_win_combos == 0
+    assert dump.core_combos == []
+
+
 def test_key_reuses_engine_cache_input_hash_not_a_fork() -> None:
     deck = _deck([{'name': 'Sol Ring', 'oracle_id': 'oid1', 'role': None}], bracket=3)
     # The dump key is engine_cache.input_hash over the cheap deck-input payload —

@@ -51,7 +51,11 @@ from pipeline.transforms.strategy.engine_cache import (
 #: ranked units / relay hubs / commander loop / per-event attrs) and the layer-④
 #: oracle_id-keyed ``card_attributes``. Bumping invalidates v1 records (which lack both)
 #: so they re-resolve; it does NOT change ``resolve()`` / ``semantic_dump`` output.
-DUMP_CACHE_VERSION: int = 2
+#: v3 (combo surfacing): the dump gained ``n_win_combos`` + the ``core_combos`` projection
+#: (win-combo labels / win_kind / piece names), extracted from the ``resolve()`` record
+#: — an extraction change not reflected in the deck-input hash, so bumping self-invalidates
+#: v2 records. It does NOT change ``resolve()`` / ``semantic_dump`` output.
+DUMP_CACHE_VERSION: int = 3
 
 #: Filename within the (shared) store directory. Sits beside ``engines.jsonl``.
 _STORE_FILENAME = 'semantic_dumps.jsonl'
@@ -83,6 +87,11 @@ class DeckDump:
             commander}``. Never joined by name (DFC / ``|MSC|`` safe).
         identity_gap: ``resolve()``'s ``archetype_identity_gap`` scalar (deck-level
             identity-separation signal), or None.
+        n_win_combos: the count of detected WIN combos (``resolve()``'s ``n_win_combos``)
+            — the win-combo-detector signal the ``compare`` win-combo delta reads.
+        core_combos: a small, serializable projection of the deck's WIN combos — a list of
+            ``{label, win_kind, requires}`` (the result label, the walk-derived win kind, and
+            the piece card names). NOT the whole combo fact; the kill names, for surfacing.
         strength: a reserved slot the card-recommendation effort fills with its
             typed strength record; None until populated (never consumed here).
     """
@@ -94,6 +103,8 @@ class DeckDump:
     engine: dict[str, Any] = field(default_factory=dict)
     card_attributes: list[dict[str, Any]] = field(default_factory=list)
     identity_gap: float | None = None
+    n_win_combos: int = 0
+    core_combos: list[dict[str, Any]] = field(default_factory=list)
     strength: dict[str, Any] | None = None
 
     def execution_surface(self) -> dict[str, Any]:
@@ -113,6 +124,8 @@ class DeckDump:
             'engine': self.engine,
             'card_attributes': self.card_attributes,
             'identity_gap': self.identity_gap,
+            'n_win_combos': self.n_win_combos,
+            'core_combos': self.core_combos,
             'strength': self.strength,
         }
 
@@ -126,6 +139,8 @@ class DeckDump:
             engine=d.get('engine', {}),
             card_attributes=d.get('card_attributes', []),
             identity_gap=d.get('identity_gap'),
+            n_win_combos=d.get('n_win_combos', 0),
+            core_combos=d.get('core_combos', []),
             strength=d.get('strength'),
         )
 

@@ -120,6 +120,8 @@ def comparison_payload(
     cohort: dict[str, Any] | None = None,
     engine_diff: EngineDiff | None = None,
     intent_diff: IntentDiff | None = None,
+    a_combos: dict[str, Any] | None = None,
+    b_combos: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the structured ``compare`` payload (the ``--json`` shape)."""
     payload: dict[str, Any] = {
@@ -156,6 +158,15 @@ def comparison_payload(
         payload['engine'] = _engine_payload(engine_diff)
     if intent_diff is not None:
         payload['intent'] = _intent_payload(intent_diff)
+    if a_combos is not None or b_combos is not None:
+        a_combos = a_combos or {}
+        b_combos = b_combos or {}
+        payload['combos'] = {
+            'a_n_win_combos': int(a_combos.get('n_win_combos', 0)),
+            'b_n_win_combos': int(b_combos.get('n_win_combos', 0)),
+            'a_core_combos': list(a_combos.get('core_combos', [])),
+            'b_core_combos': list(b_combos.get('core_combos', [])),
+        }
     if cache_hits is not None:
         payload['cache_hits'] = {'a': cache_hits[0], 'b': cache_hits[1]}
     if cohort is not None:
@@ -207,6 +218,9 @@ def render_text(payload: dict[str, Any]) -> str:
     if 'intent' in payload:
         _render_intent(out, payload['intent'])
 
+    if 'combos' in payload:
+        _render_combos(out, payload['combos'])
+
     if payload.get('cohort') is not None:
         out.append('')
         out.append(f'COHORT (stub): {payload["cohort"]}')
@@ -238,6 +252,32 @@ def _render_engine(out: list[str], eng: dict[str, Any]) -> None:
         out.append(f'    {u["event"]}: {a} | {b} | {delta} | {u["tag"]}')
     for line in eng['reading'].split('\n'):
         out.append(f'  {line}')
+
+
+#: How many named win combos to list per deck in the text view.
+_COMBO_ROWS = 6
+
+
+def _render_combos(out: list[str], combos: dict[str, Any]) -> None:
+    """Append the win-combo section — the A-vs-B win-combo delta + named kills per deck.
+
+    Surfaces the WIN-COMBO DETECTOR signal (e.g. cEDH's Oracle/Consultation kill, 7 vs 0):
+    the count delta first, then each deck's named win combos (the piece card names), so a
+    deck that closes on a two-card kill reads as such, not just as a speed/interaction gap.
+    """
+    out.append('')
+    out.append('WIN COMBOS')
+    out.append(f'  win combos: A={combos["a_n_win_combos"]}  B={combos["b_n_win_combos"]}')
+
+    def _names(core: list[dict[str, Any]]) -> list[str]:
+        return ['+'.join(c.get('requires', [])) or (c.get('label') or '?') for c in core]
+
+    for side in ('a', 'b'):
+        core = combos.get(f'{side}_core_combos', [])
+        if core:
+            shown = _names(core)[:_COMBO_ROWS]
+            more = '' if len(core) <= _COMBO_ROWS else f' (+{len(core) - _COMBO_ROWS} more)'
+            out.append(f'  {side.upper()} win combos: {", ".join(shown)}{more}')
 
 
 def _render_intent(out: list[str], intent: dict[str, Any]) -> None:

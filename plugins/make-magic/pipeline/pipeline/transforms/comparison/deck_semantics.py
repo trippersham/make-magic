@@ -166,6 +166,13 @@ def build_deck_dump(
     facts = rec.get('facts', {})
     augmented = engine_report.raw_isolation if engine_report is not None else None
     engine = engine_surface_from_facts(facts.get('engines', {}), augmented_isolation=augmented)
+    # Win-combo surface: a small, serializable projection of the WIN combos from the
+    # resolve record (populated only when resolve() ran WITH the lake combos — ctx.combos).
+    core_combos = [
+        {'label': c.get('label'), 'win_kind': c.get('win_kind'), 'requires': list(c.get('requires', []))}
+        for c in facts.get('core_combos', [])
+        if c.get('win')
+    ]
     return DeckDump(
         semantic_dump=sd,
         degree_axes=facts.get('degree_axes', {}),
@@ -174,6 +181,8 @@ def build_deck_dump(
         engine=engine,
         card_attributes=card_attributes(deck, ctx),
         identity_gap=rec.get('archetype_identity_gap'),
+        n_win_combos=int(rec.get('n_win_combos', 0) or 0),
+        core_combos=core_combos,
     )
 
 

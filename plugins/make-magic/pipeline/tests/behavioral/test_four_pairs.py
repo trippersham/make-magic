@@ -17,9 +17,10 @@ The four readings (plan Phase 6):
    commander loop + relay hubs (recursion-land / reanimate-land / crucible), not a bare
    sac total; a value grind that closes, not a certified infinite.
 3. **Nick Fury vs cEDH Nick Fury** — the speed/interaction/quality gap (early ramp ~3 vs
-   ~23, counterspells ~1 vs ~9, orthogonal identity). (Combo surfacing is deferred to #90,
-   ``combo_event_edges=None`` — not a gate; the win-combo COUNT lives in resolve facts, not
-   in the compare render. See the outbox note.)
+   ~23, counterspells ~1 vs ~9, orthogonal identity) PLUS the win-combo delta: the cEDH list
+   closes on named two-/three-card kills (Oracle/Consultation, Underworld Breach lines) while
+   the owned list has none — now surfaced in the compare render (the win-combo DETECTOR; the
+   engine-family edges stay #90-deferred, ``combo_event_edges=None``).
 4. **Queza vs Liesa** — draw-start (Queza's draw-a-card loop) vs lifegain-loop (Liesa),
    over a near-identical lifegain/burn identity, both closing the shared life-loss-drain
    drain loop (the shared "lifetrade" kill).
@@ -115,6 +116,8 @@ def _run_compare(name_a, dump_a, hit_a, name_b, dump_b, hit_b, ranker) -> tuple[
         cache_hits=(hit_a, hit_b),
         engine_diff=engine_diff,
         intent_diff=intent_diff,
+        a_combos={'n_win_combos': dump_a.n_win_combos, 'core_combos': dump_a.core_combos},
+        b_combos={'n_win_combos': dump_b.n_win_combos, 'core_combos': dump_b.core_combos},
     )
     return payload, render_text(payload)
 
@@ -257,6 +260,18 @@ def test_pair3_nick_fury_vs_cedh_speed_interaction_gap_surfaces(ctx, ranker, tmp
     pwr = payload['execution']['power']
     assert pwr['mean_efficiency'][1] > pwr['mean_efficiency'][0]  # cEDH cards are stronger per the proxy
     assert early['b_ramp_cedh'] is True and early['a_ramp_cedh'] is False
+
+    # The win-combo DETECTOR now surfaces in the render: the cEDH pile closes on named
+    # win combos (Oracle/Consultation + Underworld Breach lines) while the owned list has
+    # none. This is the kill the speed/interaction axes alone could not express.
+    combos = payload['combos']
+    assert combos['a_n_win_combos'] == 0  # the owned build names no win combo
+    assert combos['b_n_win_combos'] >= 1  # the cEDH build does (spike ~7)
+    assert combos['b_core_combos']  # named per deck in the payload
+    assert 'WIN COMBOS' in text
+    assert 'A=0' in text  # the delta renders A=0 vs B>0
+    # A named cEDH kill reaches the human-readable render (the Oracle line names Thassa's Oracle).
+    assert "Thassa's Oracle" in text
 
 
 # --------------------------------------------------------------------------- #

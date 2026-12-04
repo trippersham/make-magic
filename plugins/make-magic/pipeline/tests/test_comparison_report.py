@@ -129,3 +129,44 @@ def test_render_text_includes_all_four_layers() -> None:
     assert 'value grind that closes, not a certified infinite' in text
     # The intent section names the signature card.
     assert 'Sac Outlet' in text
+
+
+# --------------------------------------------------------------------------- #
+# Combo surfacing — the A-vs-B win-combo delta + named win combos per deck.
+# --------------------------------------------------------------------------- #
+
+_A_COMBOS = {'n_win_combos': 0, 'core_combos': []}
+_B_COMBOS = {
+    'n_win_combos': 2,
+    'core_combos': [
+        {'label': 'Win the game', 'win_kind': 'rule', 'requires': ["Thassa's Oracle", 'Demonic Consultation']},
+        {'label': 'Near-infinite mill', 'win_kind': 'card', 'requires': ['Brain Freeze', 'Underworld Breach']},
+    ],
+}
+
+
+def test_payload_carries_combo_section() -> None:
+    id_diff = diff_identity(_A_DUMP, _B_DUMP)
+    exec_diff = diff_execution(_A_EXEC, _B_EXEC)
+    p = comparison_payload(id_diff, exec_diff, a_name='A', b_name='B', a_combos=_A_COMBOS, b_combos=_B_COMBOS)
+    assert p['combos']['a_n_win_combos'] == 0
+    assert p['combos']['b_n_win_combos'] == 2
+    assert p['combos']['b_core_combos'][0]['requires'] == ["Thassa's Oracle", 'Demonic Consultation']
+
+
+def test_payload_omits_combo_section_when_not_passed() -> None:
+    id_diff = diff_identity(_A_DUMP, _B_DUMP)
+    exec_diff = diff_execution(_A_EXEC, _B_EXEC)
+    p = comparison_payload(id_diff, exec_diff, a_name='A', b_name='B')
+    assert 'combos' not in p
+
+
+def test_render_text_includes_combo_delta_and_names() -> None:
+    id_diff = diff_identity(_A_DUMP, _B_DUMP)
+    exec_diff = diff_execution(_A_EXEC, _B_EXEC)
+    text = render_text(
+        comparison_payload(id_diff, exec_diff, a_name='A', b_name='B', a_combos=_A_COMBOS, b_combos=_B_COMBOS)
+    )
+    assert 'WIN COMBOS' in text
+    assert 'A=0' in text and 'B=2' in text
+    assert "Thassa's Oracle+Demonic Consultation" in text
