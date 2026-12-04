@@ -45,7 +45,7 @@ from pipeline.transforms.recommend.generate import (
 )
 from pipeline.transforms.recommend.judgment import EnrichFn, PriceLookup, judge
 from pipeline.transforms.recommend.rank import StrengthFn, rank_result
-from pipeline.transforms.strategy.assets import StrategyAssets
+from pipeline.transforms.strategy.assets import StrategyAssets, load_assets
 from pipeline.transforms.strategy.config import StrategyConfig
 from pipeline.transforms.strategy.engine_hydration import SearchClient
 
@@ -57,6 +57,27 @@ _BUDGET_INERT_NOTE = (
     'budget ceiling {budget:g} was requested but no price source is wired, so the budget '
     'gate is inactive; inject a price_lookup to enforce it'
 )
+
+
+def _event_anchor_event(
+    target: str | None,
+    assets: StrategyAssets | None,
+    cfg: StrategyConfig | None,
+) -> str | None:
+    """The ``anchor_event`` to scope the strength reading to, or ``None`` for whole-card.
+
+    The strength scorer's only role scope is ``anchor_event``, which MUST be a key in the
+    event catalog (an unknown value is a loud ``ValueError`` there). ``target`` is
+    polymorphic — a Strategy name, an event ref, or a CardAttribute name — so only an
+    event-shaped target maps to a scope; a Strategy / CardAttribute target has no scope the
+    scorer can take, so it reads whole-card (the documented limit tracked for a sibling
+    ``strength()`` extension). Resolving membership against ``assets.events`` (the committed,
+    memoized catalog — no lake) is the authoritative, namespace-correct test.
+    """
+    if target is None:
+        return None
+    resolved = assets if assets is not None else load_assets(cfg)
+    return target if target in resolved.events else None
 
 
 def _anchor_in_scope(anchor: StrategyGraphMembership, target: str) -> bool:
@@ -202,7 +223,10 @@ def recommend(
     # Phase 5: rank the accepted survivors by the comparison engine's strength()
     # (axis-A fit gating axis-B power), embed each StrengthRecord, unlock `strong`, and
     # flip `ordering` to `strength_model`. `rank=False` returns the raw structural pool
-    # (`degraded_structural`) for a caller that wants generation's order untouched.
+    # (`degraded_structural`) for a caller that wants generation's order untouched. An
+    # EVENT-shaped target scopes the strength reading to that role (axis-A fit +
+    # value-density against the event's producer family); a Strategy / CardAttribute
+    # target has no scorer scope and reads whole-card (bare call is whole-card too).
     if rank:
         judged = rank_result(
             judged,
@@ -211,6 +235,7 @@ def recommend(
             strength_data=strength_data,
             candidate_cards=candidate_cards,
             combo_oracle_ids=combo_oracle_ids,
+            anchor_event=_event_anchor_event(target, assets, cfg),
         )
 
     if budget is not None and price_lookup is None:

@@ -268,6 +268,63 @@ def test_ranking_flows_through_recommend(load_deck) -> None:
     assert strong.rationale.verdict == 'strong'  # plan-serving + game_changer
 
 
+def _anchor_event_recorder():
+    """A strength_fn that records the ``anchor_event`` it was scoped with (and scores nothing)."""
+    seen: dict[str, str | None] = {}
+
+    def fn(_deck, oids, *, anchor_event=None, **_kw):
+        seen['anchor_event'] = anchor_event
+        return {}
+
+    return fn, seen
+
+
+def test_event_target_scopes_strength_to_the_event(load_deck) -> None:
+    # An EVENT-shaped target (in the event catalog) is threaded into the scorer as
+    # anchor_event, so the strength reading is scoped to that role (#119 S1 fix) — not the
+    # whole-card reading a bare call gives.
+    deck = load_deck(WORLD_RECLAIMER)
+    cards = [_card('oid-ok', 'Fixture Recursion', ['recursion-land'], ['B'])]
+    enrich = _enricher({'oid-ok': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}}})
+    fn, seen = _anchor_event_recorder()
+    recommend(
+        deck,
+        target='land-enters-battlefield',  # a real event in the catalog
+        search_client=make_fixture_search_client(cards),
+        enrich=enrich,
+        strength_fn=fn,
+    )
+    assert seen['anchor_event'] == 'land-enters-battlefield'
+
+
+def test_card_attribute_target_does_not_scope_strength(load_deck) -> None:
+    # A CardAttribute target is NOT an event, so there is no scorer scope for it: the
+    # strength reading stays whole-card (anchor_event=None). (The role-scoped reading for
+    # strategy / attribute targets is a tracked sibling strength() ask, not wired here.)
+    deck = load_deck(WORLD_RECLAIMER)
+    cards = [_card('oid-ok', 'Fixture Recursion', ['recursion-land'], ['B'])]
+    enrich = _enricher({'oid-ok': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}}})
+    fn, seen = _anchor_event_recorder()
+    recommend(
+        deck,
+        target='recursion-land',  # a CardAttribute, not an event
+        search_client=make_fixture_search_client(cards),
+        enrich=enrich,
+        strength_fn=fn,
+    )
+    assert seen['anchor_event'] is None
+
+
+def test_bare_recommend_is_whole_card_strength(load_deck) -> None:
+    # No target ⇒ no single role to scope to ⇒ whole-card reading (anchor_event=None).
+    deck = load_deck(WORLD_RECLAIMER)
+    cards = [_card('oid-ok', 'Fixture Recursion', ['recursion-land'], ['B'])]
+    enrich = _enricher({'oid-ok': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}}})
+    fn, seen = _anchor_event_recorder()
+    recommend(deck, search_client=make_fixture_search_client(cards), enrich=enrich, strength_fn=fn)
+    assert seen['anchor_event'] is None
+
+
 def test_budget_with_price_source_filters(load_deck) -> None:
     deck = load_deck(WORLD_RECLAIMER)
     cards = [_card('oid-pricey', 'Pricey Recursion', ['recursion-land'], ['B'])]
