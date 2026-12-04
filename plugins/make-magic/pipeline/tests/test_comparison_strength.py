@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -214,3 +215,83 @@ def test_nan_mv_does_not_launder_to_null_value_density(deck, draw_data) -> None:
     assert math.isfinite(vd)  # and a real finite number (MV treated as 0)
     # Round-trips clean (the null-laundering bug surfaced as a serialised null).
     assert StrengthRecord.model_validate_json(recs['nanny'].model_dump_json()) == recs['nanny']
+
+
+# --------------------------------------------------------------------------- #
+# #139 — the lake branch of `_candidate_card` dropped `oracle_text`/`keywords`,
+# so text/keyword-derived synth attrs (e.g. `monarch-maker` from "You become the
+# monarch.") could never derive on the non-injected (lake) path and axis-A fit
+# zeroed. The `meta` record from `corpus.load_card_meta()` DOES carry both.
+# --------------------------------------------------------------------------- #
+
+
+class _FakeLake:
+    """Minimal lake stub for the `_candidate_card` lake branch (oracle_id indices)."""
+
+    oid2slugs: ClassVar[dict[str, set[str]]] = {'mon-oid': {'monarch-matters'}}
+    oid2type: ClassVar[dict[str, str]] = {'mon-oid': 'Enchantment'}
+
+
+def test_candidate_card_lake_branch_carries_oracle_text_and_keywords() -> None:
+    """#139 regression: the lake-path dict carries oracle_text + keywords from meta."""
+    from pipeline.transforms.comparison.strength import _candidate_card
+
+    meta_by_oid = {
+        'mon-oid': {
+            'name': 'Monarch Maker',
+            'cmc': 2.0,
+            'oracle_text': 'You become the monarch.',
+            'keywords': ['Flying'],
+            'type_line_full': 'Enchantment',
+        }
+    }
+    card = _candidate_card('mon-oid', card=None, lake=_FakeLake(), meta_by_oid=meta_by_oid)
+    assert card['oracle_text'] == 'You become the monarch.'
+    assert card['keywords'] == ['Flying']
+
+
+def test_candidate_card_lake_branch_derives_text_synth_attr() -> None:
+    """#139: the oracle-text synth attr (`monarch-maker`) now derives on the lake path."""
+    from pipeline.transforms.comparison.strength import _candidate_card, _derive_attrs
+    from pipeline.transforms.strategy.assets import load_assets
+
+    meta_by_oid = {
+        'mon-oid': {
+            'name': 'Monarch Maker',
+            'cmc': 2.0,
+            'oracle_text': 'You become the monarch.',
+            'keywords': [],
+            'type_line_full': 'Enchantment',
+        }
+    }
+    card = _candidate_card('mon-oid', card=None, lake=_FakeLake(), meta_by_oid=meta_by_oid)
+    attrs = _derive_attrs(card.get('otags', []), load_assets(), card=card)
+    assert 'monarch-maker' in attrs  # zero without #139 (oracle_text was dropped)
+
+
+def test_strength_lake_branch_fit_no_longer_zeros(deck, monkeypatch) -> None:
+    """#139 end-to-end: a lake-resolved monarch-maker now scores non-zero engine_participation.
+
+    The candidate is NOT in ``candidate_cards``, so ``strength`` takes the lake branch and
+    resolves meta via ``corpus.load_card_meta`` (monkeypatched). ``anchor_event='monarch'``
+    scopes axis-A fit to the ``monarch-maker`` producer family — the derived synth attr the
+    pre-#139 code could not synthesise (oracle_text dropped), so fit was 0.
+    """
+    from pipeline.transforms.strategy import corpus
+
+    monkeypatch.setattr(
+        corpus,
+        'load_card_meta',
+        lambda: {
+            'monarch-maker': {
+                'oracle_id': 'mon-oid',
+                'name': 'Monarch Maker',
+                'cmc': 2.0,
+                'oracle_text': 'You become the monarch.',
+                'keywords': [],
+                'type_line_full': 'Enchantment',
+            }
+        },
+    )
+    recs = strength(deck, ['mon-oid'], anchor_event='monarch', strength_data={}, lake=_FakeLake())
+    assert recs['mon-oid'].strength_relative.engine_participation > 0.0

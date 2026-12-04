@@ -79,6 +79,9 @@ def _candidate_card(
 
     Lake path: attrs/type_line from the lake's oracle_id index; ``name``/``cmc`` from
     ``meta_by_oid`` (an oracle_id → card-meta map, so value-density's MV denominator is real).
+    ``oracle_text``/``keywords`` are copied from ``meta`` too (#139): without them
+    ``_derive_attrs(card=card)`` cannot synthesise the text-/keyword-derived attributes (e.g.
+    ``monarch-maker`` from "You become the monarch."), zeroing axis-A fit on the lake path.
     """
     if card is not None:
         return {**card, 'oracle_id': oracle_id, 'role': None}
@@ -90,6 +93,8 @@ def _candidate_card(
         'otags': slugs,
         'type_line': type_line or meta.get('type_line_full', ''),
         'cmc': _mv(meta.get('cmc')),
+        'oracle_text': meta.get('oracle_text', ''),
+        'keywords': list(meta.get('keywords', [])),
         'oracle_id': oracle_id,
         'role': None,
     }
