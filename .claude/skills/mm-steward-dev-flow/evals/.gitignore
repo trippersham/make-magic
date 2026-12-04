@@ -1,0 +1,28 @@
+# `claude plugin eval` run artifacts (reports, aggregate JSON, kept sandboxes).
+results/
+# scaffold-generated artifacts, if a case is ever run directly in-repo
+.uv-cache/
+.uv-python/
+.venv/
+run-steward.sh
+steward_cli.py
+governor.py
+escalate.py
+rollup.py
+steward_config.py
+steward.yml
+board.json
+cards.json
+aging.json
+stalls.json
+decision.json
+proposals.json
+counts.json
+limits.json
+ages.json
+
+# ...but the shared sources in _lib/ are tracked (they are copied INTO the case
+# dirs by the scaffold; the above patterns match those staged copies, not these).
+!_lib/
+!_lib/steward_cli.py
+!_lib/stage_steward.sh

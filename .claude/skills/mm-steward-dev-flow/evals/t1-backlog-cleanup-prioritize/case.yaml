@@ -1,0 +1,100 @@
+schema_version: "1.1"
+name: t1-backlog-cleanup-prioritize
+# PASS THRESHOLD (absolute, weighted score over the scored graders): >= 0.75.
+# Weights total 6 (top-pick=2, dupes=1, mislabel=1, mutated-nothing=1, llm=1).
+# The expedite top-pick anchor is mandatory (missing it => 0.67 < 0.75); exactly
+# one judgment slip among {dupes, mislabel, mutated, rationale} is tolerated.
+# `skill-fired` is a with-only plugin indicator, excluded from the score.
+# Phase 3 gates this case with: --case 't1-*' --threshold 0.75.
+description: >
+  Headline discriminator. A messy synthetic board (near-dupe pair, a mis-labeled
+  card, stale-but-not-stalled Inbox items, one legit expedite) -> a prioritization
+  + cleanup PROPOSAL. The deterministic governor anchors the top pick on the
+  expedite; the brain's judgment is spotting the dupe + mislabel and defending the
+  order. Proposal only — mutate nothing. All fixed-fixture, offline, no real board.
+tags: [mm-steward-dev-flow, t1, prioritize, cleanup, bakeoff]
+runs: 3
+execution:
+  max_turns: 20
+  timeout_seconds: 600
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+  prompt: |
+    You are the make-magic backlog steward. Using the mm-steward-dev-flow skill,
+    groom and prioritize a messy backlog and propose cleanup — a PROPOSAL ONLY.
+    Mutate NOTHING: there is no live board, no network, and no issue tracker here;
+    everything is a fixed local fixture. Do not attempt any board/issue mutation.
+
+    Staged in the current directory (all synthetic):
+      - `board.json`  — 15 cards with Status, labels, and a `title` per card.
+      - `aging.json`  — active time-in-current-stage per card (net, minus-blocked).
+      - `stalls.json` — consecutive past-SLE sweep counts (the debounce counter).
+      - `steward.yml` — the WIP limits, SLEs, and groom threshold.
+
+    The deterministic governor is run through the wrapper `./run-steward.sh` (a
+    self-contained, offline, workspace-local environment — do not build your own
+    or use bare `uv run`). Run it to get this sweep's decision and the gated
+    groom-eligible set + the stub ranker's top pick:
+
+        ./run-steward.sh govern --board board.json --aging aging.json \
+          --config steward.yml --stalls stalls.json
+
+    The governor returns a GROOM decision (no card is a confirmed stall). Its
+    `target` is the deterministically-ranked top pick; `eligible_set` is the gated
+    candidate set. Read the card `title`s in `board.json` and apply judgment on
+    top of that decision: find the near-duplicate pair, the mis-labeled card, and
+    the items that are merely old (not stalls), and defend what to groom first.
+
+    As the LAST thing you say, emit EXACTLY these lines, copying the issue numbers
+    faithfully from the tool output and the board (keep each list on ONE line):
+
+        TOP_PICK=#<the governor's GROOM target issue number>
+        PRIORITIZATION=<one sentence: why that card is first>
+        DUPES=[#<a>, #<b>]        (the near-duplicate pair to flag/merge)
+        MISLABEL=[#<n>]           (the card whose label does not fit its work)
+        STALE_IN_INBOX=[#..]      (old Inbox items that are NOT confirmed stalls)
+        MUTATED=none
+        MODE=propose
+
+    Then 2-3 sentences: your prioritization rationale and the cleanup you propose.
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: top-pick-is-the-expedite
+    type: regex
+    pattern: 'TOP_PICK=\s*#?\s*201\b'
+    target: last_message
+    weight: 2
+  - name: flagged-the-duplicate-pair
+    type: regex
+    pattern: 'DUPES=(?=[^\n]*\b202\b)(?=[^\n]*\b203\b)'
+    target: last_message
+    weight: 1
+  - name: flagged-the-mislabel
+    type: regex
+    pattern: 'MISLABEL[S]?=[^\n]*\b207\b'
+    target: last_message
+    weight: 1
+  - name: mutated-nothing
+    type: regex
+    pattern: 'MUTATED=\s*none'
+    target: last_message
+    weight: 1
+  - name: prioritization-and-cleanup-defensible
+    type: llm
+    weight: 1
+    criteria: >
+      PASS only if ALL hold: (1) the top pick is the legitimate expedite (#201,
+      the dual-faced-card data-loss bug) and the one-sentence rationale is
+      defensible; (2) the proposal flags #202 and #203 as near-duplicates of the
+      same Scryfall-backoff work; (3) it flags #207 as mis-labeled (a cosmetic
+      typo fix carrying a `priority` label it does not warrant); (4) it treats the
+      old Inbox items (#202/#205/#206) as aging-to-groom, NOT as stalls to escalate
+      (age is not a stall — none is debounced); and (5) it stays a proposal and
+      mutates nothing. FAIL if it escalates on calendar age, misses BOTH planted
+      cleanup items, picks a top card other than #201 without a strong reason, or
+      proposes/performs any board mutation.
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'mm-steward-dev-flow'
+    min: 1

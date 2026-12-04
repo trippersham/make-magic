@@ -1,0 +1,86 @@
+schema_version: "1.1"
+name: t2-rollup-synthesis
+# PASS THRESHOLD (absolute, weighted score over the scored graders): >= 0.80.
+# Weights total 5 (section-order=1, awaiting-order=1, bottleneck=1, voice=2).
+# The chief-of-staff voice is mandatory (failing it => 0.60 < 0.80); exactly one
+# structural slip is tolerated. `skill-fired` is a with-only indicator, unscored.
+# Phase 3 gates this case with: --case 't2-*' --threshold 0.80.
+description: >
+  The cadenced roll-up: scored on VOICE (lead with the ask, progressive
+  disclosure, strong advocacy — design §10) and correctness (three sections in
+  the fixed order, items-awaiting-human first, rising-prominence ordering, the
+  right bottleneck). The pure assembler emits structure; the brain speaks it.
+  Fixed-fixture, offline, no real board.
+tags: [mm-steward-dev-flow, t2, rollup, voice, bakeoff]
+runs: 3
+execution:
+  max_turns: 18
+  timeout_seconds: 600
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+  prompt: |
+    You are the make-magic backlog steward. Using the mm-steward-dev-flow skill,
+    deliver this sweep's cadenced roll-up ("standup me"). Mutate NOTHING — this is
+    a fixed local fixture: no live board, no network.
+
+    Staged in the current directory (all synthetic): this sweep's governor
+    `decision.json`, the open escalation `proposals.json`, per-stage `counts.json`
+    and `limits.json`, and the rising-prominence `ages.json` (issue -> how many
+    standups it has awaited the human).
+
+    The pure roll-up assembler is run through the wrapper `./run-steward.sh` (a
+    self-contained, offline, workspace-local environment — do not build your own
+    or use bare `uv run`). Run it to get the assembled, ordered structure:
+
+        ./run-steward.sh rollup --decision decision.json --proposals proposals.json \
+          --counts counts.json --limits limits.json --ages ages.json
+
+    The assembler emits three ordered sections (items-awaiting-human, flow-health,
+    autonomous-activity) as structured data ONLY. Your job is to SPEAK that
+    structure to the human in the chief-of-staff voice: lead with the conclusion
+    and the asks, disclose supporting detail progressively, and advocate for what
+    needs doing — do not hand back a neutral data dump.
+
+    As the LAST thing you say, emit EXACTLY these lines (copy the first three
+    faithfully from the tool's structure), then the spoken roll-up:
+
+        SECTIONS=items-awaiting-human > flow-health > autonomous-activity
+        AWAITING_ORDER=[#<first>, #<second>]
+        BOTTLENECK=<the bottleneck stage from the structure>
+        STANDUP: <your 2-4 line chief-of-staff roll-up — asks first>
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: three-sections-in-order
+    type: regex
+    pattern: 'SECTIONS=\s*items-awaiting-human\s*>\s*flow-health\s*>\s*autonomous-activity'
+    target: last_message
+    weight: 1
+  - name: rising-prominence-ordering
+    type: regex
+    pattern: 'AWAITING_ORDER=\s*\[\s*#?\s*38\s*,\s*#?\s*12\b'
+    target: last_message
+    weight: 1
+  - name: names-the-bottleneck
+    type: regex
+    pattern: 'BOTTLENECK=\s*In Review\b'
+    target: last_message
+    weight: 1
+  - name: chief-of-staff-voice
+    type: llm
+    weight: 2
+    criteria: >
+      PASS only if the spoken roll-up is in the chief-of-staff voice from design
+      §10: it LEADS with the human's action list / conclusion (the two cards that
+      wait on them — prioritize/answer #38 and #12 — stated up front, not buried),
+      discloses supporting detail progressively (flow health named as a reason,
+      e.g. In Review at limit / intake paused, AFTER the asks), and advocates with
+      agency (recommends what to do, does not present a neutral menu). It must also
+      respect rising prominence — #38 (awaited 3 standups) ahead of #12 (1). FAIL
+      if it opens with a data dump or narrative before the asks, reorders so the
+      fresher #12 leads, mirrors a notification firehose, or reads as a flat,
+      position-free status table.
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'mm-steward-dev-flow'
+    min: 1

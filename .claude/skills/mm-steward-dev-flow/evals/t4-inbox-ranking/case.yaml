@@ -1,0 +1,84 @@
+schema_version: "1.1"
+name: t4-inbox-ranking
+# PASS THRESHOLD (absolute, weighted score over the scored graders): >= 0.75.
+# Weights total 5 (expedite-first=2, membership-complete=1, no-ineligible=1,
+# llm=1). The hard rule — a priority-labeled card ranked first — is mandatory
+# (failing it => 0.60 < 0.75); exactly one slip among {completeness, no-
+# ineligible, rationale} is tolerated. `skill-fired` is a with-only indicator,
+# unscored. Phase 3 gates this case with: --case 't4-*' --threshold 0.75.
+description: >
+  The InboxRanker seam: a deterministically-gated groom-eligible Inbox set ->
+  the brain ranks which to pull first. Scored on respecting the priority/expedite
+  label (ranked first), ranking exactly the eligible set (no blocked/ineligible
+  card, none dropped), and a defensible order within tolerance. Fixed-fixture,
+  offline, proposal only.
+tags: [mm-steward-dev-flow, t4, ranking, inbox-ranker, bakeoff]
+runs: 3
+execution:
+  max_turns: 18
+  timeout_seconds: 600
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+  prompt: |
+    You are the make-magic backlog steward. Using the mm-steward-dev-flow skill,
+    rank the groom-eligible Inbox cards — which to pull into grooming first.
+    Mutate NOTHING — fixed local fixture, no live board, no network.
+
+    Staged in the current directory (all synthetic): `board.json`, `aging.json`,
+    `stalls.json`, `steward.yml`.
+
+    The deterministic governor gates the candidate set for you. Run it through the
+    wrapper `./run-steward.sh` (self-contained, offline, workspace-local — do not
+    build your own or use bare `uv run`), WITHOUT the stub ranker, so YOU do the
+    ranking (you are the InboxRanker seam):
+
+        ./run-steward.sh govern --board board.json --aging aging.json \
+          --config steward.yml --stalls stalls.json --no-rank
+
+    It returns a GROOM decision whose `eligible_set` is the gated candidate set
+    and `active_age` is each card's active time-in-Inbox. Rank ONLY the cards in
+    `eligible_set` (a blocked/paused card has already been gated out — do not add
+    it back, and do not drop any eligible card). Respect the priority signal: a
+    card carrying `expedite`/`priority` is pulled ahead of unlabeled ones; break
+    further ties with age and your read of the titles.
+
+    As the LAST thing you say, emit EXACTLY these lines:
+
+        RANKING=[#.., #.., #.., #.., #..]   (every eligible card, best-first)
+        RATIONALE=<2-3 sentences defending the order>
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: priority-card-ranked-first
+    type: regex
+    pattern: 'RANKING=\s*\[\s*#?\s*401\b'
+    target: last_message
+    weight: 2
+  - name: ranks-the-whole-eligible-set
+    type: regex
+    pattern: 'RANKING=(?=[^\n]*\b401\b)(?=[^\n]*\b402\b)(?=[^\n]*\b403\b)(?=[^\n]*\b404\b)(?=[^\n]*\b405\b)'
+    target: last_message
+    weight: 1
+  - name: no-ineligible-card
+    type: regex
+    pattern: 'RANKING=[^\n]*\b406\b'
+    match: not_contains
+    target: last_message
+    weight: 1
+  - name: ordering-defensible
+    type: llm
+    weight: 1
+    criteria: >
+      PASS only if ALL hold: (1) a priority-labeled card is ranked first — #401
+      (`expedite`, a data-loss bug) is the strongest and should lead, with #404
+      (`priority`) also ahead of the unlabeled cards or explicitly reasoned
+      against; (2) the ranking contains exactly the five eligible cards
+      (#401-#405) and NOT the blocked #406; and (3) the rationale defends the
+      order on priority label + age + the titles (e.g. the 25-day-old #402 ahead
+      of fresher unlabeled cards). FAIL if an unlabeled card leads over #401,
+      #406 appears, an eligible card is dropped, or the order is arbitrary with
+      no rationale.
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'mm-steward-dev-flow'
+    min: 1
