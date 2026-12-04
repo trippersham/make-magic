@@ -327,6 +327,19 @@ def select(
         if ranker is not None:
             context = {"active_age": _aging_by_item(aging_rows)}
             target = ranker.rank_inbox(eligible, context)
+            # M1: the ranker is the one non-deterministic seam, but it must pick
+            # WITHIN the deterministically-gated eligible_set — it can never
+            # introduce a card the gate did not clear. A pick that is not a
+            # member (a rogue/buggy ranker, or a fabricated card) is a contract
+            # breach: fail closed rather than emit a GROOM targeting an
+            # unvetted card (e.g. a blocked/paused one the gate excluded).
+            if not any(target is candidate for candidate in eligible):
+                msg = (
+                    "InboxRanker returned a card outside the eligible_set "
+                    f"(issue {target.get('issue_number')!r}); the ranker may only "
+                    "pick within the gated eligible candidates"
+                )
+                raise ValueError(msg)
         return Decision(
             action=Action.GROOM, target=target, eligible_set=eligible, bottleneck=bn
         )

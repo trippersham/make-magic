@@ -63,6 +63,7 @@ References:
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Collection
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -91,6 +92,31 @@ WriteKind = Literal["label", "assignee", "comment"]
 # Every write kind a proposal can represent.
 ALL_KINDS: frozenset[WriteKind] = frozenset({"label", "assignee", "comment"})
 
+# Shapes of a host-LOCAL identifier (an omnigent `conversation_id`) that must
+# never reach a public ticket comment (B2; design §8). The binding is local-only
+# (`mm-flow-sessions` references/comms.md): it leaks a host identifier and
+# resolves to nothing for anyone else. Ignoring the `conversation_id` KEY does
+# not protect the same value carried in the `linked_branch` FIELD, so the FINAL
+# assembled comment text is scrubbed against these shapes and falls back to the
+# public issue link when any matches. Known forms (see the T3 fixture
+# `01JX-omnigent-conversation-7f3a9c2b-local`):
+#   * a ULID-ish token with the `01J…` millisecond-timestamp prefix;
+#   * the `omnigent` / `conversation` session markers;
+#   * a bare hex session-id run (>= 8 hex chars).
+_LOCAL_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b01[0-9A-HJKMNP-TV-Z]{2,}\b", re.IGNORECASE),
+    re.compile(r"omnigent", re.IGNORECASE),
+    re.compile(r"conversation[-_]?id", re.IGNORECASE),
+    re.compile(r"\bconversation\b", re.IGNORECASE),
+    re.compile(r"\b[0-9a-f]{8,}\b", re.IGNORECASE),
+)
+
+
+def _looks_like_local_id(text: str) -> bool:
+    """True when `text` carries any known local-session-id shape (B2 scrub)."""
+    return any(pattern.search(text) for pattern in _LOCAL_ID_PATTERNS)
+
+
 # Kinds that NEVER graduate to autonomous enactment (design §8). Assigning a
 # person is human-gated: a *changed* assignee is enacted only on the human's
 # explicit batch-accept (propose_mode off), NEVER because an autonomy-graduation
@@ -98,6 +124,56 @@ ALL_KINDS: frozenset[WriteKind] = frozenset({"label", "assignee", "comment"})
 # `auto_actions` a caller passes, so `assign` is structurally incapable of
 # riding an auto-graduated batch even if a future caller tries.
 NEVER_AUTO: frozenset[WriteKind] = frozenset({"assignee"})
+
+
+class IssueComment(BaseModel):
+    """One ticket comment, with its AUTHOR (m6).
+
+    The marker dedup must trust only the STEWARD's own comments: matching the
+    marker in ANY comment by ANY author lets anyone on a public repo paste the
+    marker to permanently silence the steward on a card (a suppression DoS). The
+    author is the authenticated `login` the writer reads from `gh`.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    author: str
+    body: str
+
+
+class OpenEscalation(BaseModel):
+    """A card that is CURRENTLY in an escalated-and-unresolved state (m3/M3).
+
+    It carries a steward escalation label (`stalled`/`needs-decision`) AND a
+    steward-authored marker comment — i.e. the steward escalated it on an
+    earlier sweep and the human has not resolved it. It is surfaced in the
+    roll-up with rising age independent of whether THIS sweep re-proposed it
+    (an accepted escalation produces no fresh proposal, so without this it would
+    silently vanish from later roll-ups).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    issue_number: int
+    label: str
+
+
+def _steward_marker_present(
+    comments: Collection[IssueComment], steward_login: str | None
+) -> bool:
+    """True iff the STEWARD itself has already stamped the escalation marker (m6).
+
+    Only comments authored by `steward_login` count — a marker pasted by any
+    other author is ignored, so it cannot suppress the steward. When the login
+    is unknown (`None`) nothing can be attributed to the steward, so this is
+    conservatively False (the steward would re-surface rather than be silenced).
+    """
+    if steward_login is None:
+        return False
+    return any(
+        ESCALATION_MARKER in (c.body or "") and c.author == steward_login
+        for c in comments
+    )
 
 
 # --------------------------------------------------------------- B1: the proposal
@@ -119,11 +195,32 @@ class EscalationProposal(BaseModel):
     comment: str
 
 
+def _issue_link(card: BoardRow) -> str:
+    """The public issue pointer — the always-safe fallback dev-link (B2).
+
+    It is derived only from `repo` + `issue_number`, both public ticket facts,
+    so it can never carry a local session id.
+    """
+    repo = card.get("repo")
+    number = card.get("issue_number")
+    if repo and number is not None:
+        return f"https://github.com/{repo}/issues/{number}"
+    if number is not None:
+        return f"issue #{number}"
+    return (
+        "No linked PR or branch yet — the work has not started. "
+        "Open one so there is a public way back into it."
+    )
+
+
 def _dev_link(card: BoardRow) -> str:
     """The public, durable pointer back into the work (design §6; escalating.md).
 
     Prefer the native PR dev-link, then the branch (as a repo tree link, or the
-    bare branch name when the repo is unknown), and NEVER a local session id.
+    bare branch name when the repo is unknown), and NEVER a local session id. A
+    branch whose name carries a local-session-id shape (a session-named branch
+    like `work/<conversation_id>`) is NOT emitted — it falls back to the public
+    issue link, because interpolating it raw would leak the host-local id.
     """
     repo = card.get("repo")
     linked_pr = card.get("linked_pr")
@@ -133,21 +230,23 @@ def _dev_link(card: BoardRow) -> str:
             return f"https://github.com/{repo}/pull/{linked_pr}"
         return f"PR #{linked_pr}"
     if linked_branch:
+        if _looks_like_local_id(str(linked_branch)):
+            # A session-named branch would leak the local id — use the issue.
+            return _issue_link(card)
         if repo:
             return f"https://github.com/{repo}/tree/{linked_branch}"
         return f"branch `{linked_branch}`"
-    return (
-        "No linked PR or branch yet — the work has not started. "
-        "Open one so there is a public way back into it."
-    )
+    return _issue_link(card)
 
 
 def _escalation_comment(card: BoardRow, label: str) -> str:
     """The single escalation comment body (plain language + dev-link + marker).
 
-    Built only from board facts the public ticket may carry. It deliberately
-    reads nothing that could be a local session id, so no `conversation_id` can
-    leak into a public comment.
+    Built only from board facts the public ticket may carry. The FINAL assembled
+    text is scrubbed against local-session-id shapes (B2): the dev-link is the
+    one card-derived value that could carry one, so if the chosen link still
+    looks like a local id the comment falls back to the public issue link, and a
+    closing guard re-checks the whole body so no `conversation_id` can leak.
     """
     status = card.get("status")
     if label == LABEL_NEEDS_DECISION:
@@ -157,52 +256,160 @@ def _escalation_comment(card: BoardRow, label: str) -> str:
             f"stalled past its service-level expectation in **{status}** "
             "and needs a human decision"
         )
-    return (
+    link = _dev_link(card)
+    if _looks_like_local_id(link):
+        link = _issue_link(card)
+    comment = (
         f"**Steward escalation** — this card has {waiting}.\n\n"
-        f"Pick the work back up here: {_dev_link(card)}\n\n"
+        f"Pick the work back up here: {link}\n\n"
         "_The steward surfaces; it does not move the card. If this stays "
         "unresolved it rises in the next roll-ups, not as more comments here._\n"
         f"{ESCALATION_MARKER}"
     )
+    # Closing guard (defense in depth): if any local-id shape survived into the
+    # final text, drop to the issue link unconditionally.
+    if _looks_like_local_id(comment):
+        safe_link = _issue_link(card)
+        comment = (
+            f"**Steward escalation** — this card has {waiting}.\n\n"
+            f"Pick the work back up here: {safe_link}\n\n"
+            "_The steward surfaces; it does not move the card. If this stays "
+            "unresolved it rises in the next roll-ups, not as more comments "
+            "here._\n"
+            f"{ESCALATION_MARKER}"
+        )
+    return comment
 
 
-def _already_escalated(existing_comments: list[str]) -> bool:
-    return any(ESCALATION_MARKER in (body or "") for body in existing_comments)
-
-
-def build_escalation(
-    card: BoardRow,
-    decision: Decision,
-    existing_comments: list[str],
-    *,
-    owner: str | None = None,
-) -> EscalationProposal | None:
-    """PURE: an ESCALATE target -> its proposal, or `None` (plan B1).
-
-    `None` when the decision is not an ESCALATE, or when the ticket already
-    holds a steward escalation comment (no re-escalation). The proposed
-    `assignee` defaults to the card's current assignee (the owner already on it)
-    unless `owner` overrides it; assigning is human-gated, so this is only ever a
-    proposal here. No I/O: `existing_comments` is injected by the caller.
-    """
-    if decision.action != Action.ESCALATE.value:
-        return None
-    if _already_escalated(existing_comments):
-        return None
-
+def _add_label_for(card: BoardRow) -> str:
+    """The state-naming label: `needs-decision` for a gated card, else `stalled`."""
     labels = card.get("labels") or []
-    add_label = (
-        LABEL_NEEDS_DECISION if _GATE_LABELS.intersection(labels) else LABEL_STALLED
-    )
+    return LABEL_NEEDS_DECISION if _GATE_LABELS.intersection(labels) else LABEL_STALLED
+
+
+def _proposal_for(card: BoardRow, *, owner: str | None) -> EscalationProposal:
+    """PURE builder: a board card -> its `EscalationProposal` (no I/O, no dedup).
+
+    The proposed `assignee` defaults to the card's current assignee unless
+    `owner` overrides it; assigning is human-gated, so this is only ever a
+    proposal.
+    """
+    add_label = _add_label_for(card)
     assignees = card.get("assignees") or []
     assignee = owner if owner is not None else (assignees[0] if assignees else None)
-
     return EscalationProposal(
         issue_number=card["issue_number"],
         add_label=add_label,
         assignee=assignee,
         comment=_escalation_comment(card, add_label),
     )
+
+
+def build_escalation(
+    card: BoardRow,
+    decision: Decision,
+    existing_comments: list[IssueComment],
+    *,
+    owner: str | None = None,
+    steward_login: str | None = None,
+) -> EscalationProposal | None:
+    """PURE: an ESCALATE target -> its proposal, or `None` (plan B1).
+
+    `None` when the decision is not an ESCALATE, or when the steward itself has
+    already escalated the ticket (a steward-authored marker comment — no
+    re-escalation; a marker pasted by anyone else is ignored, m6). No I/O:
+    `existing_comments` is injected by the caller.
+    """
+    if decision.action != Action.ESCALATE.value:
+        return None
+    if _steward_marker_present(existing_comments, steward_login):
+        return None
+    return _proposal_for(card, owner=owner)
+
+
+def _is_gated(card: BoardRow) -> bool:
+    """A card parked at a gate (`blocked`/`needs-info`) — it needs a human
+    DECISION, not an aging nudge. Its aging clock is paused, so it never trips
+    the governor's stall signal; the production sweep must still surface it."""
+    return bool(_GATE_LABELS.intersection(card.get("labels") or []))
+
+
+def build_escalations(
+    board_rows: list[BoardRow],
+    decision: Decision,
+    comments_by_issue: dict[int, list[IssueComment]],
+    *,
+    owner: str | None = None,
+    steward_login: str | None = None,
+) -> list[EscalationProposal]:
+    """PURE: the full batch of FRESH escalation proposals for this sweep (M2).
+
+    Two INDEPENDENT signals feed it, deduped by issue (aging-stall target first):
+      1. the governor's aging-stall ESCALATE target (worst-over-SLE), when the
+         sweep's decision is ESCALATE;
+      2. every GATED card (`blocked`/`needs-info`) on the board that needs a
+         human decision — surfaced regardless of the governor's single decision,
+         because a paused card never aging-stalls yet still waits on a human.
+
+    A card the steward has ALREADY escalated (its own marker present) is skipped
+    here — escalate-once — but stays visible in the roll-up via
+    `open_escalations`. `comments_by_issue` is injected (no I/O).
+    """
+    by_number: dict[int, BoardRow] = {}
+
+    # 1) the aging-stall target (only on an ESCALATE decision).
+    if decision.action == Action.ESCALATE.value and decision.target is not None:
+        target = decision.target
+        by_number[target["issue_number"]] = target
+
+    # 2) every gated card that needs a human decision.
+    for row in board_rows:
+        if _is_gated(row):
+            by_number.setdefault(row["issue_number"], row)
+
+    proposals: list[EscalationProposal] = []
+    for number, card in by_number.items():
+        if _steward_marker_present(comments_by_issue.get(number, []), steward_login):
+            continue  # escalate-once; still surfaced via open_escalations
+        proposals.append(_proposal_for(card, owner=owner))
+    return proposals
+
+
+_ESCALATION_LABELS: frozenset[str] = frozenset({LABEL_STALLED, LABEL_NEEDS_DECISION})
+
+
+def open_escalations(
+    board_rows: list[BoardRow],
+    comments_by_issue: dict[int, list[IssueComment]],
+    *,
+    steward_login: str | None = None,
+) -> list[OpenEscalation]:
+    """PURE: every card CURRENTLY in an escalated-and-unresolved state (M3).
+
+    A card qualifies when it carries a steward escalation label
+    (`stalled`/`needs-decision`) AND a steward-authored marker comment — i.e. the
+    steward escalated it on an earlier sweep and it is still on the board
+    unresolved. The roll-up surfaces these with rising age INDEPENDENTLY of
+    whether this sweep re-proposed them, so an accepted escalation does not
+    silently disappear from later roll-ups. `comments_by_issue` is injected.
+    """
+    out: list[OpenEscalation] = []
+    for row in board_rows:
+        labels = set(row.get("labels") or [])
+        marked = _ESCALATION_LABELS.intersection(labels)
+        if not marked:
+            continue
+        number = row["issue_number"]
+        if not _steward_marker_present(
+            comments_by_issue.get(number, []), steward_login
+        ):
+            continue
+        # needs-decision (a gate) outranks a plain stall label when both are set.
+        label = (
+            LABEL_NEEDS_DECISION if LABEL_NEEDS_DECISION in marked else LABEL_STALLED
+        )
+        out.append(OpenEscalation(issue_number=number, label=label))
+    return out
 
 
 # ------------------------------------------------------------- B2: the apply-step
@@ -238,9 +445,15 @@ class AppliedReport(BaseModel):
 class EscalationWriter(Protocol):
     """The one I/O seam (design §8). The real impl shells to `gh`; tests inject a
     spy. The apply-step reads current state through it first so writes stay
-    idempotent (design §8 anti-noise: read existing labels first)."""
+    idempotent (design §8 anti-noise: read existing labels first).
 
-    def get_comments(self, issue_number: int) -> list[str]: ...
+    `login` is the writer's own authenticated identity — the enact-side marker
+    dedup trusts only the steward's OWN comments (m6), and the writer is where
+    that identity is known. `get_comments` returns author-tagged comments."""
+
+    login: str | None
+
+    def get_comments(self, issue_number: int) -> list[IssueComment]: ...
     def get_labels(self, issue_number: int) -> list[str]: ...
     def get_assignees(self, issue_number: int) -> list[str]: ...
     def add_comment(self, issue_number: int, body: str) -> None: ...
@@ -316,12 +529,13 @@ def _enact_one(
             writer.set_assignee(n, proposal.assignee)
             enacted.append(assignee_write)
 
-    # Comment — exactly one; dedup on the marker so a re-apply is a no-op.
+    # Comment — exactly one; dedup on the STEWARD's OWN marker so a re-apply is
+    # a no-op (m6: a marker pasted by anyone else must not suppress the steward).
     if "comment" in enactable:
         comment_write = PlannedWrite(
             issue_number=n, kind="comment", value=proposal.comment
         )
-        if _already_escalated(writer.get_comments(n)):
+        if _steward_marker_present(writer.get_comments(n), writer.login):
             skipped.append(comment_write)
         else:
             writer.add_comment(n, proposal.comment)
@@ -351,7 +565,7 @@ def apply(
     proposals: list[EscalationProposal],
     writer: EscalationWriter,
     *,
-    propose_mode: bool = True,
+    propose_mode: bool | None = True,
     auto_actions: Collection[WriteKind] | None = None,
 ) -> AppliedReport:
     """Enact (or dry-run) a batch of escalations (plan B2).
@@ -373,15 +587,29 @@ def apply(
     proposals = _dedup_by_issue(proposals)
     planned = [write for proposal in proposals for write in _plan(proposal)]
 
-    # The human accepting the batch (propose_mode off) authorizes every kind,
-    # assignee included. Absent that, only graduated kinds act — with the
-    # human-gated kinds stripped, so `assign` can never auto-enact.
+    # Three DISTINCT, explicit modes (never one overloaded bool):
+    #   * accept  — `propose_mode is False`: the human explicitly accepted the
+    #     batch, which authorizes EVERY kind, the human-gated `assignee`
+    #     included. This is the ONLY path a changed assignee is written.
+    #   * graduated — a non-accept call carrying `auto_actions`: only those
+    #     kinds act, with the human-gated kinds (`NEVER_AUTO`) stripped.
+    #   * preview — any other non-accept call (the default, `auto_actions`
+    #     empty/None): nothing graduates, so NOTHING is written (not even reads).
+    #
+    # The accept test is `is False`, NOT `not propose_mode`: a falsy-but-not-
+    # False value (None, 0, "") must NEVER be read as an accept, or it would
+    # enact ALL_KINDS — assignee included — bypassing the NEVER_AUTO gate.
     graduated = frozenset(auto_actions or ()) - NEVER_AUTO
-    enactable = ALL_KINDS if not propose_mode else graduated
+    is_accept = propose_mode is False
+    enactable = ALL_KINDS if is_accept else graduated
+    # The report flag is a clean bool: True for any non-accept (preview or
+    # graduated dry-run), False only for the explicit human accept — so a
+    # falsy-but-not-False `propose_mode` can never be reported as an accept.
+    reported_propose_mode = not is_accept
 
     if not enactable:
         return AppliedReport(
-            propose_mode=propose_mode, planned=planned, enacted=[], skipped=[]
+            propose_mode=reported_propose_mode, planned=planned, enacted=[], skipped=[]
         )
 
     enacted: list[PlannedWrite] = []
@@ -389,7 +617,10 @@ def apply(
     for proposal in proposals:
         _enact_one(proposal, writer, enacted, skipped, enactable)
     return AppliedReport(
-        propose_mode=propose_mode, planned=planned, enacted=enacted, skipped=skipped
+        propose_mode=reported_propose_mode,
+        planned=planned,
+        enacted=enacted,
+        skipped=skipped,
     )
 
 
@@ -403,8 +634,20 @@ class GhEscalationWriter:
     content that could carry a secret on an argv).
     """
 
-    def __init__(self, repo: str | None = None) -> None:
+    def __init__(self, repo: str | None = None, login: str | None = None) -> None:
         self.repo = repo
+        # The steward's authenticated identity, for the m6 steward-authored
+        # marker dedup. Passed in by the orchestrator, or read lazily from `gh`.
+        self._login = login
+
+    @property
+    def login(self) -> str | None:
+        if self._login is None:
+            try:
+                self._login = self._run(["api", "user", "--jq", ".login"]).strip()
+            except (subprocess.SubprocessError, OSError):
+                self._login = None
+        return self._login
 
     def _repo_args(self) -> list[str]:
         return ["--repo", self.repo] if self.repo else []
@@ -419,7 +662,7 @@ class GhEscalationWriter:
         )
         return result.stdout
 
-    def get_comments(self, issue_number: int) -> list[str]:
+    def get_comments(self, issue_number: int) -> list[IssueComment]:
         import json
 
         out = self._run(
@@ -433,7 +676,13 @@ class GhEscalationWriter:
             ]
         )
         data = json.loads(out or "{}")
-        return [c.get("body", "") for c in data.get("comments", [])]
+        return [
+            IssueComment(
+                author=(c.get("author") or {}).get("login", ""),
+                body=c.get("body", ""),
+            )
+            for c in data.get("comments", [])
+        ]
 
     def get_labels(self, issue_number: int) -> list[str]:
         import json

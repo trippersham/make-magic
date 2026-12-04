@@ -82,7 +82,7 @@ Each sweep resolves to exactly one `Decision{action, target, eligible_set, bottl
 
 The whole control flow above is **deterministic and config-weighted** — the WIP math, the debounced stall, the ToC bottleneck, and the ordered selection are pure functions over `steward.yml`. The single non-deterministic judgment is **which** groom-eligible Inbox item to pull, and it is bounded twice over:
 
-- the gate computes the eligible candidate set **deterministically** (the GROOM decision's `eligible_set`); the **brain ranks within that set** — it can never override an ESCALATE or a HOLD, and never sees a non-eligible card;
+- the gate computes the eligible candidate set **deterministically** (the GROOM decision's `eligible_set`); the **brain ranks within that set** — it can never override an ESCALATE or a HOLD, and never sees a non-eligible card. The selector does **not** trust the ranker's return blindly: a pick that is not a member of the exact `eligible_set` it was handed (a rogue or buggy ranker, or a fabricated card) is a contract breach and the selector **raises** rather than emit a GROOM targeting a card the gate never cleared (M1);
 - the resulting GROOM is a **proposal under propose-mode**, so a bad pick still needs a human accept.
 
 The seam is the `InboxRanker` interface — `rank_inbox(eligible_set, context) -> chosen`. The selector calls it **only on a GROOM action** and **only over the gated eligible set**, never on ESCALATE or HOLD. A deterministic stub (`DeterministicInboxRanker`: priority-label → oldest active-age → lowest issue number) ships for tests and as a safe default; the running steward supplies a brain-backed ranker, scored behaviorally by the #134 bake-off, not here.

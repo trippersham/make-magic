@@ -32,6 +32,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 import governor as gov
 from steward_config import StewardConfig
 
@@ -398,3 +400,51 @@ def test_selector_does_not_call_ranker_on_escalate() -> None:
     )
     assert decision.action == "ESCALATE"
     assert spy.calls == []
+
+
+# --------------------- M1: a ranker pick must come from the eligible set
+
+
+class RogueRanker:
+    """A buggy/rogue ranker that returns a card the selector never offered it —
+    one that is NOT in the gated `eligible_set` (here, a blocked Inbox card)."""
+
+    def __init__(self, pick: dict[str, Any]) -> None:
+        self.pick = pick
+
+    def rank_inbox(
+        self, eligible_set: list[dict[str, Any]], context: dict[str, Any]
+    ) -> dict[str, Any]:
+        return self.pick
+
+
+def test_selector_rejects_ranker_pick_outside_eligible_set() -> None:
+    # M1 — the selector must not blindly trust the ranker. A pick that is not a
+    # member of the deterministically-gated eligible_set (e.g. a fabricated or a
+    # NON-eligible card) is a contract breach: the selector raises rather than
+    # emit a GROOM targeting a card the gate never cleared.
+    rows = [
+        card(1, "Inbox", node="A"),
+        card(2, "Inbox", labels=["blocked"], node="B"),  # NOT groom-eligible
+        card(3, "In Progress", node="P1"),  # 1/2 healthy -> GROOM is reachable
+    ]
+    aging_rows = [aging("P1", "In Progress", 1 * DAY)]
+    # The rogue returns the blocked card, which is deliberately excluded from
+    # the eligible set the ranker was handed.
+    rogue = RogueRanker(rows[1])
+    with pytest.raises(ValueError, match="eligible"):
+        gov.select(rows, aging_rows, base_config(), stall_counts={}, ranker=rogue)
+
+
+def test_selector_rejects_fabricated_ranker_pick() -> None:
+    # M1 — even a well-formed but fabricated card (one never on the board) is
+    # rejected: eligibility is membership in the exact set that was offered.
+    rows = [
+        card(1, "Inbox", node="A"),
+        card(3, "In Progress", node="P1"),
+    ]
+    aging_rows = [aging("P1", "In Progress", 1 * DAY)]
+    fabricated = card(999, "Inbox", node="Z")
+    rogue = RogueRanker(fabricated)
+    with pytest.raises(ValueError, match="eligible"):
+        gov.select(rows, aging_rows, base_config(), stall_counts={}, ranker=rogue)

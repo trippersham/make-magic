@@ -33,7 +33,7 @@ from __future__ import annotations
 from typing import Any
 
 import rollup
-from escalate import EscalationProposal
+from escalate import EscalationProposal, OpenEscalation
 from governor import Action, Decision
 
 # --------------------------------------------------------------------- fixtures
@@ -240,3 +240,53 @@ def test_any_awaiting_item_makes_the_rollup_non_empty() -> None:
         escalation_ages={38: 1},
     )
     assert digest.is_empty is False
+
+
+# ------------------------------------ M3: still-open escalations keep rising
+
+
+def test_assemble_surfaces_open_escalations_with_no_fresh_proposal() -> None:
+    # M3 — an escalation accepted on an earlier sweep produces NO fresh proposal
+    # (its marker suppresses re-proposal), yet it must keep rising in the
+    # roll-up. The production path enumerates it via `open_escalations`.
+    digest = rollup.assemble(
+        hold_decision(),
+        [],  # this sweep re-proposed nothing
+        {},
+        DEFAULT_LIMITS,
+        escalation_ages={38: 4},
+        open_escalations=[OpenEscalation(issue_number=38, label="stalled")],
+    )
+    assert [i.issue_number for i in digest.awaiting_human] == [38]
+    assert digest.awaiting_human[0].age == 4
+    assert digest.awaiting_human[0].kind == "escalation"
+    assert digest.is_empty is False
+
+
+def test_open_escalation_outranks_a_fresh_proposal_by_age() -> None:
+    # M3 — a long-open escalation (no fresh proposal) still outranks a fresh one.
+    digest = rollup.assemble(
+        hold_decision(),
+        [proposal(50)],
+        {},
+        DEFAULT_LIMITS,
+        escalation_ages={38: 3, 50: 1},
+        open_escalations=[OpenEscalation(issue_number=38, label="stalled")],
+    )
+    assert [i.issue_number for i in digest.awaiting_human] == [38, 50]
+
+
+def test_fresh_proposal_and_open_escalation_for_same_issue_dedup() -> None:
+    # M3 — if a card appears as both a fresh proposal and an open escalation
+    # (defensive), it surfaces once; the fresh proposal's label wins.
+    digest = rollup.assemble(
+        hold_decision(),
+        [proposal(38, "stalled")],
+        {},
+        DEFAULT_LIMITS,
+        escalation_ages={38: 2},
+        open_escalations=[OpenEscalation(issue_number=38, label="needs-decision")],
+    )
+    items = [i for i in digest.awaiting_human if i.issue_number == 38]
+    assert len(items) == 1
+    assert items[0].reason == "stalled"

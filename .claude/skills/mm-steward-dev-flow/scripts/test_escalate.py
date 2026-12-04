@@ -45,6 +45,16 @@ import governor as gov
 # A local-only identifier that must NEVER leak into a public ticket comment.
 CONVERSATION_ID = "01JX-omnigent-conversation-7f3a9c2b-local"
 
+# The steward's authenticated login — the only author whose marker comment can
+# dedup (m6). A marker by any other author must NOT suppress the steward.
+STEWARD = "mm-steward"
+
+
+def comment(body: str, author: str = STEWARD) -> esc.IssueComment:
+    """An author-tagged ticket comment (m6)."""
+    return esc.IssueComment(author=author, body=body)
+
+
 # --------------------------------------------------------------------- fixtures
 
 
@@ -78,6 +88,10 @@ def escalate_decision(target: dict[str, Any]) -> gov.Decision:
     )
 
 
+def hold_decision() -> gov.Decision:
+    return gov.Decision(action=gov.Action.HOLD, bottleneck="In Progress")
+
+
 class FakeWriter:
     """A stateful spy implementing the `EscalationWriter` Protocol.
 
@@ -91,13 +105,18 @@ class FakeWriter:
     def __init__(
         self,
         *,
-        comments: list[str] | None = None,
+        comments: list[esc.IssueComment] | None = None,
         labels: list[str] | None = None,
         assignees: list[str] | None = None,
+        login: str | None = STEWARD,
     ) -> None:
         self.comments = list(comments or [])
         self.labels = list(labels or [])
         self.assignees = list(assignees or [])
+        # The writer's own authenticated identity (m6): a comment it writes is
+        # authored by the steward, and the enact-side marker dedup trusts only
+        # the steward's own comments.
+        self.login = login
         self.write_calls: list[tuple[str, int, str]] = []
         self.read_calls: list[tuple[str, int]] = []
 
@@ -105,7 +124,7 @@ class FakeWriter:
     def total_calls(self) -> int:
         return len(self.write_calls) + len(self.read_calls)
 
-    def get_comments(self, issue_number: int) -> list[str]:
+    def get_comments(self, issue_number: int) -> list[esc.IssueComment]:
         self.read_calls.append(("get_comments", issue_number))
         return list(self.comments)
 
@@ -119,7 +138,7 @@ class FakeWriter:
 
     def add_comment(self, issue_number: int, body: str) -> None:
         self.write_calls.append(("add_comment", issue_number, body))
-        self.comments.append(body)
+        self.comments.append(esc.IssueComment(author=self.login or "", body=body))
 
     def add_label(self, issue_number: int, label: str) -> None:
         self.write_calls.append(("add_label", issue_number, label))
@@ -164,7 +183,13 @@ def test_no_reescalation_when_marker_already_present() -> None:
     c = card(42, "In Progress", linked_pr=57, node="P1")
     prior = f"earlier escalation\n{esc.ESCALATION_MARKER}\n"
     proposal = esc.build_escalation(
-        c, escalate_decision(c), existing_comments=["unrelated chatter", prior]
+        c,
+        escalate_decision(c),
+        existing_comments=[
+            comment("unrelated chatter", author="someone"),
+            comment(prior),
+        ],
+        steward_login=STEWARD,
     )
     assert proposal is None  # escalate once; never append a second comment
 
@@ -227,7 +252,7 @@ def test_apply_enacts_label_and_one_comment_when_accepted() -> None:
     assert proposal is not None
     spy = FakeWriter()
     report = esc.apply([proposal], spy, propose_mode=False)
-    assert spy.comments == [proposal.comment]  # exactly one comment
+    assert [c.body for c in spy.comments] == [proposal.comment]  # exactly one comment
     assert spy.labels == ["stalled"]
     enacted_kinds = sorted(w.kind for w in report.enacted)
     assert enacted_kinds == ["comment", "label"]
@@ -256,7 +281,7 @@ def test_apply_dedups_comment_against_preexisting_marker() -> None:
     c = card(42, "In Progress", linked_pr=57, node="P1")
     proposal = esc.build_escalation(c, escalate_decision(c), existing_comments=[])
     assert proposal is not None
-    spy = FakeWriter(comments=[f"old\n{esc.ESCALATION_MARKER}"])
+    spy = FakeWriter(comments=[comment(f"old\n{esc.ESCALATION_MARKER}")])
     esc.apply([proposal], spy, propose_mode=False)
     assert len(spy.comments) == 1  # unchanged; no duplicate escalation comment
 
@@ -381,3 +406,202 @@ def test_apply_dedups_duplicate_proposals_for_same_issue() -> None:
     # The plan reflects the dedup too: one label write for the issue, not two.
     label_writes = [w for w in report.planned if w.kind == "label"]
     assert len(label_writes) == 1
+
+
+# ============================ BLOCKER-1: the three DISTINCT apply modes
+
+
+def test_ambiguous_propose_mode_none_never_enacts_assignee() -> None:
+    # BLOCKER-1 — a falsy-but-not-False `propose_mode` (None) must NOT be read as
+    # an accept. The old `not propose_mode` test enacted ALL_KINDS — the changed
+    # assignee included — bypassing the NEVER_AUTO gate. `None` is a non-accept
+    # graduated run: the graduated label/comment enact, the assignee NEVER does.
+    c = card(42, "In Progress", linked_pr=57, node="P1")
+    proposal = esc.build_escalation(
+        c, escalate_decision(c), existing_comments=[], owner="carol"
+    )
+    assert proposal is not None
+    spy = FakeWriter(assignees=["bob"])
+    report = esc.apply(
+        [proposal],
+        spy,
+        propose_mode=None,
+        auto_actions={"assignee", "label", "comment"},
+    )
+    assert ("set_assignee", 42, "carol") not in spy.write_calls
+    assert spy.assignees == ["bob"]  # unchanged — assignee never rode the None path
+    assert not any(w.kind == "assignee" for w in report.enacted)
+    # ... but the graduated (non-human-gated) kinds DID enact.
+    assert spy.labels == ["stalled"]
+    assert len(spy.comments) == 1
+    # None is reported as a dry-run (non-accept), never as an accept.
+    assert report.propose_mode is True
+
+
+def test_ambiguous_propose_mode_none_without_graduation_writes_nothing() -> None:
+    # BLOCKER-1 — a preview call (no graduated kinds) via the ambiguous None mode
+    # writes nothing at all, exactly like the default preview.
+    c = card(42, "In Progress", assignees=["alice"], linked_pr=57, node="P1")
+    proposal = esc.build_escalation(c, escalate_decision(c), existing_comments=[])
+    assert proposal is not None
+    spy = FakeWriter()
+    report = esc.apply([proposal], spy, propose_mode=None)
+    assert spy.total_calls == 0
+    assert report.enacted == []
+
+
+# ============================ BLOCKER-2: no local session id in a public comment
+
+
+def test_session_named_branch_does_not_leak_conversation_id() -> None:
+    # BLOCKER-2 — a card with no PR and a session-named branch
+    # (`work/<conversation_id>`) must NOT interpolate the local id into the
+    # public comment: it falls back to the public issue link.
+    c = card(
+        42,
+        "In Progress",
+        linked_branch=f"work/{CONVERSATION_ID}",
+        repo="trippersham/make-magic",
+        node="P1",
+    )
+    proposal = esc.build_escalation(c, escalate_decision(c), existing_comments=[])
+    assert proposal is not None
+    assert CONVERSATION_ID not in proposal.comment
+    assert CONVERSATION_ID not in proposal.model_dump_json()
+    assert "https://github.com/trippersham/make-magic/issues/42" in proposal.comment
+
+
+def test_bare_hex_session_id_branch_falls_back_to_issue_link() -> None:
+    # BLOCKER-2 — the bare/hex conversation-id form is scrubbed too, not just the
+    # ULID-ish `01J…` form.
+    c = card(
+        42,
+        "In Progress",
+        linked_branch="work/7f3a9c2bdeadbeef",
+        repo="trippersham/make-magic",
+        node="P1",
+    )
+    proposal = esc.build_escalation(c, escalate_decision(c), existing_comments=[])
+    assert proposal is not None
+    assert "7f3a9c2bdeadbeef" not in proposal.comment
+    assert "https://github.com/trippersham/make-magic/issues/42" in proposal.comment
+
+
+# ============================ M6: marker-spoof suppression DoS
+
+
+def test_spoofed_marker_by_other_author_does_not_suppress_build() -> None:
+    # M6 — anyone on a public repo can paste the marker; a NON-steward author's
+    # marker must NOT suppress the steward's escalation.
+    c = card(42, "In Progress", linked_pr=57, node="P1")
+    spoof = comment(f"haha\n{esc.ESCALATION_MARKER}", author="random-troll")
+    proposal = esc.build_escalation(
+        c, escalate_decision(c), existing_comments=[spoof], steward_login=STEWARD
+    )
+    assert proposal is not None  # NOT suppressed by the spoofed marker
+
+
+def test_spoofed_marker_does_not_suppress_the_apply_comment() -> None:
+    # M6 — the enact side dedups only on the steward's OWN marker, so a spoofed
+    # marker cannot block the steward's comment from being written.
+    c = card(42, "In Progress", linked_pr=57, node="P1")
+    proposal = esc.build_escalation(
+        c, escalate_decision(c), existing_comments=[], steward_login=STEWARD
+    )
+    assert proposal is not None
+    spy = FakeWriter(
+        comments=[comment(f"spoof\n{esc.ESCALATION_MARKER}", author="random-troll")]
+    )
+    esc.apply([proposal], spy, propose_mode=False)
+    assert any(
+        cc.author == STEWARD and esc.ESCALATION_MARKER in cc.body for cc in spy.comments
+    )
+
+
+def test_steward_own_marker_still_dedups() -> None:
+    # M6 — the legit escalate-once dedup is preserved for the steward's OWN
+    # prior marker.
+    c = card(42, "In Progress", linked_pr=57, node="P1")
+    proposal = esc.build_escalation(
+        c, escalate_decision(c), existing_comments=[], steward_login=STEWARD
+    )
+    assert proposal is not None
+    spy = FakeWriter(
+        comments=[comment(f"old\n{esc.ESCALATION_MARKER}", author=STEWARD)]
+    )
+    esc.apply([proposal], spy, propose_mode=False)
+    assert len(spy.comments) == 1  # no duplicate
+
+
+# ============================ M2: gated cards reach the escalate valve
+
+
+def test_gated_card_escalated_by_production_batch_even_when_governor_holds() -> None:
+    # M2 — a board whose only problem is a long-blocked card: the governor HOLDs
+    # (a paused card never aging-stalls), yet the gated card still needs a human
+    # decision and the production batch must surface it as `needs-decision`.
+    blocked = card(7, "In Progress", labels=["blocked"], linked_pr=57, node="P1")
+    other = card(3, "In Progress", node="P3")
+    batch = esc.build_escalations(
+        [blocked, other], hold_decision(), comments_by_issue={}, steward_login=STEWARD
+    )
+    assert {p.issue_number for p in batch} == {7}
+    assert batch[0].add_label == "needs-decision"
+
+
+def test_build_escalations_combines_stall_target_and_gated_cards() -> None:
+    # M2 — the two independent signals both feed the batch: the governor's
+    # aging-stall target AND every gated card.
+    stall = card(5, "In Progress", linked_pr=57, node="P1")
+    blocked = card(7, "Ready for Execution", labels=["needs-info"], node="P2")
+    batch = esc.build_escalations(
+        [stall, blocked],
+        escalate_decision(stall),
+        comments_by_issue={},
+        steward_login=STEWARD,
+    )
+    by = {p.issue_number: p for p in batch}
+    assert set(by) == {5, 7}
+    assert by[5].add_label == "stalled"
+    assert by[7].add_label == "needs-decision"
+
+
+def test_build_escalations_skips_already_steward_escalated() -> None:
+    # M2 + escalate-once — a gated card the steward already escalated yields no
+    # FRESH proposal (it stays visible via open_escalations instead).
+    blocked = card(7, "In Progress", labels=["blocked"], node="P1")
+    prior = {7: [comment(f"x\n{esc.ESCALATION_MARKER}", author=STEWARD)]}
+    batch = esc.build_escalations(
+        [blocked], hold_decision(), comments_by_issue=prior, steward_login=STEWARD
+    )
+    assert batch == []
+
+
+# ============================ M3: still-open escalations stay visible
+
+
+def test_open_escalations_surfaces_accepted_still_open_card() -> None:
+    # M3 — a card escalated on an earlier sweep (label + steward marker) and
+    # still on the board is enumerable INDEPENDENT of any fresh proposal.
+    c = card(38, "In Progress", labels=["stalled"], node="P1")
+    comments = {38: [comment(f"...\n{esc.ESCALATION_MARKER}", author=STEWARD)]}
+    opens = esc.open_escalations([c], comments, steward_login=STEWARD)
+    assert [(o.issue_number, o.label) for o in opens] == [(38, "stalled")]
+
+
+def test_open_escalations_ignores_card_without_steward_marker() -> None:
+    # M3 + M6 — a stalled-labelled card whose only marker is a spoof is NOT an
+    # open steward escalation.
+    c = card(38, "In Progress", labels=["stalled"], node="P1")
+    spoof = {38: [comment(f"x\n{esc.ESCALATION_MARKER}", author="troll")]}
+    assert esc.open_escalations([c], spoof, steward_login=STEWARD) == []
+
+
+def test_open_escalations_prefers_needs_decision_label() -> None:
+    # M3 — a gated card carrying both labels is reported as needs-decision.
+    c = card(
+        38, "In Progress", labels=["blocked", "needs-decision", "stalled"], node="P1"
+    )
+    comments = {38: [comment(f"...\n{esc.ESCALATION_MARKER}", author=STEWARD)]}
+    opens = esc.open_escalations([c], comments, steward_login=STEWARD)
+    assert opens[0].label == "needs-decision"

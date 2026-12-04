@@ -64,7 +64,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from escalate import EscalationProposal
+from escalate import EscalationProposal, OpenEscalation
 from governor import FUNNEL, Action, Decision
 
 # The three section names, in the fixed order the human reads them (design §11:
@@ -183,23 +183,34 @@ class RollUp(BaseModel):
 def _awaiting_items(
     decision: Decision,
     proposals: list[EscalationProposal],
+    open_escalations: Collection[OpenEscalation],
     escalation_ages: dict[int, int],
 ) -> list[AwaitingItem]:
     """Build + order section 1.
 
-    Escalation proposals and (on a GROOM) the chosen prioritization target become
-    awaiting items, each stamped with its rising-prominence age. Ordered by age
-    DESC (unresolved rises above fresh), then escalation-before-prioritization,
-    then issue number — fully deterministic.
+    Escalation entries and (on a GROOM) the chosen prioritization target become
+    awaiting items, each stamped with its rising-prominence age. Escalation
+    entries come from TWO sources, deduped by issue number (a fresh proposal
+    wins): this sweep's FRESH `proposals`, and the STILL-OPEN escalations the
+    production path enumerates from the board (`open_escalations`) — the latter
+    is how an already-accepted escalation keeps rising in later roll-ups even
+    though it yields no fresh proposal (M3). Ordered by age DESC (unresolved
+    rises above fresh), then escalation-before-prioritization, then issue
+    number — fully deterministic.
     """
+    escalations: dict[int, str] = {}
+    for p in proposals:
+        escalations[p.issue_number] = p.add_label
+    for oe in open_escalations:
+        escalations.setdefault(oe.issue_number, oe.label)
     items: list[AwaitingItem] = [
         AwaitingItem(
-            issue_number=p.issue_number,
+            issue_number=number,
             kind="escalation",
-            reason=p.add_label,
-            age=escalation_ages.get(p.issue_number, 0),
+            reason=label,
+            age=escalation_ages.get(number, 0),
         )
-        for p in proposals
+        for number, label in escalations.items()
     ]
     if decision.action == Action.GROOM.value and decision.target is not None:
         number = decision.target["issue_number"]
@@ -246,15 +257,20 @@ def assemble(
     counts: dict[str, int],
     limits: dict[str, int],
     escalation_ages: dict[int, int],
+    *,
+    open_escalations: Collection[OpenEscalation] = (),
 ) -> RollUp:
     """Assemble the three-section roll-up (design §11; plan C1).
 
     PURE: no store I/O, no network, no voice. `escalation_ages` is injected (the
-    store wrapper computes it with `bump_escalation_ages`). The result is
+    store wrapper computes it with `bump_escalation_ages`). `open_escalations`
+    is the set of STILL-OPEN escalations the production path enumerates from the
+    board (`escalate.open_escalations`) — surfaced with rising age even when
+    this sweep produced no fresh proposal for them (M3). The result is
     structured data + ordering; the running steward speaks it in the chief-of-
     staff voice (design §10), which is NOT this module's concern.
     """
-    awaiting = _awaiting_items(decision, proposals, escalation_ages)
+    awaiting = _awaiting_items(decision, proposals, open_escalations, escalation_ages)
     flow = _flow_health(counts, limits, decision.bottleneck)
     groom_target = (
         decision.target["issue_number"]

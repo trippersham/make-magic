@@ -4,8 +4,13 @@ The escalate valve is **always allowed** — it is the one valve the governor ne
 
 The escalate valve is built as a strict **decide/act split** in `scripts/escalate.py`:
 
-- **decide (pure):** `build_escalation(card, decision, existing_comments) -> EscalationProposal | None` turns an ESCALATE target into a proposed `{add_label, assignee, comment}` — or `None` when the decision is not an ESCALATE, or the ticket already holds a steward escalation comment (no re-escalation). It reads no I/O; `existing_comments` is injected by the caller.
-- **act (thin, idempotent):** `apply(proposals, writer, *, propose_mode, auto_actions) -> AppliedReport`. In propose-mode (the default) it emits the plan and makes **zero** writer calls; accepted (propose-mode off), it enacts each proposal idempotently through an injected writer — reading existing labels/assignees/comments first and writing only what is missing, so re-running the same batch adds no duplicate comment, label, or assignee.
+- **decide (pure):** `build_escalation(card, decision, existing_comments, *, steward_login) -> EscalationProposal | None` turns an ESCALATE target into a proposed `{add_label, assignee, comment}` — or `None` when the decision is not an ESCALATE, or the steward itself has already escalated the ticket (a **steward-authored** marker comment — no re-escalation). It reads no I/O; `existing_comments` is injected by the caller. The production sweep collects the FULL fresh batch with `build_escalations(board_rows, decision, comments_by_issue, *, steward_login)`, which adds **every gated (`blocked`/`needs-info`) card** to the governor's single aging-stall target, because a paused card never aging-stalls yet still needs a human decision.
+- **act (thin, idempotent):** `apply(proposals, writer, *, propose_mode, auto_actions) -> AppliedReport` has **three distinct, explicit modes**, never one overloaded bool:
+  - **preview** (the default — no graduated kinds): emits the plan and makes **zero** writer calls (not even reads);
+  - **graduated** (a non-accept call carrying `auto_actions`): enacts only those kinds, with the human-gated kinds (`NEVER_AUTO`) stripped;
+  - **accept** (`propose_mode is False` — the explicit human accept): enacts every proposal idempotently through the injected writer — reading existing labels/assignees/comments first and writing only what is missing, so re-running the same batch adds no duplicate comment, label, or assignee.
+
+  The accept test is `propose_mode is False`, **never** `not propose_mode`: a falsy-but-not-`False` value (`None`, `0`, `""`) must never be read as an accept, or it would enact every kind — the changed assignee included — bypassing the `NEVER_AUTO` gate.
 
 The reasoning pass never enacts directly — it only builds proposals. The real writer shells to `gh` (comment bodies via stdin, never argv); unit tests inject a stateful spy.
 
@@ -15,7 +20,7 @@ When a card parks at a gate, or trips `blocked`/`stalled`, the steward proposes 
 
 1. the board **label** that names the state (`blocked`, `needs-info`, `stalled`);
 2. the **assignee** who owns the decision (proposed — assigning a *person* is human-gated, so this ships in propose-mode);
-3. **one escalation comment** on the ticket: the human-readable "what this is waiting on," in plain language, plus a **pointer to the work the human can actually open from a public ticket** — the native PR or branch dev-link, or failing that the working **branch name**. **Never the session's `conversation_id`:** the session binding is local-only (see `mm-flow-sessions` `references/comms.md`), so on this **public** GPL repo a `conversation_id` in a ticket comment both leaks a local-only identifier and resolves to nothing for anyone but this host. The PR/branch link is the public, durable way back into the work;
+3. **one escalation comment** on the ticket: the human-readable "what this is waiting on," in plain language, plus a **pointer to the work the human can actually open from a public ticket** — the native PR or branch dev-link, or failing that the working **branch name**. **Never the session's `conversation_id`:** the session binding is local-only (see `mm-flow-sessions` `references/comms.md`), so on this **public** GPL repo a `conversation_id` in a ticket comment both leaks a local-only identifier and resolves to nothing for anyone but this host. Ignoring the `conversation_id` *key* is not enough — a session-named **branch** (e.g. `work/<conversation_id>`) carries the same id in the `linked_branch` field. The builder therefore **scrubs the final assembled comment text** against the known local-id shapes (the ULID-ish `01J…` form and bare/hex forms) and falls back to the public **issue link** when any matches, so no local id can reach a public comment. The PR/branch link is the public, durable way back into the work;
 
 then **folds the item into the next roll-up** (`references/rollup.md`) so the human sees it batched, not as a notification.
 
@@ -26,6 +31,10 @@ then **folds the item into the next roll-up** (`references/rollup.md`) so the hu
 ## Escalate once; apply pressure in the roll-up
 
 The steward posts **one** escalation comment per escalation event — and then **never re-escalates by appending more comments** to the ticket's history. One still-stalled issue earns one comment, not a growing thread.
+
+The "already escalated" test matches the marker **only in a steward-authored comment** (`_steward_marker_present`, keyed on the writer's authenticated `login`). On a public repo anyone can paste the hidden marker into a comment; matching it by *any* author would let a troll permanently silence the steward on a card (a suppression DoS). A marker by any other author is ignored, so it can neither suppress a fresh escalation nor count a card as an open steward escalation.
+
+A still-open escalation does **not** vanish from the roll-up once it is accepted and its marker lands. `build_escalations` stops producing a *fresh* proposal for it (escalate-once), but `open_escalations(board_rows, comments_by_issue, *, steward_login)` enumerates every card still carrying a `stalled`/`needs-decision` label **and** a steward-authored marker, and the roll-up surfaces those with rising age independent of whether this sweep re-proposed them. That is how an unresolved escalation keeps climbing the digest instead of silently disappearing.
 
 <escalate-once-rationale>
 **Why pressure lives in the roll-up, not the thread:** a single ticket comment is a durable, one-time "here is what this waits on," and it belongs on the card because per-card truth lives there. But *rising urgency* is a property of the whole backlog over time, not of one ticket, so it belongs where the human reads the backlog as a whole — the steward-session roll-up, where unresolved escalations rise in prominence over successive standups (`references/rollup.md`). Re-commenting on the ticket instead would bury the one durable record under repetition and train the human to mute the thread, destroying the signal the escalation exists to raise.
