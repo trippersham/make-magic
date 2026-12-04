@@ -1,0 +1,774 @@
+{
+ "owned_nick_fury": {
+  "name": "Put That Thang Down (Flip It and Reverse It)",
+  "bracket": 3,
+  "entries": [
+   [
+    "Nick Fury, Agent of S.H.I.E.L.D.",
+    true
+   ],
+   [
+    "Irrigated Farmland",
+    false
+   ],
+   [
+    "Opulent Palace",
+    false
+   ],
+   [
+    "War Machine, Avenging Arsenal",
+    false
+   ],
+   [
+    "Avatar Aang // Aang, Master of Elements",
+    false
+   ],
+   [
+    "Unbreakable Formation",
+    false
+   ],
+   [
+    "Sandsteppe Citadel",
+    false
+   ],
+   [
+    "Chrome Mox",
+    false
+   ],
+   [
+    "Frostboil Snarl",
+    false
+   ],
+   [
+    "Avengers Quinjet",
+    false
+   ],
+   [
+    "Black Panther, Vanguard",
+    false
+   ],
+   [
+    "Director Nick Fury",
+    false
+   ],
+   [
+    "Methods of the Mighty",
+    false
+   ],
+   [
+    "Frontier Bivouac",
+    false
+   ],
+   [
+    "Echo, Perceptive Prodigy",
+    false
+   ],
+   [
+    "Glacial Fortress",
+    false
+   ],
+   [
+    "Thriving Isle",
+    false
+   ],
+   [
+    "Iron Man, Armored Avenger",
+    false
+   ],
+   [
+    "The Wasp, Winsome Avenger",
+    false
+   ],
+   [
+    "Swords to Plowshares",
+    false
+   ],
+   [
+    "Political Triumph",
+    false
+   ],
+   [
+    "Winter Soldier, Reborn Avenger",
+    false
+   ],
+   [
+    "Thriving Grove",
+    false
+   ],
+   [
+    "Glittering Massif",
+    false
+   ],
+   [
+    "Raise the Palisade",
+    false
+   ],
+   [
+    "Captain America, Living Legend",
+    false
+   ],
+   [
+    "Agent Phil Coulson",
+    false
+   ],
+   [
+    "Elbrus, the Binding Blade // Withengar Unbound",
+    false
+   ],
+   [
+    "Relic of Legends",
+    false
+   ],
+   [
+    "Arcane Denial",
+    false
+   ],
+   [
+    "Master's Guidance",
+    false
+   ],
+   [
+    "Mystic Monastery",
+    false
+   ],
+   [
+    "Avengers Tower",
+    false
+   ],
+   [
+    "Spectator Seating",
+    false
+   ],
+   [
+    "Furycalm Snarl",
+    false
+   ],
+   [
+    "Origin of the Avengers",
+    false
+   ],
+   [
+    "Secluded Courtyard",
+    false
+   ],
+   [
+    "Kid Loki",
+    false
+   ],
+   [
+    "Captain America, Team Leader",
+    false
+   ],
+   [
+    "Plaza of Heroes",
+    false
+   ],
+   [
+    "Captain Marvel, Apex Avenger",
+    false
+   ],
+   [
+    "Embercleave",
+    false
+   ],
+   [
+    "Dismantling Wave",
+    false
+   ],
+   [
+    "Unclaimed Territory",
+    false
+   ],
+   [
+    "Wonder Man, Hollywood Hero",
+    false
+   ],
+   [
+    "Coastal Peak",
+    false
+   ],
+   [
+    "Port Town",
+    false
+   ],
+   [
+    "Exotic Orchard",
+    false
+   ],
+   [
+    "Hulkbuster Armor",
+    false
+   ],
+   [
+    "Kindred Discovery",
+    false
+   ],
+   [
+    "Chromatic Lantern",
+    false
+   ],
+   [
+    "Clifftop Retreat",
+    false
+   ],
+   [
+    "Command Tower",
+    false
+   ],
+   [
+    "She-Hulk, Wallbreaker",
+    false
+   ],
+   [
+    "Bruce Banner // The Incredible Hulk",
+    false
+   ],
+   [
+    "Scarlet Witch, Chaotic Avenger",
+    false
+   ],
+   [
+    "Thriving Heath",
+    false
+   ],
+   [
+    "Metallic Mimic",
+    false
+   ],
+   [
+    "Opal Palace",
+    false
+   ],
+   [
+    "Thriving Bluff",
+    false
+   ],
+   [
+    "Austere Command",
+    false
+   ],
+   [
+    "Moonmist",
+    false
+   ],
+   [
+    "Sulfur Falls",
+    false
+   ],
+   [
+    "Maskwood Nexus",
+    false
+   ],
+   [
+    "The Mighty Thor, Jane Foster",
+    false
+   ],
+   [
+    "Jennifer Walters // The Sensational She-Hulk",
+    false
+   ],
+   [
+    "Soulherder",
+    false
+   ],
+   [
+    "Peter Parker // Amazing Spider-Man",
+    false
+   ],
+   [
+    "Eddie Brock // Venom, Lethal Protector",
+    false
+   ],
+   [
+    "Monica the Marvel",
+    false
+   ],
+   [
+    "Shared Animosity",
+    false
+   ],
+   [
+    "Descendants' Path",
+    false
+   ],
+   [
+    "Garruk's Uprising",
+    false
+   ],
+   [
+    "Kodama's Reach",
+    false
+   ],
+   [
+    "Miles Morales // Ultimate Spider-Man",
+    false
+   ],
+   [
+    "Monica Rambeau // Photon, Living Light",
+    false
+   ],
+   [
+    "Arcane Adaptation",
+    false
+   ],
+   [
+    "Morophon, the Boundless",
+    false
+   ],
+   [
+    "Molecule Man",
+    false
+   ],
+   [
+    "Branching Evolution",
+    false
+   ],
+   [
+    "Rhythm of the Wild",
+    false
+   ],
+   [
+    "Lim-D\u00fbl's Vault",
+    false
+   ],
+   [
+    "Sol Ring",
+    false
+   ],
+   [
+    "Arcane Signet",
+    false
+   ],
+   [
+    "Path of Ancestry",
+    false
+   ],
+   [
+    "King T'Challa // Black Panther, Hope Enduring",
+    false
+   ],
+   [
+    "Plains",
+    false
+   ],
+   [
+    "Island",
+    false
+   ],
+   [
+    "Mountain",
+    false
+   ],
+   [
+    "Forest",
+    false
+   ]
+  ]
+ },
+ "cedh_nick_fury": {
+  "name": "NickFury_5c_goodstuff",
+  "bracket": 5,
+  "entries": [
+   [
+    "Nick Fury, Agent of S.H.I.E.L.D.",
+    true
+   ],
+   [
+    "Birds of Paradise",
+    false
+   ],
+   [
+    "Elvish Spirit Guide",
+    false
+   ],
+   [
+    "Esper Sentinel",
+    false
+   ],
+   [
+    "Faerie Mastermind",
+    false
+   ],
+   [
+    "Hexing Squelcher",
+    false
+   ],
+   [
+    "Jennifer Walters",
+    false
+   ],
+   [
+    "Lotho, Corrupt Shirriff",
+    false
+   ],
+   [
+    "Ragavan, Nimble Pilferer",
+    false
+   ],
+   [
+    "Ranger-Captain of Eos",
+    false
+   ],
+   [
+    "Simian Spirit Guide",
+    false
+   ],
+   [
+    "Tataru Taru",
+    false
+   ],
+   [
+    "Thassa's Oracle",
+    false
+   ],
+   [
+    "The Cabbage Merchant",
+    false
+   ],
+   [
+    "Tinder Wall",
+    false
+   ],
+   [
+    "Valley Floodcaller",
+    false
+   ],
+   [
+    "Voice of Victory",
+    false
+   ],
+   [
+    "Ad Nauseam",
+    false
+   ],
+   [
+    "An Offer You Can't Refuse",
+    false
+   ],
+   [
+    "Borne Upon a Wind",
+    false
+   ],
+   [
+    "Brain Freeze",
+    false
+   ],
+   [
+    "Cabal Ritual",
+    false
+   ],
+   [
+    "Chain of Vapor",
+    false
+   ],
+   [
+    "Crop Rotation",
+    false
+   ],
+   [
+    "Culling the Weak",
+    false
+   ],
+   [
+    "Dark Ritual",
+    false
+   ],
+   [
+    "Deflecting Swat",
+    false
+   ],
+   [
+    "Demonic Consultation",
+    false
+   ],
+   [
+    "Enlightened Tutor",
+    false
+   ],
+   [
+    "Fierce Guardianship",
+    false
+   ],
+   [
+    "Final Fortune",
+    false
+   ],
+   [
+    "Flusterstorm",
+    false
+   ],
+   [
+    "Force of Will",
+    false
+   ],
+   [
+    "Intuition",
+    false
+   ],
+   [
+    "Manamorphose",
+    false
+   ],
+   [
+    "Mental Misstep",
+    false
+   ],
+   [
+    "Mindbreak Trap",
+    false
+   ],
+   [
+    "Mystical Tutor",
+    false
+   ],
+   [
+    "Pact of Negation",
+    false
+   ],
+   [
+    "Rain of Filth",
+    false
+   ],
+   [
+    "Red Elemental Blast",
+    false
+   ],
+   [
+    "Silence",
+    false
+   ],
+   [
+    "Swan Song",
+    false
+   ],
+   [
+    "Tainted Pact",
+    false
+   ],
+   [
+    "Vampiric Tutor",
+    false
+   ],
+   [
+    "Veil of Summer",
+    false
+   ],
+   [
+    "Beseech the Mirror",
+    false
+   ],
+   [
+    "Culling Ritual",
+    false
+   ],
+   [
+    "Demonic Tutor",
+    false
+   ],
+   [
+    "Diabolic Intent",
+    false
+   ],
+   [
+    "Gamble",
+    false
+   ],
+   [
+    "Imperial Seal",
+    false
+   ],
+   [
+    "Jeska's Will",
+    false
+   ],
+   [
+    "Mnemonic Betrayal",
+    false
+   ],
+   [
+    "Rite of Flame",
+    false
+   ],
+   [
+    "Sevinne's Reclamation",
+    false
+   ],
+   [
+    "Wheel of Fortune",
+    false
+   ],
+   [
+    "Arcane Signet",
+    false
+   ],
+   [
+    "Chrome Mox",
+    false
+   ],
+   [
+    "Lion's Eye Diamond",
+    false
+   ],
+   [
+    "Lotus Petal",
+    false
+   ],
+   [
+    "Mana Vault",
+    false
+   ],
+   [
+    "Mox Amber",
+    false
+   ],
+   [
+    "Mox Diamond",
+    false
+   ],
+   [
+    "Mox Opal",
+    false
+   ],
+   [
+    "Paradise Mantle",
+    false
+   ],
+   [
+    "Sol Ring",
+    false
+   ],
+   [
+    "Springleaf Drum",
+    false
+   ],
+   [
+    "Wishclaw Talisman",
+    false
+   ],
+   [
+    "Gleaming Splendor",
+    false
+   ],
+   [
+    "Mystic Remora",
+    false
+   ],
+   [
+    "Necropotence",
+    false
+   ],
+   [
+    "Rhystic Study",
+    false
+   ],
+   [
+    "Smothering Tithe",
+    false
+   ],
+   [
+    "Underworld Breach",
+    false
+   ],
+   [
+    "Ancient Tomb",
+    false
+   ],
+   [
+    "Arid Mesa",
+    false
+   ],
+   [
+    "Badlands",
+    false
+   ],
+   [
+    "Bayou",
+    false
+   ],
+   [
+    "Bloodstained Mire",
+    false
+   ],
+   [
+    "Boseiju, Who Endures",
+    false
+   ],
+   [
+    "City of Brass",
+    false
+   ],
+   [
+    "City of Traitors",
+    false
+   ],
+   [
+    "Command Tower",
+    false
+   ],
+   [
+    "Flooded Strand",
+    false
+   ],
+   [
+    "Gemstone Caverns",
+    false
+   ],
+   [
+    "Mana Confluence",
+    false
+   ],
+   [
+    "Marsh Flats",
+    false
+   ],
+   [
+    "Misty Rainforest",
+    false
+   ],
+   [
+    "Plateau",
+    false
+   ],
+   [
+    "Polluted Delta",
+    false
+   ],
+   [
+    "Scalding Tarn",
+    false
+   ],
+   [
+    "Scrubland",
+    false
+   ],
+   [
+    "Starting Town",
+    false
+   ],
+   [
+    "Tropical Island",
+    false
+   ],
+   [
+    "Tundra",
+    false
+   ],
+   [
+    "Underground Sea",
+    false
+   ],
+   [
+    "Verdant Catacombs",
+    false
+   ],
+   [
+    "Volcanic Island",
+    false
+   ],
+   [
+    "Windswept Heath",
+    false
+   ]
+  ]
+ }
+}
