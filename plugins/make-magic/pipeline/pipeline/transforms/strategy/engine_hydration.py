@@ -569,7 +569,10 @@ def _lake_search(query_str: str) -> list[dict]:
         for oid, tag in otag_rows:
             otag_map.setdefault(oid, []).append(tag)
 
-        # Scan cards.
+        # Scan cards. ``cmc`` rides along so a downstream consumer that evaluates a
+        # retrieved card directly (the recommender hands these rows to the strength
+        # scorer as ``candidate_cards``) has a real mana-value denominator for
+        # value-density, rather than refetching the card by oracle_id.
         card_rows = con.execute(
             f'SELECT '
             f'  CAST(oracle_id AS VARCHAR) AS oracle_id, '
@@ -577,6 +580,7 @@ def _lake_search(query_str: str) -> list[dict]:
             f"  COALESCE(oracle_text, '') AS oracle_text, "
             f"  COALESCE(type_line, '')   AS type_line, "
             f"  COALESCE(mana_cost, '')   AS mana_cost, "
+            f'  cmc, '
             f'  keywords '
             f"FROM read_parquet('{oracle_path}')"
         ).fetchall()
@@ -584,7 +588,7 @@ def _lake_search(query_str: str) -> list[dict]:
         con.close()
 
     results: list[dict] = []
-    for oracle_id, name, oracle_text, type_line, mana_cost, keywords in card_rows:
+    for oracle_id, name, oracle_text, type_line, mana_cost, cmc, keywords in card_rows:
         kw_list = list(keywords) if keywords else []
         otags = otag_map.get(oracle_id, [])
         card = {
@@ -593,6 +597,7 @@ def _lake_search(query_str: str) -> list[dict]:
             'oracle_text': oracle_text,
             'type_line': type_line,
             'mana_cost': mana_cost,
+            'cmc': cmc,
             'keywords': kw_list,
             'otags': otags,
         }

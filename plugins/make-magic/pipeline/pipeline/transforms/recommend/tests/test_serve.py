@@ -12,13 +12,39 @@ from __future__ import annotations
 
 import pytest
 
-from pipeline.transforms.recommend.contracts import RecommendationResult
-from pipeline.transforms.recommend.serve import recommend, recommendation_schema
+from pipeline.transforms.recommend.contracts import (
+    Candidate,
+    CardRef,
+    FactSnapshot,
+    RecommendationResult,
+    StrategyGraphMembership,
+)
+from pipeline.transforms.recommend.serve import _combo_oids, _event_scope, recommend, recommendation_schema
 from pipeline.transforms.strategy.engine_hydration import make_fixture_search_client
 
 from .conftest import LAKE_AVAILABLE
 
 WORLD_RECLAIMER = 'owned__world-reclaimer'
+
+
+def _sgm(kind: str, ref: str) -> StrategyGraphMembership:
+    return StrategyGraphMembership(
+        proposed_membership_ref=f't:{ref}',
+        target_kind=kind,  # type: ignore[arg-type]
+        target_ref=ref,
+        direction='producer' if kind in ('event_side', 'engine_slot') else None,
+        fact_snapshot=FactSnapshot(matched_attributes=[ref], path=['candidate']),
+    )
+
+
+def _cand_with_anchors(oracle_id: str, *anchors: StrategyGraphMembership) -> Candidate:
+    return Candidate(card=CardRef(oracle_id=oracle_id, name=oracle_id), anchors=list(anchors))
+
+
+def _result_with(*candidates: Candidate) -> RecommendationResult:
+    return RecommendationResult(
+        deck_id='d', target_ref='d', ordering='degraded_structural', candidates=list(candidates)
+    )
 
 
 def _card(oracle_id: str, name: str, otags: list[str], ci: list[str]) -> dict:
@@ -166,7 +192,8 @@ def test_does_not_want_rejects_through_recommend(load_deck) -> None:
         deck,
         search_client=make_fixture_search_client(cards),
         enrich=enrich,
-        does_not_want=['recursion-land'],  # matches the anchor's attribute        rank=False,
+        does_not_want=['recursion-land'],  # matches the anchor's attribute
+        rank=False,
     )
     assert _accepted_id(result, 'oid-ok') is None
     rejected = _rejected_id(result, 'oid-ok')
@@ -266,6 +293,110 @@ def test_ranking_flows_through_recommend(load_deck) -> None:
     assert strong is not None and strong.rationale is not None
     assert strong.rationale.strength is not None  # embedded StrengthRecord
     assert strong.rationale.verdict == 'strong'  # plan-serving + game_changer
+
+
+def test_ranking_receives_retrieved_card_dicts_not_bare_ids(load_deck) -> None:
+    # P1: generation's retrieved card dicts (full oracle_text / keywords / cmc) are
+    # handed to the scorer as `candidate_cards`, so it scores the SAME card generation
+    # saw — not a lossy re-resolve by oracle_id that drops rules text and zeroes fit.
+    deck = load_deck(WORLD_RECLAIMER)
+    rich = {
+        'oracle_id': 'oid-monarch',
+        'name': 'Throne Thing',
+        'otags': ['recursion-land'],  # on the land-producer demand → retrieved + matched
+        'type_line': 'Artifact',
+        'oracle_text': 'You become the monarch.',
+        'keywords': ['Flying'],
+        'mana_cost': '{3}',
+        'cmc': 3.0,
+        'color_identity': ['B'],
+    }
+    enrich = _enricher({'oid-monarch': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}}})
+    captured: dict[str, dict] = {}
+
+    def fn(_deck, oids, *, candidate_cards=None, **_kw):
+        captured.update(candidate_cards or {})
+        return {}
+
+    recommend(deck, search_client=make_fixture_search_client([rich]), enrich=enrich, strength_fn=fn)
+
+    assert 'oid-monarch' in captured  # the scorer got the card, not just the id
+    got = captured['oid-monarch']
+    assert got['oracle_text'] == 'You become the monarch.'  # rules text preserved (the fit input)
+    assert got['keywords'] == ['Flying']
+    assert got['cmc'] == 3.0  # real MV denominator for value-density, no refetch
+
+
+def test_event_scope_from_retained_anchor_kinds() -> None:
+    # P3: event-ness is decided by the RETAINED anchor kinds, not catalog membership.
+    event_only = _result_with(_cand_with_anchors('a', _sgm('event_side', 'ramp')))
+    assert _event_scope(event_only, 'ramp') == ('ramp', False)  # event-kind at ref → scoped
+
+    attr_only = _result_with(_cand_with_anchors('b', _sgm('card_attribute', 'lifegain')))
+    assert _event_scope(attr_only, 'lifegain') == (None, False)  # non-event → whole-card
+
+    strat_only = _result_with(_cand_with_anchors('c', _sgm('strategy', 'aggro')))
+    assert _event_scope(strat_only, 'aggro') == (None, False)
+
+    # The `lifegain` collision: the SAME ref is both an event-side and a CardAttribute
+    # anchor → event wins, flagged ambiguous (caller gets a note).
+    collision = _result_with(
+        _cand_with_anchors('d', _sgm('event_side', 'lifegain'), _sgm('card_attribute', 'lifegain'))
+    )
+    assert _event_scope(collision, 'lifegain') == ('lifegain', True)
+
+    assert _event_scope(event_only, None) == (None, False)  # bare call → whole-card
+
+
+def test_combo_oids_unions_both_key_shapes() -> None:
+    # P4: combo-piece ids are harvested from either `oids` or `card_oracle_ids`.
+    combos = [{'oids': ['a', 'b']}, {'card_oracle_ids': ['c']}, {'variant_id': 'x'}]
+    assert _combo_oids(combos) == {'a', 'b', 'c'}
+    assert _combo_oids(None) == set()
+
+
+def test_combos_promote_combo_pieces_through_recommend(load_deck) -> None:
+    # P4 end-to-end: `recommend()` already has `combos`, so a combo-piece candidate is
+    # promoted via derived `combo_oracle_ids` without the caller re-passing them.
+    deck = load_deck(WORLD_RECLAIMER)
+    cards = [_card('oid-piece', 'Combo Piece', ['recursion-land'], ['B'])]
+    enrich = _enricher({'oid-piece': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}}})
+    captured: dict[str, set] = {}
+
+    def fn(_deck, oids, *, combo_oracle_ids=None, **_kw):
+        captured['combo'] = combo_oracle_ids or set()
+        return {}
+
+    # A realistic combo dict (generation's combo matcher needs oids + norm_names); the
+    # serve-side harvester reads `oids` to derive combo_oracle_ids.
+    combos = [{'variant_id': 'v1', 'oids': ['oid-piece'], 'norm_names': ['combo piece'], 'names': ['Combo Piece']}]
+    recommend(
+        deck,
+        search_client=make_fixture_search_client(cards),
+        enrich=enrich,
+        combos=combos,
+        strength_fn=fn,
+    )
+    assert 'oid-piece' in captured['combo']  # derived from `combos`, not re-passed
+
+
+def test_resolved_assets_forwarded_to_scorer(load_deck) -> None:
+    # P2: the SAME assets object anchor enumeration used is forwarded to the scorer, so
+    # generation and scoring read one catalog (no split-brain / injected-catalog crash).
+    from pipeline.transforms.strategy.assets import load_assets
+
+    deck = load_deck(WORLD_RECLAIMER)
+    cards = [_card('oid-ok', 'Fixture Recursion', ['recursion-land'], ['B'])]
+    enrich = _enricher({'oid-ok': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}}})
+    assets = load_assets()
+    captured: dict[str, object] = {}
+
+    def fn(_deck, oids, *, assets=None, **_kw):
+        captured['assets'] = assets
+        return {}
+
+    recommend(deck, search_client=make_fixture_search_client(cards), enrich=enrich, assets=assets, strength_fn=fn)
+    assert captured['assets'] is assets  # the resolved object threaded through, not a default reload
 
 
 def _anchor_event_recorder():

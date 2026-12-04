@@ -59,25 +59,51 @@ _BUDGET_INERT_NOTE = (
 )
 
 
-def _event_anchor_event(
-    target: str | None,
-    assets: StrategyAssets | None,
-    cfg: StrategyConfig | None,
-) -> str | None:
-    """The ``anchor_event`` to scope the strength reading to, or ``None`` for whole-card.
+#: The anchor kinds whose ``target_ref`` is an event name — the only targets the
+#: strength scorer can scope to (its ``anchor_event`` role scope).
+_EVENT_ANCHOR_KINDS = frozenset({'event_side', 'engine_slot'})
 
-    The strength scorer's only role scope is ``anchor_event``, which MUST be a key in the
-    event catalog (an unknown value is a loud ``ValueError`` there). ``target`` is
-    polymorphic — a Strategy name, an event ref, or a CardAttribute name — so only an
-    event-shaped target maps to a scope; a Strategy / CardAttribute target has no scope the
-    scorer can take, so it reads whole-card (the documented limit tracked for a sibling
-    ``strength()`` extension). Resolving membership against ``assets.events`` (the committed,
-    memoized catalog — no lake) is the authoritative, namespace-correct test.
+
+def _event_scope(result: RecommendationResult, target: str | None) -> tuple[str | None, bool]:
+    """The ``anchor_event`` to scope the strength reading to, and whether it was ambiguous.
+
+    The scorer's only role scope is ``anchor_event`` (an event name). ``target`` is
+    polymorphic — a Strategy, an event ref, or a CardAttribute — and those namespaces
+    overlap (e.g. ``lifegain`` is BOTH an event and a CardAttribute), so catalog
+    membership can't tell which the caller meant. The RETAINED anchors do: the target
+    is event-scoped iff a kept anchor is an event-kind anchor (``event_side`` /
+    ``engine_slot``) AT that ref — i.e. the target is actually being used as an event
+    here. A Strategy / CardAttribute target keeps only non-event anchors → whole-card
+    (the documented limit, sibling ask #138). ``ambiguous`` is True when the same ref
+    is BOTH an event-kind and a non-event anchor in the kept set; event wins and the
+    caller is told via a result note.
     """
     if target is None:
-        return None
-    resolved = assets if assets is not None else load_assets(cfg)
-    return target if target in resolved.events else None
+        return None, False
+    event_hit = False
+    nonevent_hit = False
+    for cand in result.candidates:
+        for a in cand.anchors:
+            if a.target_ref == target:
+                if a.target_kind in _EVENT_ANCHOR_KINDS:
+                    event_hit = True
+                else:
+                    nonevent_hit = True
+    return (target if event_hit else None), (event_hit and nonevent_hit)
+
+
+def _combo_oids(combos: list[dict] | None) -> set[str]:
+    """The union of piece oracle_ids across ``combos`` (keys ``oids`` / ``card_oracle_ids``).
+
+    So a combo-piece candidate is promoted (``StrengthAgnostic.combo``) from the SAME
+    combo data the call already supplies to generation, instead of silently ranking
+    ``combo=False`` unless the caller re-passes the ids as ``combo_oracle_ids``.
+    """
+    out: set[str] = set()
+    for combo in combos or []:
+        for oid in combo.get('oids') or combo.get('card_oracle_ids') or []:
+            out.add(str(oid))
+    return out
 
 
 def _anchor_in_scope(anchor: StrategyGraphMembership, target: str) -> bool:
@@ -193,6 +219,17 @@ def recommend(
         ``collection hydrate-lake`` precondition failure inherited from Phase 3/4a,
         propagated unswallowed (never a silent empty pool).
     """
+    # Resolve the strategy assets ONCE and thread the same object through generation and
+    # ranking, so anchor enumeration and the strength scorer read one catalog. Passing
+    # the caller's own ``assets`` to generation but letting the scorer load the default
+    # split the two apart (and could crash the scorer on an injected-catalog event).
+    resolved_assets = assets if assets is not None else load_assets(cfg)
+
+    # Capture the card dicts generation retrieved so ranking scores the SAME cards
+    # (full oracle_text / keywords / cmc), rather than re-resolving them by oracle_id —
+    # a lossy refetch that drops rules text and zeroes attribute fit. An explicitly
+    # injected ``candidate_cards`` (tests) still wins over this captured sink.
+    retrieved_cards: dict[str, dict] = {}
     pool = generate_candidates(
         deck,
         search_client=search_client,
@@ -201,9 +238,10 @@ def recommend(
         inventory_lookup=inventory_lookup,
         chase_lookup=chase_lookup,
         combos=combos,
-        assets=assets,
+        assets=resolved_assets,
         cfg=cfg,
         saturation=saturation,
+        card_sink=retrieved_cards,
     )
 
     # Judge the FULL pool first (every candidate's whole anchor set), THEN scope the
@@ -228,14 +266,26 @@ def recommend(
     # value-density against the event's producer family); a Strategy / CardAttribute
     # target has no scorer scope and reads whole-card (bare call is whole-card too).
     if rank:
+        anchor_event, ambiguous = _event_scope(judged, target)
+        if ambiguous:
+            judged = judged.model_copy(
+                update={
+                    'notes': [
+                        *judged.notes,
+                        f'target {target!r} names both an event and a non-event instance; '
+                        'scored against the event role — pass the non-event target alone to avoid this',
+                    ]
+                }
+            )
         judged = rank_result(
             judged,
             deck,
             strength_fn=strength_fn,
             strength_data=strength_data,
-            candidate_cards=candidate_cards,
-            combo_oracle_ids=combo_oracle_ids,
-            anchor_event=_event_anchor_event(target, assets, cfg),
+            candidate_cards=candidate_cards if candidate_cards is not None else retrieved_cards,
+            combo_oracle_ids=combo_oracle_ids if combo_oracle_ids is not None else _combo_oids(combos),
+            anchor_event=anchor_event,
+            assets=resolved_assets,
         )
 
     if budget is not None and price_lookup is None:

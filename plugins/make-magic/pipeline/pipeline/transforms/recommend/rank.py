@@ -102,6 +102,7 @@ def rank_result(
     candidate_cards: dict[str, dict] | None = None,
     combo_oracle_ids: set[str] | None = None,
     anchor_event: str | None = None,
+    assets: object = None,
 ) -> RecommendationResult:
     """Rank the accepted candidates by strength and flip ``ordering`` to ``strength_model``.
 
@@ -122,6 +123,7 @@ def rank_result(
             strength_data=strength_data,
             candidate_cards=candidate_cards,
             combo_oracle_ids=combo_oracle_ids,
+            assets=assets,
         )
 
     ranked: list[Candidate] = [

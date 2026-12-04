@@ -363,6 +363,7 @@ def generate_candidates(
     assets: StrategyAssets | None = None,
     cfg: StrategyConfig | None = None,
     saturation: SaturationConfig = DEFAULT_SATURATION,
+    card_sink: dict[str, dict] | None = None,
 ) -> RecommendationResult:
     """Generate the candidate pool for a deck from its structural anchors.
 
@@ -450,6 +451,12 @@ def generate_candidates(
                     membership_tags=_membership_tags(oracle_id, inventory_lookup, chase_lookup),
                 )
                 builders[oracle_id] = builder
+                # Preserve the retrieved card dict (otags, oracle_text, keywords, cmc) so a
+                # downstream ranker scores the SAME card generation saw, instead of
+                # re-resolving it by oracle_id (a lossy refetch that drops oracle_text /
+                # keywords and zeroes attribute fit). Keyed by oracle_id, first row wins.
+                if card_sink is not None:
+                    card_sink[oracle_id] = card
             builder.anchors.append(
                 StrategyGraphMembership(
                     proposed_membership_ref=f'{result_target}:{oracle_id}',
