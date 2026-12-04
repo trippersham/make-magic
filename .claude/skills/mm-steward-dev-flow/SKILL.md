@@ -149,6 +149,32 @@ Delivered **in the standing steward session**, on a configured cadence and on de
 The digest shape, the batching/anti-noise rules, and the `/loop` or `/schedule` heartbeat that drives the background sweep.
 </reference>
 
+## The sweep: gather → decide → propose → assemble → present
+
+This is the loop the standing session runs each cadence, and on demand. The three built scripts — `scripts/governor.py`, `scripts/escalate.py`, `scripts/rollup.py` — are **pure consumers**: none of them imports the measure or session skills. **Gathering is the orchestrator's job (this skill); the scripts receive already-gathered data.** The agent runs the sub-skills' CLIs **by name** — it never imports across skills.
+
+<sweep-loop>
+1. **Gather** (by name; no cross-skill imports). Run the **`mm-flow-metrics`** CLIs for the board read (per-stage counts) and the `aging_wip` rows, and load `.claude/steward.yml`. For the autonomous-activity line (reconciliation / auto-unmapped sessions), run the **`mm-flow-sessions`** pass **once**. **#131's stall signal is board + metrics only** — the governor's gather enumerates **no** sessions (session-liveness stall is #132), so it honors the cost contract trivially.
+2. **Decide.** Call `governor.select(board_rows, aging_rows, config, stall_counts, ranker) -> Decision`. On a GROOM, pass the brain-backed `InboxRanker` so the brain picks **within** the deterministically-gated `eligible_set`; on ESCALATE/HOLD the ranker is never called.
+3. **Propose.** Call `escalate.build_escalations(board_rows, decision, comments_by_issue, *, steward_login)` (pure) for the full FRESH batch — the governor's aging-stall target **plus every gated (`blocked`/`needs-info`) card**, because a paused card never aging-stalls yet still needs a human decision. A card the steward already escalated (its own marker) yields no fresh proposal (escalate-once). Separately call `escalate.open_escalations(board_rows, comments_by_issue, *, steward_login)` for the still-open escalations (label + steward marker) that must keep rising even without a fresh proposal. `steward_login` is the authenticated `gh` login; dedup trusts only steward-authored markers.
+4. **Assemble.** Advance the rising-prominence counter with `rollup.bump_escalation_ages(prev_ages, open_issue_numbers)` — `open_issue_numbers` is the union of the fresh batch and the open escalations (the store read/write around it is a thin wrapper — the steward store at `~/.local/share/backlog-steward/`) — then `rollup.assemble(decision, proposals, counts, limits, ages, open_escalations=open_escalations) -> RollUp` — **structured data + ordering only**.
+5. **Present, then act.** Speak the roll-up in the chief-of-staff voice — the voice is the **bundle persona's**, applied to the structure the skill emits (the skill stays persona-free). Then the decide/act step below.
+</sweep-loop>
+
+<decide-act>
+**Decide/act is a hard split, propose-mode is the default.** The sweep's reasoning only ever produces a **batch of proposals**; a thin apply-step enacts them.
+
+- **Preview (default):** `escalate.apply(batch, writer, propose_mode=True)` with no graduated kinds emits the plan and makes **zero** writer calls (not even reads). The roll-up shows what the steward *would* do; the board is untouched.
+- **Graduated:** a non-accept call carrying `auto_actions` enacts only those kinds, with the human-gated kinds (`NEVER_AUTO`) stripped.
+- **Human accept:** on the human's explicit batch-accept, `escalate.apply(batch, writer, propose_mode=False)` enacts idempotently (reads current state first; a re-run is a no-op). The accept test is `propose_mode is False`, never `not propose_mode`, so a falsy-but-not-`False` value can never be read as an accept and enact the human-gated kinds. The `assign` kind never rides an autonomy-graduated batch — a changed assignee is enacted only on that explicit accept (`NEVER_AUTO`, see `references/escalating.md`).
+</decide-act>
+
+**On demand — "standup me".** The same gather → decide → assemble runs immediately when the human says "standup me" (or "what's blocked", "what's waiting on me", "is work flowing"), outside the cadence, and presents the current roll-up. The cadenced run is fired by the `/loop` or `/schedule` heartbeat (runtime wiring, not the assembler).
+
+<reference file="references/governing.md" section="The ordered selector">
+The exact decision order, the deterministic gate, and the one ranked `InboxRanker` seam the Decide step calls.
+</reference>
+
 ## Orchestrator principles
 
 <orchestrator-principles>

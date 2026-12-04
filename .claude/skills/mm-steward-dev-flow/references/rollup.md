@@ -2,7 +2,9 @@
 
 The roll-up is the steward's one output to the human: a **low-noise, high-signal, actionable synthesis** delivered in the standing steward session. It is deliberately **not** a mirror of GitHub's notification firehose.
 
-> Built in Phase 2 — the digest is driven by a `/loop` or `/schedule` heartbeat. The synthesis is skill content (here); the heartbeat and the escalation apply-step are built in Phase 2.
+The assembler is built as a **pure function** — `scripts/rollup.py`, `assemble(decision, proposals, counts, limits, escalation_ages, *, open_escalations=()) -> RollUp`. It emits **structured data and ordering only** — no prose, no voice. The chief-of-staff voice (design §10) belongs to the running steward agent (its bundle persona), applied when it *speaks* this structure to the human: **the skill owns the structure; the prompt owns the voice.**
+
+> Still runtime wiring: the `/loop` or `/schedule` heartbeat that fires the sweep and the cadenced digest is an orchestration concern (SKILL.md and the agent bundle), not the assembler.
 
 ## When it fires
 
@@ -19,6 +21,16 @@ A few lines, ordered by what the human must *act on* first:
 
 Shape: **what waits on the human** (the action list) → **flow health** (where the funnel is jammed and what the governor did about it) → **what the steward did autonomously** (hygiene, override-lane results, auto-unmapped sessions).
 
+## The three sections (what the assembler emits)
+
+The `RollUp` is three ordered sections — **the order is the contract** (`RollUp.sections()` returns them in exactly this sequence):
+
+1. **`items-awaiting-human`** — one `AwaitingItem{issue_number, kind, reason, age}` per thing waiting on the human: each escalation (`kind: escalation`; `reason` is its `stalled`/`needs-decision` label) and, on a GROOM sweep, the chosen prioritization (`kind: prioritization`; `reason: prioritize`). Escalations come from **two deduped sources** (a fresh proposal wins): this sweep's fresh `proposals`, and the **still-open** escalations the production path enumerates from the board via `escalate.open_escalations` (`open_escalations=`) — the latter is how an escalation accepted on an earlier sweep keeps rising even though it yields no fresh proposal (M3). **Ordered by `age` descending** (rising prominence), then escalation-before-prioritization, then issue number.
+2. **`flow-health`** — a `StageWip{stage, count, limit, at_limit}` per funnel stage in funnel order, plus the `bottleneck`. An unbounded stage (limit 0 — Inbox/Done) is never `at_limit`.
+3. **`autonomous-activity`** — the governor's `action` and, on a GROOM, the `groom_target` it would pull. (Bottom-of-funnel hygiene counts — closures, archives, auto-unmapped sessions — join this section with #132; the assembler does not synthesize them yet.)
+
+`is_empty` is the "nothing awaits you" shortcut (the awaiting list is empty); the three sections **always** exist, so an idle sweep is a clean roll-up, not an absent object.
+
 ## The rules
 
 <rollup-rationale>
@@ -34,6 +46,10 @@ Shape: **what waits on the human** (the action list) → **flow health** (where 
 <rising-pressure-rationale>
 **Why the roll-up carries the pressure, not the ticket:** the ticket gets one durable escalation comment and no more — repetition there is noise that buries the record. Urgency instead accrues across the backlog over time, so the only place it can *grow* without adding noise is the synthesized digest the human reads whole. Letting a stalled item climb the action list each standup is the steward's lever for making an ignored decision progressively impossible to ignore, without ever touching the ticket thread again.
 </rising-pressure-rationale>
+
+## Rising prominence is a tiny per-item counter
+
+An item unresolved across successive standups must rank above a fresh one, and the assembler makes that deterministic with an injected `escalation_ages` map (issue number → how many standups it has awaited the human). The **pure transition** `bump_escalation_ages(prev_ages, open_issue_numbers)` advances it each sweep — still-open items climb by one, resolved items drop out, a first appearance starts at 1 — exactly mirroring the governor's `bump_stall_counts`. `open_issue_numbers` is the union of this sweep's fresh escalations **and** the still-open ones from `escalate.open_escalations`, so an accepted-but-unresolved escalation keeps climbing rather than resetting the moment it stops being re-proposed. The **file persistence** of that counter in the steward store (`~/.local/share/backlog-steward/`, never the repo tree) is a thin wrapper kept **out** of the pure assembler, so `assemble` is unit-tested with injected ages. Because the counter only ever climbs while an item stays open and drops the moment it is resolved, an ignored decision becomes progressively louder in the digest without a single extra ticket comment.
 
 ## Do / do not
 

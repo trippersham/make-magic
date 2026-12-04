@@ -18,6 +18,7 @@ This file is the one always-on contract. Read it first. Everything the repo map 
 | `.claude/skills/mm-flow-sessions/` | the steward session substrate: the omnigent session verbs and the many-to-many session-to-issue map classifier and its tests, under the #102 cost contract |
 | `.claude/skills/mm-finish-session/` | the per-session finish action: reconcile one working session, file unfiled work as tickets, archive the session, and update the board |
 | `.omnigent/agent-configs/` | the steward agent bundle (an omnigent agent definition, distinct from the .claude skills): under mm-steward, the config yaml plus the chief-of-staff system prompt that carries only the steward's identity and voice and delegates every mechanic to the mm-steward-dev-flow skill |
+| `.claude/steward.yml` | the backlog steward's checked-in flow-control config: per-stage WIP limits and aging SLEs, the stall debounce, the groom fill-ratio ceiling, roll-up cadence, per-action autonomy (all propose to start), and cost caps that the deterministic governor reads |
 | `.claude/settings.json` | the marketplace reference this repo enables |
 | `scripts/check` | the one check that local, CI, and the pre-commit hook all run |
 | `scripts/install-hooks` | installs the pre-commit hook that runs the check |

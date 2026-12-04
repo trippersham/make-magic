@@ -2,7 +2,9 @@
 
 How the steward decides *what to do next* on each sweep. The governor adapts to board pressure — it never treats every ticket equally, and it never grooms the top while the bottom is jammed. All thresholds named here are fields in `.claude/steward.yml`; this reference gives the *logic*, the config gives the *numbers*.
 
-> Built in Phase 2 — the governor runs over the Phase-1 measure views that the `mm-flow-metrics` skill owns. Until those views exist it has no inputs. Do not invent threshold numbers; read them from `.claude/steward.yml` once it is authored (Phase 0).
+The governor is built as a **pure selector** — `scripts/governor.py`, `select(board_rows, aging_rows, config, stall_counts, ranker) -> Decision`. It is a pure *consumer*: it does **not** gather its own inputs. The orchestrator (SKILL.md) runs the `mm-flow-metrics` views and the board read, then hands the governor already-gathered rows; keeping it import-clean of the measure and session skills is what makes it deterministic and offline-testable. Every threshold it reads is a field in `.claude/steward.yml` — do not hard-code a number here.
+
+> Still later: the **brain-backed** `InboxRanker` (the running steward supplies it; a deterministic stub ships for tests — see below), and the **session-liveness** stall signal (abandoned sessions), which needs the live session pass that `mm-flow-sessions` owns (#132). #131's stall signal is **board + metrics only**.
 
 ## The selection loop
 
@@ -65,3 +67,26 @@ Is the bottleneck stage at/over its WIP limit?
           yes → open intake valve (groom → prioritize → plan → park/override)
           no  → park at the soft gate + escalate for human input
 ```
+
+## The ordered selector (ESCALATE → GROOM → HOLD)
+
+Each sweep resolves to exactly one `Decision{action, target, eligible_set, bottleneck}`, chosen in a fixed, deterministic order:
+
+1. **ESCALATE** — if any card is a confirmed stall (the debounced, blocked-paused signal above), escalate the **worst-over-SLE first** (largest active-age-minus-SLE; ties break on lowest issue number). A stall always wins the sweep.
+2. **GROOM** — only when there is no stall **and** all three hold: an ungroomed, unpaused Inbox item exists; the stage downstream of Inbox (Prioritized for Planning) is under its WIP limit; and the bottleneck is below `groom_threshold` of its limit. The decision carries the deterministic **eligible candidate set** (`eligible_set`), not a lone pick.
+3. **HOLD** — nothing to escalate, and flow is not healthy enough to groom.
+
+`bottleneck` is reported on **every** decision, so a HOLD is always explainable ("held — In Progress at 2/2"). An empty or idle funnel yields no bottleneck (`None`), never a phantom one at the earliest stage.
+
+## The deterministic gate and the one ranked seam
+
+The whole control flow above is **deterministic and config-weighted** — the WIP math, the debounced stall, the ToC bottleneck, and the ordered selection are pure functions over `steward.yml`. The single non-deterministic judgment is **which** groom-eligible Inbox item to pull, and it is bounded twice over:
+
+- the gate computes the eligible candidate set **deterministically** (the GROOM decision's `eligible_set`); the **brain ranks within that set** — it can never override an ESCALATE or a HOLD, and never sees a non-eligible card. The selector does **not** trust the ranker's return blindly: a pick that is not a member of the exact `eligible_set` it was handed (a rogue or buggy ranker, or a fabricated card) is a contract breach and the selector **raises** rather than emit a GROOM targeting a card the gate never cleared (M1);
+- the resulting GROOM is a **proposal under propose-mode**, so a bad pick still needs a human accept.
+
+The seam is the `InboxRanker` interface — `rank_inbox(eligible_set, context) -> chosen`. The selector calls it **only on a GROOM action** and **only over the gated eligible set**, never on ESCALATE or HOLD. A deterministic stub (`DeterministicInboxRanker`: priority-label → oldest active-age → lowest issue number) ships for tests and as a safe default; the running steward supplies a brain-backed ranker, scored behaviorally by the #134 bake-off, not here.
+
+<ranker-seam-rationale>
+**Why this seam and no other:** the part that must be safe and auditable — the gate — stays deterministic and unit-testable, so `(board, metrics, config) -> {action, eligible-set}` is reproducible. The one genuine judgment call, prioritization, goes to the brain, where it is visible, human-gated by propose-mode, and exactly what the bake-off measures. The governor never *depends* on the ranker for safety, only for the pick: on a GROOM with no ranker wired, it returns the eligible set and no target.
+</ranker-seam-rationale>

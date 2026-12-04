@@ -1,0 +1,64 @@
+# Backlog Steward — flow-control configuration (design §9).
+#
+# One source of truth for the steward's DETERMINISTIC control flow: WIP math,
+# SLE aging, bottleneck selection, and the ordered action choice all read their
+# numbers from here. Tune behavior by editing this file, not the governor code;
+# the governor stays pure and reproducible. Loaded + validated by
+# `.claude/skills/mm-steward-dev-flow/scripts/steward_config.py`.
+#
+# This is steward config the skill reads — NOT a GitHub Actions workflow — so it
+# lives under .claude/ (where this repo keeps agent config), not .github/.
+
+# Per-stage work-in-progress limits (design §4). 0 == no pull-limit enforced
+# (Inbox is allowed to grow behind a jammed bottleneck; Done is terminal).
+wip_limits:
+  Inbox: 0
+  Prioritized for Planning: 5
+  Ready for Execution: 3
+  In Progress: 2
+  In Review: 3
+  Done: 0
+
+# Per-stage service-level expectations, in SECONDS. A card is a stall candidate
+# only when its time-in-CURRENT-stage (minus blocked/needs-info pauses) exceeds
+# this, on >=2 consecutive sweeps (debounce). Terminal Done has no SLE.
+sle_seconds:
+  Inbox: 1209600            # 14 days
+  Prioritized for Planning: 604800   # 7 days
+  Ready for Execution: 432000        # 5 days
+  In Progress: 259200       # 3 days
+  In Review: 172800         # 2 days
+  Done: 0
+
+# Consecutive past-SLE sweeps required before a card counts as stalled. One
+# noisy sample is never a stall (design §4, §8 debounce).
+debounce_sweeps: 2
+
+# Bottleneck fill-ratio ceiling, in [0, 1]. Grooming is held unless the
+# constraint stage is below this fraction of its WIP limit — groom the top only
+# when the bottom is healthy.
+groom_threshold: 0.6
+
+# Roll-up cadence: standup times (local) + the background sweep interval.
+cadence:
+  standups:
+    - "09:00"
+    - "13:00"
+    - "17:00"
+  interval_seconds: 3600
+
+# Autonomy per action type. Everything ships as "propose" (staged autonomy,
+# Dependabot/Renovate model, design §8); action types graduate to "auto" only
+# after accumulated human agreement.
+autonomy:
+  escalate: propose
+  groom: propose
+  move: propose
+  close: propose
+  assign: propose
+  prioritize: propose
+
+# Steward cost caps — the #102 cost-contract backstop at the policy layer.
+cost:
+  max_cost_usd: 1.0
+  user_daily_cost_budget: null
