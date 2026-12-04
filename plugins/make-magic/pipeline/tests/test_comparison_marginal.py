@@ -146,3 +146,42 @@ def test_already_in_deck_candidate_adds_nothing(deck) -> None:
     assert mp.adds_payoff_axis is False
     assert mp.becomes_relay is False
     assert mp.commander_coupled is False
+
+
+# --------------------------------------------------------------------------- #
+# #138 — caller-supplied `role_attrs` scope. A non-event target (Strategy /
+# CardAttribute) has no anchor; the caller supplies the attribute family and the
+# role mass sums the units whose MEMBER attrs intersect it (analogous to the
+# anchorless branch, scoped to the supplied family). Mutually exclusive with
+# anchor_event; anchor_event stays None on the record.
+# --------------------------------------------------------------------------- #
+
+
+def test_role_attrs_scopes_role_mass_to_supplied_family(deck) -> None:
+    """A gain→draw engine pours into the draw family — role_attrs over the draw-a-card
+    producer family yields a positive scoped delta, with no event on the record."""
+    from pipeline.transforms.comparison.strength import _role_attrs
+    from pipeline.transforms.strategy.assets import load_assets
+
+    fam = _role_attrs('draw-a-card', load_assets())
+    mp = marginal_participation(deck, 'oid-g2d', candidate_card=GAIN_TO_DRAW_CAND, role_attrs=fam)
+    assert mp.anchor_event is None
+    assert mp.delta_support > 0.0
+
+
+def test_unrelated_role_attrs_yields_zero_scoped_mass(deck) -> None:
+    """A role family no unit member carries contributes zero role mass (clean scoping)."""
+    mp = marginal_participation(deck, 'oid-g2d', candidate_card=GAIN_TO_DRAW_CAND, role_attrs={'no-such-attr'})
+    assert mp.delta_support == 0.0
+
+
+def test_marginal_both_anchor_and_role_attrs_raises(deck) -> None:
+    """anchor_event and role_attrs are mutually exclusive — both set ⇒ ValueError."""
+    with pytest.raises(ValueError, match='mutually exclusive'):
+        marginal_participation(
+            deck,
+            'oid-g2d',
+            candidate_card=GAIN_TO_DRAW_CAND,
+            anchor_event='draw-a-card',
+            role_attrs={'draw-a-card'},
+        )

@@ -166,6 +166,7 @@ def strength(
     candidate_oracle_ids: list[str],
     *,
     anchor_event: str | None = None,
+    role_attrs: set[str] | None = None,
     strength_data: dict[str, StrengthData] | None = None,
     cache_path: str | None = None,
     combo_oracle_ids: set[str] | None = None,
@@ -186,6 +187,13 @@ def strength(
     anchor_event
         The event/role to scope to (e.g. ``'draw-a-card'``). Scopes value-density to that
         event's producer family and axis-A fit to that role. ``None`` ⇒ whole-card reading.
+    role_attrs
+        A caller-supplied attribute family that IS the scope directly (bypassing the
+        anchor-event producer derivation) — for a non-event target (a Strategy or a
+        CardAttribute) that has no anchor in the 33-event catalog. The caller OWNS the
+        family. Mutually exclusive with ``anchor_event`` (both ⇒ ``ValueError``). When
+        given, value-density and axis-A fit scope to it, and the record's ``anchor_event``
+        stays ``None`` (role_attrs carries no event name). ``None`` on both ⇒ whole-card.
     strength_data
         Pre-loaded ``{oracle_id: StrengthData}`` (edhrec_rank / game_changer / price). If
         ``None``, read from the Scryfall cache at ``cache_path`` (default XDG location).
@@ -196,6 +204,8 @@ def strength(
         Optional ``{oracle_id: card_dict}`` to resolve candidates without a lake (tests /
         injected pools). Otherwise the lake resolves attrs/MV by oracle_id.
     """
+    if anchor_event is not None and role_attrs is not None:
+        raise ValueError('anchor_event and role_attrs are mutually exclusive — pass at most one scope')
     if assets is None:
         from pipeline.transforms.strategy.assets import load_assets
 
@@ -224,7 +234,9 @@ def strength(
     # dropped couplings through the commander's synth-only attrs (edge-roles, burn). This
     # mirrors `marginal_participation`, keeping both entry points consistent.
     cmd_attrs = _commander_attrs_derived(deck, assets)
-    role_attrs = _role_attrs(anchor_event, assets)
+    # The effective role scope: a caller-supplied `role_attrs` IS the scope directly (a
+    # non-event Strategy/CardAttribute target); otherwise derive it from the anchor event.
+    effective_role = role_attrs if role_attrs is not None else _role_attrs(anchor_event, assets)
 
     out: dict[str, StrengthRecord] = {}
     for oid in candidate_oracle_ids:
@@ -233,11 +245,11 @@ def strength(
         mv = _mv(card.get('cmc', card.get('mv')))
 
         sd = strength_data.get(oid, StrengthData())
-        vd = value_density(attrs, mv, role_attrs=role_attrs, table=value_table)
+        vd = value_density(attrs, mv, role_attrs=effective_role, table=value_table)
 
         # Axis A — a LIGHT deck-relative structural-fit signal (the heavy engine delta is
         # marginal_participation). Non-negative: role-family overlap + commander coupling.
-        fit_overlap = float(len(attrs & role_attrs)) if role_attrs else 0.0
+        fit_overlap = float(len(attrs & effective_role)) if effective_role else 0.0
         commander_coupled = bool(attrs & cmd_attrs)
         engine_participation = fit_overlap + (1.0 if commander_coupled else 0.0)
 
@@ -275,9 +287,17 @@ def _members_by_event(iso: dict) -> dict[str, set[str]]:
     return {e['event']: set(e.get('producers', [])) | set(e.get('consumers', [])) for e in iso.get('engines', [])}
 
 
-def _role_mass(iso: dict, cand_attrs: set[str], anchor_event: str | None) -> float:
-    """Total elected mass attributable to the role (anchor event, or units the card touches)."""
+def _role_mass(iso: dict, cand_attrs: set[str], anchor_event: str | None, role_attrs: set[str] | None = None) -> float:
+    """Total elected mass attributable to the role.
+
+    Three scopes, in precedence order: a caller-supplied ``role_attrs`` family (units whose
+    member attrs intersect the supplied family — the #138 non-event scope), else the
+    ``anchor_event`` (units for that single event), else whole-deck (units whose member
+    attrs the candidate itself touches)."""
     units = iso.get('ranked_units', [])
+    if role_attrs is not None:
+        mem = _members_by_event(iso)
+        return float(sum(u['mass'] for u in units if mem.get(u['event'], set()) & role_attrs))
     if anchor_event is not None:
         return float(sum(u['mass'] for u in units if u['event'] == anchor_event))
     mem = _members_by_event(iso)
@@ -300,6 +320,7 @@ def marginal_participation(
     candidate_oracle_id: str,
     *,
     anchor_event: str | None = None,
+    role_attrs: set[str] | None = None,
     candidate_card: dict | None = None,
     store: Any = None,
     combos: list[dict] | None = None,
@@ -316,7 +337,15 @@ def marginal_participation(
     ``store`` defaults to an EMPTY provisional store (the committed base engine, matching
     ``resolve()``), so the delta is deterministic and independent of any machine_vocab on
     disk. Pass ``candidate_card`` (a card dict with ``otags``) to resolve without a lake.
+
+    ``role_attrs`` is the caller-supplied attribute-family scope for a non-event target (a
+    Strategy or CardAttribute with no anchor in the 33-event catalog): the role mass then
+    sums the units whose member attrs intersect the supplied family (the caller OWNS it).
+    Mutually exclusive with ``anchor_event`` (both ⇒ ``ValueError``); ``anchor_event`` stays
+    ``None`` on the record when role_attrs-scoped (role_attrs carries no event name).
     """
+    if anchor_event is not None and role_attrs is not None:
+        raise ValueError('anchor_event and role_attrs are mutually exclusive — pass at most one scope')
     if store is None:
         from pipeline.transforms.strategy.machine_vocab import empty_store
 
@@ -361,7 +390,9 @@ def marginal_participation(
     return MarginalParticipation(
         anchor_event=anchor_event,
         delta_support=round(
-            _role_mass(after, cand_attrs, anchor_event) - _role_mass(before, cand_attrs, anchor_event), 3
+            _role_mass(after, cand_attrs, anchor_event, role_attrs)
+            - _role_mass(before, cand_attrs, anchor_event, role_attrs),
+            3,
         ),
         delta_connectivity=float(len(after.get('forward_chains', [])) - len(before.get('forward_chains', []))),
         closes_loop=closes_loop,

@@ -295,3 +295,71 @@ def test_strength_lake_branch_fit_no_longer_zeros(deck, monkeypatch) -> None:
     )
     recs = strength(deck, ['mon-oid'], anchor_event='monarch', strength_data={}, lake=_FakeLake())
     assert recs['mon-oid'].strength_relative.engine_participation > 0.0
+
+
+# --------------------------------------------------------------------------- #
+# #138 — caller-supplied `role_attrs` scope (their option 1). A non-event target
+# (Strategy / CardAttribute) has no 33-event anchor; the caller supplies the
+# attribute family directly. `role_attrs` IS the scope (bypass anchor derivation);
+# mutually exclusive with `anchor_event` (both ⇒ ValueError); anchor_event stays
+# None on the record (there is no event).
+# --------------------------------------------------------------------------- #
+
+
+def test_role_attrs_is_the_scope_matches_anchor_family(deck, draw_pool, draw_data) -> None:
+    """Passing the anchor's producer family directly as `role_attrs` reproduces the
+    anchor_event scoring exactly — proving role_attrs IS the scope — while the record's
+    anchor_event is None (role_attrs carries no event name)."""
+    from pipeline.transforms.comparison.strength import _role_attrs
+    from pipeline.transforms.strategy.assets import load_assets
+
+    assets = load_assets()
+    fam = _role_attrs('draw-a-card', assets)
+    by_anchor = strength(
+        deck,
+        list(draw_pool),
+        anchor_event='draw-a-card',
+        strength_data=draw_data,
+        candidate_cards=draw_pool,
+        assets=assets,
+    )
+    by_role = strength(
+        deck, list(draw_pool), role_attrs=fam, strength_data=draw_data, candidate_cards=draw_pool, assets=assets
+    )
+    for k in draw_pool:
+        assert by_role[k].strength_agnostic.value_density == by_anchor[k].strength_agnostic.value_density
+        assert by_role[k].strength_relative.engine_participation == by_anchor[k].strength_relative.engine_participation
+    # The role-scoped path reports NO event (anchor_event stays as passed: None).
+    assert by_role['remora'].strength_relative.anchor_event is None
+    assert by_anchor['remora'].strength_relative.anchor_event == 'draw-a-card'
+
+
+def test_role_attrs_ranks_family_member_above_nonmember(draw_pool) -> None:
+    """A family member out-densities + out-fits a non-member when role_attrs scopes."""
+    from pipeline.transforms.comparison.strength import _role_attrs
+    from pipeline.transforms.strategy.assets import load_assets
+
+    fam = _role_attrs('draw-a-card', load_assets())
+    pool = {
+        'member': {'name': 'Draw Engine', 'otags': DRAW5, 'type_line': 'Enchantment', 'cmc': 2.0},
+        'nonmember': {'name': 'Aggro Dork', 'otags': ['aggro', 'haste'], 'type_line': 'Creature', 'cmc': 2.0},
+    }
+    deck = {'name': 'd', 'cards': []}
+    recs = strength(deck, list(pool), role_attrs=fam, strength_data={}, candidate_cards=pool)
+    assert recs['member'].strength_agnostic.value_density > recs['nonmember'].strength_agnostic.value_density
+    assert (
+        recs['member'].strength_relative.engine_participation > recs['nonmember'].strength_relative.engine_participation
+    )
+
+
+def test_strength_both_anchor_and_role_attrs_raises(deck, draw_pool, draw_data) -> None:
+    """anchor_event and role_attrs are mutually exclusive — both set ⇒ ValueError."""
+    with pytest.raises(ValueError, match='mutually exclusive'):
+        strength(
+            deck,
+            list(draw_pool),
+            anchor_event='draw-a-card',
+            role_attrs={'pure-draw'},
+            strength_data=draw_data,
+            candidate_cards=draw_pool,
+        )
