@@ -846,5 +846,174 @@ def test_liveness_naive_activity_timestamp_is_coerced_to_utc():
     )
 
 
+# --- cloud-review-132 fixes -------------------------------------------------
+#
+# Each reproduces one adversarial finding (SM-* / m-*) and asserts the fix.
+
+STEWARD = "steward-conv"
+
+
+# B2 — Edge.dev_link is scrubbed of local-session-id shapes (SM-5).
+def test_dev_link_with_local_id_shape_is_dropped():
+    # A session-named branch / worktree-hash ref that looks like a local id must
+    # NOT ride onto the public-surface edge; it is omitted (fail-closed to None).
+    ws = f"{REPO_ROOTS[1]}/wt-leak"
+    r = row("leak", title="work", workspace=ws)
+    sig = sm.GitSignal(
+        workspace=ws,
+        issue_numbers={9},
+        kind="branch",
+        dev_link="work/01JXABCDEFGHJKMNPQRSTVWXYZ",
+    )
+    result = classify([r], git_signals=[sig], now=NOW)
+    e = next(x for x in result.edges if x.issue_number == 9)
+    assert e.dev_link is None
+
+
+def test_safe_public_dev_link_survives():
+    # A canonical public PR URL carries no local-id shape and is kept.
+    ws = f"{REPO_ROOTS[1]}/wt-safe"
+    r = row("safe", title="work", workspace=ws)
+    sig = sm.GitSignal(
+        workspace=ws,
+        issue_numbers={9},
+        kind="pr",
+        dev_link="https://github.com/trippersham/make-magic/pull/9",
+    )
+    result = classify([r], git_signals=[sig], now=NOW)
+    e = next(x for x in result.edges if x.issue_number == 9)
+    assert e.dev_link == "https://github.com/trippersham/make-magic/pull/9"
+
+
+def test_edge_validator_scrubs_on_reload():
+    # The chokepoint is the field validator, so a leak persisted by a legacy
+    # writer is scrubbed on construction / DB reload too.
+    e = sm.Edge(
+        conversation_id="s", issue_number=1, source="branch",
+        dev_link="omnigent-conversation-abc",
+    )
+    assert e.dev_link is None
+
+
+# M7/SM-1 — a steward-titled worker gets a VERIFIED steward-seed edge, so a real
+# stall behind it is detected instead of reading no-session.
+def test_steward_titled_worker_gets_steward_seed_edge():
+    r = row("W1", title="#45 fix the thing", created_by_session_id=STEWARD,
+            runner_online=True, workspace=None)
+    result = classify([r], steward_id=STEWARD, now=NOW)
+    assert bucket_of(result, "W1") == sm.MAPPED
+    seed = [e for e in result.edges if e.issue_number == 45
+            and e.source == sm.SOURCE_STEWARD_SEED]
+    assert seed, "steward-created worker's title issue must get a steward-seed edge"
+
+
+def test_dormant_steward_worker_is_a_stall_not_no_session():
+    # SM-1 end-to-end: a 9-days-dormant steward worker on an In-Progress card is
+    # now flagged (its steward-seed edge is verified), never silently no-session.
+    r = row("W1", title="#45 fix the thing", created_by_session_id=STEWARD,
+            runner_online=True, last_activity_at=NOW - timedelta(days=9))
+    c1 = classify([r], steward_id=STEWARD, now=NOW)
+    c2 = classify([r], prior_buckets=c1.buckets, prior_edges=c1.edges,
+                  steward_id=STEWARD, now=NOW)
+    report = sm.session_liveness(
+        [board_card(45, IN_PROGRESS)], c2.edges, [r], now=NOW
+    )
+    assert [c.issue_number for c in report.stalled] == [45]
+
+
+# M7/SM-3 — an archived / paged-out session behind an In-Progress card cannot
+# stall it permanently.
+def test_archived_session_does_not_stall_a_card():
+    board = [board_card(50, IN_PROGRESS)]
+    edges = [edge("ARCHIVED-A", 50)]
+    rows = [sess("ARCHIVED-A", NOW - timedelta(days=30), archived=True)]
+    report = sm.session_liveness(board, edges, rows, now=NOW)
+    assert report.stalled == []
+    assert report.cards[0].liveness == sm.LIVENESS_NO_SESSION
+
+
+def test_unseen_session_edge_does_not_stall_a_card():
+    # The session dropped out of the gathered list (no row): it cannot be
+    # asserted as a live stall.
+    board = [board_card(50, IN_PROGRESS)]
+    edges = [edge("GONE", 50)]
+    report = sm.session_liveness(board, edges, [], now=NOW)
+    assert report.stalled == []
+    assert report.cards[0].liveness == sm.LIVENESS_NO_SESSION
+
+
+# M7 — the verified-source test is an allowlist, normalised (not a title denylist).
+@pytest.mark.parametrize("bad_source", ["Title", "title ", "", "llm-guess"])
+def test_liveness_ignores_non_allowlisted_sources(bad_source: str):
+    board = [board_card(80, IN_PROGRESS)]
+    edges = [sm.Edge(conversation_id="s80", issue_number=80, source=bad_source)]
+    rows = [sess("s80", NOW - timedelta(hours=48))]
+    report = sm.session_liveness(board, edges, rows, now=NOW)
+    assert report.stalled == []
+    assert report.cards[0].liveness == sm.LIVENESS_NO_SESSION
+
+
+# m-1 / SM-6 — the examine queue is bounded; None / negative are rejected.
+def test_max_examine_none_is_rejected():
+    online = [row(f"c{i}", runner_online=True) for i in range(5)]
+    with pytest.raises(ValueError, match="max_examine"):
+        sm.classify(list(online), [], [], [], max_examine=None)  # type: ignore[arg-type]
+
+
+def test_max_examine_negative_is_rejected():
+    online = [row(f"c{i}", runner_online=True) for i in range(5)]
+    with pytest.raises(ValueError, match="max_examine"):
+        classify(online, max_examine=-1, now=NOW)
+
+
+def test_max_examine_is_clamped_to_the_cap():
+    online = [row(f"c{i}", runner_online=True) for i in range(100)]
+    result = classify(online, max_examine=10_000, now=NOW)
+    assert len(result.examine) <= sm.MAX_EXAMINE_CAP
+
+
+# m-4 / SM-4 — session_liveness is hardened against crash inputs.
+def test_liveness_naive_now_does_not_raise():
+    board = [board_card(8, IN_PROGRESS)]
+    edges = [edge("s8", 8)]
+    rows = [sess("s8", NOW - timedelta(minutes=2))]
+    naive_now = datetime(2026, 11, 25, 12, 0, 0)  # tz-naive
+    report = sm.session_liveness(board, edges, rows, now=naive_now)
+    assert report.cards[0].liveness == sm.LIVENESS_LIVE
+
+
+def test_liveness_dict_shaped_labels_do_not_crash():
+    board = [{"issue_number": 8, "status": IN_PROGRESS, "labels": [{"name": "blocked"}]}]
+    report = sm.session_liveness(board, [], [], now=NOW)
+    # a blocked card is paused and never appears in the report
+    assert report.cards == []
+
+
+def test_liveness_pause_label_is_case_insensitive():
+    board = [board_card(8, IN_PROGRESS, labels=["Blocked"])]
+    edges = [edge("s8", 8)]
+    rows = [sess("s8", NOW - timedelta(days=5))]
+    report = sm.session_liveness(board, edges, rows, now=NOW)
+    assert report.stalled == []
+    assert 8 not in [c.issue_number for c in report.cards]
+
+
+def test_liveness_string_labels_do_not_crash():
+    board = [{"issue_number": 8, "status": IN_PROGRESS, "labels": "blocked"}]
+    report = sm.session_liveness(board, [], [], now=NOW)
+    assert report.cards == []
+
+
+def test_liveness_issue_number_none_is_skipped():
+    board = [
+        {"issue_number": None, "status": IN_PROGRESS, "labels": []},
+        board_card(8, IN_PROGRESS),
+    ]
+    edges = [edge("s8", 8)]
+    rows = [sess("s8", NOW - timedelta(minutes=2))]
+    report = sm.session_liveness(board, edges, rows, now=NOW)
+    assert [c.issue_number for c in report.cards] == [8]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -219,3 +219,74 @@ def test_plan_tolerates_a_groom_without_a_picked_target() -> None:
     plan = intake.plan_intake(groom_decision(None), override_eligible=False)
     assert plan.issue_number is None
     assert plan.lane is intake.Lane.NORMAL
+
+
+# --------------------------------- cloud-review-132 M5: strict override grant
+@pytest.mark.parametrize(
+    "truthy",
+    ["False", "no", 1, ["estimate-too-large"], {"eligible": False}],
+)
+def test_override_lane_requires_eligible_is_exactly_true(truthy: Any) -> None:
+    # M5: `if override_eligible is True` — a truthy-but-not-True value must NOT
+    # open the autonomous lane. Only a resolved True does.
+    plan = intake.plan_intake(groom_decision(card(7)), override_eligible=truthy)
+    assert plan.lane is intake.Lane.NORMAL
+    assert all(step.delegate != "/executing" for step in plan.steps)
+
+
+def test_override_with_no_picked_target_falls_back_to_normal() -> None:
+    # M5 (IN-2): an OVERRIDE grant with no picked issue is autonomous execution
+    # for no issue — refuse it; fall back to the normal park lane.
+    plan = intake.plan_intake(groom_decision(None), override_eligible=True)
+    assert plan.lane is intake.Lane.NORMAL
+    assert plan.issue_number is None
+    assert all(step.delegate != "/executing" for step in plan.steps)
+
+
+# --------------------------------- M5/m-2: bar 3 (open questions) is strict int
+@pytest.mark.parametrize("bad", [False, 0.0, None, "0", [], -1])
+def test_override_bar3_rejects_non_int_zero(bad: Any) -> None:
+    assert (
+        intake.is_override_eligible(
+            card(1),
+            estimate="S",
+            open_questions=bad,
+            downstream_capacity=True,
+            protected=False,
+        )
+        is False
+    )
+
+
+# --------------------------------- M6: the subject card's own state gates the lane
+@pytest.mark.parametrize(
+    "bad_card",
+    [
+        {"issue_number": 1, "status": "Done", "labels": []},
+        {"issue_number": 2, "status": "Inbox", "labels": ["blocked"]},
+        {"issue_number": 3, "status": "Inbox", "labels": ["needs-info"]},
+    ],
+)
+def test_override_not_eligible_for_done_or_paused_card(bad_card: dict[str, Any]) -> None:
+    assert (
+        intake.is_override_eligible(
+            bad_card,
+            estimate="S",
+            open_questions=0,
+            downstream_capacity=True,
+            protected=False,
+        )
+        is False
+    )
+
+
+# --------------------------------- M6: the override lane re-gates after planning
+def test_override_lane_has_a_regate_step_after_draft_plan() -> None:
+    plan = intake.plan_intake(groom_decision(card(7)), override_eligible=True)
+    names = [s.name for s in plan.steps]
+    assert "regate" in names
+    assert names.index("regate") > names.index("draft_plan")
+    assert names.index("regate") < names.index("execute")
+    regate = next(s for s in plan.steps if s.name == "regate")
+    assert regate.kind is intake.StepKind.REGATE
+    assert regate.moves_to is None  # re-gate enacts nothing

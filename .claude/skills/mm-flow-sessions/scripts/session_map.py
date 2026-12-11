@@ -70,6 +70,44 @@ import duckdb
 import typer
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
+# --- local-session-id scrub (codex B2 / adversarial B2) ----------------------
+#
+# A dev-link is the PUBLIC-surface anchor persisted on an edge and surfaced on a
+# GPL ticket; it must NEVER carry a host-LOCAL identifier (an omnigent
+# ``conversation_id``). These patterns replicate the scrubber in
+# ``mm-steward-dev-flow/scripts/escalate.py`` (``_LOCAL_ID_PATTERNS`` /
+# ``_looks_like_local_id`` — the SOURCE OF TRUTH). They are replicated, not
+# imported: the two skills do not import each other's scripts, and this keeps
+# ``session_map`` import-clean. Keep the two sets in sync. Known forms: a ULID-ish
+# ``01J…`` token, the ``omnigent`` / ``conversation`` markers, and a bare hex
+# session-id run (>= 8 hex chars, e.g. a ``worktree-d7947914`` session branch).
+_LOCAL_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b01[0-9A-HJKMNP-TV-Z]{2,}\b", re.IGNORECASE),
+    re.compile(r"omnigent", re.IGNORECASE),
+    re.compile(r"conversation[-_]?id", re.IGNORECASE),
+    re.compile(r"\bconversation\b", re.IGNORECASE),
+    re.compile(r"\b[0-9a-f]{8,}\b", re.IGNORECASE),
+)
+
+
+def _looks_like_local_id(text: str) -> bool:
+    """True when ``text`` carries any known local-session-id shape (B2 scrub)."""
+    return any(pattern.search(text) for pattern in _LOCAL_ID_PATTERNS)
+
+
+def _safe_dev_link(dev_link: str | None) -> str | None:
+    """Drop a dev-link that carries a local-session-id shape (B2).
+
+    A branch ref / PR anchor that looks like a host-local id (a session-named
+    branch like ``work/<conversation_id>``, or a worktree-hash branch) is omitted
+    rather than persisted and later surfaced — fail-closed to ``None``. A link
+    built only from safe public refs survives.
+    """
+    if dev_link is None:
+        return None
+    return None if _looks_like_local_id(dev_link) else dev_link
+
+
 # --- bucket + source constants ----------------------------------------------
 
 MAPPED = "mapped"
@@ -121,6 +159,12 @@ PAUSE_LABELS: frozenset[str] = frozenset({"blocked", "needs-info"})
 # callers that do not pass one; the signal is fixture-tested with explicit
 # windows.
 DEFAULT_DORMANT_AFTER = timedelta(hours=24)
+
+# The hard upper bound on the per-pass examine (get_info) queue — the #102 cost
+# contract's structural ceiling (codex m-1 / astra). ``max_examine`` is clamped
+# to this, and a negative / ``None`` budget is rejected, so no caller (or bug)
+# can request an unbounded get_info sweep.
+MAX_EXAMINE_CAP = 25
 
 # Per-card liveness verdicts.
 LIVENESS_LIVE = "live"
@@ -204,6 +248,17 @@ class Edge(BaseModel):
     issue_number: int
     source: str
     dev_link: str | None = None
+
+    @field_validator("dev_link", mode="after")
+    @classmethod
+    def _scrub_local_id_dev_link(cls, v: str | None) -> str | None:
+        """B2: a dev_link that carries a local-session-id shape is dropped.
+
+        This is the single chokepoint — it fires on every construction, including
+        a reload from DuckDB, so a legacy-persisted leak is scrubbed on read too.
+        The validator never raises (a wrong dev-link is an omission, not an error).
+        """
+        return _safe_dev_link(v)
 
 
 class BucketAssignment(BaseModel):
@@ -350,6 +405,13 @@ def classify(
     sessions are never queued for ``get_info``.
     """
     del now  # accepted for call-site symmetry with persist(); unused when pure
+    # m-1 / astra: the examine queue is the #102 cost contract's hard ceiling. A
+    # negative or None budget (which `candidates[:max_examine]` would read as an
+    # unbounded / inverted slice) is rejected; a huge budget is clamped.
+    if max_examine is None or max_examine < 0:
+        msg = f"max_examine must be a non-negative int, got {max_examine!r}"
+        raise ValueError(msg)
+    max_examine = min(max_examine, MAX_EXAMINE_CAP)
     prior_by_id = {b.conversation_id: b for b in prior_buckets}
     examined_set = set(prior_examined)
     seed_issues_by_id: dict[str, set[int]] = {}
@@ -448,9 +510,18 @@ def classify(
             result.buckets.append(_mapped_bucket(conv, workspace, r.title))
             result.edges.extend(title_edges)
             result.edges.extend(git_edges)
+            # M7/SM-1: the steward titles its OWN workers with the issue # (comms.md),
+            # so for a steward-created worker the title issues are steward-authored —
+            # emit the documented `steward-seed` edge (a VERIFIED source), not just a
+            # lower-confidence `title` edge. Without this a steward worker with no git
+            # signal has only a `title` edge forever, so a real stall behind it reads
+            # `no-session` and is never flagged. Prior explicit seeds are included.
+            seed_for = set(seed_issues_by_id.get(conv, set()))
+            if steward_owned:
+                seed_for |= {e.issue_number for e in title_edges}
             result.edges.extend(
                 Edge(conversation_id=conv, issue_number=i, source=SOURCE_STEWARD_SEED)
-                for i in sorted(seed_issues_by_id.get(conv, set()))
+                for i in sorted(seed_for)
             )
         elif workspace is not None:  # in-repo, no issue signal
             result.buckets.append(
@@ -530,6 +601,33 @@ def _as_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
+def _normalize_source(source: str) -> str:
+    """Canonicalise an edge source for the verified-source allowlist (m1/M7)."""
+    return source.strip().lower()
+
+
+def _label_names(raw: object) -> frozenset[str]:
+    """Normalise a board row's `labels` to a set of lowercase name strings (m-4).
+
+    Tolerates the shapes a producer may emit: a list of strings, a list of
+    ``{"name": ...}`` dicts (so an unhashable dict never crashes the pause
+    intersection), or a bare string. Case is folded so ``"Blocked"`` matches the
+    canonical ``"blocked"`` pause label.
+    """
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    names: set[str] = set()
+    for item in raw:
+        name = item.get("name") if isinstance(item, Mapping) else item
+        if name is not None:
+            names.add(str(name).strip().lower())
+    return frozenset(names)
+
+
 def session_liveness(
     board_rows: Sequence[Mapping[str, object]],
     edges: Sequence[Edge],
@@ -564,28 +662,41 @@ def session_liveness(
         and surface a false stall. A card backed only by title edges reads as
         ``no-session`` — parity with ``finish_session``'s provisional treatment.
     """
+    # M7/SM-3: an archived session cannot hold active work, and a session absent
+    # from the gathered list (archived sessions drop out of the default list, or
+    # the page was truncated) cannot be asserted as a live stall — a stall needs
+    # a KNOWN, non-archived session. Only such sessions count toward a card.
+    known_rows: dict[str, SessionRow] = {
+        r.conversation_id: r for r in session_rows if not r.archived
+    }
+    # m1/M7: only a VERIFIED (allowlisted, normalised) edge counts a session
+    # toward a card. A title `#N` (the spurious `smell#2` -> `#2`) is provisional;
+    # a malformed source (`"Title"`, `""`, `"llm-guess"`) is NOT verified either.
     issue_to_convs: dict[int, list[str]] = {}
     for e in edges:
-        if e.source == SOURCE_TITLE:
-            continue  # provisional: a title #N never counts toward liveness (m1)
+        if _normalize_source(e.source) not in VERIFIED_SOURCES:
+            continue
+        if e.conversation_id not in known_rows:
+            continue  # archived / unseen session: cannot stall a card (SM-3)
         convs = issue_to_convs.setdefault(e.issue_number, [])
         if e.conversation_id not in convs:
             convs.append(e.conversation_id)
     activity_by_conv: dict[str, datetime | None] = {
-        r.conversation_id: r.last_activity_at for r in session_rows
+        conv: r.last_activity_at for conv, r in known_rows.items()
     }
-    cutoff = now - dormant_after
+    cutoff = _as_utc(now) - dormant_after  # m-4: coerce a naive `now`, never raise
 
     report = LivenessReport()
     for row in board_rows:
         if row.get("status") != in_progress_status:
             continue
-        labels = row.get("labels") or []
-        if pause_labels.intersection(labels):
-            continue  # paused: clock is stopped, never a liveness stall
+        if pause_labels & _label_names(row.get("labels")):
+            continue  # paused: clock is stopped, never a liveness stall (m-4)
 
         issue = row.get("issue_number")
-        convs = issue_to_convs.get(issue, []) if issue is not None else []
+        if issue is None:
+            continue  # m-4: a card with no issue number cannot be judged
+        convs = issue_to_convs.get(issue, [])
         if not convs:
             report.cards.append(
                 CardLiveness(

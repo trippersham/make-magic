@@ -61,6 +61,7 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import Enum
 from typing import Any
 
@@ -76,6 +77,28 @@ _OVERRIDE_ESTIMATES: frozenset[str] = frozenset({"XS", "S"})
 _READY = "Ready for Execution"
 _IN_REVIEW = "In Review"
 _DONE = "Done"
+
+# Pause labels that disqualify a card from the autonomous lane (M6): a blocked /
+# needs-info card is parked on a human decision, never a four-bar auto-run.
+# Mirrors the governor's PAUSE_LABELS (duplicated, not imported — same reason the
+# governor duplicates them: these pure modules stay import-light siblings).
+_PAUSE_LABELS: frozenset[str] = frozenset({"blocked", "needs-info"})
+
+
+def _label_names(raw: object) -> frozenset[str]:
+    """Normalise a card's `labels` to lowercase name strings (tolerant of shapes)."""
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    names: set[str] = set()
+    for item in raw:
+        name = item.get("name") if isinstance(item, Mapping) else item
+        if name is not None:
+            names.add(str(name).strip().lower())
+    return frozenset(names)
 
 
 # --------------------------------------------------------- A1: the override bar
@@ -102,11 +125,22 @@ def is_override_eligible(
     The bar is conjunctive: any single failing condition => not eligible, so the
     item stops at the soft gate and escalates. The bar is conservative to start
     and loosens as the steward earns trust (staged autonomy, §8).
+
+    The subject `card`'s OWN state is also a gate (adversarial M6): a `Done`,
+    `blocked`, or `needs-info` card is NEVER override-eligible, whatever the four
+    injected signals say. Bar 3 is strict (adversarial M5/m-2): the open-question
+    count must be a real `int` (not a `bool`, not a float, not a string) equal to
+    0 — there is no "unknown-defaults-to-0" shortcut into the autonomous lane.
     """
-    _ = card  # the subject row; bars are injected, not detected from it
+    status = card.get("status") if isinstance(card, Mapping) else None
+    labels = _label_names(card.get("labels")) if isinstance(card, Mapping) else frozenset()
+    if status == _DONE or _PAUSE_LABELS & labels:
+        return False
     return (
         estimate in _OVERRIDE_ESTIMATES
         and protected is False
+        and isinstance(open_questions, int)
+        and not isinstance(open_questions, bool)
         and open_questions == 0
         and downstream_capacity is True
     )
@@ -131,6 +165,10 @@ class StepKind(str, Enum):
     WORK = "WORK"
     PROPOSE = "PROPOSE"
     PARK = "PARK"
+    # REGATE re-evaluates the four override bars AFTER the plan is drafted, with
+    # the plan's REAL touched-path list in hand (adversarial M6). It enacts
+    # nothing; if it fails, the lane must fall back to the normal park-and-review.
+    REGATE = "REGATE"
 
 
 class IntakeStep(BaseModel):
@@ -198,8 +236,18 @@ def plan_intake(decision: gov.Decision, *, override_eligible: bool) -> IntakePla
     target = decision.target
     issue_number = target.get("issue_number") if target is not None else None
 
+    # M5: the override lane is the ONE autonomy exemption — grant it ONLY on a
+    # strict, resolved `True` (never a truthy string / int / list / function),
+    # and ONLY for a concrete picked issue. A targetless / issue_number-less GROOM
+    # cannot take the autonomous lane; it falls back to the normal park lane.
+    take_override = override_eligible is True and issue_number is not None
+
     steps = _pipeline_head()
-    if override_eligible:
+    if take_override:
+        # M6: re-gate the four bars with the drafted plan's real path list BEFORE
+        # any autonomous execution — override eligibility was first computed
+        # before groom/plan, so the path/protected signals were not yet known.
+        steps.append(IntakeStep(name="regate", kind=StepKind.REGATE))
         # The override lane's one autonomy: run the pipeline skills to drive the
         # work. /run-empirical-test supplies diagnosis where a bug needs it.
         steps.append(

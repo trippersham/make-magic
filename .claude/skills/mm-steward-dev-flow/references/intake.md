@@ -21,12 +21,14 @@ For an Inbox issue, when and only when the governor returns GROOM (downstream un
 
 The override lane is the one exemption to propose-mode (SKILL.md primary constraint). For an issue that clears **all four** bars, the steward may **autonomously run the pipeline skills to drive it to In Review** as the first human touchpoint. `is_override_eligible(card, *, estimate, open_questions, downstream_capacity, protected)` is the predicate; the four bars are **conjunctive** — any one failing sends the item back to the normal lane (park at the soft gate and escalate for human input):
 
-1. **Estimate is XS/S** (from `/managing-backlog`).
-2. **Low-risk / reversible** — *not* an `mm-change` protected path, schema, or release (the `protected` flag).
+1. **Estimate is XS/S** (from `/managing-backlog`) — a real `int`-counted ticket, with **zero open questions** as a strict `int == 0` (bar 3; an "unknown" `bool`/float/string never clears it).
+2. **Low-risk / reversible** — *not* an `mm-change` protected path, schema, or release (the `protected` flag, strict `is False`).
 3. **Zero open questions** on the ticket.
-4. **Downstream stage under its WIP limit** (the governor's `has_pull_capacity`).
+4. **Downstream stage under its WIP limit** (the governor's `has_pull_capacity`, strict `is True`).
 
-- The **work** (running `/planning` → `/executing` → `/run-empirical-test` for diagnosis) is the autonomous part — doing the work and presenting a result *is* the override lane. In `plan_intake` these are the lane's `WORK` steps.
+Beyond the four bars, the **subject card's own state** disqualifies it: a `Done`, `blocked`, or `needs-info` card is never override-eligible. And `plan_intake` grants the lane only on a strict `override_eligible is True` **and** a concrete picked `issue_number` — a truthy-but-not-`True` value or a targetless GROOM falls back to the normal park lane.
+
+- The **work** (running `/planning` → `/executing` → `/run-empirical-test` for diagnosis) is the autonomous part — doing the work and presenting a result *is* the override lane. In `plan_intake` these are the lane's `WORK` steps, preceded by a **`REGATE`** step: the four bars are re-evaluated AFTER the plan is drafted (with its real touched-path list in hand), because override eligibility was first computed before groom/plan. A failed re-gate drops the item back to the normal park-and-review lane.
 - The **board mutations around it** (the Status moves, any escalation) still start in propose-mode — every `moves_to` step is a `PROPOSE`.
 - The **lane stops at In Review.** `plan_intake` terminates the override lane at In Review; the In Review → Done hard gate has no override, so no step ever proposes a Done move. A human merges.
 

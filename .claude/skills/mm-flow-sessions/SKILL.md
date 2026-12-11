@@ -14,7 +14,7 @@ This skill is consumed by the `mm-steward-dev-flow` orchestrator (which routes i
 <primary-constraint>
 **One `sys_session_list` pass per poll** (paginate via cursor); match on `title` + `created_by_session_id` **already in the cheap row**; **never loop `sys_session_get_info` across the list**. From the cheap rows plus the prior persisted state, select the `get_info` candidates up front: **only NEW sessions** (not already bucketed), **only `runner_online == true`** (offline sessions are **never** `get_info`'d), and **only those not already examined** (the classifier carries an `examined_at` cursor so a later sweep does not re-queue the same ones). Apply **one bounded budget to the whole pass** (`max_examine`, default 8) — never a per-session loop. Otherwise call `get_info` only on the one session about to be acted on. Keep the persisted map so routine routing needs **zero** list calls — `./session_map.py counts` reads it with no MCP calls at all. Put a `cost.cost_budget` / `user_daily_cost_budget` policy on the steward as a backstop.
 
-`created_by_session_id == <steward conversation_id>` identifies the steward's **own** spawned workers straight from the cheap row (pass it to the classifier via `--steward-id`), so they are recognised as ours without a `get_info` probe. When the steward spawns a worker for an issue it records a `steward-seed` edge for that `(session, issue)`, which is how creation itself maps the worker.
+`created_by_session_id == <steward conversation_id>` identifies the steward's **own** spawned workers straight from the cheap row (pass it to the classifier via `--steward-id`), so they are recognised as ours without a `get_info` probe. The steward titles its workers with the issue number, and `classify` mints a **`steward-seed`** edge (a *verified* source) from that title for a steward-created worker — so creation itself maps the worker with trusted evidence, not a lower-confidence `title` edge the stall / finish logic would ignore.
 </primary-constraint>
 
 <rationale>
@@ -79,7 +79,7 @@ Standalone PEP-723 scripts, so the repo gate does not run them. From this skill'
 uv run --with pytest --with pydantic --with typer --with duckdb pytest
 ```
 
-**34 tests pass here** (`test_session_map.py`). The measure layer's 16 tests live in the `mm-flow-metrics` skill (50 across the two skills).
+**70 tests pass here** (`test_session_map.py`). The measure layer's 16 tests live in the `mm-flow-metrics` skill.
 </test-command>
 
 ## Reference index
