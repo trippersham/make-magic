@@ -21,6 +21,7 @@ import pipeline.transforms.comparison.cache as dump_cache
 from pipeline.transforms.comparison.cache import DeckDump
 from pipeline.transforms.comparison.engine_surface import NormalizedEngine, NormalizedEventEntry
 from pipeline.transforms.comparison.execution_diff import deck_curve
+from pipeline.transforms.strategy.engine_types import FactsEngines
 
 #: otags that mark a card as ramp (for the early-ramp curve proxy); the engine's
 #: own ramp vocabulary, not a frozen card list.
@@ -78,7 +79,7 @@ class LakeContext:
 
 
 def engine_surface_from_facts(
-    facts_engines: dict[str, Any],
+    facts_engines: FactsEngines,
     *,
     augmented_isolation: dict[str, Any] | None = None,
 ) -> NormalizedEngine:
