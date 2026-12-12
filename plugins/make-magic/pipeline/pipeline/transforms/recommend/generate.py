@@ -59,6 +59,7 @@ from pipeline.transforms.recommend.contracts import (
     Rel,
     StrategyGraphMembership,
 )
+from pipeline.transforms.recommend.notes import DEGRADED_ORDER_NOTE
 from pipeline.transforms.strategy.assets import VOCAB_FILE, StrategyAssets, is_land
 from pipeline.transforms.strategy.config import StrategyConfig
 from pipeline.transforms.strategy.distill_strategies import (
@@ -76,14 +77,6 @@ from pipeline.transforms.strategy.query import CardView, Predicate, compile_quer
 #: depends on the inventory / chase stores (they stay optional — the unit suite
 #: passes none).
 MembershipLookup = Callable[[str], bool]
-
-#: The degraded-order disclaimer attached to every result until the sibling
-#: strength model is wired (design §"Interface"). Stated in ``notes`` so a caller
-#: never mistakes the structural fallback for a strength ranking.
-_DEGRADED_ORDER_NOTE = (
-    'ordering is degraded_structural (support/connectivity delta), a transparent '
-    'fallback pending the deck-comparison strength model; it is not a strength ranking'
-)
 
 
 def _subtype_concentration_query(args: list[str]) -> str:
@@ -470,7 +463,7 @@ def generate_candidates(
     ordered = sorted(builders.values(), key=_ordering_key)
     candidates = [b.build() for b in ordered]
 
-    notes = [_DEGRADED_ORDER_NOTE]
+    notes = [DEGRADED_ORDER_NOTE]
     if not selected:
         notes.append('no complement anchors enumerated for this deck; the candidate pool is empty')
 

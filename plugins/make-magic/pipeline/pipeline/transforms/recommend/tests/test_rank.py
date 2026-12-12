@@ -20,8 +20,7 @@ from pipeline.transforms.recommend.contracts import (
     StrategyGraphMembership,
     Verdict,
 )
-from pipeline.transforms.recommend.generate import _DEGRADED_ORDER_NOTE
-from pipeline.transforms.recommend.judgment import _PENDING_STRENGTH
+from pipeline.transforms.recommend.notes import DEGRADED_ORDER_NOTE, PENDING_STRENGTH
 from pipeline.transforms.recommend.rank import rank_result
 
 
@@ -43,7 +42,7 @@ def _accepted(oracle_id: str, name: str, *, verdict: Verdict = 'marginal', n_anc
         rationale=Rationale(
             verdict=verdict,
             confidence='low',
-            prose=f'Fills 1 structural anchor(s). {_PENDING_STRENGTH}',
+            prose=f'Fills 1 structural anchor(s). {PENDING_STRENGTH}',
             context_flags={},
         ),
     )
@@ -208,7 +207,7 @@ def test_reranking_is_idempotent_in_prose_and_order() -> None:
         # No second strength clause stacked, and the pending disclaimer stays dropped.
         assert c1.rationale.prose == c2.rationale.prose
         assert c2.rationale.prose.count('Strength ranked') == 1
-        assert _PENDING_STRENGTH not in c2.rationale.prose
+        assert PENDING_STRENGTH not in c2.rationale.prose
 
 
 # --- P6: the degraded-order note is dropped once ranking flips the ordering -------------
@@ -216,8 +215,8 @@ def test_reranking_is_idempotent_in_prose_and_order() -> None:
 
 def test_degraded_order_note_dropped_after_ranking() -> None:
     result = _result([_accepted('a', 'A')]).model_copy(
-        update={'notes': [_DEGRADED_ORDER_NOTE, 'keep this unrelated note']}
+        update={'notes': [DEGRADED_ORDER_NOTE, 'keep this unrelated note']}
     )
     ranked = rank_result(result, {'cards': []}, strength_fn=_strength_fn({'a': _record(fit=1.0, rank=100)}))
-    assert _DEGRADED_ORDER_NOTE not in ranked.notes
+    assert DEGRADED_ORDER_NOTE not in ranked.notes
     assert 'keep this unrelated note' in ranked.notes

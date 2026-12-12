@@ -32,15 +32,14 @@ from collections.abc import Callable
 
 from pipeline.transforms.comparison.contracts import StrengthRecord
 from pipeline.transforms.recommend.contracts import Candidate, Rationale, RecommendationResult, Verdict
-from pipeline.transforms.recommend.generate import _DEGRADED_ORDER_NOTE
-from pipeline.transforms.recommend.judgment import _PENDING_STRENGTH
+from pipeline.transforms.recommend.notes import DEGRADED_ORDER_NOTE, PENDING_STRENGTH
 
 #: The injectable strength scorer: ``(deck, candidate_oracle_ids, **kw) -> {oid: StrengthRecord}``.
 #: The default is the comparison engine's ``strength()``; tests inject a fixture.
 StrengthFn = Callable[..., dict[str, StrengthRecord]]
 
 #: Sentence stems this phase appends to a candidate's prose once strength is wired.
-#: Stripping them (together with judgment's :data:`_PENDING_STRENGTH` disclaimer)
+#: Stripping them (together with the shared :data:`PENDING_STRENGTH` disclaimer)
 #: before re-appending keeps re-ranking idempotent — a second ``rank_result`` pass
 #: rebuilds the same prose instead of stacking a second strength clause.
 _STRENGTH_PROSE_STEMS = (' Strength ranked', ' Strength: not scored')
@@ -101,12 +100,12 @@ def _ranked_verdict(record: StrengthRecord | None, current: Verdict) -> Verdict:
 def _structural_base(prose: str) -> str:
     """The candidate's structural prose, stripped of any strength clause.
 
-    Removes judgment's :data:`_PENDING_STRENGTH` disclaimer and any strength sentence a
+    Removes the shared :data:`PENDING_STRENGTH` disclaimer and any strength sentence a
     prior pass appended, so ranking the same result twice rebuilds identical prose rather
-    than stacking clauses. The pending disclaimer is imported from ``judgment`` (not
-    re-spelled here), so the two phases cannot drift out of sync.
+    than stacking clauses. The pending disclaimer is imported from the shared ``notes``
+    module (not re-spelled here), so the phases cannot drift out of sync.
     """
-    base = prose.replace(_PENDING_STRENGTH, '')
+    base = prose.replace(PENDING_STRENGTH, '')
     for stem in _STRENGTH_PROSE_STEMS:
         idx = base.find(stem)
         if idx != -1:
@@ -173,5 +172,5 @@ def rank_result(
 
     # The degraded-order disclaimer described generation's fallback order; ranking has
     # replaced it, so drop that note (idempotent) as the ordering flips to strength_model.
-    notes = [n for n in result.notes if n != _DEGRADED_ORDER_NOTE]
+    notes = [n for n in result.notes if n != DEGRADED_ORDER_NOTE]
     return result.model_copy(update={'candidates': ranked, 'ordering': 'strength_model', 'notes': notes})
