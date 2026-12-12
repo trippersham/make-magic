@@ -43,6 +43,7 @@ from pipeline.transforms.strategy.derive_card_attributes import derive_card_attr
 from pipeline.transforms.strategy.derive_card_events import RelayEntry
 from pipeline.transforms.strategy.determine_strategy_substantiveness import determine_event
 from pipeline.transforms.strategy.distill_strategies import synth_attrs_for
+from pipeline.transforms.strategy.engine_types import CommanderLoop, EngineEntry, RankedUnit
 from pipeline.transforms.strategy.query import CardView
 from pipeline.transforms.strategy.tribes import compute_tribes, creature_subtypes
 
@@ -445,7 +446,7 @@ def elect_engine_units(
     def archs(xs):
         return sorted({x for a in xs if (x := assets.distill_attr(a))})
 
-    engines = []
+    engines: list[EngineEntry] = []
     for ev in sorted(ev_prod):
         P, C = ev_prod[ev], ev_cons[ev]
         relay_producers = by_w(p for p in P if p in relay)
@@ -569,13 +570,13 @@ def elect_engine_units(
         cmd_coupling_attrs |= synth_attrs_for(cards[i], assets.synth_predicates) & nodes & relay_gates
     cmd_coupling_attrs |= cmd_attrs
 
-    def _members(e: dict) -> set[str]:
+    def _members(e: EngineEntry) -> set[str]:
         return set(e['producers']) | set(e['consumers'])
 
     def _jaccard(a: set[str], b: set[str]) -> float:
         return len(a & b) / len(a | b) if (a or b) else 0.0
 
-    def _anchor(e: dict) -> str:
+    def _anchor(e: EngineEntry) -> str:
         # A producer-only pure-event-cycle (``relay_loop``) unit is a recursive
         # STRUCTURAL loop closed entirely through event->event relays (ADR 0026 §1): it
         # has gate producers and ``consumers=[]``, so without this it reaches the
@@ -620,11 +621,11 @@ def elect_engine_units(
     # unit) are owner-approved and GENERIC — no deck-specific logic, no new
     # threshold: (a) >=1 EARNED payoff_archetype, (b) structurally anchored
     # (commander-coupled OR a non-bipartite anchor mode), (c) no archetype claim.
-    def _archetype_admitted(e: dict) -> bool:
+    def _archetype_admitted(e: EngineEntry) -> bool:
         claims = e['payoff_archetypes']
         if not claims:  # (c) pure structural event-loop — no archetype claim
             return True
-        if any(a in earned_archetypes for a in claims):  # (a) >=1 earned claim
+        if earned_archetypes and any(a in earned_archetypes for a in claims):  # (a) >=1 earned claim
             return True
         if _members(e) & cmd_attrs:  # (b) structural: commander-coupled
             return True
@@ -646,7 +647,7 @@ def elect_engine_units(
     #
     # recursive / commander_coupled / share / formation_mode / marginal are REPORTED
     # attributes only, never election inputs.
-    elected: list[dict] = []
+    elected: list[RankedUnit] = []
     if pool:
         total_mass = sum(e['mass'] for e in pool) or 1e-6
         kept_members: list[set[str]] = []
@@ -671,7 +672,7 @@ def elect_engine_units(
             kept_members.append(mem)
 
     # commander-anchored loop probe
-    cmd_loop = None
+    cmd_loop: CommanderLoop | None = None
     if cmd_idx:
         cmd_prod = {a for a in cmd_attrs if a in producers}
         cmd_cons = {a for a in cmd_attrs if a in consumers}
