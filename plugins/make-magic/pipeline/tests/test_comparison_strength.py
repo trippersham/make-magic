@@ -363,3 +363,52 @@ def test_strength_both_anchor_and_role_attrs_raises(deck, draw_pool, draw_data) 
             strength_data=draw_data,
             candidate_cards=draw_pool,
         )
+
+
+def test_marginal_participation_passes_meta_by_oid_on_lake_path(deck, monkeypatch) -> None:
+    """#161: the lake path must pass ``meta_by_oid`` to ``_candidate_card`` so a lake-only
+    candidate recovers ``oracle_text``/``keywords`` (the #139 fix, on the engine-participation
+    delta path). Spies on ``_candidate_card`` and short-circuits before the engine election, so
+    no real lake/engine is needed.
+    """
+    import importlib
+
+    from pipeline.transforms.strategy import corpus
+
+    # import_module gives the real submodule (the `comparison` package __init__ shadows the
+    # `strength` name with the function, so `import … as` / attr-chains resolve wrong).
+    strength_mod = importlib.import_module('pipeline.transforms.comparison.strength')
+
+    monkeypatch.setattr(
+        corpus,
+        'load_card_meta',
+        lambda: {
+            'monarch-maker': {
+                'oracle_id': 'mon-oid-161',
+                'name': 'Monarch Maker',
+                'cmc': 2.0,
+                'oracle_text': 'You become the monarch.',
+                'keywords': [],
+                'type_line_full': 'Enchantment',
+            }
+        },
+    )
+
+    class _Stop(Exception):
+        pass
+
+    captured: dict = {}
+
+    def _spy(oid, *, card, lake, meta_by_oid=None):
+        captured['meta_by_oid'] = meta_by_oid
+        raise _Stop
+
+    monkeypatch.setattr(strength_mod, '_candidate_card', _spy)
+
+    with pytest.raises(_Stop):
+        strength_mod.marginal_participation(
+            deck, 'mon-oid-161', candidate_card=None, lake=_FakeLake(), assets=object(), store=object()
+        )
+
+    assert captured.get('meta_by_oid'), 'lake path must pass a populated meta_by_oid (#161)'
+    assert 'mon-oid-161' in captured['meta_by_oid']
