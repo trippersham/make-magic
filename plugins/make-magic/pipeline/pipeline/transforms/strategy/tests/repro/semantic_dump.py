@@ -149,7 +149,7 @@ def _pool_layer(deck: dict) -> list[list[Any]]:
     return sorted([[c.get('name'), c.get('oracle_id')] for c in deck.get('cards', [])])
 
 
-def build_record(deck: dict, rec: dict) -> dict:
+def build_record(deck: dict[str, Any], rec: dict[str, Any]) -> dict[str, Any]:
     """Assemble the normalized per-deck record from a resolve() record + its deck.
 
     Pure: does not mutate ``deck`` or ``rec``.

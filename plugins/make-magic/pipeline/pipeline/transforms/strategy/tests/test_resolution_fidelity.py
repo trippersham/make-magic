@@ -240,12 +240,12 @@ class TestLoadCardMetaArtSeries:
 
     def test_meta_has_real_oracle_text(self, tmp_path: Path):
         """load_card_meta for a name with both art-series and real rows returns real oracle_text."""
-        from pipeline.transforms.strategy.corpus import _norm, load_card_meta
+        from pipeline.transforms.strategy.corpus import load_card_meta, normalize_name
 
         root = _make_test_parquets(tmp_path)
         meta = load_card_meta(root=root)
 
-        key = _norm('Baral, Chief of Compliance')
+        key = normalize_name('Baral, Chief of Compliance')
         assert key in meta, f'Baral not found in meta (keys={list(meta.keys())[:5]})'
         rec = meta[key]
 
@@ -254,12 +254,12 @@ class TestLoadCardMetaArtSeries:
 
     def test_meta_has_real_cmc(self, tmp_path: Path):
         """load_card_meta must return the real card's CMC, not the art-series 0.0."""
-        from pipeline.transforms.strategy.corpus import _norm, load_card_meta
+        from pipeline.transforms.strategy.corpus import load_card_meta, normalize_name
 
         root = _make_test_parquets(tmp_path)
         meta = load_card_meta(root=root)
 
-        key = _norm('Baral, Chief of Compliance')
+        key = normalize_name('Baral, Chief of Compliance')
         rec = meta[key]
         assert rec['cmc'] == 2.0, f'Expected CMC 2.0 (real Baral), got {rec["cmc"]}'
 
@@ -344,10 +344,10 @@ class TestDfcOracleTextInLake:
 
     def test_ral_monsoon_mage_has_oracle_text(self):
         """Ral, Monsoon Mage (#68 gut-check) must have non-empty oracle_text from the lake."""
-        from pipeline.transforms.strategy.corpus import _norm, load_card_meta
+        from pipeline.transforms.strategy.corpus import load_card_meta, normalize_name
 
         meta = load_card_meta()
-        key = _norm('Ral, Monsoon Mage // Ral, Leyline Prodigy')
+        key = normalize_name('Ral, Monsoon Mage // Ral, Leyline Prodigy')
         assert key in meta, 'Ral not found in card_meta (lake stale?)'
         rec = meta[key]
         assert rec['oracle_text'], (
@@ -360,17 +360,17 @@ class TestDfcOracleTextInLake:
 
     def test_birgi_has_oracle_text(self):
         """Birgi, God of Storytelling (transform DFC) must have oracle_text from the lake."""
-        from pipeline.transforms.strategy.corpus import _norm, load_card_meta
+        from pipeline.transforms.strategy.corpus import load_card_meta, normalize_name
 
         meta = load_card_meta()
-        key = _norm('Birgi, God of Storytelling')
+        key = normalize_name('Birgi, God of Storytelling')
         assert key in meta, 'Birgi not found in card_meta'
         rec = meta[key]
         assert rec['oracle_text'], 'Birgi must have non-empty oracle_text after #68 data fix'
 
     def test_known_dfcs_have_oracle_text(self):
         """A sample of known DFCs must all have non-empty oracle_text from the lake."""
-        from pipeline.transforms.strategy.corpus import _norm, load_card_meta
+        from pipeline.transforms.strategy.corpus import load_card_meta, normalize_name
 
         meta = load_card_meta()
         known_dfcs = [
@@ -383,7 +383,7 @@ class TestDfcOracleTextInLake:
         ]
         empty = []
         for name in known_dfcs:
-            key = _norm(name)
+            key = normalize_name(name)
             rec = meta.get(key)
             if rec is None or not rec['oracle_text']:
                 empty.append(name)
