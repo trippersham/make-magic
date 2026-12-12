@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -30,6 +31,7 @@ from pipeline.transforms.strategy.engine_report import (
     _find_sccs,
     identify_engines,
 )
+from pipeline.transforms.strategy.engine_types import EngineIsolation
 from pipeline.transforms.strategy.machine_vocab import (
     CardAttribute,
     Provenance,
@@ -367,7 +369,7 @@ class TestNamedEngineCycle:
             'commander_loop': None,
             'determinism': 'forward-engine-isolated',
         }
-        named = _characterize_engines(iso, CATALOG_EVENTS)
+        named = _characterize_engines(cast(EngineIsolation, iso), CATALOG_EVENTS)
         cycles = [e for e in named if e.kind == 'cycle']
         assert len(cycles) == 1
 
@@ -399,7 +401,7 @@ class TestNamedEngineCycle:
             'commander_loop': None,
             'determinism': 'loop-or-flat-no-forward-hub',
         }
-        named = _characterize_engines(iso, CATALOG_EVENTS)
+        named = _characterize_engines(cast(EngineIsolation, iso), CATALOG_EVENTS)
         assert all(e.kind != 'cycle' for e in named)
         assert len(named) == 1
         assert named[0].kind == 'static-payoff'
@@ -412,7 +414,7 @@ class TestNamedEngineCycle:
             'commander_loop': None,
             'determinism': 'loop-or-flat-no-forward-hub',
         }
-        assert _characterize_engines(iso, CATALOG_EVENTS) == []
+        assert _characterize_engines(cast(EngineIsolation, iso), CATALOG_EVENTS) == []
 
     def test_unidirectional_chain_not_a_cycle(self) -> None:
         """A -> B without B -> A is NOT a cycle."""
@@ -444,7 +446,7 @@ class TestNamedEngineCycle:
             'commander_loop': None,
             'determinism': 'forward-engine-isolated',
         }
-        named = _characterize_engines(iso, CATALOG_EVENTS)
+        named = _characterize_engines(cast(EngineIsolation, iso), CATALOG_EVENTS)
         cycles = [e for e in named if e.kind == 'cycle']
         assert len(cycles) == 0
         assert len(named) == 2
@@ -477,7 +479,7 @@ class TestNamedEngineStandalone:
             'commander_loop': None,
             'determinism': 'forward-engine-isolated',
         }
-        named = _characterize_engines(iso, CATALOG_EVENTS)
+        named = _characterize_engines(cast(EngineIsolation, iso), CATALOG_EVENTS)
         assert len(named) == 1
         eng = named[0]
         assert eng.kind == 'recursive-engine'
@@ -506,7 +508,7 @@ class TestNamedEngineStandalone:
             'commander_loop': None,
             'determinism': 'loop-or-flat-no-forward-hub',
         }
-        named = _characterize_engines(iso, CATALOG_EVENTS)
+        named = _characterize_engines(cast(EngineIsolation, iso), CATALOG_EVENTS)
         assert len(named) == 1
         eng = named[0]
         assert eng.kind == 'static-payoff'
@@ -543,7 +545,7 @@ class TestNamedEngineStandalone:
             'commander_loop': None,
             'determinism': 'loop-or-flat-no-forward-hub',
         }
-        named = _characterize_engines(iso, CATALOG_EVENTS)
+        named = _characterize_engines(cast(EngineIsolation, iso), CATALOG_EVENTS)
         assert named[0].weight >= named[1].weight
 
 
@@ -702,7 +704,7 @@ class TestComboRecursiveWithoutHub:
             'commander_loop': None,
             'determinism': 'loop-or-flat-no-forward-hub',
         }
-        named = _characterize_engines(iso, CATALOG_EVENTS)
+        named = _characterize_engines(cast(EngineIsolation, iso), CATALOG_EVENTS)
         assert len(named) == 1
         eng = named[0]
         assert eng.kind == 'recursive-engine'

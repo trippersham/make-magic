@@ -30,10 +30,12 @@ import enum
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from pipeline.transforms.strategy.assets import is_land
 from pipeline.transforms.strategy.determine_strategy_substantiveness import requirement_for
 from pipeline.transforms.strategy.engine_hydration import unauthored_cards
+from pipeline.transforms.strategy.engine_types import CommanderLoop, EngineEntry, EngineIsolation
 from pipeline.transforms.strategy.machine_vocab import (
     CardAttribute,
     ProvisionalAttributeStore,
@@ -123,7 +125,10 @@ class EngineReport:
     engines: list[NamedEngine]
     state: CompletenessState
     dark_cards: list[str]
-    commander_loop: dict | None
+    commander_loop: CommanderLoop | None
+    #: Deliberately an open ``dict`` (not ``EngineIsolation``): the raw escape hatch for
+    #: debugging/introspection, read with arbitrary keys. The structured surface is typed
+    #: everywhere else (producer + ``_characterize_engines``).
     raw_isolation: dict
 
 
@@ -205,14 +210,14 @@ def _find_sccs(chains: list[list[str]]) -> list[frozenset[str]]:
 # ---------------------------------------------------------------------------
 
 
-def _characterize_engines(iso: dict, event_catalog: dict) -> list[NamedEngine]:
+def _characterize_engines(iso: EngineIsolation, event_catalog: dict) -> list[NamedEngine]:
     """Build :class:`NamedEngine` list from the raw ``elect_engine_units`` output.
 
     Groups related per-event engines by cycle membership (from
     ``forward_chains``) and characterizes each with hub attrs, loop members,
     events, and a human-readable description.
     """
-    raw_engines: list[dict] = iso['engines']
+    raw_engines: list[EngineEntry] = iso['engines']
     forward_chains: list[list[str]] = iso['forward_chains']
 
     if not raw_engines:
@@ -228,8 +233,8 @@ def _characterize_engines(iso: dict, event_catalog: dict) -> list[NamedEngine]:
             event_to_scc[ev] = i
 
     # Partition raw engines into cycle-grouped and standalone.
-    scc_groups: dict[int, list[dict]] = defaultdict(list)
-    standalone: list[dict] = []
+    scc_groups: dict[int, list[EngineEntry]] = defaultdict(list)
+    standalone: list[EngineEntry] = []
 
     for eng in raw_engines:
         ev = eng['event']
@@ -585,5 +590,6 @@ def identify_engines(
         state=state,
         dark_cards=dark_card_names,
         commander_loop=iso.get('commander_loop'),
-        raw_isolation=iso,
+        # Stored as the open escape-hatch dict (same object; cast, not copied).
+        raw_isolation=cast('dict', iso),
     )
