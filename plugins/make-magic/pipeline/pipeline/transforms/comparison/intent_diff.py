@@ -1,3 +1,4 @@
+# pyright: strict
 """Layer ④ — surgical intent diff: which sub-engine each deck pours its best cards into.
 
 Identity/engine/execution all flatten the sharpest signal the user named
@@ -34,6 +35,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from pipeline.transforms.comparison.engine_surface import NormalizedEngine, NormalizedEventEntry, Surface
+
 #: A per-event |A-B| participation-value gap at/above this is a *divergent* event (the
 #: spike's threshold); the deck that invests more carries the intent.
 _DIVERGENCE_THRESHOLD = 6
@@ -49,16 +52,16 @@ _HIGH_MV = 4.0
 Ranker = Callable[[dict[str, Any]], float]
 
 
-def _events(engine: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _events(engine: NormalizedEngine) -> dict[str, NormalizedEventEntry]:
     """``event -> {producers:[attrs], consumers:[attrs], ...}`` — the stable anchor."""
     return engine.get('events') or {}
 
 
-def _recursive_events(engine: dict[str, Any]) -> set[str]:
+def _recursive_events(engine: NormalizedEngine) -> set[str]:
     return {u['event'] for u in (engine.get('ranked_units') or []) if u.get('recursive')}
 
 
-def _relay_hubs(engine: dict[str, Any]) -> set[str]:
+def _relay_hubs(engine: NormalizedEngine) -> set[str]:
     return set(engine.get('relay_hubs') or [])
 
 
@@ -106,7 +109,7 @@ def _participation(
 
 def _signature_cards(
     event: str,
-    engine: dict[str, Any],
+    engine: NormalizedEngine,
     cards: list[dict[str, Any]],
     *,
     ranker: Ranker | None,
@@ -116,8 +119,9 @@ def _signature_cards(
     Discovery = participation (oracle_id-joined). Ordering = the Phase-2 ``ranker`` when
     supplied (strength / value-density), else participation value then MV.
     """
-    mem = _events(engine).get(event, {})
-    producers, consumers = set(mem.get('producers') or []), set(mem.get('consumers') or [])
+    mem = _events(engine).get(event)
+    producers = set(mem['producers']) if mem else set[str]()
+    consumers = set(mem['consumers']) if mem else set[str]()
     relay = _relay_hubs(engine)
     out: list[IntentCard] = []
     for c in cards:
@@ -152,7 +156,7 @@ def _signature_cards(
     return out
 
 
-def event_investment(engine: dict[str, Any], cards: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def event_investment(engine: NormalizedEngine, cards: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Per-event participation profile: ``event -> {total, n_cards, recursive}``.
 
     ``total`` sums each participating card's participation value; ``n_cards`` counts the
@@ -240,8 +244,8 @@ def _reading(divergent: list[EventDivergence], a_name: str, b_name: str) -> str:
 
 
 def diff_intent(
-    a_surface: dict[str, Any],
-    b_surface: dict[str, Any],
+    a_surface: Surface,
+    b_surface: Surface,
     *,
     a_name: str = 'A',
     b_name: str = 'B',
@@ -257,10 +261,10 @@ def diff_intent(
     ``a_ranker`` / ``b_ranker`` are the optional Phase-2 strength ranking aid for each
     deck's signature cards; omit them for participation-order discovery.
     """
-    a_engine = a_surface.get('engine') or {}
-    b_engine = b_surface.get('engine') or {}
-    a_cards = a_surface.get('card_attributes') or []
-    b_cards = b_surface.get('card_attributes') or []
+    a_engine = a_surface['engine']
+    b_engine = b_surface['engine']
+    a_cards = a_surface['card_attributes']
+    b_cards = b_surface['card_attributes']
 
     a_prof = event_investment(a_engine, a_cards)
     b_prof = event_investment(b_engine, b_cards)

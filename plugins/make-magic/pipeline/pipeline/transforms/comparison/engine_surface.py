@@ -19,6 +19,7 @@ from pipeline.transforms.strategy.engine_types import CommanderLoop, RankedUnit
 __all__ = (
     'NormalizedEngine',
     'NormalizedEventEntry',
+    'Surface',
     'empty_engine_surface',
 )
 
@@ -44,6 +45,13 @@ class NormalizedEngine(TypedDict):
     commander_loop: CommanderLoop | None
     forward_chains: list[list[str]]
     events: dict[str, NormalizedEventEntry]
+
+
+class Surface(TypedDict):
+    """The ``{engine, card_attributes}`` pair ``intent_diff.diff_intent`` reads."""
+
+    engine: NormalizedEngine
+    card_attributes: list[dict[str, Any]]
 
 
 def empty_engine_surface() -> NormalizedEngine:
