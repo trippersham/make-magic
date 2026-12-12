@@ -1,3 +1,4 @@
+# pyright: strict
 """Resolve bridge — a deck reference → a cached :class:`DeckDump`.
 
 This is the one lake-coupled seam of the comparison package: it turns a resolvable
@@ -38,8 +39,8 @@ class LakeContext:
     """
 
     lake: Any
-    meta: dict[str, dict]
-    combos: list[dict]
+    meta: dict[str, dict[str, Any]]
+    combos: list[dict[str, Any]]
     assets: Any
 
     @classmethod
@@ -57,7 +58,7 @@ class LakeContext:
 
     # -- lake-backed curve callables (the lake lives behind these) ---------- #
 
-    def _cmc_of(self, name: str) -> float | None:
+    def cmc_of(self, name: str) -> float | None:
         """A nonland card's CMC, or None to exclude it (a land).
 
         Lands (type line contains ``land``) are excluded from the curve. A card
@@ -67,12 +68,12 @@ class LakeContext:
         """
         from pipeline.transforms.strategy import corpus
 
-        m = self.meta.get(corpus._norm(name)) or {}
+        m = self.meta.get(corpus.normalize_name(name)) or {}
         if 'land' in (m.get('type_line_full') or '').lower():
             return None
         return float(m.get('cmc') or 0.0)
 
-    def _is_early_ramp(self, name: str) -> bool:
+    def is_early_ramp(self, name: str) -> bool:
         """True for a ramp-tagged nonland (the turn-two speed proxy reads it with CMC≤2)."""
         _oid, _tl, slugs = self.lake.resolve(name)
         return bool(slugs and (_RAMP_OTAGS & set(slugs)))
@@ -164,7 +165,7 @@ def build_deck_dump(
     from pipeline.transforms.strategy.tests.repro import semantic_dump
 
     sd = semantic_dump.build_record(deck, rec)
-    curve = deck_curve(sd['pool'], cmc_of=ctx._cmc_of, is_early_ramp=ctx._is_early_ramp)
+    curve = deck_curve(sd['pool'], cmc_of=ctx.cmc_of, is_early_ramp=ctx.is_early_ramp)
     facts = rec.get('facts', {})
     augmented = engine_report.raw_isolation if engine_report is not None else None
     engine = engine_surface_from_facts(facts.get('engines', {}), augmented_isolation=augmented)
@@ -278,7 +279,7 @@ def deck_from_cards(
         oid, tl, slugs = ctx.lake.resolve(cn)
         if oid is None:
             unresolved.append(cn)
-            tl, slugs = '', set()
+            tl, slugs = '', set[str]()
         cards.append(
             {
                 'name': cn,

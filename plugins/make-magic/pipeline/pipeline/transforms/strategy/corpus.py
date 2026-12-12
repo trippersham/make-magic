@@ -38,7 +38,15 @@ def lake_root() -> Path:
         return Path(base) if base else (Path.home() / '.local/share/make-magic')
 
 
-def _norm(name: str) -> str:
+def normalize_name(name: str) -> str:
+    """Normalize a card name to its lake lookup key.
+
+    Lowercases, trims, drops a trailing ``|`` variant tail and a trailing ``+``, and
+    collapses internal whitespace. This is the shared name→key rule: the lake registers
+    each card under this key and every consumer resolves against it, so a name written
+    one way matches one stored another. Public because the comparison layer keys its
+    card-meta map the same way.
+    """
     s = name.strip().lower()
     s = s.split('|')[0].strip()
     s = s.rstrip('+ ').strip()
@@ -85,9 +93,9 @@ class Lake:
             oid = str(oid)
             self.oid2type[oid] = tl or ''
             score = self._rank(oid, tl, otxt)
-            self._register_name(_norm(name), oid, score, _name_score)
+            self._register_name(normalize_name(name), oid, score, _name_score)
             if '//' in name:
-                self._register_name(_norm(name.split('//')[0]), oid, score, _name_score)
+                self._register_name(normalize_name(name.split('//')[0]), oid, score, _name_score)
 
     # ------------------------------------------------------------------
 
@@ -116,7 +124,7 @@ class Lake:
     # ------------------------------------------------------------------
 
     def resolve(self, name: str) -> tuple[str | None, str, set[str]]:
-        oid = self.name2oid.get(_norm(name))
+        oid = self.name2oid.get(normalize_name(name))
         if oid is None:
             return None, '', set()
         slugs = self.oid2slugs.get(oid, set())
@@ -164,7 +172,7 @@ def load_manifest(gauntlet_dir: Path) -> dict[str, dict]:
     return {row['file_name']: row for row in json.loads(man_path.read_text())}
 
 
-def gauntlet_decks(gauntlet_dir: Path = GAUNTLET_DIR) -> list[dict]:
+def gauntlet_decks(gauntlet_dir: Path = GAUNTLET_DIR) -> list[dict[str, Any]]:
     """All ``.dck`` decks with bracket labels (manifest.bracket, else bundle fallback)."""
     man = load_manifest(gauntlet_dir)
     out: list[dict] = []
@@ -184,7 +192,7 @@ def gauntlet_decks(gauntlet_dir: Path = GAUNTLET_DIR) -> list[dict]:
     return out
 
 
-def build_deck_from_dck(info: dict, lake: Lake) -> dict:
+def build_deck_from_dck(info: dict[str, Any], lake: Lake) -> dict[str, Any]:
     parsed = parse_dck(info['path'])
     cards, unresolved = [], []
     for name, is_cmd in parsed['_entries']:
@@ -244,22 +252,22 @@ def load_card_meta(root: Path | None = None) -> dict[str, dict[str, Any]]:
             'type_line_full': tl or '',
         }
         score = _meta_score(tl, txt)
-        normed = _norm(name)
+        normed = normalize_name(name)
         if score > _scores.get(normed, -1):
             meta[normed] = rec
             _scores[normed] = score
         if '//' in name:
-            front = _norm(name.split('//')[0])
+            front = normalize_name(name.split('//')[0])
             if score > _scores.get(front, -1):
                 meta[front] = rec
                 _scores[front] = score
     return meta
 
 
-def attach_meta(deck: dict, meta: dict[str, dict]) -> dict:
+def attach_meta(deck: dict[str, Any], meta: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Fill each card's engine-required meta from the lake (idempotent, in place)."""
     for c in deck['cards']:
-        m = meta.get(_norm(c['name']))
+        m = meta.get(normalize_name(c['name']))
         if not c.get('oracle_text'):
             c['oracle_text'] = (m or {}).get('oracle_text', '')
         if m:

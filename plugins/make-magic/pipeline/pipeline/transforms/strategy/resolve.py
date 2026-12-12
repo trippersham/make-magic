@@ -9,6 +9,8 @@ confidence + the T4 degree/power surface + the T5 combo surface).
 
 from __future__ import annotations
 
+from typing import Any
+
 from pipeline.transforms.strategy.assets import StrategyAssets, load_assets
 from pipeline.transforms.strategy.config import StrategyConfig
 from pipeline.transforms.strategy.naming import name_deck
@@ -16,12 +18,12 @@ from pipeline.transforms.strategy.strategy_graph import compute_facts
 
 
 def resolve(
-    deck: dict,
-    combos: list[dict] | None = None,
+    deck: dict[str, Any],
+    combos: list[dict[str, Any]] | None = None,
     *,
     cfg: StrategyConfig | None = None,
     assets: StrategyAssets | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Resolve a deck to its strategy record (facts graph + label + confidence)."""
     if assets is None:
         assets = load_assets(cfg)

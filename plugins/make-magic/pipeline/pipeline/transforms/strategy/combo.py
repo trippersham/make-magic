@@ -64,7 +64,7 @@ def normalize_combo(variant_id: Any, names: Any, oids: Any, result: Any) -> dict
     }
 
 
-def load_combos_from_lake(oracle_parquet_dir: Path | None = None) -> list[dict]:
+def load_combos_from_lake(oracle_parquet_dir: Path | None = None) -> list[dict[str, Any]]:
     """READ-ONLY load of ``normalized/combo.parquet`` → runtime combo dicts.
 
     Resolves the lake path the same way the rest of the pipeline does (via
