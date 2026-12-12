@@ -30,7 +30,7 @@ import enum
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from pipeline.transforms.strategy.assets import is_land
 from pipeline.transforms.strategy.determine_strategy_substantiveness import requirement_for
@@ -126,10 +126,10 @@ class EngineReport:
     state: CompletenessState
     dark_cards: list[str]
     commander_loop: CommanderLoop | None
-    #: Deliberately an open ``dict`` (not ``EngineIsolation``): the raw escape hatch for
-    #: debugging/introspection, read with arbitrary keys. The structured surface is typed
+    #: Deliberately an open ``dict[str, Any]`` (not ``EngineIsolation``): the raw escape hatch
+    #: for debugging/introspection, read with arbitrary keys. The structured surface is typed
     #: everywhere else (producer + ``_characterize_engines``).
-    raw_isolation: dict
+    raw_isolation: dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
@@ -403,11 +403,11 @@ def _assemble_present_combo_edges(
 
 
 def identify_engines(
-    deck: dict,
+    deck: dict[str, Any],
     *,
     store: ProvisionalAttributeStore | None = None,
     store_dir: Path | None = None,
-    combos: list[dict] | None = None,
+    combos: list[dict[str, Any]] | None = None,
 ) -> EngineReport:
     """On-demand engine identification for a deck.
 
@@ -591,5 +591,5 @@ def identify_engines(
         dark_cards=dark_card_names,
         commander_loop=iso.get('commander_loop'),
         # Stored as the open escape-hatch dict (same object; cast, not copied).
-        raw_isolation=cast('dict', iso),
+        raw_isolation=cast('dict[str, Any]', iso),
     )
