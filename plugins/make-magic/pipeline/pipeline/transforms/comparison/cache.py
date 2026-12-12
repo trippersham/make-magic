@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pipeline.transforms.comparison.engine_surface import NormalizedEngine, empty_engine_surface
+from pipeline.transforms.comparison.engine_surface import NormalizedEngine, Surface, empty_engine_surface
 from pipeline.transforms.strategy.engine_cache import (
     _DEFAULT_STORE_DIR as _ENGINE_STORE_DIR,
 )
@@ -112,7 +112,7 @@ class DeckDump:
         """The ``{degree_axes, power_profile, curve}`` surface ``diff_execution`` reads."""
         return {'degree_axes': self.degree_axes, 'power_profile': self.power_profile, 'curve': self.curve}
 
-    def intent_surface(self) -> dict[str, Any]:
+    def intent_surface(self) -> Surface:
         """The ``{engine, card_attributes}`` surface ``intent_diff.diff_intent`` reads."""
         return {'engine': self.engine, 'card_attributes': self.card_attributes}
 
