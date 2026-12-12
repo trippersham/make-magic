@@ -59,6 +59,7 @@ from pipeline.transforms.recommend.contracts import (
     RecommendationResult,
     Verdict,
 )
+from pipeline.transforms.recommend.notes import PENDING_STRENGTH
 from pipeline.transforms.strategy.corpus import lake_root
 
 #: Candidate enrichment seam: ``oracle_id`` list → ``oracle_id`` → facts dict
@@ -211,7 +212,6 @@ def _degraded_verdict(candidate: Candidate) -> Verdict:
 
 #: Appended to every surviving proposal's prose so a caller never reads the degraded
 #: structural verdict as a strength ranking.
-_PENDING_STRENGTH = 'Degraded structural verdict — strength ranking is pending the deck-comparison model.'
 
 
 def _accept(candidate: Candidate, soft_flags: dict[str, str], armed_gates: tuple[str, ...]) -> Candidate:
@@ -225,7 +225,7 @@ def _accept(candidate: Candidate, soft_flags: dict[str, str], armed_gates: tuple
     refs = ', '.join(sorted({s.target_ref for s in candidate.anchors})) or '—'
     prose = (
         f'Fills {len(candidate.anchors)} structural anchor(s) ({refs}); no active hard gate '
-        f'({", ".join(armed_gates)}) rejected it. {_PENDING_STRENGTH}'
+        f'({", ".join(armed_gates)}) rejected it. {PENDING_STRENGTH}'
     )
     return candidate.model_copy(
         update={
