@@ -54,8 +54,7 @@ from typing import Literal
 from pipeline.transforms.recommend.contracts import AnchorKind, Direction, FactSnapshot
 from pipeline.transforms.strategy.assets import StrategyAssets, is_land, load_assets
 from pipeline.transforms.strategy.config import StrategyConfig
-from pipeline.transforms.strategy.derive_card_attributes import derive_card_attributes
-from pipeline.transforms.strategy.distill_strategies import synth_attrs_for
+from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 from pipeline.transforms.strategy.strategy_graph import FactsContext, compute_facts
 
 #: The two saturation verdicts. ``complement`` = the thin side of a lopsided edge
@@ -188,8 +187,7 @@ def _build_incidence(ctx: FactsContext) -> _Incidence:
     for i, card in enumerate(ctx.cards):
         if is_land(card):
             continue
-        closure = {t.lower() for t in card.get('otags', [])}
-        attrs = derive_card_attributes(closure, assets) | synth_attrs_for(card, assets.synth_predicates)
+        attrs = derive_full_card_attributes(card, assets)
         for a in attrs:
             if a in ctx.nodes:
                 by_attr[a].add(i)

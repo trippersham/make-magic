@@ -121,18 +121,16 @@ def card_attributes(deck: dict[str, Any], ctx: LakeContext) -> list[dict[str, An
     """Per-card derived engine attributes, oracle_id-keyed, for layer ④'s join.
 
     Re-homes the spike's per-card attribute derivation onto the SAME one-named-rule the
-    engine uses (``derive_card_attributes`` + ``synth_attrs_for``, ADR 0001), so the
+    engine uses (``derive_full_card_attributes``, ADR 0001), so the
     comparison layer and the engine never read a card's attrs differently. Keyed by
     ``oracle_id`` (never name): a card is ``{oracle_id, name, attrs, mv, type_line,
     commander}``. Does not mutate ``deck``.
     """
-    from pipeline.transforms.strategy.derive_card_attributes import derive_card_attributes
-    from pipeline.transforms.strategy.distill_strategies import synth_attrs_for
+    from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 
     out: list[dict[str, Any]] = []
     for c in deck.get('cards', []):
-        closure = {t.lower() for t in c.get('otags', [])}
-        attrs = derive_card_attributes(closure, ctx.assets) | synth_attrs_for(c, ctx.assets.synth_predicates)
+        attrs = derive_full_card_attributes(c, ctx.assets)
         out.append(
             {
                 'oracle_id': c.get('oracle_id'),
