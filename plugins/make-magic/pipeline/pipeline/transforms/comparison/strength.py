@@ -384,7 +384,19 @@ def marginal_participation(
     if candidate_oracle_id in deck_oids:
         return MarginalParticipation(anchor_event=anchor_event)
 
-    cand = _candidate_card(candidate_oracle_id, card=candidate_card, lake=lake)
+    # Lake path (#139 / #161): recover name/cmc AND oracle_text/keywords for a lake-only
+    # candidate, so its text-/keyword-derived synth attrs survive into the delta — without
+    # meta_by_oid the lake fallback zeroes them, understating delta_support/commander_coupled
+    # (mirrors strength()'s meta_by_oid build).
+    meta_by_oid: dict[str, dict[str, Any]] = {}
+    if candidate_card is None:
+        from pipeline.transforms.strategy import corpus
+
+        for m in corpus.load_card_meta().values():
+            moid = m.get('oracle_id')
+            if moid:
+                meta_by_oid.setdefault(str(moid), m)
+    cand = _candidate_card(candidate_oracle_id, card=candidate_card, lake=lake, meta_by_oid=meta_by_oid)
     # R-ROOT — compare DERIVED candidate attrs against DERIVED engine objects (relay hubs,
     # per-event producer/consumer families, commander attrs are ALL derived). Raw otags
     # false-negative commander coupling, under-count anchorless role mass, and can never
