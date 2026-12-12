@@ -343,6 +343,13 @@ def marginal_participation(
     sums the units whose member attrs intersect the supplied family (the caller OWNS it).
     Mutually exclusive with ``anchor_event`` (both ⇒ ``ValueError``); ``anchor_event`` stays
     ``None`` on the record when role_attrs-scoped (role_attrs carries no event name).
+
+    Pending wiring — this is "entry point 2" of the strength model (ADR 0027), the deferred
+    companion to :func:`strength`. It is exercised today only by its tests, not yet called on
+    any runtime path, but is kept deliberately as roadmapped work. It measures a quantity
+    DISTINCT from the anchor snapshot — an engine-participation *delta* from re-electing with the
+    card added, not the snapshot's incidence — so the two are not interchangeable. Preserve it;
+    retire it only through the API-deprecation process, never a dead-code sweep.
     """
     if anchor_event is not None and role_attrs is not None:
         raise ValueError('anchor_event and role_attrs are mutually exclusive — pass at most one scope')

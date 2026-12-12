@@ -95,6 +95,11 @@ def mv_residual(
 
     Positive = the card packs more value than a typical card of its mana value (above rate);
     negative = below rate. Uses the authored per-bucket expected-V; an absent bucket ⇒ 0.
+
+    Pending wiring — the companion value-density diagnostic to :func:`value_density` (ADR 0027,
+    research §5). Exercised today only by its tests, not yet called on any runtime path, but kept
+    deliberately as the authored over/under-rate reading. Preserve it; retire it only through the
+    API-deprecation process, never a dead-code sweep.
     """
     t = table or load_value_table()
     v = value_sum(attrs, table=t)
