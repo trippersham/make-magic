@@ -1,3 +1,4 @@
+# pyright: strict
 """Phase 5: strength ranking — flips the degraded structural order to ``strength_model``.
 
 Generation produces the structural pool and judgment gates it (Phases 3/4); this
@@ -28,15 +29,37 @@ without a lake or the Scryfall cache; the default path uses the real ``strength(
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from typing import Any, Protocol
 
 from pipeline.transforms.comparison.contracts import StrengthRecord
 from pipeline.transforms.recommend.contracts import Candidate, Rationale, RecommendationResult, Verdict
 from pipeline.transforms.recommend.notes import DEGRADED_ORDER_NOTE, PENDING_STRENGTH
 
-#: The injectable strength scorer: ``(deck, candidate_oracle_ids, **kw) -> {oid: StrengthRecord}``.
-#: The default is the comparison engine's ``strength()``; tests inject a fixture.
-StrengthFn = Callable[..., dict[str, StrengthRecord]]
+
+class StrengthFn(Protocol):
+    """The recommend → comparison scorer seam (I3).
+
+    Typing the call shape (not an erased ``Callable[..., …]``) makes an arg/kwarg mismatch
+    between this consumer and the comparison engine's ``strength()`` visible to the type
+    checker — the one boundary where a refactor silently breaks. The default is the real
+    ``strength()``; tests inject a fixture. ``deck`` and ``oracle_ids`` are positional (the
+    scorer names its first parameter ``deck_or_dump``, so they are positional-only here);
+    the rest are keyword, matching ``strength()``'s keyword surface.
+    """
+
+    def __call__(
+        self,
+        deck: dict[str, Any],
+        oracle_ids: list[str],
+        /,
+        *,
+        anchor_event: str | None = ...,
+        strength_data: dict[str, Any] | None = ...,
+        candidate_cards: dict[str, dict[str, Any]] | None = ...,
+        combo_oracle_ids: set[str] | None = ...,
+        assets: object = ...,
+    ) -> dict[str, StrengthRecord]: ...
+
 
 #: Sentence stems this phase appends to a candidate's prose once strength is wired.
 #: Stripping them (together with the shared :data:`PENDING_STRENGTH` disclaimer)
@@ -52,7 +75,9 @@ def _default_strength_fn() -> StrengthFn:
     return strength
 
 
-def _sort_key(record: StrengthRecord | None, name: str, oracle_id: str) -> tuple:
+def _sort_key(
+    record: StrengthRecord | None, name: str, oracle_id: str
+) -> tuple[int, float, int, tuple[bool, int], float, str, str]:
     """Deterministic strength order (ascending sort ⇒ strongest first).
 
     The key is total: no two distinct candidates ever tie, because ``oracle_id`` (the
@@ -133,11 +158,11 @@ def _reranked_rationale(rationale: Rationale | None, record: StrengthRecord | No
 
 def rank_result(
     result: RecommendationResult,
-    deck: dict,
+    deck: dict[str, Any],
     *,
     strength_fn: StrengthFn | None = None,
-    strength_data: dict | None = None,
-    candidate_cards: dict[str, dict] | None = None,
+    strength_data: dict[str, Any] | None = None,
+    candidate_cards: dict[str, dict[str, Any]] | None = None,
     combo_oracle_ids: set[str] | None = None,
     anchor_event: str | None = None,
     assets: object = None,

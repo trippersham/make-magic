@@ -162,7 +162,7 @@ def _role_attrs(anchor_event: str | None, assets: Any) -> set[str] | None:
 
 
 def strength(
-    deck_or_dump: dict,
+    deck_or_dump: dict[str, Any],
     candidate_oracle_ids: list[str],
     *,
     anchor_event: str | None = None,
@@ -170,7 +170,7 @@ def strength(
     strength_data: dict[str, StrengthData] | None = None,
     cache_path: str | None = None,
     combo_oracle_ids: set[str] | None = None,
-    candidate_cards: dict[str, dict] | None = None,
+    candidate_cards: dict[str, dict[str, Any]] | None = None,
     assets: Any = None,
     lake: Any = None,
     value_table: dict[str, Any] | None = None,
