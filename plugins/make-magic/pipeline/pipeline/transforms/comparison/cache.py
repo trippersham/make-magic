@@ -137,7 +137,7 @@ class DeckDump:
             degree_axes=d.get('degree_axes', {}),
             power_profile=d.get('power_profile', {}),
             curve=d.get('curve', {}),
-            engine=d.get('engine', {}),
+            engine=d.get('engine') or empty_engine_surface(),
             card_attributes=d.get('card_attributes', []),
             identity_gap=d.get('identity_gap'),
             n_win_combos=d.get('n_win_combos', 0),

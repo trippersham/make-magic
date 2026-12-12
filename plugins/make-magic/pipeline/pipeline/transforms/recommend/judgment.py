@@ -210,10 +210,6 @@ def _degraded_verdict(candidate: Candidate) -> Verdict:
     return 'consider' if len(candidate.anchors) >= 2 else 'marginal'
 
 
-#: Appended to every surviving proposal's prose so a caller never reads the degraded
-#: structural verdict as a strength ranking.
-
-
 def _accept(candidate: Candidate, soft_flags: dict[str, str], armed_gates: tuple[str, ...]) -> Candidate:
     """Attach the degraded survivor rationale, preserving the candidate's anchors.
 

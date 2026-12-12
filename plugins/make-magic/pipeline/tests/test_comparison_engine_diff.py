@@ -218,3 +218,13 @@ def test_empty_surfaces_are_safe() -> None:
     assert d.regime_a == d.regime_b == REGIME_MASS
     assert d.unit_deltas == []
     assert d.a_cycle_events == [] and d.b_cycle_events == []
+
+
+def test_partial_commander_loop_is_tolerated() -> None:
+    """diff_engine with a commander_loop missing keys (or a None reach-back) renders a
+    reading instead of crashing (review #3)."""
+    d = diff_engine({'commander_loop': {'closes': True}}, {})
+    assert isinstance(d, EngineDiff)
+    assert d.a_loop_closes is True
+    assert d.a_reaches_back == []
+    assert isinstance(diff_engine({'commander_loop': {'closes': True, 'reaches_back_to': None}}, {}), EngineDiff)

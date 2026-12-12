@@ -93,8 +93,10 @@ def _candidate_card(
     if card is not None:
         return {**card, 'oracle_id': oracle_id, 'role': None}
     # Reached only on the lake path, where the caller (strength / marginal_participation)
-    # has already resolved a real lake — a card absent from the injected pool needs it.
-    assert lake is not None
+    # has already resolved a real lake — a card absent from the injected pool needs it. A
+    # guard (not an assert: survives ``python -O`` and names the invariant) narrows the type.
+    if lake is None:
+        raise ValueError('_candidate_card lake path requires a resolved lake')
     slugs = sorted(lake.oid2slugs.get(oracle_id, set()))
     type_line = lake.oid2type.get(oracle_id, '')
     meta = (meta_by_oid or {}).get(oracle_id, {})
