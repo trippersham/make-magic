@@ -19,6 +19,7 @@ from typing import Any
 
 import pipeline.transforms.comparison.cache as dump_cache
 from pipeline.transforms.comparison.cache import DeckDump
+from pipeline.transforms.comparison.engine_surface import NormalizedEngine, NormalizedEventEntry
 from pipeline.transforms.comparison.execution_diff import deck_curve
 
 #: otags that mark a card as ramp (for the early-ramp curve proxy); the engine's
@@ -80,7 +81,7 @@ def engine_surface_from_facts(
     facts_engines: dict[str, Any],
     *,
     augmented_isolation: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> NormalizedEngine:
     """Normalize ``facts['engines']`` into the layer-② / ④ engine surface.
 
     Reads the structure-only engine facts: ``convergent_event_components`` (the SCC
@@ -96,7 +97,7 @@ def engine_surface_from_facts(
     consumer attrs (+ mass / kind) — the stable anchor layer ④ joins cards against.
     """
     eu = augmented_isolation if augmented_isolation is not None else (facts_engines.get('engine_units') or {})
-    events: dict[str, dict[str, Any]] = {}
+    events: dict[str, NormalizedEventEntry] = {}
     for e in eu.get('engines') or []:
         events[e['event']] = {
             'producers': sorted(e.get('producers', [])),

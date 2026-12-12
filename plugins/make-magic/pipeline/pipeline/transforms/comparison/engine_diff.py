@@ -1,3 +1,4 @@
+# pyright: strict
 """Layer ② — engine diff: how two decks GENERATE and CLOSE, regime-switched.
 
 Identity (layer ①) says *what a deck is*; this layer says *how its engine runs*.
@@ -34,6 +35,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from pipeline.transforms.comparison.engine_surface import NormalizedEngine
+from pipeline.transforms.strategy.engine_types import CommanderLoop, RankedUnit
+
 #: Minimum distinct events for a convergent component to count as a true multi-event
 #: cycle (the loop-regime signal). A single-event component is a lone payoff, not a grind.
 _MIN_CYCLE_EVENTS = 2
@@ -46,19 +50,19 @@ REGIME_LOOP = 'loop'
 REGIME_MASS = 'mass'
 
 
-def _components(engine: dict[str, Any]) -> list[dict[str, Any]]:
+def _components(engine: NormalizedEngine) -> list[dict[str, Any]]:
     return engine.get('convergent_event_components') or []
 
 
-def _ranked_units(engine: dict[str, Any]) -> list[dict[str, Any]]:
+def _ranked_units(engine: NormalizedEngine) -> list[RankedUnit]:
     return engine.get('ranked_units') or []
 
 
-def _commander_loop(engine: dict[str, Any]) -> dict[str, Any]:
+def _commander_loop(engine: NormalizedEngine) -> CommanderLoop | dict[str, Any]:
     return engine.get('commander_loop') or {}
 
 
-def heaviest_cycle(engine: dict[str, Any]) -> dict[str, Any] | None:
+def heaviest_cycle(engine: NormalizedEngine) -> dict[str, Any] | None:
     """The heaviest *multi-event* convergent component (the grind cycle), or None.
 
     ``convergent_event_components`` is already sorted heaviest/most-eventful first by
@@ -72,7 +76,7 @@ def heaviest_cycle(engine: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def classify_regime(engine: dict[str, Any]) -> str:
+def classify_regime(engine: NormalizedEngine) -> str:
     """The engine regime of one deck: :data:`REGIME_LOOP` or :data:`REGIME_MASS`.
 
     A deck is in the **loop** regime when it has a true multi-event convergent cycle
@@ -85,7 +89,7 @@ def classify_regime(engine: dict[str, Any]) -> str:
     return REGIME_LOOP if heaviest_cycle(engine) is not None else REGIME_MASS
 
 
-def is_certified_infinite(engine: dict[str, Any]) -> bool:
+def is_certified_infinite(engine: NormalizedEngine) -> bool:
     """Whether ANY ranked unit carries the ``recursive:true`` certification (#90).
 
     The framework represents a grind loop as *structure* (convergent component +
@@ -175,7 +179,7 @@ class EngineDiff:
     reading: str
 
 
-def _units_by_event(engine: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _units_by_event(engine: NormalizedEngine) -> dict[str, RankedUnit]:
     return {u['event']: u for u in _ranked_units(engine)}
 
 
@@ -183,7 +187,7 @@ def _round(x: Any) -> float | None:
     return None if x is None else round(float(x), _MASS_DP)
 
 
-def unit_deltas(a_engine: dict[str, Any], b_engine: dict[str, Any]) -> list[UnitDelta]:
+def unit_deltas(a_engine: NormalizedEngine, b_engine: NormalizedEngine) -> list[UnitDelta]:
     """Per-event ranked-unit deltas (A → B), heaviest combined mass first.
 
     Tags a shared event ``shifted`` when its formation mode or recursive flag moved
@@ -226,17 +230,17 @@ def unit_deltas(a_engine: dict[str, Any], b_engine: dict[str, Any]) -> list[Unit
     return rows
 
 
-def _cycle_events(engine: dict[str, Any]) -> list[str]:
+def _cycle_events(engine: NormalizedEngine) -> list[str]:
     cyc = heaviest_cycle(engine)
     return list(cyc.get('events', [])) if cyc else []
 
 
-def _cycle_weight(engine: dict[str, Any]) -> float | None:
+def _cycle_weight(engine: NormalizedEngine) -> float | None:
     cyc = heaviest_cycle(engine)
     return _round(cyc.get('weight')) if cyc else None
 
 
-def _loop_reading(name: str, engine: dict[str, Any]) -> str:
+def _loop_reading(name: str, engine: NormalizedEngine) -> str:
     """One deck's loop-regime reading: the convergent cycle + closing commander loop."""
     cyc = heaviest_cycle(engine)
     cl = _commander_loop(engine)
@@ -254,7 +258,7 @@ def _loop_reading(name: str, engine: dict[str, Any]) -> str:
     return f'{name}: convergent cycle over {{{evs}}} (weight {weight}); {loop}; relay hubs: {hubs}{certified}'
 
 
-def _mass_reading(name: str, engine: dict[str, Any]) -> str:
+def _mass_reading(name: str, engine: NormalizedEngine) -> str:
     """One deck's mass-regime reading: the top ranked payoff units by mass."""
     units = sorted(_ranked_units(engine), key=lambda u: -float(u.get('mass', 0.0)))[:3]
     if not units:
@@ -264,7 +268,7 @@ def _mass_reading(name: str, engine: dict[str, Any]) -> str:
 
 
 def _reading(
-    name_a: str, a_engine: dict[str, Any], name_b: str, b_engine: dict[str, Any], regime_a: str, regime_b: str
+    name_a: str, a_engine: NormalizedEngine, name_b: str, b_engine: NormalizedEngine, regime_a: str, regime_b: str
 ) -> str:
     """The short, regime-switched human reading for the pair."""
     read_a = _loop_reading(name_a, a_engine) if regime_a == REGIME_LOOP else _mass_reading(name_a, a_engine)
@@ -277,8 +281,8 @@ def _reading(
 
 
 def diff_engine(
-    a_engine: dict[str, Any],
-    b_engine: dict[str, Any],
+    a_engine: NormalizedEngine,
+    b_engine: NormalizedEngine,
     *,
     a_name: str = 'A',
     b_name: str = 'B',

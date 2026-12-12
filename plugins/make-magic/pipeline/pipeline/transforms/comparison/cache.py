@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pipeline.transforms.comparison.engine_surface import NormalizedEngine, empty_engine_surface
 from pipeline.transforms.strategy.engine_cache import (
     _DEFAULT_STORE_DIR as _ENGINE_STORE_DIR,
 )
@@ -100,7 +101,7 @@ class DeckDump:
     degree_axes: dict[str, Any]
     power_profile: dict[str, Any]
     curve: dict[str, Any]
-    engine: dict[str, Any] = field(default_factory=dict)
+    engine: NormalizedEngine = field(default_factory=empty_engine_surface)
     card_attributes: list[dict[str, Any]] = field(default_factory=list)
     identity_gap: float | None = None
     n_win_combos: int = 0
