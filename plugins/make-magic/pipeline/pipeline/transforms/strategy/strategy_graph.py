@@ -43,7 +43,7 @@ from pipeline.transforms.strategy.derive_card_attributes import derive_card_attr
 from pipeline.transforms.strategy.derive_card_events import RelayEntry
 from pipeline.transforms.strategy.determine_strategy_substantiveness import determine_event
 from pipeline.transforms.strategy.distill_strategies import synth_attrs_for
-from pipeline.transforms.strategy.engine_types import CommanderLoop, EngineEntry, RankedUnit
+from pipeline.transforms.strategy.engine_types import CommanderLoop, EngineEntry, EngineIsolation, RankedUnit
 from pipeline.transforms.strategy.query import CardView
 from pipeline.transforms.strategy.tribes import compute_tribes, creature_subtypes
 
@@ -313,7 +313,7 @@ def elect_engine_units(
     earned_archetypes: set[str] | None = None,
     combo_event_edges: list[tuple[str, str]] | None = None,
     gate_carriers: frozenset[str] | None = None,
-) -> dict:
+) -> EngineIsolation:
     """STRUCTURE-ONLY a-priori engine isolation over the DIRECTED event graph.
 
     Where ``convergent_event_components`` fuses everything weakly-connected into

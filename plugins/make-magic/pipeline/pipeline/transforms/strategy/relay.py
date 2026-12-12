@@ -63,6 +63,7 @@ from collections import defaultdict
 from pipeline.transforms.strategy.assets import StrategyAssets
 from pipeline.transforms.strategy.derive_card_events import RelayEntry
 from pipeline.transforms.strategy.edge_roles import EventEffect, get_role
+from pipeline.transforms.strategy.engine_types import EngineIsolation
 from pipeline.transforms.strategy.machine_vocab import ProvisionalAttributeStore
 from pipeline.transforms.strategy.strategy_graph import elect_engine_units
 
@@ -253,7 +254,7 @@ def elect_engine_units_with_relay(
     combo_event_edges: list[tuple[str, str]] | None = None,
     matched_store_attrs: frozenset[str] | None = None,
     gate_carriers: frozenset[str] | None = None,
-) -> dict:
+) -> EngineIsolation:
     """Run ``elect_engine_units`` over the relay-augmented event graph.
 
     This is the on-demand engine-identification entry point.  It builds event
