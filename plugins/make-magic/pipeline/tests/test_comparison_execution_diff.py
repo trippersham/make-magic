@@ -103,3 +103,14 @@ def test_unpack_pool_entry_bare_name() -> None:
 def test_unpack_pool_entry_short_sequence_yields_none_oid() -> None:
     """A 1-element sequence (never produced by the dump) yields ``oid=None``, not IndexError."""
     assert unpack_pool_entry(['Sol Ring']) == ('Sol Ring', None)
+
+
+def test_unpack_empty_sequence_raises() -> None:
+    """An empty sequence is not a pool entry (the dump never emits one) — it raises,
+    matching the corrected docstring contract (review #4)."""
+    raised = False
+    try:
+        unpack_pool_entry([])
+    except IndexError:
+        raised = True
+    assert raised

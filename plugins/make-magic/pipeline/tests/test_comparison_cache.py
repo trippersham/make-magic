@@ -138,3 +138,13 @@ def test_record_to_from_record_is_stable() -> None:
     record = make_record('d', 'Name', deck, _dump('z'))
     rebuilt = DumpCacheRecord.from_record(record.to_record())
     assert rebuilt == record
+
+
+def test_from_dict_engine_default_matches_field_default() -> None:
+    """A legacy dump dict (no ``engine``) rehydrates to the SAME empty engine surface the
+    field default produces — ``from_dict`` and the constructor must agree (review #1)."""
+    from pipeline.transforms.comparison.engine_surface import empty_engine_surface
+
+    legacy = {'semantic_dump': {}, 'degree_axes': {}, 'power_profile': {}, 'curve': {}}
+    assert DeckDump.from_dict(legacy).engine == empty_engine_surface()
+    assert DeckDump(**legacy) == DeckDump.from_dict(legacy)

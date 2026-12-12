@@ -35,7 +35,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pipeline.transforms.comparison.engine_surface import NormalizedEngine, NormalizedEventEntry, Surface
+from pipeline.transforms.comparison.engine_surface import (
+    NormalizedEngine,
+    NormalizedEventEntry,
+    Surface,
+    empty_engine_surface,
+)
 
 #: A per-event |A-B| participation-value gap at/above this is a *divergent* event (the
 #: spike's threshold); the deck that invests more carries the intent.
@@ -120,8 +125,8 @@ def _signature_cards(
     supplied (strength / value-density), else participation value then MV.
     """
     mem = _events(engine).get(event)
-    producers = set(mem['producers']) if mem else set[str]()
-    consumers = set(mem['consumers']) if mem else set[str]()
+    producers = set(mem.get('producers') or []) if mem else set[str]()
+    consumers = set(mem.get('consumers') or []) if mem else set[str]()
     relay = _relay_hubs(engine)
     out: list[IntentCard] = []
     for c in cards:
@@ -261,10 +266,10 @@ def diff_intent(
     ``a_ranker`` / ``b_ranker`` are the optional Phase-2 strength ranking aid for each
     deck's signature cards; omit them for participation-order discovery.
     """
-    a_engine = a_surface['engine']
-    b_engine = b_surface['engine']
-    a_cards = a_surface['card_attributes']
-    b_cards = b_surface['card_attributes']
+    a_engine = a_surface.get('engine') or empty_engine_surface()
+    b_engine = b_surface.get('engine') or empty_engine_surface()
+    a_cards = a_surface.get('card_attributes') or []
+    b_cards = b_surface.get('card_attributes') or []
 
     a_prof = event_investment(a_engine, a_cards)
     b_prof = event_investment(b_engine, b_cards)

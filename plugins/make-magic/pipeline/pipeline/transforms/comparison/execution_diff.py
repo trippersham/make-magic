@@ -61,8 +61,9 @@ def unpack_pool_entry(entry: Any) -> tuple[Any, Any | None]:
     """A semantic-dump ``pool`` entry → ``(name, oracle_id)``.
 
     The dump's ``pool`` layer emits ``[name, oracle_id]`` pairs; a bare name (no oid)
-    yields ``(name, None)``. A sequence shorter than two — which the dump never produces —
-    also yields ``oid=None`` rather than raising, so every pool reader shares one contract.
+    yields ``(name, None)``, and a 1-element sequence yields ``(name, None)`` too. An empty
+    sequence is not a pool entry — the dump never emits one — and raises ``IndexError``, so
+    every real pool reader shares one contract.
     """
     if isinstance(entry, (list, tuple)):
         return entry[0], (entry[1] if len(entry) > 1 else None)

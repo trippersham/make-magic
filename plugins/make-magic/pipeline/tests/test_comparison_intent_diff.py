@@ -135,3 +135,19 @@ def test_empty_surfaces_are_safe() -> None:
     assert d.events == []
     assert d.divergent_events == []
     assert 'invest alike' in d.reading
+
+
+def test_missing_or_none_surface_keys_are_tolerated() -> None:
+    """diff_intent is publicly reachable with partial surfaces; a missing or None
+    ``engine``/``card_attributes`` yields an empty diff, not a crash (review #2)."""
+    assert diff_intent({}, {}).events == []
+    assert diff_intent({'engine': None, 'card_attributes': None}, {}).events == []
+
+
+def test_partial_event_membership_is_tolerated() -> None:
+    """An event entry missing its ``consumers`` list does not crash signature discovery
+    (review #2) — the producer side still participates."""
+    engine = {'events': {'draw': {'producers': ['ramp']}}}  # no 'consumers' key
+    cards = [_card('o1', 'Sol Ring', ['ramp'], 1.0)]
+    d = diff_intent({'engine': engine, 'card_attributes': cards}, {'engine': {}, 'card_attributes': []})
+    assert isinstance(d, IntentDiff)
