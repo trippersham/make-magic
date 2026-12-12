@@ -1,3 +1,4 @@
+# pyright: strict
 """Per-card strength — the two entry points the card-recommendation sibling calls.
 
 Ranking / strength is OWNED here (the recommendation side generates candidates; this
@@ -26,7 +27,7 @@ the lake / bundled assets. All identity joins are by **oracle_id**, never name.
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pipeline.transforms.comparison.contracts import (
     MarginalParticipation,
@@ -36,6 +37,11 @@ from pipeline.transforms.comparison.contracts import (
 )
 from pipeline.transforms.comparison.strength_fetch import StrengthData, load_cache, strength_cache_path
 from pipeline.transforms.comparison.value_density import value_density
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.assets import StrategyAssets
+    from pipeline.transforms.strategy.corpus import Lake
+    from pipeline.transforms.strategy.machine_vocab import ProvisionalAttributeStore
 
 # --------------------------------------------------------------------------- #
 # Candidate / deck resolution helpers.
@@ -56,7 +62,7 @@ def _mv(x: Any) -> float:
     return v if math.isfinite(v) else 0.0
 
 
-def _derive_attrs(otags: list[str], assets: Any, card: dict | None = None) -> set[str]:
+def _derive_attrs(otags: list[str], assets: StrategyAssets, card: dict[str, Any] | None = None) -> set[str]:
     """otag closure → engine attribute set (the one-named derivation the engine uses)."""
     from pipeline.transforms.strategy.distill_strategies import synth_attrs_for
     from pipeline.transforms.strategy.strategy_graph import derive_card_attributes
@@ -71,10 +77,10 @@ def _derive_attrs(otags: list[str], assets: Any, card: dict | None = None) -> se
 def _candidate_card(
     oracle_id: str,
     *,
-    card: dict | None,
-    lake: Any,
-    meta_by_oid: dict[str, dict] | None = None,
-) -> dict:
+    card: dict[str, Any] | None,
+    lake: Lake | None,
+    meta_by_oid: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Build a deck-card dict for a candidate oracle_id (injected ``card`` wins).
 
     Lake path: attrs/type_line from the lake's oracle_id index; ``name``/``cmc`` from
@@ -85,6 +91,9 @@ def _candidate_card(
     """
     if card is not None:
         return {**card, 'oracle_id': oracle_id, 'role': None}
+    # Reached only on the lake path, where the caller (strength / marginal_participation)
+    # has already resolved a real lake — a card absent from the injected pool needs it.
+    assert lake is not None
     slugs = sorted(lake.oid2slugs.get(oracle_id, set()))
     type_line = lake.oid2type.get(oracle_id, '')
     meta = (meta_by_oid or {}).get(oracle_id, {})
@@ -100,7 +109,7 @@ def _candidate_card(
     }
 
 
-def _as_deck(deck_or_dump: dict, *, lake: Any = None) -> dict:
+def _as_deck(deck_or_dump: dict[str, Any], *, lake: Lake | None = None) -> dict[str, Any]:
     """Accept a deck dict (has ``cards``) or a semantic dump (has ``pool``)."""
     if 'cards' in deck_or_dump:
         return deck_or_dump
@@ -111,9 +120,14 @@ def _as_deck(deck_or_dump: dict, *, lake: Any = None) -> dict:
         from pipeline.transforms.strategy import corpus
 
         lake = corpus.Lake()
-    cards = []
+    cards: list[dict[str, Any]] = []
     for entry in pool:
-        name, oid = (entry[0], entry[1]) if isinstance(entry, list | tuple) else (entry, None)
+        # ``pool`` entries are ``[name, oid]`` pairs or a bare name; ``isinstance`` narrows an
+        # ``Any`` entry to a bare ``list``/``tuple`` (Unknown element), so pin the pair to Any.
+        pair = cast(
+            'tuple[Any, Any | None]', (entry[0], entry[1]) if isinstance(entry, list | tuple) else (entry, None)
+        )
+        name, oid = pair
         slugs = sorted(lake.oid2slugs.get(str(oid), set())) if oid else []
         cards.append(
             {'name': name, 'otags': slugs, 'type_line': lake.oid2type.get(str(oid), ''), 'oracle_id': oid, 'role': None}
@@ -121,7 +135,7 @@ def _as_deck(deck_or_dump: dict, *, lake: Any = None) -> dict:
     return {'cards': cards}
 
 
-def _commander_attrs_derived(deck: dict, assets: Any) -> set[str]:
+def _commander_attrs_derived(deck: dict[str, Any], assets: StrategyAssets) -> set[str]:
     """Command-zone attributes DERIVED (otag closure + synth), the same engine derivation.
 
     Commander coupling must compare DERIVED candidate attrs against DERIVED commander attrs
@@ -135,7 +149,7 @@ def _commander_attrs_derived(deck: dict, assets: Any) -> set[str]:
     return out
 
 
-def _role_attrs(anchor_event: str | None, assets: Any) -> set[str] | None:
+def _role_attrs(anchor_event: str | None, assets: StrategyAssets) -> set[str] | None:
     """The attribute family that produces ``anchor_event`` — the role scope for value-density.
 
     ``None`` (no anchor) ⇒ a whole-card density (global). The producer list is the engine's
@@ -171,8 +185,8 @@ def strength(
     cache_path: str | None = None,
     combo_oracle_ids: set[str] | None = None,
     candidate_cards: dict[str, dict[str, Any]] | None = None,
-    assets: Any = None,
-    lake: Any = None,
+    assets: StrategyAssets | None = None,
+    lake: Lake | None = None,
     value_table: dict[str, Any] | None = None,
 ) -> dict[str, StrengthRecord]:
     """Rank an external candidate pool for a role; returns ``{oracle_id: StrengthRecord}``.
@@ -215,7 +229,7 @@ def strength(
     combo_oracle_ids = combo_oracle_ids or set()
     candidate_cards = candidate_cards or {}
 
-    meta_by_oid: dict[str, dict] = {}
+    meta_by_oid: dict[str, dict[str, Any]] = {}
     if not all(oid in candidate_cards for oid in candidate_oracle_ids):
         from pipeline.transforms.strategy import corpus
 
@@ -276,18 +290,22 @@ def strength(
 # --------------------------------------------------------------------------- #
 
 
-def _iso(deck: dict, *, store: Any, combos: list[dict] | None) -> dict:
+def _iso(
+    deck: dict[str, Any], *, store: ProvisionalAttributeStore, combos: list[dict[str, Any]] | None
+) -> dict[str, Any]:
     """Run the real engine and return its isolation dict (reused, never re-walked)."""
     from pipeline.transforms.strategy.engine_report import identify_engines
 
     return identify_engines(deck, store=store, combos=combos).raw_isolation
 
 
-def _members_by_event(iso: dict) -> dict[str, set[str]]:
+def _members_by_event(iso: dict[str, Any]) -> dict[str, set[str]]:
     return {e['event']: set(e.get('producers', [])) | set(e.get('consumers', [])) for e in iso.get('engines', [])}
 
 
-def _role_mass(iso: dict, cand_attrs: set[str], anchor_event: str | None, role_attrs: set[str] | None = None) -> float:
+def _role_mass(
+    iso: dict[str, Any], cand_attrs: set[str], anchor_event: str | None, role_attrs: set[str] | None = None
+) -> float:
     """Total elected mass attributable to the role.
 
     Three scopes, in precedence order: a caller-supplied ``role_attrs`` family (units whose
@@ -304,28 +322,28 @@ def _role_mass(iso: dict, cand_attrs: set[str], anchor_event: str | None, role_a
     return float(sum(u['mass'] for u in units if mem.get(u['event'], set()) & cand_attrs))
 
 
-def _closes(iso: dict) -> bool:
+def _closes(iso: dict[str, Any]) -> bool:
     cl = iso.get('commander_loop')
     return bool(cl and cl.get('closes'))
 
 
-def _recursive_anchor(iso: dict, anchor_event: str | None) -> bool:
+def _recursive_anchor(iso: dict[str, Any], anchor_event: str | None) -> bool:
     return any(
         u.get('recursive') and (anchor_event is None or u['event'] == anchor_event) for u in iso.get('ranked_units', [])
     )
 
 
 def marginal_participation(
-    deck_or_dump: dict,
+    deck_or_dump: dict[str, Any],
     candidate_oracle_id: str,
     *,
     anchor_event: str | None = None,
     role_attrs: set[str] | None = None,
-    candidate_card: dict | None = None,
-    store: Any = None,
-    combos: list[dict] | None = None,
-    lake: Any = None,
-    assets: Any = None,
+    candidate_card: dict[str, Any] | None = None,
+    store: ProvisionalAttributeStore | None = None,
+    combos: list[dict[str, Any]] | None = None,
+    lake: Lake | None = None,
+    assets: StrategyAssets | None = None,
 ) -> MarginalParticipation:
     """Engine-participation delta of adding ``candidate_oracle_id`` to the deck.
 

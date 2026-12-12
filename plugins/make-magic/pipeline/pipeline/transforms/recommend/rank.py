@@ -57,7 +57,7 @@ class StrengthFn(Protocol):
         strength_data: dict[str, Any] | None = ...,
         candidate_cards: dict[str, dict[str, Any]] | None = ...,
         combo_oracle_ids: set[str] | None = ...,
-        assets: object = ...,
+        assets: Any = ...,
     ) -> dict[str, StrengthRecord]: ...
 
 

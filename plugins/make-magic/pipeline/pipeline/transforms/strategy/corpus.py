@@ -17,6 +17,7 @@ import logging
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger('make_magic.transforms.strategy.corpus')
 
@@ -214,7 +215,7 @@ def _meta_score(type_line: str | None, oracle_text: str | None) -> int:
     return s
 
 
-def load_card_meta(root: Path | None = None) -> dict[str, dict]:
+def load_card_meta(root: Path | None = None) -> dict[str, dict[str, Any]]:
     """Read-only name → {oracle_text, cmc, keywords, color_identity, …} from the lake.
 
     When multiple rows share the same normalized name (e.g. a real card and an
