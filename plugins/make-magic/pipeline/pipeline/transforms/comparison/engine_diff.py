@@ -58,8 +58,8 @@ def _ranked_units(engine: NormalizedEngine) -> list[RankedUnit]:
     return engine.get('ranked_units') or []
 
 
-def _commander_loop(engine: NormalizedEngine) -> CommanderLoop | dict[str, Any]:
-    return engine.get('commander_loop') or {}
+def _commander_loop(engine: NormalizedEngine) -> CommanderLoop | None:
+    return engine.get('commander_loop')
 
 
 def heaviest_cycle(engine: NormalizedEngine) -> dict[str, Any] | None:
@@ -247,8 +247,8 @@ def _loop_reading(name: str, engine: NormalizedEngine) -> str:
     evs = ', '.join(cyc.get('events', [])) if cyc else '—'
     weight = cyc.get('weight') if cyc else None
     hubs = ', '.join(engine.get('relay_hubs') or []) or 'none'
-    closes = cl.get('closes')
-    back = ', '.join(cl.get('reaches_back_to') or []) or 'none'
+    closes = cl['closes'] if cl else None
+    back = ', '.join(cl['reaches_back_to'] if cl else []) or 'none'
     certified = (
         ' (certified-infinite)'
         if is_certified_infinite(engine)
@@ -309,10 +309,10 @@ def diff_engine(
         shared_cycle_events=sorted(a_set & b_set),
         added_cycle_events=sorted(b_set - a_set),
         dropped_cycle_events=sorted(a_set - b_set),
-        a_loop_closes=bool(a_cl.get('closes')),
-        b_loop_closes=bool(b_cl.get('closes')),
-        a_reaches_back=list(a_cl.get('reaches_back_to') or []),
-        b_reaches_back=list(b_cl.get('reaches_back_to') or []),
+        a_loop_closes=bool(a_cl and a_cl['closes']),
+        b_loop_closes=bool(b_cl and b_cl['closes']),
+        a_reaches_back=list(a_cl['reaches_back_to'] if a_cl else []),
+        b_reaches_back=list(b_cl['reaches_back_to'] if b_cl else []),
         a_relay_hubs=a_hubs,
         b_relay_hubs=b_hubs,
         shared_relay_hubs=[h for h in a_hubs if h in set(b_hubs)],

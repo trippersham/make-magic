@@ -13,12 +13,20 @@ strategy label or a strength score (those are separate contracts).
 
 from __future__ import annotations
 
-from typing import NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
+
+#: The two engine-unit kinds the elector emits.
+EngineKind = Literal['recursive-engine', 'static-payoff']
+#: The anchor/formation modes a ranked unit can carry (``_anchor`` in strategy_graph).
+FormationMode = Literal['bipartite', 'terminal-producer', 'exogenous-environmental', 'recursive-relay-loop']
 
 __all__ = (
     'CommanderLoop',
     'EngineEntry',
     'EngineIsolation',
+    'EngineKind',
+    'FactsEngines',
+    'FormationMode',
     'RankedUnit',
 )
 
@@ -33,7 +41,7 @@ class EngineEntry(TypedDict):
     event: str
     interior_node: str | None
     enabler: str | None
-    kind: str  # 'recursive-engine' | 'static-payoff'
+    kind: EngineKind
     producers: list[str]
     consumers: list[str]
     payoff_archetypes: list[str]
@@ -49,7 +57,7 @@ class RankedUnit(TypedDict):
     interior_node: str | None
     mass: float
     share: float
-    formation_mode: str
+    formation_mode: FormationMode
     recursive: bool
     commander_coupled: bool
     marginal: bool
@@ -75,4 +83,18 @@ class EngineIsolation(TypedDict):
     forward_chains: list[list[str]]
     commander_loop: CommanderLoop | None
     determinism: str
+    note: str
+
+
+class FactsEngines(TypedDict):
+    """The ``facts['engines']`` surface that ``compute_facts`` produces.
+
+    The structure-only engine facts the comparison + recommend engines read: the SCC
+    convergent components, the modularity communities, and — filled after the archetype-grain
+    election gate — the elected ``EngineIsolation`` at ``engine_units`` (``None`` until set).
+    """
+
+    convergent_event_components: list[dict[str, Any]]
+    modularity_communities: list[Any]
+    engine_units: EngineIsolation | None
     note: str

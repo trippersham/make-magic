@@ -43,7 +43,14 @@ from pipeline.transforms.strategy.derive_card_attributes import derive_card_attr
 from pipeline.transforms.strategy.derive_card_events import RelayEntry
 from pipeline.transforms.strategy.determine_strategy_substantiveness import determine_event
 from pipeline.transforms.strategy.distill_strategies import synth_attrs_for
-from pipeline.transforms.strategy.engine_types import CommanderLoop, EngineEntry, EngineIsolation, RankedUnit
+from pipeline.transforms.strategy.engine_types import (
+    CommanderLoop,
+    EngineEntry,
+    EngineIsolation,
+    FactsEngines,
+    FormationMode,
+    RankedUnit,
+)
 from pipeline.transforms.strategy.query import CardView
 from pipeline.transforms.strategy.tribes import compute_tribes, creature_subtypes
 
@@ -576,7 +583,7 @@ def elect_engine_units(
     def _jaccard(a: set[str], b: set[str]) -> float:
         return len(a & b) / len(a | b) if (a or b) else 0.0
 
-    def _anchor(e: EngineEntry) -> str:
+    def _anchor(e: EngineEntry) -> FormationMode:
         # A producer-only pure-event-cycle (``relay_loop``) unit is a recursive
         # STRUCTURAL loop closed entirely through event->event relays (ADR 0026 §1): it
         # has gate producers and ``consumers=[]``, so without this it reaches the
@@ -1036,6 +1043,16 @@ def compute_facts(
     elevated_cards = sorted({cards[i]['name'] for i in combo_piece_idx if i not in identity_cards})
     answered_by = _compute_answered_by(cards, strategies)
 
+    # engine_units is filled AFTER ctx (below): the ARCHETYPE-grain election gate (ADR 0021
+    # B6) consults each archetype's ``Requirement.satisfied`` verdict, which reads ctx. Typed
+    # as its own local so pyright verifies the facts['engines'] shape at its source.
+    engines_facts: FactsEngines = {
+        'convergent_event_components': comps[:4],
+        'modularity_communities': engine_communities[:5],
+        'engine_units': None,
+        'note': 'engines/communities are STRUCTURE-ONLY; they do not decide the label',
+    }
+
     facts = {
         'attributes_present': attributes_present,
         'density_signals': density_signals,
@@ -1053,15 +1070,7 @@ def compute_facts(
         'degree_axes': degree_axes,
         'power_profile': power,
         'protection_degree': protection_degree,
-        'engines': {
-            'convergent_event_components': comps[:4],
-            'modularity_communities': engine_communities[:5],
-            # engine_units is computed AFTER ctx (below): the ARCHETYPE-grain
-            # election gate (ADR 0021 B6) consults each archetype's
-            # ``Requirement.satisfied`` verdict, which reads ctx.
-            'engine_units': None,
-            'note': 'engines/communities are STRUCTURE-ONLY; they do not decide the label',
-        },
+        'engines': engines_facts,
         'edges': {
             'n_cooc': len(cooc_edges),
             'n_event': len(event_edges),
@@ -1140,7 +1149,7 @@ def compute_facts(
     # is promoted into the SCC walk. ``combo_event_edges`` stays ``None`` here; the generic
     # injection seam (``elect_engine_units``' optional arg) is retained for the #90 re-add. Only
     # the Phase-1 framework and the Phase-2 lifetrade catalog relays close loops in this view.
-    facts['engines']['engine_units'] = elect_engine_units(
+    engines_facts['engine_units'] = elect_engine_units(
         nodes, event_edges, attr_weight, assets, cards, earned_archetypes, None
     )
 
