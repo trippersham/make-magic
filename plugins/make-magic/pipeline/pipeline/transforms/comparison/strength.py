@@ -27,7 +27,7 @@ the lake / bundled assets. All identity joins are by **oracle_id**, never name.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from pipeline.transforms.comparison.contracts import (
     MarginalParticipation,
@@ -35,6 +35,7 @@ from pipeline.transforms.comparison.contracts import (
     StrengthRecord,
     StrengthRelative,
 )
+from pipeline.transforms.comparison.execution_diff import unpack_pool_entry
 from pipeline.transforms.comparison.strength_fetch import StrengthData, load_cache, strength_cache_path
 from pipeline.transforms.comparison.value_density import value_density
 
@@ -122,12 +123,7 @@ def _as_deck(deck_or_dump: dict[str, Any], *, lake: Lake | None = None) -> dict[
         lake = corpus.Lake()
     cards: list[dict[str, Any]] = []
     for entry in pool:
-        # ``pool`` entries are ``[name, oid]`` pairs or a bare name; ``isinstance`` narrows an
-        # ``Any`` entry to a bare ``list``/``tuple`` (Unknown element), so pin the pair to Any.
-        pair = cast(
-            'tuple[Any, Any | None]', (entry[0], entry[1]) if isinstance(entry, list | tuple) else (entry, None)
-        )
-        name, oid = pair
+        name, oid = unpack_pool_entry(entry)
         slugs = sorted(lake.oid2slugs.get(str(oid), set())) if oid else []
         cards.append(
             {'name': name, 'otags': slugs, 'type_line': lake.oid2type.get(str(oid), ''), 'oracle_id': oid, 'role': None}
