@@ -13,6 +13,7 @@ from pipeline.transforms.comparison.execution_diff import (
     POWER_FIELDS,
     AxisDelta,
     axis_n,
+    unpack_pool_entry,
 )
 from pipeline.transforms.comparison.execution_diff import diff_execution as diff_execution_direct
 
@@ -86,3 +87,19 @@ def test_diff_execution_missing_axis_delta_is_none() -> None:
     d = diff_execution(a, b)
     ramp = next(ad for ad in d.axis_deltas if ad.axis == 'ramp')
     assert ramp.a_n == 5 and ramp.b_n is None and ramp.delta is None
+
+
+def test_unpack_pool_entry_pair() -> None:
+    """The canonical dump entry ``[name, oracle_id]`` unpacks to ``(name, oid)``."""
+    assert unpack_pool_entry(['Sol Ring', 'oid-123']) == ('Sol Ring', 'oid-123')
+    assert unpack_pool_entry(('Sol Ring', 'oid-123')) == ('Sol Ring', 'oid-123')
+
+
+def test_unpack_pool_entry_bare_name() -> None:
+    """A bare name (no oid) yields ``(name, None)`` — the documented alternate shape."""
+    assert unpack_pool_entry('Sol Ring') == ('Sol Ring', None)
+
+
+def test_unpack_pool_entry_short_sequence_yields_none_oid() -> None:
+    """A 1-element sequence (never produced by the dump) yields ``oid=None``, not IndexError."""
+    assert unpack_pool_entry(['Sol Ring']) == ('Sol Ring', None)

@@ -195,41 +195,39 @@ def demand_set_query(anchor: Anchor) -> str:
     return ' OR '.join(parts)
 
 
+def _matches(card_view: CardView, attr: str, compiled: dict[str, Predicate]) -> bool:
+    """Whether the card matches ``attr``'s membership query.
+
+    Compiles and caches the sub-query predicate once per unique query, so repeated
+    attrs across cards reuse one compiled predicate. The shared per-attr match the two
+    helpers below are built on, each keeping its own traversal: full-ordered vs ANY.
+    """
+    sub = attribute_query(attr)
+    pred = compiled.get(sub)
+    if pred is None:
+        pred = compile_query(sub)
+        compiled[sub] = pred
+    return pred(card_view)
+
+
 def _matched_subset(card_view: CardView, anchor: Anchor, compiled: dict[str, Predicate]) -> list[str]:
     """The anchor attributes THIS card actually carries (the neutral match fact).
 
     The card reached the pool via the OR of the whole demand set, so it matches at
-    least one attribute; this records exactly which, in the anchor's declared order.
-    Sub-query predicates are compiled once per unique query and reused.
+    least one attribute; this records exactly which, in the anchor's declared order
+    (every attribute is tested — no short-circuit).
     """
-    hits: list[str] = []
-    for attr in anchor.matched_attributes:
-        sub = attribute_query(attr)
-        pred = compiled.get(sub)
-        if pred is None:
-            pred = compile_query(sub)
-            compiled[sub] = pred
-        if pred(card_view):
-            hits.append(attr)
-    return hits
+    return [attr for attr in anchor.matched_attributes if _matches(card_view, attr, compiled)]
 
 
 def _matches_any(card_view: CardView, attrs: tuple[str, ...], compiled: dict[str, Predicate]) -> bool:
     """Whether the card matches ANY of ``attrs`` (their resolved membership queries).
 
     Used to decide the connectivity marginal: a candidate joins a NEW far-side
-    neighbour only if it also carries an opposite-side attribute. Shares the
-    per-unique-query predicate cache with :func:`_matched_subset`.
+    neighbour only if it also carries an opposite-side attribute. Short-circuits on the
+    first match, sharing the per-unique-query predicate cache with :func:`_matched_subset`.
     """
-    for attr in attrs:
-        sub = attribute_query(attr)
-        pred = compiled.get(sub)
-        if pred is None:
-            pred = compile_query(sub)
-            compiled[sub] = pred
-        if pred(card_view):
-            return True
-    return False
+    return any(_matches(card_view, attr, compiled) for attr in attrs)
 
 
 def _fact_snapshot(
