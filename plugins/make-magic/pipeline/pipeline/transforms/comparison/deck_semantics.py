@@ -126,18 +126,24 @@ def card_attributes(deck: dict[str, Any], ctx: LakeContext) -> list[dict[str, An
     ``oracle_id`` (never name): a card is ``{oracle_id, name, attrs, mv, type_line,
     commander}``. Does not mutate ``deck``.
     """
+    from pipeline.contracts.canonical_card import from_card_dict, to_card_dict
     from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 
     out: list[dict[str, Any]] = []
     for c in deck.get('cards', []):
-        attrs = derive_full_card_attributes(c, ctx.assets)
+        card = from_card_dict(c)
+        # Attr derivation stays on the engine's dict vocabulary (decision A — the engine
+        # middle is columnar): lower the typed card back to a dict. The round-trip preserves
+        # every field the derivation reads, so the attrs are byte-identical. `role` is deck
+        # membership (not a CanonicalCard field), so it is read from the raw card.
+        attrs = derive_full_card_attributes(to_card_dict(card), ctx.assets)
         out.append(
             {
-                'oracle_id': c.get('oracle_id'),
-                'name': c.get('name'),
+                'oracle_id': card.oracle_id,
+                'name': card.name,
                 'attrs': sorted(attrs),
-                'mv': float(c.get('cmc') or 0.0),
-                'type_line': c.get('type_line') or '',
+                'mv': float(card.mana_value or 0.0),
+                'type_line': card.type_line or '',
                 'commander': c.get('role') == 'commander',
             }
         )
