@@ -39,7 +39,6 @@ from pipeline.transforms.comparison.engine_surface import (
     NormalizedEngine,
     NormalizedEventEntry,
     Surface,
-    empty_engine_surface,
 )
 
 #: A per-event |A-B| participation-value gap at/above this is a *divergent* event (the
@@ -125,8 +124,8 @@ def _signature_cards(
     supplied (strength / value-density), else participation value then MV.
     """
     mem = _events(engine).get(event)
-    producers = set(mem.get('producers') or []) if mem else set[str]()
-    consumers = set(mem.get('consumers') or []) if mem else set[str]()
+    producers = set(mem['producers']) if mem else set[str]()
+    consumers = set(mem['consumers']) if mem else set[str]()
     relay = _relay_hubs(engine)
     out: list[IntentCard] = []
     for c in cards:
@@ -171,7 +170,7 @@ def event_investment(engine: NormalizedEngine, cards: list[dict[str, Any]]) -> d
     recursive = _recursive_events(engine)
     profile: dict[str, dict[str, Any]] = {}
     for ev, mem in _events(engine).items():
-        producers, consumers = set(mem.get('producers') or []), set(mem.get('consumers') or [])
+        producers, consumers = set(mem['producers']), set(mem['consumers'])
         total = 0
         n = 0
         for c in cards:
@@ -265,11 +264,17 @@ def diff_intent(
     recursive flags), ``card_attributes`` the oracle_id-keyed per-card derived attrs.
     ``a_ranker`` / ``b_ranker`` are the optional Phase-2 strength ranking aid for each
     deck's signature cards; omit them for participation-order discovery.
+
+    Contract: ``diff_intent`` requires complete surfaces (the ``DeckDump`` shape — a total
+    :class:`Surface` of a total :class:`NormalizedEngine` + the card_attributes list, with
+    total :class:`NormalizedEventEntry` per event). The sole caller (the compare CLI) always
+    feeds ``DeckDump.intent_surface()``, so a missing / None field is a programming error, not
+    a degraded empty diff; the reads below trust the type and let a malformed input fail loud.
     """
-    a_engine = a_surface.get('engine') or empty_engine_surface()
-    b_engine = b_surface.get('engine') or empty_engine_surface()
-    a_cards = a_surface.get('card_attributes') or []
-    b_cards = b_surface.get('card_attributes') or []
+    a_engine = a_surface['engine']
+    b_engine = b_surface['engine']
+    a_cards = a_surface['card_attributes']
+    b_cards = b_surface['card_attributes']
 
     a_prof = event_investment(a_engine, a_cards)
     b_prof = event_investment(b_engine, b_cards)

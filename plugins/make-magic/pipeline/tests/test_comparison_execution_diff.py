@@ -7,6 +7,8 @@ with plain callables, so the lake never enters the test.
 
 from __future__ import annotations
 
+import pytest
+
 from pipeline.transforms.comparison import ExecutionDiff, deck_curve, diff_execution
 from pipeline.transforms.comparison.execution_diff import (
     DEGREE_AXES,
@@ -95,22 +97,16 @@ def test_unpack_pool_entry_pair() -> None:
     assert unpack_pool_entry(('Sol Ring', 'oid-123')) == ('Sol Ring', 'oid-123')
 
 
-def test_unpack_pool_entry_bare_name() -> None:
-    """A bare name (no oid) yields ``(name, None)`` — the documented alternate shape."""
-    assert unpack_pool_entry('Sol Ring') == ('Sol Ring', None)
+def test_unpack_pool_entry_none_oid_is_a_valid_pair() -> None:
+    """A real entry whose oracle_id is unresolved is ``[name, None]`` — still a 2-pair
+    (``_pool_layer`` reads both from ``.get()``), so it unpacks without raising."""
+    assert unpack_pool_entry(['Sol Ring', None]) == ('Sol Ring', None)
 
 
-def test_unpack_pool_entry_short_sequence_yields_none_oid() -> None:
-    """A 1-element sequence (never produced by the dump) yields ``oid=None``, not IndexError."""
-    assert unpack_pool_entry(['Sol Ring']) == ('Sol Ring', None)
-
-
-def test_unpack_empty_sequence_raises() -> None:
-    """An empty sequence is not a pool entry (the dump never emits one) — it raises,
-    matching the corrected docstring contract (review #4)."""
-    raised = False
-    try:
-        unpack_pool_entry([])
-    except IndexError:
-        raised = True
-    assert raised
+@pytest.mark.parametrize('bad', ['Sol Ring', ['Sol Ring'], ['Sol Ring', 'oid', 'extra'], [], ()])
+def test_unpack_pool_entry_malformed_raises(bad: object) -> None:
+    """ENFORCE: ``semantic_dump._pool_layer`` always emits a 2-element ``[name, oracle_id]``
+    pair — that is the contract. A bare name, a 1-element or over-long sequence, or an empty
+    sequence is malformed and no real producer emits one, so it raises ``ValueError``."""
+    with pytest.raises(ValueError):
+        unpack_pool_entry(bad)

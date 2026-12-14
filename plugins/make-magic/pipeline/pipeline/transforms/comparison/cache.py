@@ -137,7 +137,11 @@ class DeckDump:
             degree_axes=d.get('degree_axes', {}),
             power_profile=d.get('power_profile', {}),
             curve=d.get('curve', {}),
-            engine=d.get('engine') or empty_engine_surface(),
+            # KEEP tolerant: a genuine pre-``engine`` (v1) legacy JSONL record lacks this key,
+            # and ``from_record`` runs on every line at load BEFORE the version filter discards
+            # it. Behavior-preserving default (``{}``); no writer emits None/{} so the round-1
+            # ``or empty_engine_surface()`` coercion guarded nothing. See enforce-audit Surface 3.
+            engine=d.get('engine', {}),
             card_attributes=d.get('card_attributes', []),
             identity_gap=d.get('identity_gap'),
             n_win_combos=d.get('n_win_combos', 0),

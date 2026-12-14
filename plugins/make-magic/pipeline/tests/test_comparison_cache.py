@@ -140,11 +140,11 @@ def test_record_to_from_record_is_stable() -> None:
     assert rebuilt == record
 
 
-def test_from_dict_engine_default_matches_field_default() -> None:
-    """A legacy dump dict (no ``engine``) rehydrates to the SAME empty engine surface the
-    field default produces — ``from_dict`` and the constructor must agree (review #1)."""
-    from pipeline.transforms.comparison.engine_surface import empty_engine_surface
-
+def test_from_dict_legacy_without_engine_loads_tolerant() -> None:
+    """KEEP tolerant (the one real partial producer): ``from_dict`` runs on EVERY JSONL line
+    at load — including genuine pre-``engine`` (v1) legacy records — BEFORE the version filter
+    discards them. A missing ``engine`` key is therefore real, so it loads tolerantly to the
+    behavior-preserving ``{}`` default and never raises. (Reverts the round-1
+    ``or empty_engine_surface()`` coercion, which no writer emits and which guarded nothing.)"""
     legacy = {'semantic_dump': {}, 'degree_axes': {}, 'power_profile': {}, 'curve': {}}
-    assert DeckDump.from_dict(legacy).engine == empty_engine_surface()
-    assert DeckDump(**legacy) == DeckDump.from_dict(legacy)
+    assert DeckDump.from_dict(legacy).engine == {}
