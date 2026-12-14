@@ -71,6 +71,9 @@ class Lake:
         import duckdb
 
         root = root or lake_root()
+        #: The resolved lake root. Exposed so a caller holding this lake can read the SAME
+        #: lake's card-meta (``load_card_meta(root=lake.root)``) instead of the default (#164).
+        self.root: Path = root
         oracle = root / 'raw' / 'oracle_cards.parquet'
         card_otag = root / 'normalized' / 'card_otag.parquet'
         con = duckdb.connect(':memory:')
@@ -243,6 +246,11 @@ def load_card_meta(root: Path | None = None) -> dict[str, dict[str, Any]]:
     _scores: dict[str, int] = {}
     for name, txt, cmc, kw, ci, oid, mc, tl in rows:
         rec = {
+            # The SELECTed name is emitted (not just used as the key) so the comparison
+            # layer's lake fallback (``_candidate_card``) recovers the real card name instead
+            # of defaulting to the oracle_id UUID (#164). Inert for the engine path:
+            # ``attach_meta`` never reads it (the deck card already carries its name).
+            'name': name,
             'oracle_text': txt or '',
             'cmc': float(cmc) if cmc is not None else 0.0,
             'keywords': list(kw) if kw is not None else [],
