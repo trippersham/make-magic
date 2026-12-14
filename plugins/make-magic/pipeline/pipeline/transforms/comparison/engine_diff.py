@@ -247,8 +247,8 @@ def _loop_reading(name: str, engine: NormalizedEngine) -> str:
     evs = ', '.join(cyc.get('events', [])) if cyc else '—'
     weight = cyc.get('weight') if cyc else None
     hubs = ', '.join(engine.get('relay_hubs') or []) or 'none'
-    closes = cl.get('closes') if cl else None
-    back = ', '.join((cl.get('reaches_back_to') or []) if cl else []) or 'none'
+    closes = cl['closes'] if cl else None
+    back = ', '.join(cl['reaches_back_to'] if cl else []) or 'none'
     certified = (
         ' (certified-infinite)'
         if is_certified_infinite(engine)
@@ -292,6 +292,11 @@ def diff_engine(
     Each surface is the normalized ``facts['engines']`` dict a
     :class:`~pipeline.transforms.comparison.cache.DeckDump` carries. The structured
     result holds both regimes' surfaces; :attr:`EngineDiff.reading` branches on them.
+
+    Contract: ``commander_loop`` is legitimately ``None`` (a deck with no commander anchor),
+    so the ``if a_cl`` / ``if b_cl`` guard stays; but a *present* loop is always a complete
+    :class:`CommanderLoop` (total TypedDict), so ``closes`` / ``reaches_back_to`` are read
+    directly — a present-but-partial loop is a programming error and fails loud.
     """
     regime_a, regime_b = classify_regime(a_engine), classify_regime(b_engine)
     a_evs, b_evs = _cycle_events(a_engine), _cycle_events(b_engine)
@@ -309,10 +314,10 @@ def diff_engine(
         shared_cycle_events=sorted(a_set & b_set),
         added_cycle_events=sorted(b_set - a_set),
         dropped_cycle_events=sorted(a_set - b_set),
-        a_loop_closes=bool(a_cl and a_cl.get('closes')),
-        b_loop_closes=bool(b_cl and b_cl.get('closes')),
-        a_reaches_back=list((a_cl.get('reaches_back_to') or []) if a_cl else []),
-        b_reaches_back=list((b_cl.get('reaches_back_to') or []) if b_cl else []),
+        a_loop_closes=bool(a_cl and a_cl['closes']),
+        b_loop_closes=bool(b_cl and b_cl['closes']),
+        a_reaches_back=list(a_cl['reaches_back_to'] if a_cl else []),
+        b_reaches_back=list(b_cl['reaches_back_to'] if b_cl else []),
         a_relay_hubs=a_hubs,
         b_relay_hubs=b_hubs,
         shared_relay_hubs=[h for h in a_hubs if h in set(b_hubs)],
