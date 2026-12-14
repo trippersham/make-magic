@@ -56,9 +56,16 @@ class CanonicalCard(BaseModel):
 def from_card_dict(d: dict[str, Any]) -> CanonicalCard:
     """Lift an engine/lake card dict into a `CanonicalCard`.
 
-    Maps the dict's `cmc` key to `mana_value`; tolerates a sparse dict (absent keys default,
-    matching the engine's `.get()` semantics). Non-canonical keys (`role`, `quantity`, …) are
-    ignored — they are deck-entry concerns, not card identity.
+    Maps the dict's `cmc` key to `mana_value`; tolerates a sparse dict (absent keys fall back
+    to the model's defaults). Non-canonical keys (`role`, `quantity`, …) are ignored — they
+    are deck-entry concerns, not card identity.
+
+    List-valued fields (`colors`, `color_identity`, `produced_mana`, `keywords`, `otags`,
+    `otag_buckets`) apply one deliberate coercion: a missing key OR an explicit `None`
+    becomes `[]` (via `d.get(k) or []`). An absent list and a null list are the same empty
+    list here — the model never carries a `None` list — so a producer may leave a list field
+    off or null it to mean "no entries". This is the only lenient rule; every other field is
+    passed through and validated strictly (a mistyped value raises `pydantic.ValidationError`).
     """
     return CanonicalCard(
         name=d['name'],
@@ -82,8 +89,15 @@ def to_card_dict(card: CanonicalCard) -> dict[str, Any]:
     """Lower a `CanonicalCard` to the engine/lake card-dict vocabulary (`mana_value` → `cmc`).
 
     Emits only the canonical fields — deck membership (`role`, `quantity`) is added by the
-    deck layer, not here. The engine reads these via `.get()`, so a `None`/`[]` field is
-    behaviour-equivalent to an absent key.
+    deck layer, not here.
+
+    Every canonical key is always present: an unset scalar lowers to an explicit `None` and an
+    empty list to `[]` — keys are NOT omitted. So the lowered dict is NOT absent-equivalent:
+    `d.get('cmc', 0.0)` returns `None` (the key exists), not the default. A consumer that wants
+    a default for a logically-unset field MUST coerce it (`d.get('cmc') or 0.0`), the pattern
+    the engine's own readers (`derive_full_card_attributes` / `CardView`) already follow. The
+    `from_card_dict`→`to_card_dict` round-trip is therefore lossless on a full dict and
+    key-stable (always the same 14 keys) on a sparse one.
     """
     return {
         'name': card.name,

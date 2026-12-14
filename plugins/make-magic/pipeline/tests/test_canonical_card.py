@@ -58,3 +58,41 @@ def test_deck_membership_keys_are_ignored() -> None:
     cc = from_card_dict({'name': 'Sol Ring', 'oracle_id': 'oid-sol-ring', 'role': 'commander', 'quantity': 1})
     assert cc == CanonicalCard(name='Sol Ring', oracle_id='oid-sol-ring')
     assert 'role' not in to_card_dict(cc) and 'quantity' not in to_card_dict(cc)
+
+
+# --------------------------------------------------------------------------- #
+# #165 — honest converter: `to_card_dict` lowers EVERY canonical field, carrying
+# explicit `None` / `[]` for absent inputs. It does NOT omit default-valued keys,
+# so the lowered dict is NOT "absent-equivalent" under `d.get(k, default)` —
+# consumers MUST read with `or default`. This test pins that honest behavior.
+# --------------------------------------------------------------------------- #
+
+
+def test_sparse_dict_lowers_to_explicit_none_and_empty_lists() -> None:
+    """A name-only card lowers to the full key set with explicit None / [] — never omitted."""
+    lowered = to_card_dict(from_card_dict({'name': 'Future Spoiler'}))
+    assert lowered == {
+        'name': 'Future Spoiler',
+        'oracle_id': None,
+        'cmc': None,
+        'mana_cost': None,
+        'type_line': None,
+        'colors': [],
+        'color_identity': [],
+        'produced_mana': [],
+        'keywords': [],
+        'oracle_text': None,
+        'power': None,
+        'toughness': None,
+        'otags': [],
+        'otag_buckets': [],
+    }
+
+
+def test_lowered_dict_is_not_absent_equivalent_under_get_default() -> None:
+    """The honesty crux (#165): the key is PRESENT with None, so `.get(k, default)` returns
+    None — NOT the default. Consumers must coerce with `or default`, as the docstring states."""
+    lowered = to_card_dict(from_card_dict({'name': 'Future Spoiler'}))
+    assert 'cmc' in lowered
+    assert lowered.get('cmc', 0.0) is None  # the default is NOT used — the key exists
+    assert (lowered.get('cmc') or 0.0) == 0.0  # the documented, correct way to read it
