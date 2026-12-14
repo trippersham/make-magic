@@ -148,10 +148,16 @@ def _commander_attrs_derived(deck: dict[str, Any], assets: StrategyAssets) -> se
 
 
 def _role_attrs(anchor_event: str | None, assets: StrategyAssets) -> set[str] | None:
-    """The attribute family that produces ``anchor_event`` — the role scope for value-density.
+    """The producer-and-consumer family of ``anchor_event`` — the role scope for value-density.
 
-    ``None`` (no anchor) ⇒ a whole-card density (global). The producer list is the engine's
-    own catalog (``events[event]['produced_by']``), so the role scope is never a hand-list.
+    ``None`` (no anchor) ⇒ a whole-card density (global). The family is the engine's own
+    catalog — the event's ``produced_by`` (makers) UNION its ``triggers`` (the payoff /
+    consumer otags), so the role scope is never a hand-list and is never half-blind to the
+    consumer side. ``triggers`` is the schema's consumer field (ADR 0012 freezes the event
+    node to ``{rule, produced_by, triggers, abbrev}``; 33/33 events carry it, and the engine
+    reads it as the consumer family in ``relay.py`` / ``engine_hydration.py``). The dead
+    ``consumed_by`` key this once read (#141) exists on zero events, so every event-scoped
+    reading silently dropped the consumer side.
 
     An unknown / typo ``anchor_event`` is a loud ``ValueError`` — NOT a silent fall-back to a
     whole-card reading, which would invert the ranking (a 7-attr kitchen-sink card beats a
@@ -165,7 +171,7 @@ def _role_attrs(anchor_event: str | None, assets: StrategyAssets) -> set[str] | 
             '(pass None for a whole-card reading, or a valid event name)'
         )
     ev = assets.events[anchor_event]
-    return set(ev.get('produced_by', [])) | set(ev.get('consumed_by', []))
+    return set(ev.get('produced_by', [])) | set(ev.get('triggers', []))
 
 
 # --------------------------------------------------------------------------- #
@@ -234,7 +240,10 @@ def strength(
         if lake is None:
             lake = corpus.Lake()
         # oracle_id -> card meta (name/cmc), so the lake path has a real MV denominator.
-        for m in corpus.load_card_meta().values():
+        # Thread the SAME lake's root (#164): a caller injecting lake=Lake(root=custom) must
+        # read meta from that lake, not the default XDG location (a wrong lake, or a DuckDB IO
+        # error when the default lake is absent).
+        for m in corpus.load_card_meta(root=lake.root).values():
             moid = m.get('oracle_id')
             if moid:
                 meta_by_oid.setdefault(str(moid), m)
@@ -384,15 +393,23 @@ def marginal_participation(
     if candidate_oracle_id in deck_oids:
         return MarginalParticipation(anchor_event=anchor_event)
 
-    # Lake path (#139 / #161): recover name/cmc AND oracle_text/keywords for a lake-only
+    # Lake path (#139 / #161): recover cmc AND oracle_text/keywords for a lake-only
     # candidate, so its text-/keyword-derived synth attrs survive into the delta — without
     # meta_by_oid the lake fallback zeroes them, understating delta_support/commander_coupled
-    # (mirrors strength()'s meta_by_oid build).
+    # (mirrors strength()'s meta_by_oid build). The ``name`` rides along too, so the lake
+    # fallback in ``_candidate_card`` recovers the real name instead of the oracle_id — inert
+    # on this delta path (no consumer reads it here), but now actually present (#164: the
+    # SELECTed name was being dropped from the meta rec, so the "recovers name" fallback was a
+    # no-op). The same ``root`` as the resolved lake is threaded so a custom-root caller reads
+    # that lake's meta, not the default XDG location.
     meta_by_oid: dict[str, dict[str, Any]] = {}
     if candidate_card is None:
         from pipeline.transforms.strategy import corpus
 
-        for m in corpus.load_card_meta().values():
+        # lake is resolved above whenever candidate_card is None; the ``is not None`` narrows
+        # for the type-checker and falls back to the default lake root if it somehow isn't.
+        meta_root = lake.root if lake is not None else None
+        for m in corpus.load_card_meta(root=meta_root).values():
             moid = m.get('oracle_id')
             if moid:
                 meta_by_oid.setdefault(str(moid), m)
