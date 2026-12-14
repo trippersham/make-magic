@@ -110,6 +110,20 @@ def test_payload_carries_engine_and_intent_sections() -> None:
     assert sac['a_high_mv'][0]['name'] == 'Sac Outlet'  # MV 4 -> on the bench
 
 
+def test_high_mv_bench_row_projection_is_pinned() -> None:
+    """Pin the ≥4-MV bench-row projection (I10 / F6-F7): exactly {name, mv}, in that order.
+
+    The bench row is a deliberately NARROW, field-selective projection of an IntentCard:
+    a blanket dump would leak the card's internal fields and bloat the row. This locks
+    both the field set (so nothing leaks) and the key order (so the JSON stays
+    byte-identical), guarding the shared projection helper against drift.
+    """
+    p = _payload()
+    sac = next(e for e in p['intent']['divergent_events'] if e['event'] == 'a')
+    assert sac['a_high_mv'] == [{'name': 'Sac Outlet', 'mv': 4.0}]
+    assert list(sac['a_high_mv'][0].keys()) == ['name', 'mv']
+
+
 def test_default_payload_omits_engine_intent_when_not_passed() -> None:
     # Backward-compatible: without the new diffs the payload has no engine/intent keys.
     id_diff = diff_identity(_A_DUMP, _B_DUMP)
