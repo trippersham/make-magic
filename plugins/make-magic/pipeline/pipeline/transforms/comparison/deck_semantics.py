@@ -326,8 +326,16 @@ def resolve_reference(ref: str, ctx: LakeContext) -> dict[str, Any]:
     """Resolve a deck reference to a ``resolve()``-shaped deck dict.
 
     Tries, in order: a gauntlet/precon ``.dck`` (by stem or ``bundle::stem``), then
-    the local decks store (by name, like ``factsheet``/``crispi``). Raises
-    :class:`~pipeline.collection.CollectionError` when neither resolves.
+    the local decks store (by name, like ``factsheet``/``crispi``).
+
+    Discriminates the store's failure modes rather than flattening them (I12): a genuinely
+    **absent** reference (``FileNotFoundError``) becomes a clean
+    :class:`~pipeline.collection.CollectionError` naming the supported reference forms; an
+    **ambiguous** name's store error (a ``DecksError`` carrying the ``--id`` candidate list)
+    propagates unchanged so the caller keeps its actionable remedy; and a **programming
+    fault** (any other exception) escapes as itself, so a real bug stays visible instead of
+    masquerading as "not a deck". ``main()`` prints the first two as a one-liner and
+    tracebacks the third.
     """
     gauntlet = _gauntlet_match(ref, ctx)
     if gauntlet is not None:
@@ -338,7 +346,7 @@ def resolve_reference(ref: str, ctx: LakeContext) -> dict[str, Any]:
 
     try:
         model = deck_access(get_store()).read_deck(ref)
-    except Exception as exc:  # surface a single clean reference error, whatever the store raised.
+    except FileNotFoundError as exc:  # absent on both the gauntlet and local paths.
         raise CollectionError(
             f'compare: could not resolve deck reference {ref!r} — not a gauntlet/precon '
             'deck (by .dck stem or bundle::stem) nor a deck in the local store.'
