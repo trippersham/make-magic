@@ -328,29 +328,53 @@ def resolve_reference(ref: str, ctx: LakeContext) -> dict[str, Any]:
     Tries, in order: a gauntlet/precon ``.dck`` (by stem or ``bundle::stem``), then
     the local decks store (by name, like ``factsheet``/``crispi``).
 
-    Discriminates the store's failure modes rather than flattening them (I12): a genuinely
-    **absent** reference (``FileNotFoundError``) becomes a clean
-    :class:`~pipeline.collection.CollectionError` naming the supported reference forms; an
-    **ambiguous** name's store error (a ``DecksError`` carrying the ``--id`` candidate list)
-    propagates unchanged so the caller keeps its actionable remedy; and a **programming
-    fault** (any other exception) escapes as itself, so a real bug stays visible instead of
-    masquerading as "not a deck". ``main()`` prints the first two as a one-liner and
-    tracebacks the third.
+    Discriminates the store read's failure modes STRUCTURALLY — by exception type, not by
+    string-matching a message (I12). ``DeckAccess.read_deck`` translates a genuine absence
+    into a ``DecksError`` before this bridge ever sees a ``FileNotFoundError``, so the four
+    cases are told apart like this:
+
+    - :class:`~pipeline.decks.store.AmbiguousDeckError` (a name / ``--id`` prefix resolving
+      to more than one deck) propagates unchanged — it carries the copy-paste ``--id``
+      candidate list, the user's actionable remedy, and ``main()`` prints it verbatim.
+    - :class:`~pipeline.decks.store.DecksError` (now = a genuine absence, a dead binding, or
+      a cross-backend binding — the deck cannot be served) becomes a clean
+      :class:`~pipeline.collection.CollectionError` naming the supported reference forms.
+    - A known **operational** read failure (malformed hand-edited YAML, a DuckDB lock, an
+      Airtable network fault) becomes a clean one-line ``CollectionError`` — not a raw
+      traceback and not the misleading "not a deck" message.
+    - Any other exception (a programming fault — ``KeyError`` / ``AttributeError`` / a
+      ``pydantic`` ``ValidationError``) escapes as itself, so a real bug stays visible
+      instead of masquerading as "not a deck". ``main()`` tracebacks it.
     """
     gauntlet = _gauntlet_match(ref, ctx)
     if gauntlet is not None:
         return gauntlet
 
+    import duckdb
+    import httpx
+    import yaml
+
     from pipeline.collection import CollectionError, get_store
     from pipeline.decks.access import deck_access
+    from pipeline.decks.store import AmbiguousDeckError, DecksError
 
     try:
         model = deck_access(get_store()).read_deck(ref)
-    except FileNotFoundError as exc:  # absent on both the gauntlet and local paths.
+    except AmbiguousDeckError:
+        # Keep the store's actionable --id candidate list; flattening it to "not a deck"
+        # would strip the one remedy the user can act on.
+        raise
+    except DecksError as exc:
+        # Genuine absence / dead binding / cross-backend binding: the deck cannot be
+        # served. Name the supported reference forms so the user learns a valid shape.
         raise CollectionError(
             f'compare: could not resolve deck reference {ref!r} — not a gauntlet/precon '
             'deck (by .dck stem or bundle::stem) nor a deck in the local store.'
         ) from exc
+    except (yaml.YAMLError, duckdb.Error, httpx.HTTPError) as exc:
+        # An operational read failure is neither a missing deck nor a bug in our code:
+        # surface a one-line read failure, not a traceback and not "not a deck".
+        raise CollectionError(f'compare: failed to read deck {ref!r}: {exc}') from exc
     entries: list[tuple[str, bool]] = []
     for card in model.cards:
         is_cmd = (card.role or '').lower() == 'commander'

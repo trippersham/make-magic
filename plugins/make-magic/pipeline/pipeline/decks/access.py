@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from pipeline.decks import sync as _sync
-from pipeline.decks.store import DeckRow, DecksError, DecksStore
+from pipeline.decks.store import AmbiguousDeckError, DeckRow, DecksError, DecksStore
 from pipeline.decks.version import version
 
 if TYPE_CHECKING:
@@ -92,8 +92,8 @@ class DeckAccess:
         if not active:
             # Every candidate is archived — none is bare-name addressable. Surface the
             # full list so the user picks one by --id (unchanged prior behavior).
-            raise DecksError(self._ambiguous_name_message(name, rows))
-        raise DecksError(self._ambiguous_name_message(name, active))
+            raise AmbiguousDeckError(self._ambiguous_name_message(name, rows))
+        raise AmbiguousDeckError(self._ambiguous_name_message(name, active))
 
     def _resolve_id_prefix(self, id_prefix: str) -> str:
         """Resolve an ``--id <prefix>`` to a single ``deck_uuid`` (0/1/>1 -> error/uuid/error)."""
@@ -101,7 +101,7 @@ class DeckAccess:
         if not matches:
             raise DecksError(f'no deck with id prefix {id_prefix!r}')
         if len(matches) > 1:
-            raise DecksError(
+            raise AmbiguousDeckError(
                 f'--id prefix {id_prefix!r} is ambiguous ({len(matches)} decks); use more characters of the id.'
             )
         return matches[0]
@@ -224,7 +224,7 @@ class DeckAccess:
         if len(rows) == 1:
             return rows[0].deck_uuid
         if len(rows) > 1:
-            raise DecksError(self._ambiguous_name_message(name, rows))
+            raise AmbiguousDeckError(self._ambiguous_name_message(name, rows))
         raise DecksError(f'no deck named {name!r} to recover')
 
     def read_local(self, name: str, *, id_prefix: str | None = None) -> Deck:
@@ -359,7 +359,7 @@ class DeckAccess:
         if len(rows) == 1:
             return rows[0].deck_uuid
         if len(rows) > 1:
-            raise DecksError(self._ambiguous_name_message(name, rows))
+            raise AmbiguousDeckError(self._ambiguous_name_message(name, rows))
         # No exact-name row: read the source (which binds the alias to the canonical
         # row by external ref) and return that bound uuid.
         source = self._read_source_for_name(name)
@@ -391,7 +391,7 @@ class DeckAccess:
         if row is not None:
             siblings = self._decks.rows_for_name(row.name)
             if len(siblings) > 1:
-                raise DecksError(self._ambiguous_name_message(row.name, siblings))
+                raise AmbiguousDeckError(self._ambiguous_name_message(row.name, siblings))
         return bound
 
     def _read_known_uuid(self, deck_uuid: str, *, name: str) -> Deck:
@@ -652,7 +652,7 @@ class DeckAccess:
         """
         exact = self._decks.rows_for_name(name)
         if len(exact) > 1:
-            raise DecksError(self._ambiguous_name_message(name, exact))
+            raise AmbiguousDeckError(self._ambiguous_name_message(name, exact))
         if exact:
             return  # a single exact-name row — unambiguous, not an alias.
         # No exact-name row: does this name alias a bound canonical row that is one of a
@@ -891,7 +891,7 @@ class DeckAccess:
         # list (the same wall push/sync/save-deck hit).
         dup_rows = self._decks.rows_for_name(name)
         if len(dup_rows) > 1:
-            raise DecksError(self._ambiguous_name_message(name, dup_rows))
+            raise AmbiguousDeckError(self._ambiguous_name_message(name, dup_rows))
         deck_uuid = self._pull_and_bind(name)
         self._stamp_pulled(deck_uuid)
 
@@ -923,7 +923,7 @@ class DeckAccess:
         if len(rows) == 1:
             return rows[0].deck_uuid
         if len(rows) > 1:
-            raise DecksError(self._ambiguous_name_message(name, rows))
+            raise AmbiguousDeckError(self._ambiguous_name_message(name, rows))
         raise DecksError(f'no deck named {name!r}')
 
     def sync(
