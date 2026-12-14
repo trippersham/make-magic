@@ -263,6 +263,21 @@ class TestLoadCardMetaArtSeries:
         rec = meta[key]
         assert rec['cmc'] == 2.0, f'Expected CMC 2.0 (real Baral), got {rec["cmc"]}'
 
+    def test_meta_emits_real_name(self, tmp_path: Path):
+        """load_card_meta must EMIT the SELECTed name (#164).
+
+        The name was SELECTed but dropped from the rec, so the comparison layer's lake
+        fallback (``_candidate_card``'s ``meta.get('name', oracle_id)``) always returned the
+        oracle_id UUID. RED on the old code (no ``name`` key).
+        """
+        from pipeline.transforms.strategy.corpus import load_card_meta, normalize_name
+
+        root = _make_test_parquets(tmp_path)
+        meta = load_card_meta(root=root)
+
+        rec = meta[normalize_name('Baral, Chief of Compliance')]
+        assert rec.get('name') == 'Baral, Chief of Compliance', f'Expected the real name, got {rec.get("name")!r}'
+
 
 # ---------------------------------------------------------------------------
 # Bug #69 — Integration: affected gauntlet commander resolves correctly

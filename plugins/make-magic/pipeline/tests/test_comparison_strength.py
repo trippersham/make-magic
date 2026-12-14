@@ -230,6 +230,8 @@ class _FakeLake:
 
     oid2slugs: ClassVar[dict[str, set[str]]] = {'mon-oid': {'monarch-matters'}}
     oid2type: ClassVar[dict[str, str]] = {'mon-oid': 'Enchantment'}
+    #: #164: strength / marginal_participation thread this into ``load_card_meta(root=...)``.
+    root: ClassVar[Path] = Path('/fake/lake/root')
 
 
 def test_candidate_card_lake_branch_carries_oracle_text_and_keywords() -> None:
@@ -282,7 +284,7 @@ def test_strength_lake_branch_fit_no_longer_zeros(deck, monkeypatch) -> None:
     monkeypatch.setattr(
         corpus,
         'load_card_meta',
-        lambda: {
+        lambda root=None: {
             'monarch-maker': {
                 'oracle_id': 'mon-oid',
                 'name': 'Monarch Maker',
@@ -382,7 +384,7 @@ def test_marginal_participation_passes_meta_by_oid_on_lake_path(deck, monkeypatc
     monkeypatch.setattr(
         corpus,
         'load_card_meta',
-        lambda: {
+        lambda root=None: {
             'monarch-maker': {
                 'oracle_id': 'mon-oid-161',
                 'name': 'Monarch Maker',
@@ -412,3 +414,130 @@ def test_marginal_participation_passes_meta_by_oid_on_lake_path(deck, monkeypatc
 
     assert captured.get('meta_by_oid'), 'lake path must pass a populated meta_by_oid (#161)'
     assert 'mon-oid-161' in captured['meta_by_oid']
+
+
+# --------------------------------------------------------------------------- #
+# #141 — the event-scope role family must include the CONSUMER side.
+# `_role_attrs` read a DEAD `consumed_by` key (zero events carry it; ADR 0012
+# freezes the node to {rule, produced_by, triggers, abbrev}), so every
+# event-scoped reading was half-blind to the payoff/consumer otags. The scope
+# must be `produced_by` + `triggers` (the engine's own consumer field).
+# --------------------------------------------------------------------------- #
+
+
+def test_role_attrs_includes_consumer_triggers_family() -> None:
+    """`_role_attrs` unions the event's `triggers` (consumer) family, not a dead `consumed_by`.
+
+    `draw-a-card` carries `draw-matters` in `triggers` but NOT in `produced_by`; the pre-#141
+    code (`produced_by | consumed_by`, consumed_by absent) dropped it, so the role scope never
+    saw the consumer side. RED on the old key (overlap empty).
+    """
+    from pipeline.transforms.comparison.strength import _role_attrs
+    from pipeline.transforms.strategy.assets import load_assets
+
+    assets = load_assets()
+    fam = _role_attrs('draw-a-card', assets)
+    assert fam is not None
+    # The consumer/payoff otag lives in `triggers`, not `produced_by` — it must be in scope.
+    assert 'draw-matters' in fam
+    # Sanity: the producer side is still present (the union, not a replacement).
+    assert 'draw' in fam
+    assert 'draw-matters' not in set(assets.events['draw-a-card'].get('produced_by', []))
+
+
+def test_strength_scores_consumer_side_card() -> None:
+    """A candidate whose ONLY role attr is a consumer/payoff otag now fits the role (#141).
+
+    `draw-matters` is a `draw-a-card` consumer (in `triggers`, not `produced_by`). With an
+    empty deck (no commander coupling), axis-A `engine_participation` is exactly the role-fit
+    overlap: >0 once the consumer side is in scope, 0 under the dead `consumed_by` key.
+    """
+    deck = {'name': 'no-commander', 'cards': []}
+    pool = {'payoff': {'name': 'Draw Payoff', 'otags': ['draw-matters'], 'type_line': 'Enchantment', 'cmc': 2.0}}
+    recs = strength(deck, ['payoff'], anchor_event='draw-a-card', strength_data={}, candidate_cards=pool)
+    # Consumer-side fit is now counted: strictly positive (was 0.0 under `consumed_by`).
+    assert recs['payoff'].strength_relative.engine_participation > 0.0
+
+
+# --------------------------------------------------------------------------- #
+# #164 — the injected lake root must be threaded into `load_card_meta`.
+# `strength` / `marginal_participation` built `meta_by_oid` via
+# `corpus.load_card_meta()` with NO root, so a caller injecting a custom-root
+# lake got meta from the DEFAULT location (a wrong lake, or a DuckDB IO error
+# when the default lake is absent). The scope must use `lake.root`.
+# --------------------------------------------------------------------------- #
+
+
+def test_marginal_participation_threads_lake_root_to_load_card_meta(deck, monkeypatch) -> None:
+    """`marginal_participation` reads meta from the INJECTED lake's root, not the default (#164).
+
+    Spies `corpus.load_card_meta` (capturing its `root`) and short-circuits `_candidate_card`
+    before the engine election. The captured root must equal the injected lake's root. RED on
+    the old no-root call (captured root is None → the default lake).
+    """
+    import importlib
+
+    from pipeline.transforms.strategy import corpus
+
+    strength_mod = importlib.import_module('pipeline.transforms.comparison.strength')
+
+    custom_root = Path('/custom/injected/lake')
+
+    class _RootedLake:
+        oid2slugs: ClassVar[dict[str, set[str]]] = {}
+        oid2type: ClassVar[dict[str, str]] = {}
+        root: ClassVar[Path] = custom_root
+
+    captured: dict = {}
+
+    def _spy_meta(root=None):
+        captured['root'] = root
+        return {}
+
+    monkeypatch.setattr(corpus, 'load_card_meta', _spy_meta)
+
+    class _Stop(Exception):
+        pass
+
+    def _spy_candidate(oid, *, card, lake, meta_by_oid=None):
+        raise _Stop
+
+    monkeypatch.setattr(strength_mod, '_candidate_card', _spy_candidate)
+
+    with pytest.raises(_Stop):
+        strength_mod.marginal_participation(
+            deck, 'absent-oid', candidate_card=None, lake=_RootedLake(), assets=object(), store=object()
+        )
+
+    assert captured.get('root') == custom_root, 'load_card_meta must be called with the injected lake root (#164)'
+
+
+def test_strength_threads_lake_root_to_load_card_meta(deck, monkeypatch) -> None:
+    """`strength` reads meta from the INJECTED lake's root, not the default (#164).
+
+    A candidate absent from `candidate_cards` forces the lake branch; the spy captures the
+    `root` passed to `load_card_meta`. RED on the old no-root call.
+    """
+    import importlib
+
+    from pipeline.transforms.strategy import corpus
+
+    strength_mod = importlib.import_module('pipeline.transforms.comparison.strength')
+
+    custom_root = Path('/custom/injected/lake')
+
+    class _RootedLake:
+        oid2slugs: ClassVar[dict[str, set[str]]] = {'x-oid': set()}
+        oid2type: ClassVar[dict[str, str]] = {'x-oid': ''}
+        root: ClassVar[Path] = custom_root
+
+    captured: dict = {}
+
+    def _spy_meta(root=None):
+        captured['root'] = root
+        return {}
+
+    monkeypatch.setattr(corpus, 'load_card_meta', _spy_meta)
+
+    strength_mod.strength(deck, ['x-oid'], strength_data={}, lake=_RootedLake())
+    assert captured.get('root') == custom_root, 'load_card_meta must be called with the injected lake root (#164)'
