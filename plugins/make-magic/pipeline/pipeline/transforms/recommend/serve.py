@@ -33,6 +33,8 @@ Phase 3/4a propagates unswallowed.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from pipeline.transforms.recommend.anchors import DEFAULT_SATURATION, SaturationConfig
 from pipeline.transforms.recommend.contracts import (
     Candidate,
@@ -151,6 +153,162 @@ def _scope_to_target(result: RecommendationResult, target: str) -> Recommendatio
     )
 
 
+@dataclass(frozen=True)
+class RecommendQuery:
+    """The ASK — what the caller is requesting for this deck (per-call, user-facing).
+
+    The subject you recommend *for* — ``deck`` — is NOT a field: it stays a
+    positional argument to :func:`recommend` / :func:`_recommend_core`, distinct
+    from these refinements over it. The fields are the refinements: an optional
+    polymorphic ``target`` scope (a Strategy / Engine-event ref / CardAttribute),
+    the ``include_augment`` reach, a stated ``does_not_want`` filter, a ``budget``
+    ceiling, and the ``rank`` mode flag (strength order vs. structural order). Every
+    default is byte-identical to the flat :func:`recommend` signature, so packing a
+    call into this object changes nothing.
+    """
+
+    target: str | None = None
+    include_augment: bool = False
+    does_not_want: list[str] | None = None
+    budget: float | None = None
+    rank: bool = True
+
+
+@dataclass(frozen=True)
+class RecommendDeps:
+    """The SEAMS — injectable I/O / infra, stable across calls (composition + tests).
+
+    A container of OPTIONAL seams that constructs nothing: every field defaults to
+    the same sentinel the flat signature used (``None``, or the shared
+    ``DEFAULT_SATURATION`` singleton), so building a default ``RecommendDeps()``
+    reads no lake and loads no catalog. The one eager step — resolving ``assets``
+    (``load_assets(cfg)`` when ``assets is None``) — lives in
+    :func:`_recommend_core`, not here, which preserves the lazy-default contract:
+    an unset seam stays ``None`` and is defaulted lazily deep in the composed
+    phases. An injected seam is stored by reference (no copy), so the SAME object
+    threads through generation and ranking.
+    """
+
+    search_client: SearchClient | None = None
+    enrich: EnrichFn | None = None
+    price_lookup: PriceLookup | None = None
+    inventory_lookup: MembershipLookup | None = None
+    chase_lookup: MembershipLookup | None = None
+    strength_fn: StrengthFn | None = None
+    assets: StrategyAssets | None = None
+    cfg: StrategyConfig | None = None
+    saturation: SaturationConfig = DEFAULT_SATURATION
+
+
+@dataclass(frozen=True)
+class RecommendData:
+    """PRE-COMPUTED pass-throughs — already-retrieved cards / scores / combos (perf-only).
+
+    Per-call optimization inputs, semantically distinct from the stable
+    :class:`RecommendDeps` seams (data, not callables; they vary call-to-call).
+    ``combos`` is dual-role — a genuine input to generation AND the source of the
+    derived ``combo_oracle_ids`` default — so it lives here with the other data,
+    while the two derived fallbacks stay in :func:`_recommend_core`
+    (``candidate_cards`` → the generation card-sink when unset, ``combo_oracle_ids``
+    → :func:`_combo_oids` of ``combos`` when unset). The fields hold mutable dicts
+    but are never reassigned; defaults are all ``None``, matching the flat signature.
+    """
+
+    strength_data: dict | None = None
+    candidate_cards: dict[str, dict] | None = None
+    combos: list[dict] | None = None
+    combo_oracle_ids: set[str] | None = None
+
+
+def _recommend_core(
+    deck: dict,
+    query: RecommendQuery,
+    deps: RecommendDeps,
+    data: RecommendData,
+) -> RecommendationResult:
+    """Compose Phase 3 generation into Phase 4a judgment and Phase 5 ranking.
+
+    The behavior-preserving core behind the flat :func:`recommend` wrapper: it reads
+    the ask from ``query``, the seams from ``deps``, and the pre-computed
+    pass-throughs from ``data``, then runs the same composed sequence —
+    resolve-assets-once → generate → judge → scope → rank → budget-note — that the
+    flat signature always ran. See :func:`recommend` for the full parameter contract;
+    this function only regroups those parameters by kind, nothing else.
+    """
+    # Resolve the strategy assets ONCE and thread the same object through generation and
+    # ranking, so anchor enumeration and the strength scorer read one catalog. Passing
+    # the caller's own ``assets`` to generation but letting the scorer load the default
+    # split the two apart (and could crash the scorer on an injected-catalog event).
+    resolved_assets = deps.assets if deps.assets is not None else load_assets(deps.cfg)
+
+    # Capture the card dicts generation retrieved so ranking scores the SAME cards
+    # (full oracle_text / keywords / cmc), rather than re-resolving them by oracle_id —
+    # a lossy refetch that drops rules text and zeroes attribute fit. An explicitly
+    # injected ``candidate_cards`` (tests) still wins over this captured sink.
+    retrieved_cards: dict[str, dict] = {}
+    pool = generate_candidates(
+        deck,
+        search_client=deps.search_client,
+        include_augment=query.include_augment,
+        target_ref=query.target,
+        inventory_lookup=deps.inventory_lookup,
+        chase_lookup=deps.chase_lookup,
+        combos=data.combos,
+        assets=resolved_assets,
+        cfg=deps.cfg,
+        saturation=deps.saturation,
+        card_sink=retrieved_cards,
+    )
+
+    # Judge the FULL pool first (every candidate's whole anchor set), THEN scope the
+    # display — so `target` narrows what is shown without hiding an anchor a gate
+    # (does-not-want) needed to see.
+    judged = judge(
+        pool,
+        deck,
+        enrich=deps.enrich,
+        does_not_want=query.does_not_want,
+        budget=query.budget,
+        price_lookup=deps.price_lookup,
+    )
+    if query.target is not None:
+        judged = _scope_to_target(judged, query.target)
+
+    # Phase 5: rank the accepted survivors by the comparison engine's strength()
+    # (axis-A fit gating axis-B power), embed each StrengthRecord, unlock `strong`, and
+    # flip `ordering` to `strength_model`. `rank=False` returns the raw structural pool
+    # (`degraded_structural`) for a caller that wants generation's order untouched. An
+    # EVENT-shaped target scopes the strength reading to that role (axis-A fit +
+    # value-density against the event's producer family); a Strategy / CardAttribute
+    # target has no scorer scope and reads whole-card (bare call is whole-card too).
+    if query.rank:
+        anchor_event, ambiguous = _event_scope(judged, query.target)
+        if ambiguous:
+            judged = judged.model_copy(
+                update={
+                    'notes': [
+                        *judged.notes,
+                        f'target {query.target!r} names both an event and a non-event instance; '
+                        'scored against the event role — pass the non-event target alone to avoid this',
+                    ]
+                }
+            )
+        judged = rank_result(
+            judged,
+            deck,
+            strength_fn=deps.strength_fn,
+            strength_data=data.strength_data,
+            candidate_cards=data.candidate_cards if data.candidate_cards is not None else retrieved_cards,
+            combo_oracle_ids=data.combo_oracle_ids if data.combo_oracle_ids is not None else _combo_oids(data.combos),
+            anchor_event=anchor_event,
+            assets=resolved_assets,
+        )
+
+    if query.budget is not None and deps.price_lookup is None:
+        judged = judged.model_copy(update={'notes': [*judged.notes, _BUDGET_INERT_NOTE.format(budget=query.budget)]})
+    return judged
+
+
 def recommend(
     deck: dict,
     *,
@@ -218,79 +376,44 @@ def recommend(
         On the default (lake) path when the lake is absent — the loud
         ``collection hydrate-lake`` precondition failure inherited from Phase 3/4a,
         propagated unswallowed (never a silent empty pool).
+
+    Notes
+    -----
+    This flat signature is the stable public surface; it is pure repackaging with no
+    logic of its own. It groups the parameters by kind into :class:`RecommendQuery`
+    (the ask), :class:`RecommendDeps` (the injectable seams), and
+    :class:`RecommendData` (the pre-computed pass-throughs), then delegates to
+    :func:`_recommend_core`. Defaults, laziness (nothing is constructed here — the
+    lone eager ``load_assets`` stays in the core), and injected-object identity are
+    all preserved, so behavior is byte-identical to calling the flat form directly.
     """
-    # Resolve the strategy assets ONCE and thread the same object through generation and
-    # ranking, so anchor enumeration and the strength scorer read one catalog. Passing
-    # the caller's own ``assets`` to generation but letting the scorer load the default
-    # split the two apart (and could crash the scorer on an injected-catalog event).
-    resolved_assets = assets if assets is not None else load_assets(cfg)
-
-    # Capture the card dicts generation retrieved so ranking scores the SAME cards
-    # (full oracle_text / keywords / cmc), rather than re-resolving them by oracle_id —
-    # a lossy refetch that drops rules text and zeroes attribute fit. An explicitly
-    # injected ``candidate_cards`` (tests) still wins over this captured sink.
-    retrieved_cards: dict[str, dict] = {}
-    pool = generate_candidates(
+    return _recommend_core(
         deck,
-        search_client=search_client,
-        include_augment=include_augment,
-        target_ref=target,
-        inventory_lookup=inventory_lookup,
-        chase_lookup=chase_lookup,
-        combos=combos,
-        assets=resolved_assets,
-        cfg=cfg,
-        saturation=saturation,
-        card_sink=retrieved_cards,
-    )
-
-    # Judge the FULL pool first (every candidate's whole anchor set), THEN scope the
-    # display — so `target` narrows what is shown without hiding an anchor a gate
-    # (does-not-want) needed to see.
-    judged = judge(
-        pool,
-        deck,
-        enrich=enrich,
-        does_not_want=does_not_want,
-        budget=budget,
-        price_lookup=price_lookup,
-    )
-    if target is not None:
-        judged = _scope_to_target(judged, target)
-
-    # Phase 5: rank the accepted survivors by the comparison engine's strength()
-    # (axis-A fit gating axis-B power), embed each StrengthRecord, unlock `strong`, and
-    # flip `ordering` to `strength_model`. `rank=False` returns the raw structural pool
-    # (`degraded_structural`) for a caller that wants generation's order untouched. An
-    # EVENT-shaped target scopes the strength reading to that role (axis-A fit +
-    # value-density against the event's producer family); a Strategy / CardAttribute
-    # target has no scorer scope and reads whole-card (bare call is whole-card too).
-    if rank:
-        anchor_event, ambiguous = _event_scope(judged, target)
-        if ambiguous:
-            judged = judged.model_copy(
-                update={
-                    'notes': [
-                        *judged.notes,
-                        f'target {target!r} names both an event and a non-event instance; '
-                        'scored against the event role — pass the non-event target alone to avoid this',
-                    ]
-                }
-            )
-        judged = rank_result(
-            judged,
-            deck,
+        RecommendQuery(
+            target=target,
+            include_augment=include_augment,
+            does_not_want=does_not_want,
+            budget=budget,
+            rank=rank,
+        ),
+        RecommendDeps(
+            search_client=search_client,
+            enrich=enrich,
+            price_lookup=price_lookup,
+            inventory_lookup=inventory_lookup,
+            chase_lookup=chase_lookup,
             strength_fn=strength_fn,
+            assets=assets,
+            cfg=cfg,
+            saturation=saturation,
+        ),
+        RecommendData(
             strength_data=strength_data,
-            candidate_cards=candidate_cards if candidate_cards is not None else retrieved_cards,
-            combo_oracle_ids=combo_oracle_ids if combo_oracle_ids is not None else _combo_oids(combos),
-            anchor_event=anchor_event,
-            assets=resolved_assets,
-        )
-
-    if budget is not None and price_lookup is None:
-        judged = judged.model_copy(update={'notes': [*judged.notes, _BUDGET_INERT_NOTE.format(budget=budget)]})
-    return judged
+            candidate_cards=candidate_cards,
+            combos=combos,
+            combo_oracle_ids=combo_oracle_ids,
+        ),
+    )
 
 
 def recommendation_schema() -> dict:

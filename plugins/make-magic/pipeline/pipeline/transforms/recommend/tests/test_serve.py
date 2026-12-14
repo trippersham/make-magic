@@ -19,7 +19,16 @@ from pipeline.transforms.recommend.contracts import (
     RecommendationResult,
     StrategyGraphMembership,
 )
-from pipeline.transforms.recommend.serve import _combo_oids, _event_scope, recommend, recommendation_schema
+from pipeline.transforms.recommend.serve import (
+    RecommendData,
+    RecommendDeps,
+    RecommendQuery,
+    _combo_oids,
+    _event_scope,
+    _recommend_core,
+    recommend,
+    recommendation_schema,
+)
 from pipeline.transforms.strategy.engine_hydration import make_fixture_search_client
 
 from .conftest import LAKE_AVAILABLE
@@ -125,6 +134,87 @@ def test_recommend_default_target_ref_is_deck(load_deck) -> None:
     enrich = _enricher({'oid-ok': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}}})
     result = recommend(deck, search_client=make_fixture_search_client(cards), enrich=enrich, rank=False)
     assert result.target_ref == (deck.get('uuid') or deck.get('name'))
+
+
+# --------------------------------------------------------------------------- #
+# Wrapper ⇄ core — the flat recommend() packs into the three kinded objects with
+# no drift (every packable field forwarded, nothing dropped or mis-defaulted).
+# --------------------------------------------------------------------------- #
+
+
+def test_flat_wrapper_packs_into_core_identically(load_deck) -> None:
+    # The flat recommend() is pure repackaging: a non-trivial call exercising every
+    # packable Query/Deps/Data field must serialize byte-identically to calling
+    # _recommend_core with the same values grouped by kind. A dropped or mis-defaulted
+    # field in the wrapper (e.g. forgetting include_augment or rank) diverges here.
+    from pipeline.transforms.comparison.contracts import StrengthAgnostic, StrengthRecord, StrengthRelative
+
+    deck = load_deck(WORLD_RECLAIMER)
+    cards = [
+        _card('oid-ok', 'Fixture Recursion', ['recursion-land'], ['B']),
+        _card('oid-piece', 'Combo Piece', ['recursion-land'], ['B']),
+    ]
+    enrich = _enricher(
+        {
+            'oid-ok': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}},
+            'oid-piece': {'color_identity': ['B'], 'legalities': {'commander': 'legal'}},
+        }
+    )
+    records = {
+        'oid-ok': StrengthRecord(
+            strength_relative=StrengthRelative(engine_participation=1.0),
+            strength_agnostic=StrengthAgnostic(edhrec_rank=100),
+        ),
+        'oid-piece': StrengthRecord(
+            strength_relative=StrengthRelative(engine_participation=2.0),
+            strength_agnostic=StrengthAgnostic(edhrec_rank=10, game_changer=True),
+        ),
+    }
+
+    def strength_fn(_deck, oids, **_kw):
+        return {oid: records[oid] for oid in oids if oid in records}
+
+    search_client = make_fixture_search_client(cards)
+    combos = [{'variant_id': 'v1', 'oids': ['oid-piece'], 'norm_names': ['combo piece'], 'names': ['Combo Piece']}]
+
+    # Values spanning all three kinds, all non-default where it matters.
+    kwargs = {
+        'target': None,
+        'include_augment': True,
+        'search_client': search_client,
+        'enrich': enrich,
+        'does_not_want': ['nothing-here'],
+        'budget': 5.0,
+        'inventory_lookup': lambda oid: oid == 'oid-ok',
+        'chase_lookup': lambda _oid: False,
+        'combos': combos,
+        'rank': True,
+        'strength_fn': strength_fn,
+    }
+
+    via_wrapper = recommend(deck, **kwargs)
+    via_core = _recommend_core(
+        deck,
+        RecommendQuery(
+            target=kwargs['target'],
+            include_augment=kwargs['include_augment'],
+            does_not_want=kwargs['does_not_want'],
+            budget=kwargs['budget'],
+            rank=kwargs['rank'],
+        ),
+        RecommendDeps(
+            search_client=kwargs['search_client'],
+            enrich=kwargs['enrich'],
+            inventory_lookup=kwargs['inventory_lookup'],
+            chase_lookup=kwargs['chase_lookup'],
+            strength_fn=kwargs['strength_fn'],
+        ),
+        RecommendData(combos=kwargs['combos']),
+    )
+    assert via_wrapper.model_dump_json() == via_core.model_dump_json()
+    # And the call did real work (not a degenerate empty result that would mask drift).
+    assert via_wrapper.ordering == 'strength_model'
+    assert via_wrapper.candidates
 
 
 # --------------------------------------------------------------------------- #
