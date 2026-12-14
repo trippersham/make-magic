@@ -60,14 +60,16 @@ def axis_field(degree_axes: dict[str, Any], axis: str, field: str) -> Any:
 def unpack_pool_entry(entry: Any) -> tuple[Any, Any | None]:
     """A semantic-dump ``pool`` entry → ``(name, oracle_id)``.
 
-    The dump's ``pool`` layer emits ``[name, oracle_id]`` pairs; a bare name (no oid)
-    yields ``(name, None)``, and a 1-element sequence yields ``(name, None)`` too. An empty
-    sequence is not a pool entry — the dump never emits one — and raises ``IndexError``, so
-    every real pool reader shares one contract.
+    Contract: the dump's ``pool`` layer (``semantic_dump._pool_layer``) always emits a
+    2-element ``[name, oracle_id]`` pair — the ``oracle_id`` may itself be ``None`` for an
+    unresolved card, which is a valid pair. A bare name, a 1-element or over-long sequence,
+    or an empty sequence is a malformed entry no real producer emits, so it raises
+    ``ValueError`` rather than silently degrading; every pool reader shares the one pair
+    contract.
     """
-    if isinstance(entry, (list, tuple)):
-        return entry[0], (entry[1] if len(entry) > 1 else None)
-    return entry, None
+    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+        return entry[0], entry[1]
+    raise ValueError(f'malformed pool entry (expected a 2-element [name, oracle_id] pair): {entry!r}')
 
 
 def deck_curve(
