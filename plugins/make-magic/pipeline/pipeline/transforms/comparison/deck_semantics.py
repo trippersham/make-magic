@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pipeline.transforms.comparison.cache as dump_cache
 from pipeline.transforms.comparison.cache import DeckDump
@@ -27,6 +27,19 @@ from pipeline.transforms.strategy.engine_types import FactsEngines
 #: otags that mark a card as ramp (for the early-ramp curve proxy); the engine's
 #: own ramp vocabulary, not a frozen card list.
 _RAMP_OTAGS = frozenset({'ramp', 'mana-rock', 'mana-dork', 'land-ramp'})
+
+
+class CardContractError(ValueError):
+    """A deck card handed to :func:`card_attributes` violated the card-dict contract.
+
+    Raised in place of the raw `KeyError` / `pydantic.ValidationError` that the
+    :mod:`~pipeline.contracts.canonical_card` seam would otherwise leak, so the failure
+    names the offending card and field in one clean line instead of a seam-internal
+    traceback. It subclasses :class:`ValueError` (not :class:`~pipeline.collection.CollectionError`)
+    because a malformed card is a **programming error** — no in-tree producer emits one — so the
+    CLI wrapper lets it traceback as the defect it is rather than swallowing it as clean
+    user-facing input.
+    """
 
 
 @dataclass
@@ -125,13 +138,41 @@ def card_attributes(deck: dict[str, Any], ctx: LakeContext) -> list[dict[str, An
     comparison layer and the engine never read a card's attrs differently. Keyed by
     ``oracle_id`` (never name): a card is ``{oracle_id, name, attrs, mv, type_line,
     commander}``. Does not mutate ``deck``.
+
+    **Input contract (enforced, #166).** Each entry in ``deck['cards']`` must be a
+    well-formed card dict — at minimum a string ``name``, with every present canonical field
+    the right type (``cmc`` numeric, ``power``/``toughness`` strings, the list fields lists).
+    A malformed card is a **programming error** (no in-tree producer emits one — the sole
+    caller :func:`build_deck_dump` is fed resolved cards via
+    ``resolve_reference`` → ``corpus.attach_meta``) and is surfaced as a clean
+    :class:`CardContractError` naming the offending card and field, never a raw ``KeyError``
+    or ``pydantic.ValidationError`` leaking the :class:`~pipeline.contracts.canonical_card`
+    seam. The one deliberately lenient rule is inherited from ``from_card_dict``: a list field
+    that is missing or explicitly ``None`` (e.g. ``otags: None``) coerces to ``[]``.
     """
+    from pydantic import ValidationError
+
     from pipeline.contracts.canonical_card import from_card_dict, to_card_dict
     from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 
     out: list[dict[str, Any]] = []
-    for c in deck.get('cards', []):
-        card = from_card_dict(c)
+    for i, raw in enumerate(deck.get('cards', [])):
+        # Enforce the contract deliberately: validate per card and translate the seam's raw
+        # rejection into a clean, named domain error (the missing-`name` KeyError is caught
+        # before `from_card_dict` ever dereferences `d['name']`).
+        if not isinstance(raw, dict) or 'name' not in raw:
+            raise CardContractError(
+                f"card_attributes: card at index {i} is missing the required 'name' "
+                f'(each deck card must be a well-formed card dict): {raw!r}'
+            )
+        c = cast(dict[str, Any], raw)
+        try:
+            card = from_card_dict(c)
+        except ValidationError as exc:
+            detail = '; '.join(f'{".".join(str(p) for p in e["loc"])}: {e["msg"]}' for e in exc.errors())
+            raise CardContractError(
+                f'card_attributes: card {c["name"]!r} is not a well-formed card dict ({detail})'
+            ) from exc
         # Attr derivation stays on the engine's dict vocabulary (decision A — the engine
         # middle is columnar): lower the typed card back to a dict. The round-trip preserves
         # every field the derivation reads, so the attrs are byte-identical. `role` is deck
