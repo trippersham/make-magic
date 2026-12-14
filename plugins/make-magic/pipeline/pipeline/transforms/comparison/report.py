@@ -84,6 +84,18 @@ def _signature_payload(cards: list[Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _high_mv_payload(cards: list[Any]) -> list[dict[str, Any]]:
+    """Project the ≥4-MV payoff bench to its JSON rows — name + mv only.
+
+    Deliberately narrower than :func:`_signature_payload`: the bench surfaces just the
+    display name and mana value, so each row stays a 2-field dict. The projection is
+    explicit (not a blanket dump) on purpose — dumping an ``IntentCard`` would leak its
+    internal fields and bloat the row. Both intent sides (A and B) route through here so
+    the shape is written once.
+    """
+    return [{'name': ic.name, 'mv': ic.mv} for ic in cards]
+
+
 def _intent_payload(d: IntentDiff) -> dict[str, Any]:
     """Serialize the layer-④ surgical intent diff to the JSON shape."""
     return {
@@ -100,8 +112,8 @@ def _intent_payload(d: IntentDiff) -> dict[str, Any]:
                 'b_n_cards': e.b_n_cards,
                 'a_signature': _signature_payload(e.a_signature),
                 'b_signature': _signature_payload(e.b_signature),
-                'a_high_mv': [{'name': ic.name, 'mv': ic.mv} for ic in e.a_high_mv],
-                'b_high_mv': [{'name': ic.name, 'mv': ic.mv} for ic in e.b_high_mv],
+                'a_high_mv': _high_mv_payload(e.a_high_mv),
+                'b_high_mv': _high_mv_payload(e.b_high_mv),
             }
             for e in d.divergent_events
         ],
