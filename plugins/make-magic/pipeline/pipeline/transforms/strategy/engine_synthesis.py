@@ -213,10 +213,12 @@ class ClaudeCliBackend:
         model: str = DEFAULT_MODEL,
         claude_bin: str = 'claude',
         timeout: int = 240,
+        disable_tools: bool = False,
     ) -> None:
         self.model = model
         self.claude_bin = claude_bin
         self.timeout = timeout
+        self.disable_tools = disable_tools
 
     def synthesize(self, prompt: str) -> str:
         cmd = [
@@ -228,6 +230,8 @@ class ClaudeCliBackend:
             '--model',
             self.model,
         ]
+        if self.disable_tools:
+            cmd.extend(['--tools', ''])
         try:
             proc = subprocess.run(
                 cmd,

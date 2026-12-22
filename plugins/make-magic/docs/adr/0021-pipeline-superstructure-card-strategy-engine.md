@@ -163,3 +163,8 @@ strategy quotient.
 - **Role-B** builds Phase-B.3.
 - This ADR **supersedes no piece-ADR**; it is the capstone they hang on. Later piece-ADRs
   (role-B) cite their stage here.
+
+## Source-specific Event branches
+
+Phase A records a complete source response under its input fingerprint and extraction version. Phase B qualifies the interactions against each deck without calling a model.
+See [ADR 0028](0028-conditional-event-edges.md) for coverage and replay semantics.

@@ -28,11 +28,12 @@ from __future__ import annotations
 
 import enum
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
 from pipeline.transforms.strategy.assets import is_land
+from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, conditional_graph
 from pipeline.transforms.strategy.determine_strategy_substantiveness import requirement_for
 from pipeline.transforms.strategy.engine_hydration import unauthored_cards
 from pipeline.transforms.strategy.engine_types import CommanderLoop, EngineEntry, EngineIsolation
@@ -118,6 +119,10 @@ class EngineReport:
     commander_loop
         The commander-anchored loop probe result from ``elect_engine_units``,
         or ``None`` if no commander is present.
+    conditional
+        Source-bound static paths, unresolved evidence and incomplete card positions.
+        Only these paths establish a specific participant match. Structural engine
+        candidates can still include uncovered catalog relationships.
     raw_isolation
         The full ``elect_engine_units`` output dict (for debugging/introspection).
     """
@@ -130,6 +135,7 @@ class EngineReport:
     #: for debugging/introspection, read with arbitrary keys. The structured surface is typed
     #: everywhere else (producer + ``_characterize_engines``).
     raw_isolation: dict[str, Any]
+    conditional: ConditionalGraph = field(default_factory=ConditionalGraph)
 
 
 # ---------------------------------------------------------------------------
@@ -363,6 +369,10 @@ def _assemble_present_combo_edges(
     for attr in store.attributes:
         cvid = attr.provenance.combo_variant_id
         if not cvid:
+            # A replacement can assert that the source has NO such role.
+            # Select before slug dedup so independent sources remain eligible.
+            if attr.provenance.source == 'haiku' and attr.provenance.source_card_oracle_id in store.cards:
+                continue
             if attr.name in seen_names:
                 continue
             seen_names.add(attr.name)
@@ -394,7 +404,7 @@ def _assemble_present_combo_edges(
         seen_names.add(a.name)
         kept.append(a)
 
-    return ProvisionalAttributeStore(attributes=kept)
+    return ProvisionalAttributeStore(attributes=kept, cards=store.cards)
 
 
 # ---------------------------------------------------------------------------
@@ -442,7 +452,8 @@ def identify_engines(
 
     # 2. Load authored edges = curated edge attrs + machine-store attrs.
     if store is None:
-        store = load_store(store_dir)
+        store = load_store(store_dir, card_ids=(c['oracle_id'] for c in ctx.cards if c.get('oracle_id')))
+    conditional = conditional_graph(ctx.cards, store.cards, set(ctx.assets.events))
 
     # 2a. Phase-B assembly (ADR 0021 B1): keep only the cached combo-implied
     # edges (source='spellbook', provenance.combo_variant_id set) whose combo
@@ -550,15 +561,9 @@ def identify_engines(
 
     # 3. Run relay-augmented engine isolation.
     #
-    # Superset-of-resolve (#83 MAJOR-4): the report must report at least what
-    # ``resolve()`` reports. ``resolve`` elects over the catalog edges under the
-    # archetype-substantiveness gate; the relay-augmented edges already superset the
-    # catalog edges, so threading the SAME ``earned_archetypes`` gate here makes the
-    # report's recursive set a superset of resolve's. Both are computed EXACTLY as
-    # ``strategy_graph.compute_facts`` does (same determiner) so the two public views
-    # can never disagree on a certified loop. The 7 combo-certified families are DEFERRED
-    # to #90 (ADR 0026 §4), so ``combo_event_edges`` is ``None`` in BOTH views — resolve
-    # and the report inject zero family edges, keeping the superset property exact.
+    # Use the same admission gate as resolve. With no conditional coverage
+    # the relay walk is a structural superset. Source-qualified pairs can
+    # narrow that projection in this report only (ADR 0028).
     earned_archetypes = {
         arch for arch, st in ctx.strategies.items() if requirement_for(arch, ctx.cfg).satisfied(st, ctx, arch)
     }
@@ -573,6 +578,7 @@ def identify_engines(
         combo_event_edges=None,
         matched_store_attrs=frozenset(matched_store_attrs),
         gate_carriers=frozenset(gate_carriers),
+        conditional=conditional,
     )
 
     # 4. Name / characterize each engine.
@@ -580,7 +586,13 @@ def identify_engines(
 
     # 5. Honesty label: unauthored_cards determines RESOLVED vs PROVISIONAL.
     dark = unauthored_cards(ctx.cards, authored_edges)
-    dark_card_names = sorted(c['name'] for c in dark)
+    # Conditional records supersede broad carrier coverage for that identity.
+    # A stale source or a declared gap cannot be cleared by a catalog hit.
+    dark_card_names = [c['name'] for c in dark if c.get('oracle_id') not in store.cards]
+    dark_card_names.extend(
+        ctx.cards[i]['name'] for i in conditional.incomplete if ctx.cards[i].get('oracle_id') in store.cards
+    )
+    dark_card_names.sort()
 
     state = CompletenessState.RESOLVED if not dark_card_names else CompletenessState.PROVISIONAL
 
@@ -592,4 +604,5 @@ def identify_engines(
         commander_loop=iso.get('commander_loop'),
         # Stored as the open escape-hatch dict (same object; cast, not copied).
         raw_isolation=cast('dict[str, Any]', iso),
+        conditional=conditional,
     )

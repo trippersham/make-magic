@@ -111,3 +111,8 @@ value ([0008]).
   fact, never prose parsed in code.
 - 0003 — `edge_roles.py` participates in the byte-frozen curated layer.
 - 0004 — single-implementation discipline: one derivation waterfall, not a third path.
+
+## Source-specific Event branches
+
+For source-scoped inference, extract the branches and their filters together. The reusable attribute gate remains responsible for claims across cards.
+See [ADR 0028](0028-conditional-event-edges.md) for coverage and replay semantics.

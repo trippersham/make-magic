@@ -1,0 +1,142 @@
+"""Materialize one source-grounded set of Event branches per Oracle card (ADR 0021).
+
+The caller opts into inference here. Graph reads never invoke a backend, even on
+cache misses. Branches belong to the cited card, never to every card matching
+a loose query for a carrier attribute.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any
+
+from pipeline.transforms.strategy import machine_vocab
+from pipeline.transforms.strategy.assets import load_assets
+from pipeline.transforms.strategy.card_rules import CardRecord, Extraction
+from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
+
+_PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
+
+# Bounded actions missing from the curated adjacency. These are local to the
+# qualified graph until there is a native producer/trigger catalog for them.
+EXTRA_EVENTS = frozenset({'became-tapped', 'ability-granted', 'ability-activated', 'permanent-enters-battlefield'})
+
+
+def card_input(card: dict[str, Any]) -> dict[str, Any]:
+    """Whitelist intrinsic fields. A role, deck name or build order must never affect extraction."""
+    lines: list[str] = []
+    faces = card.get('card_faces') or [card]
+    for face in faces:
+        for line in (face.get('oracle_text') or '').splitlines():
+            if line.strip():
+                lines.append(line.strip() if len(faces) == 1 else f'{face["name"]} | {line.strip()}')
+    return {
+        'oracle_id': card.get('oracle_id'),
+        'name': _canonical_card_name(card['name']),
+        'type_line': card.get('type_line'),
+        'keywords': sorted(card.get('keywords') or []),
+        'otags': sorted(card.get('otags') or []),
+        'lines': lines,
+    }
+
+
+def fingerprint(data: dict) -> str:
+    """A changed Oracle line or intrinsic tag invalidates the author's input."""
+    return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def fresh(record: CardRecord, data: dict) -> bool:
+    return (
+        record.extraction_version == machine_vocab.EXTRACTION_VERSION
+        and record.oracle_id == data['oracle_id']
+        and record.lines == data['lines']
+        and record.fingerprint == fingerprint(data)
+    )
+
+
+def extraction_prompt(data: dict) -> str:
+    """Give the author source lines, the allowed vocabulary and no proposed pairings."""
+    rules = _PROMPT.read_text(encoding='utf-8')
+    events = sorted(set(load_assets().events) | EXTRA_EVENTS)
+    return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
+
+
+def _materialize(data: dict, path: Path, backend: SynthBackend, model_id: str, force: bool) -> CardRecord:
+    if path.exists() and not force:
+        record = CardRecord.model_validate_json(path.read_bytes())
+        if fresh(record, data):
+            record.extraction.validate_source(data['lines'], set(load_assets().events) | EXTRA_EVENTS)
+            return record
+
+    lines = data['lines']
+    if not lines:
+        result = Extraction(branches=[], unsupported=[])
+        author = 'native'
+    else:
+        response = backend.synthesize(extraction_prompt(data))
+        result = Extraction.model_validate_json(response)
+        result.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
+        author = model_id
+
+    record = CardRecord(
+        oracle_id=data['oracle_id'],
+        fingerprint=fingerprint(data),
+        lines=lines,
+        model_id=author,
+        extraction_version=machine_vocab.EXTRACTION_VERSION,
+        extraction=result,
+    )
+    # Publish all branches together, including removal of obsolete branches. A
+    # rejected correction cannot discard the last complete record.
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+        try:
+            tmp.write(record.model_dump_json().encode())
+            tmp.close()
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+    return record
+
+
+def materialize_card_edges(
+    cards: Iterable[dict[str, Any]],
+    *,
+    backend: SynthBackend,
+    model_id: str,
+    store_dir: Path | str | None = None,
+    force: bool = False,
+) -> dict[str, CardRecord]:
+    """Extract once per distinct resolved source, including explicit no-op results.
+
+    Pass an author implementing the same backend protocol as engine synthesis.
+    Validated records are checkpointed independently. Retrying a failed batch
+    reuses completed cards. A forced correction still requires valid evidence.
+    """
+    import fcntl
+
+    pending = {}
+    for card in cards:
+        key = card.get('oracle_id')
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError('Extraction requires a resolved oracle_id')
+        if any(face.get('oracle_text') is None for face in card.get('card_faces') or [card]):
+            raise ValueError(f'{key}: missing Oracle text, resolve the card first')
+        data = card_input(card)
+        if key in pending and pending[key] != data:
+            raise ValueError(f'{key}: inconsistent source records')
+        pending[key] = data
+    results = {}
+    for key, data in pending.items():
+        path = machine_vocab.card_record_path(store_dir, key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The lock is per card, so unrelated deck builds do not queue behind
+        # each other. Recheck freshness *inside* the lock after a competing run.
+        with path.with_suffix('.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            results[key] = _materialize(data, path, backend, model_id, force)
+    return results

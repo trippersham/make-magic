@@ -56,13 +56,12 @@ merges machine vocab into the active asset bundle should short-circuit on
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    pass
-
+from pipeline.transforms.strategy.card_rules import CardRecord
 
 # ---------------------------------------------------------------------------
 # Version constants (ADR 0021 Phase A -- two-layer staleness key)
@@ -71,7 +70,7 @@ if TYPE_CHECKING:
 #: Bump when text-to-features extraction logic or prompt changes.
 #: This is the only layer that can trigger a haiku re-run (and then only for
 #: candidate cards whose text could carry a newly-added concept).
-EXTRACTION_VERSION: int = 1
+EXTRACTION_VERSION: int = 2
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
@@ -180,11 +179,14 @@ class ProvisionalAttributeStore:
     """
 
     attributes: list[CardAttribute] = field(default_factory=list)
+    # Source-scoped rules are never merged by attribute name. Empty extractions
+    # are meaningful cache hits, distinct from a card that was never inspected.
+    cards: dict[str, CardRecord] = field(default_factory=dict)
 
     @property
     def is_empty(self) -> bool:
         """True when the store contributes nothing (the P0 default)."""
-        return len(self.attributes) == 0
+        return not self.attributes and not self.cards
 
     def get(self, name: str) -> CardAttribute | None:
         """Look up a machine-authored attribute by name."""
@@ -204,6 +206,8 @@ class ProvisionalAttributeStore:
         oracle_id already has a persisted edge, a second deck containing that
         card reuses the stored edge with no haiku call.
         """
+        if source_card_oracle_id in self.cards:
+            return bool(self.cards[source_card_oracle_id].extraction.branches)
         return any(a.provenance.source_card_oracle_id == source_card_oracle_id for a in self.attributes)
 
     def has_fresh_edge_for_card(
@@ -225,6 +229,9 @@ class ProvisionalAttributeStore:
         always available), this method is the gate the Phase-A process-once
         driver uses to decide whether a card needs re-extraction/re-derivation.
         """
+        if record := self.cards.get(source_card_oracle_id):
+            # A record caches the extraction only. Derivation happens at read time.
+            return bool(record.extraction.branches) and record.extraction_version >= extraction_version
         matching = [a for a in self.attributes if a.provenance.source_card_oracle_id == source_card_oracle_id]
         if not matching:
             return False
@@ -339,14 +346,22 @@ def empty_store() -> ProvisionalAttributeStore:
     return ProvisionalAttributeStore()
 
 
-def load_store(store_dir: Path | str | None = None) -> ProvisionalAttributeStore:
+def card_record_path(store_dir: Path | str | None, oracle_id: str) -> Path:
+    """Safe filenames even for opaque third-party identifiers."""
+    directory = Path(store_dir or _DEFAULT_STORE_DIR) / 'cards'
+    return directory / (sha256(oracle_id.encode()).hexdigest() + '.json')
+
+
+def load_store(
+    store_dir: Path | str | None = None, *, card_ids: Iterable[str] | None = None
+) -> ProvisionalAttributeStore:
     """Load the durable machine-authored vocab store from disk.
 
     Reads every line of ``<store_dir>/attributes.jsonl`` (JSONL: one JSON
     object per line) and reconstructs the in-memory :class:`ProvisionalAttributeStore`.
 
-    Returns an **empty** store if the directory does not exist, the file is
-    missing, or the file is empty.
+    Source-bound records live in cards/. Supply card_ids to read only the
+    requested identities. Both stores default to empty when absent.
 
     Parameters
     ----------
@@ -357,13 +372,22 @@ def load_store(store_dir: Path | str | None = None) -> ProvisionalAttributeStore
     if store_dir is not None:
         store_dir = Path(store_dir)
     store_path = (store_dir or _DEFAULT_STORE_DIR) / _STORE_FILENAME
-    if not store_path.exists():
-        return ProvisionalAttributeStore()
+    directory = store_path.parent / 'cards'
+    files = (
+        sorted(directory.glob('*.json'))
+        if card_ids is None
+        else [card_record_path(store_dir, key) for key in sorted(set(card_ids))]
+    )
+    cards = {}
+    for path in files:
+        if path.is_file():
+            record = CardRecord.model_validate_json(path.read_bytes())
+            if path != card_record_path(store_dir, record.oracle_id):
+                raise ValueError(f'Card record identity mismatch in {path}')
+            cards[record.oracle_id] = record
 
     attrs: list[CardAttribute] = []
-    text = store_path.read_text(encoding='utf-8').strip()
-    if not text:
-        return ProvisionalAttributeStore()
+    text = store_path.read_text(encoding='utf-8') if store_path.exists() else ''
 
     for line_no, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
@@ -373,9 +397,20 @@ def load_store(store_dir: Path | str | None = None) -> ProvisionalAttributeStore
             rec = json.loads(stripped)
         except json.JSONDecodeError as exc:
             raise ValueError(f'{store_path}:{line_no}: invalid JSON: {exc}') from exc
-        attrs.append(_record_to_attr(rec))
+        attr = _record_to_attr(rec)
+        # A shared query can match a second deck even when its source is
+        # absent. A replacement retires it for every reader of the store.
+        prov = attr.provenance
+        if (
+            prov.source == 'haiku'
+            and not prov.combo_variant_id
+            and prov.source_card_oracle_id
+            and card_record_path(store_dir, prov.source_card_oracle_id).is_file()
+        ):
+            continue
+        attrs.append(attr)
 
-    return ProvisionalAttributeStore(attributes=attrs)
+    return ProvisionalAttributeStore(attributes=attrs, cards=cards)
 
 
 def load_frozen_snapshot(path: Path) -> ProvisionalAttributeStore:

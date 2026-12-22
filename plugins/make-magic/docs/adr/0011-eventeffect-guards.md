@@ -102,3 +102,8 @@ new field with a default that matches the effective behavior (curated = verified
 - 0003 — byte-parity held files; the guard fields are parity-safe (additive + inert).
 - 0017 — within-card edge derivation; the guard routing follows the same two-tier waterfall.
 - 0001 — knowledge placement; guard fields are knowledge-layer data on the EventEffect.
+
+## Source-specific Event branches
+
+The source-specific walk evaluates participant bindings and object fragments per ability branch. The shared attribute guard defaults stay inert.
+See [ADR 0028](0028-conditional-event-edges.md) for coverage and replay semantics.

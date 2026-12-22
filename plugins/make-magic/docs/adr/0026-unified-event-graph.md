@@ -352,3 +352,8 @@ per-deck runtime.
   extends; the reconciliation metric is the future self-healing trigger ([0022] direction).
 - [0003](0003-byte-parity-held-files.md) — Phase 0 is byte-identical; later phases re-baseline.
 - Issues: **#83** (this effort), **#86** (deferred structural resource-balance analyzer).
+
+## Source-specific Event branches
+
+Projected engine candidates in the on-demand report can lose a catalog pair when complete participant evidence excludes it. The held structural walk remains independent.
+See [ADR 0028](0028-conditional-event-edges.md) for coverage and replay semantics.
