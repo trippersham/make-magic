@@ -9,11 +9,14 @@ version and provenance. Never guess another card, a deck, a combo, a ranking or 
 Return {"branches":[...],"unsupported":[...],"ignored":[...]}. Account for every one-based index into the supplied
 lines array. Put line numbers with no relevant Event (for instance a standalone evasion keyword) in ignored.
 Put line numbers that cannot be expressed safely in unsupported. An extra land play is a potential land entry
-with a t:land subject and the permission as a condition. Each branch has exactly these fields.
+with a t:land subject and the permission as a condition. Use only these branch fields.
 
 - `line` is the integer index of the ability. `branch` is a short lower-case hyphenated identifier unique on that line.
 - `trigger` is the incoming Event object, or null for a standalone source such as a search spell.
 - `output` is the outgoing Event object, or null for a listener with no representable output.
+- Optional `relation` describes how an output uses the input participant. Use `same` for that exact object.
+  Use `copy` for a spell copy derived from the selected spell. Use `independent` for a separate selection
+  or a fresh token. Use `modify` for a counter placement replacement. Omit when inapplicable.
 - `conditions` is an optional list of short prerequisites for the player, such as equipping the selected creature or paying
   a cost. These explanations never filter a subject. Where an essential restriction cannot be encoded, list the line in
   `unsupported` and omit that branch. An empty result with no unsupported lines means there is no relevant interaction.
@@ -34,8 +37,8 @@ Every Event object requires `event` (an exact supplied slug), `subject`, `actor`
   Use "" when no extra card restriction applies, including player Events. No custom keywords. Never test the search
   spell itself against the restriction on what it fetches. Never substitute the holder's type for the subject's type.
 
-Use the player subject for draw-a-card, lifegain, life-loss-drain, proliferate and extra-turn. For outputs,
-token-created always uses created. Grounds for a trigger restriction must come from that very ability.
+Use the player subject for draw-a-card, scry, extra-combat, lifegain, life-loss-drain, proliferate and extra-turn.
+For outputs, token-created always uses created. Grounds for a trigger restriction must come from that very ability.
 
 ### Optional checks on participants
 
@@ -63,11 +66,30 @@ A cast is distinct from a spell copied directly onto the stack. A created creatu
 The caller already supplies normal spell casts, permanent entries, land entries and creature attacks.
 Do not repeat these native actions.
 
+- For "copy target spell", filter the selected `spell-on-stack` input. Emit `spell-copied` with subject `deck`
+  and branch relation `copy`. Preserve the original spell's characteristics and give the copy its own identity.
+  A trigger that lets you choose a different target uses `independent`. If the target must differ, encode that
+  restriction separately or mark the line unsupported. Independent selection alone permits the same object.
+- Check every outcome against its own line. Keep ordinary scry and a replacement draw separate.
+  State when each applies. Count resolutions separately from triggering Events. Keep additional combat
+  separate from untapping. Include `card-exiled` separately from permission to cast or play the card.
+  For a draw that creates a token, preserve the drawing player, exceptions and actual token controller.
+  Never substitute a turn ordinal for a draw-step exception.
+- A static type grant can matter across zones. For "Lands you control are Deserts in addition to their other types",
+  emit `type-granted` with subject `deck`, actor `you`, fragment `t:land` and `granted_type` set to `Desert`.
+  State the source must be active. Preserve any ownership and zone limits. Never change printed types.
+- Keep supported branches and also mark the line `unsupported` if you cannot express a relevant clause.
+  A listener alone does not cover its outcome. Never put a partially covered line in `ignored`.
+
 ### Cost-Gated abilities and Replacement Effects
 
 A tap cost supplies a became-tapped output on the payer. A tap effect supplies it on the affected object.
 Emit separate branches for separate payments and results. An external tap never activates a granted mana ability.
-A replacement changing or preventing an Event is not a trigger. Mark an unrepresentable replacement unsupported.
+For a counter placement modifier, use `counter-placed` as the input and `counter-modified` as the output
+with relation `modify`. Use `deck` or `self` for the affected object. Restrict the recipient and state the counter
+kind and change in conditions.
+This modifies an existing placement. Never emit a new placement from this modifier.
+Mark other unrepresentable replacements unsupported. Never turn prevention or replacement into a trigger.
 For a DFC, the input lines identify their faces. Never pool their types or combine clauses on different faces.
 
 ### Example

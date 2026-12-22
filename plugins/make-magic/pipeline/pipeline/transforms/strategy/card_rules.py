@@ -26,6 +26,7 @@ class Endpoint(_Record):
     origin: Literal['hand', 'library', 'graveyard', 'exile', 'battlefield', 'stack'] | None = None
     ordinal: int | None = Field(default=None, ge=1)
     token: bool | None = None
+    granted_type: str | None = Field(default=None, pattern=r'^[A-Za-z][A-Za-z-]{0,60}$')
     token_type: str | None = Field(default=None, min_length=1)
     token_power: int | None = None
     token_toughness: int | None = None
@@ -39,7 +40,7 @@ class Endpoint(_Record):
 
     @model_validator(mode='after')
     def check_subject(self) -> Self:
-        players = {'draw-a-card', 'lifegain', 'life-loss-drain', 'proliferate', 'extra-turn'}
+        players = {'draw-a-card', 'lifegain', 'life-loss-drain', 'proliferate', 'extra-turn', 'scry', 'extra-combat'}
         objects = {
             'creature-enters-battlefield',
             'creature-attacks',
@@ -55,6 +56,10 @@ class Endpoint(_Record):
             raise ValueError('Event and participant kind disagree')
         if self.subject == 'player' and (self.fragment or self.token is not None):
             raise ValueError('A player has no card characteristics')
+        if (self.event == 'type-granted') != bool(self.granted_type):
+            raise ValueError('Only a type grant declares an additional subtype')
+        if self.granted_type and self.subject != 'deck':
+            raise ValueError('A type grant needs eligible deck objects')
         if self.subject == 'created':
             if not self.token_type or self.token is False or '//' in self.token_type:
                 raise ValueError('A created token needs its own effective type line')
@@ -70,17 +75,44 @@ class Branch(_Record):
     branch: str = Field(pattern=r'^[a-z][a-z0-9-]{0,79}$')
     trigger: Endpoint | None
     output: Endpoint | None
+    relation: Literal['same', 'copy', 'independent', 'modify'] | None = None
     conditions: list[str] = Field(default_factory=list, max_length=16)
 
     @model_validator(mode='after')
     def check_direction(self) -> Self:
+        if self.relation in ('same', 'copy', 'modify'):
+            if (
+                not self.trigger
+                or not self.output
+                or self.trigger.subject == 'player'
+                or self.output.subject not in ('deck', 'self')
+            ):
+                raise ValueError('A dependent output needs an input object and an output object')
+            if self.relation == 'copy' and (
+                self.trigger.event not in ('spell-on-stack', 'spell-cast', 'spell-copied')
+                or self.output.event != 'spell-copied'
+                or self.output.subject != 'deck'
+            ):
+                raise ValueError('A spell copy must derive from a selected spell')
+            if self.relation == 'modify' and (self.trigger.event, self.output.event) != (
+                'counter-placed',
+                'counter-modified',
+            ):
+                raise ValueError('A modifier only changes an existing placement')
+        if self.output and self.output.event == 'counter-modified' and self.relation != 'modify':
+            raise ValueError('An independent output cannot modify an existing placement')
         if not self.trigger and not self.output:
             raise ValueError('A branch needs an input or an output')
         if self.trigger and self.trigger.subject in ('deck', 'created'):
             raise ValueError('A trigger filters an existing participant')
         if self.output and self.output.event == 'token-created' and self.output.subject != 'created':
             raise ValueError('A new token requires its effective characteristics')
-        if self.output and self.output.subject in ('deck', 'self') and self.output.token:
+        if (
+            self.output
+            and self.output.subject in ('deck', 'self')
+            and self.output.token
+            and not (self.output.subject == 'deck' and self.output.event == 'permanent-sacrificed')
+        ):
             raise ValueError('A printed card cannot supply a token')
         if self.output and self.output.subject in ('any', 'other'):
             raise ValueError('Identify the actual output participant')

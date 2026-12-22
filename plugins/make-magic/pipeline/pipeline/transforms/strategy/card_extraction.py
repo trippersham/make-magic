@@ -16,6 +16,7 @@ from typing import Any
 
 from pipeline.transforms.strategy import machine_vocab
 from pipeline.transforms.strategy.assets import load_assets
+from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
 from pipeline.transforms.strategy.card_rules import CardRecord, Extraction
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
 
@@ -23,7 +24,19 @@ _PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
 
 # Bounded actions missing from the curated adjacency. These are local to the
 # qualified graph until there is a native producer/trigger catalog for them.
-EXTRA_EVENTS = frozenset({'became-tapped', 'ability-granted', 'ability-activated', 'permanent-enters-battlefield'})
+EXTRA_EVENTS = frozenset(
+    {
+        'became-tapped',
+        'ability-granted',
+        'ability-activated',
+        'permanent-enters-battlefield',
+        'scry',
+        'extra-combat',
+        'type-granted',
+        'card-exiled',
+        'counter-modified',
+    }
+)
 
 
 def card_input(card: dict[str, Any]) -> dict[str, Any]:
@@ -79,6 +92,9 @@ def _materialize(data: dict, path: Path, backend: SynthBackend, model_id: str, f
     else:
         response = backend.synthesize(extraction_prompt(data))
         result = Extraction.model_validate_json(response)
+        result.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
+        result = check_coverage(data, result)
+        result = result.model_copy(update={'branches': [qualify_branch(b, lines[b.line - 1]) for b in result.branches]})
         result.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
         author = model_id
 
