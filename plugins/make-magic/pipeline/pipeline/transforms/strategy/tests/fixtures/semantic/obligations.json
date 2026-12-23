@@ -1,0 +1,993 @@
+[
+  {
+    "id": "panther-entry",
+    "card": "05-0",
+    "line": 1,
+    "why": "Only when T'Challa, the Black Panther itself enters, one tapped Vibranium artifact enters.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "artifact-enters"},
+    "expect": {"output.subject": "created", "output.token_type": "Artifact — Vibranium", "quantity": 1, "rule": "vibranium", "tapped": true, "mana.symbol": "C", "mana.cost.tap": true, "trigger.subject": "self"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Human Noble Hero"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Legendary Creature — Human Noble Hero"}}}
+    ]
+  },
+  {
+    "id": "panther-attack",
+    "card": "05-0",
+    "line": 1,
+    "why": "Only when T'Challa, the Black Panther itself attacks, one tapped Vibranium artifact enters.",
+    "match": {"trigger": "creature-attacks", "output": "artifact-enters"},
+    "expect": {"output.subject": "created", "output.token_type": "Artifact — Vibranium", "quantity": 1, "rule": "vibranium", "tapped": true, "mana.symbol": "C", "mana.cost.tap": true, "trigger.subject": "self"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Human Noble Hero"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Legendary Creature — Human Noble Hero"}}}
+    ]
+  },
+  {
+    "id": "panther-counters",
+    "card": "05-0",
+    "line": 2,
+    "why": "Your artifact spell at mana value four or more gives T’Challa two counters. An artifact creature also qualifies.",
+    "match": {"trigger": "spell-cast", "output": "counter-placed"},
+    "expect": {"output.subject": "self"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact", "cmc": 4}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact Creature — Construct", "cmc": 5}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact", "cmc": 3}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Construct", "cmc": 4}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Artifact", "cmc": 4}}}
+    ]
+  },
+  {
+    "id": "fabricator-entry",
+    "card": "05-31",
+    "line": 1,
+    "why": "Only when Shuri's Fabricator itself enters, two tapped Vibranium artifacts enter.",
+    "match": {"trigger": "artifact-enters", "output": "artifact-enters"},
+    "expect": {"output.subject": "created", "output.token_type": "Artifact — Vibranium", "quantity": 2, "rule": "vibranium", "tapped": true, "mana.symbol": "C", "mana.cost.tap": true, "trigger.subject": "self"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Artifact"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "artifact-selection",
+    "card": "05-31",
+    "line": 2,
+    "why": "Verify eligibility even when the resulting entry is missing.",
+    "match": {"output": "recursion-from-graveyard"},
+    "expect": {"cost.tap": true, "cost.mana": "{6}", "output.subject": "deck", "output.origin": "graveyard"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "origin": "hand"}, "objects": {"other": {"type_line": "Artifact"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "fabricator-return",
+    "card": "05-31",
+    "line": 2,
+    "why": "Six mana and tapping the Fabricator return a selected artifact from your graveyard. Its entry can trigger artifact listeners.",
+    "match": {"output": "artifact-enters"},
+    "expect": {"cost.tap": true, "cost.mana": "{6}", "output.subject": "deck", "output.origin": "graveyard"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "origin": "hand"}, "objects": {"other": {"type_line": "Artifact"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact"}}},
+      {"port": "output", "want": false, "facts": {"object": "self", "origin": "graveyard", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "fabricator-creature",
+    "card": "05-31",
+    "line": 2,
+    "why": "A returned artifact creature also enters as a creature. An ordinary artifact supplies no creature entry.",
+    "match": {"output": "creature-enters-battlefield"},
+    "expect": {"cost.tap": true, "cost.mana": "{6}", "output.subject": "deck", "output.origin": "graveyard"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Creature — Construct"}}}
+    ]
+  },
+  {
+    "id": "mech-entry",
+    "card": "05-34",
+    "line": 2,
+    "why": "Only when Vibranium Mining Mech itself enters, one tapped Vibranium artifact enters.",
+    "match": {"trigger": "artifact-enters", "output": "artifact-enters"},
+    "expect": {"output.subject": "created", "output.token_type": "Artifact — Vibranium", "quantity": 1, "rule": "vibranium", "tapped": true, "mana.symbol": "C", "mana.cost.tap": true, "trigger.subject": "self"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Artifact — Vehicle"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact — Vehicle"}}}
+    ]
+  },
+  {
+    "id": "mech-attack",
+    "card": "05-34",
+    "line": 2,
+    "why": "Under the premise the Vehicle is a creature, only its own attack produces Vibranium.",
+    "match": {"trigger": "creature-attacks", "output": "artifact-enters"},
+    "expect": {"output.subject": "created", "output.token_type": "Artifact — Vibranium", "quantity": 1, "rule": "vibranium", "tapped": true, "mana.symbol": "C", "mana.cost.tap": true, "trigger.subject": "self"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Artifact Creature — Vehicle"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact Creature — Vehicle"}}}
+    ]
+  },
+  {
+    "id": "familiar-drain",
+    "card": "04-49",
+    "line": 1,
+    "why": "Each opponent loses one life when the Familiar itself enters.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "life-loss-drain"},
+    "expect": {"trigger.subject": "self", "output.actor": "opponent"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}}
+    ]
+  },
+  {
+    "id": "familiar-gain",
+    "card": "04-49",
+    "line": 1,
+    "why": "You gain one life when the Familiar itself enters.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "lifegain"},
+    "expect": {"trigger.subject": "self", "output.actor": "you"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}}
+    ]
+  },
+  {
+    "id": "familiar-food",
+    "card": "04-49",
+    "line": 2,
+    "why": "Sacrificing a Food returns the Familiar itself from the graveyard. Food need not be a token.",
+    "match": {"output": "creature-enters-battlefield"},
+    "expect": {"output.origin": "graveyard", "output.subject": "self"},
+    "tests": [
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Food"}}},
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact — Food"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Treasure"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "cayth-counter",
+    "card": "02-33",
+    "line": 1,
+    "why": "Fabricate 1 can put one counter on the entering Cayth.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "counter-placed"},
+    "expect": {"trigger.subject": "self", "output.subject": "self", "mode": "counters"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Dwarf Artificer"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Legendary Creature — Dwarf Artificer"}}}
+    ]
+  },
+  {
+    "id": "cayth-servo-artifact",
+    "card": "02-33",
+    "line": 1,
+    "why": "The alternative creates one Servo that counts as an entering artifact.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "artifact-enters"},
+    "expect": {"trigger.subject": "self", "output.subject": "created", "output.token_type": "Artifact Creature — Servo", "quantity": 1, "rule": "fabricate"}
+  },
+  {
+    "id": "cayth-servo-creature",
+    "card": "02-33",
+    "line": 1,
+    "why": "The alternative creates one Servo that counts as an entering creature.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "creature-enters-battlefield"},
+    "expect": {"trigger.subject": "self", "output.subject": "created", "output.token_type": "Artifact Creature — Servo", "quantity": 1, "rule": "fabricate"}
+  },
+  {
+    "id": "cayth-grant-keyword",
+    "card": "02-33",
+    "line": 2,
+    "why": "The granted keyword is part of the effect.",
+    "match": {"output": "ability-granted", "keyword": "fabricate"},
+    "expect": {"output.grant_amount": 1},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Dwarf Artificer"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "cayth-grant",
+    "card": "02-33",
+    "line": 2,
+    "why": "Fabricate applies to your other nontoken creatures, including artifact creatures.",
+    "match": {"output": "ability-granted"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Dwarf Artificer"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "cayth-populate",
+    "card": "02-33",
+    "line": 4,
+    "why": "The populate choice copies a creature token you control. It shares the mana and tap cost on line 3.",
+    "match": {"rule": "populate"},
+    "expect": {"cost.tap": true, "cost.mana": "{2}", "ability_line": 3, "mode": "populate", "rule": "populate"},
+    "tests": [
+      {"port": "selection", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "selection", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "opponent", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Food"}}}
+    ]
+  },
+  {
+    "id": "cayth-populate-entry",
+    "card": "02-33",
+    "line": 4,
+    "why": "When a creature token is copied by populate, a new creature enters.",
+    "match": {"output": "creature-enters-battlefield", "mode": "populate"},
+    "expect": {"output.subject": "created"}
+  },
+  {
+    "id": "cayth-proliferate",
+    "card": "02-33",
+    "line": 5,
+    "why": "The second choice uses the same activation to proliferate.",
+    "match": {"output": "proliferate"},
+    "expect": {"cost.tap": true, "cost.mana": "{2}", "ability_line": 3, "mode": "proliferate"}
+  },
+  {
+    "id": "shelob-deathtouch-keyword",
+    "card": "04-0",
+    "line": 2,
+    "why": "The granted keyword is part of the effect.",
+    "match": {"output": "ability-granted", "keyword": "deathtouch"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Spider Demon"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Insect"}}}
+    ]
+  },
+  {
+    "id": "shelob-deathtouch",
+    "card": "04-0",
+    "line": 2,
+    "why": "Shelob grants deathtouch to other Spiders you control.",
+    "match": {"output": "ability-granted"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Spider Demon"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Insect"}}}
+    ]
+  },
+  {
+    "id": "shelob-ward-keyword",
+    "card": "04-0",
+    "line": 2,
+    "why": "The granted keyword is part of the effect.",
+    "match": {"output": "ability-granted", "keyword": "ward"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Spider Demon"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Insect"}}}
+    ]
+  },
+  {
+    "id": "shelob-ward",
+    "card": "04-0",
+    "line": 2,
+    "why": "Shelob grants ward to other Spiders you control.",
+    "match": {"output": "ability-granted"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Spider Demon"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Spider"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Insect"}}}
+    ]
+  },
+  {
+    "id": "shelob-food-copy",
+    "card": "04-0",
+    "line": 3,
+    "why": "The dying creature must be another creature damaged this turn by a Spider you controlled. Shelob can deal the damage. The copy enters as a Food artifact.",
+    "match": {"trigger": "permanent-dies", "output": "artifact-enters"},
+    "expect": {"trigger.subject": "other", "output.subject": "created", "output.token_type": "Artifact — Food", "rule": "copy"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "opponent", "token": false, "dealer": "spider", "damaged": "other", "dealer_controller": "you", "this_turn": true}, "objects": {"other": {"type_line": "Creature — Cat"}, "spider": {"type_line": "Creature — Spider"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "dealer": "spider", "damaged": "other", "dealer_controller": "you", "this_turn": true}, "objects": {"other": {"type_line": "Creature — Cat"}, "spider": {"type_line": "Creature — Spider"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "opponent", "token": false, "dealer": "self", "damaged": "other", "dealer_controller": "you", "this_turn": true}, "objects": {"other": {"type_line": "Creature — Cat"}, "self": {"type_line": "Legendary Creature — Spider Demon"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": true, "dealer": "spider", "damaged": "other", "dealer_controller": "you", "this_turn": true}, "objects": {"other": {"type_line": "Creature — Cat"}, "spider": {"type_line": "Creature — Spider"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "self", "actor": "you", "token": false, "dealer": "spider", "damaged": "self", "dealer_controller": "you", "this_turn": true}, "objects": {"self": {"type_line": "Legendary Creature — Spider Demon"}, "spider": {"type_line": "Creature — Spider"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false, "dealer": "spider", "damaged": "different", "dealer_controller": "you", "this_turn": true}, "objects": {"other": {"type_line": "Creature — Cat"}, "spider": {"type_line": "Creature — Spider"}, "different": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false, "dealer": "spider", "damaged": "other", "dealer_controller": "opponent", "this_turn": true}, "objects": {"other": {"type_line": "Creature — Cat"}, "spider": {"type_line": "Creature — Spider"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false, "dealer": "spider", "damaged": "other", "dealer_controller": "you", "this_turn": false}, "objects": {"other": {"type_line": "Creature — Cat"}, "spider": {"type_line": "Creature — Spider"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false, "dealer": "spider", "damaged": "other", "dealer_controller": "you", "this_turn": true}, "objects": {"other": {"type_line": "Creature — Cat"}, "spider": {"type_line": "Creature — Insect"}}}
+    ]
+  },
+  {
+    "id": "oven-cost",
+    "card": "04-57",
+    "line": 1,
+    "why": "The Oven taps and sacrifices a creature. Both token and nontoken creatures can pay for Food creation.",
+    "match": {"output": "token-created", "rule": "food"},
+    "expect": {"cost.tap": true},
+    "tests": [
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Cat", "power": 4, "toughness": 3}}},
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Construct", "power": 1, "toughness": 4}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Food"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "oven-food-1",
+    "card": "04-57",
+    "line": 1,
+    "why": "A creature with toughness below four yields 1 Food artifact.",
+    "match": {"output": "artifact-enters", "quantity": 1},
+    "expect": {"cost.tap": true, "output.subject": "created", "output.token_type": "Artifact — Food", "rule": "food"},
+    "tests": [
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 5, "toughness": 3}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Food"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 5, "toughness": 4}}}
+    ]
+  },
+  {
+    "id": "oven-food-2",
+    "card": "04-57",
+    "line": 1,
+    "why": "A creature with toughness at least four yields 2 Food artifacts instead of one.",
+    "match": {"output": "artifact-enters", "quantity": 2},
+    "expect": {"cost.tap": true, "output.subject": "created", "output.token_type": "Artifact — Food", "rule": "food"},
+    "tests": [
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 1, "toughness": 4}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Food"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 1, "toughness": 3}}}
+    ]
+  },
+  {
+    "id": "mound-mana",
+    "card": "05-42",
+    "line": 1,
+    "why": "Tapping the land produces colorless mana.",
+    "match": {"output": "mana-produced"},
+    "expect": {"cost.tap": true, "mana.symbol": "C"}
+  },
+  {
+    "id": "mound-vibranium",
+    "card": "05-42",
+    "line": 2,
+    "why": "Paying three and tapping the land creates one tapped Vibranium artifact with its own tap ability for colorless mana.",
+    "match": {"output": "artifact-enters"},
+    "expect": {"output.subject": "created", "output.token_type": "Artifact — Vibranium", "quantity": 1, "rule": "vibranium", "tapped": true, "mana.symbol": "C", "mana.cost.tap": true, "cost.tap": true, "cost.mana": "{3}"}
+  },
+  {
+    "id": "mound-draw",
+    "card": "05-42",
+    "line": 3,
+    "why": "Six mana and tapping the land draw one card.",
+    "match": {"output": "draw-a-card"},
+    "expect": {"cost.tap": true, "cost.mana": "{6}"}
+  },
+  {
+    "id": "tyrant-life",
+    "card": "case-4",
+    "line": 2,
+    "why": "You gain three life when the Tyrant itself or another creature you control with power four or greater enters.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "lifegain"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Creature — Dinosaur"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 4}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Beast", "power": 5}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 3}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 4}}}
+    ]
+  },
+  {
+    "id": "tyrant-draw",
+    "card": "case-4",
+    "line": 2,
+    "why": "The Tyrant itself and your other creatures with power at least four each trigger one card draw.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "draw-a-card"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Creature — Dinosaur"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 4}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Beast", "power": 5}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 3}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Beast", "power": 4}}}
+    ]
+  },
+  {
+    "id": "tyrant-copy-artifact",
+    "card": "case-4",
+    "line": 3,
+    "why": "Only the nontoken Tyrant’s own death makes a copy. Its added artifact type preserves creature and Dinosaur for artifact entry.",
+    "match": {"trigger": "permanent-dies", "output": "artifact-enters"},
+    "expect": {"trigger.subject": "self", "output.subject": "created", "rule": "copy", "output.token_type": "Artifact Creature — Dinosaur"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Creature — Dinosaur"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Dinosaur"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "self", "actor": "you", "token": true}, "objects": {"self": {"type_line": "Creature — Dinosaur"}}}
+    ]
+  },
+  {
+    "id": "tyrant-copy-creature",
+    "card": "case-4",
+    "line": 3,
+    "why": "Only the nontoken Tyrant’s own death makes a copy. Its added artifact type preserves creature and Dinosaur for creature entry.",
+    "match": {"trigger": "permanent-dies", "output": "creature-enters-battlefield"},
+    "expect": {"trigger.subject": "self", "output.subject": "created", "rule": "copy", "output.token_type": "Artifact Creature — Dinosaur"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Creature — Dinosaur"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Dinosaur"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "self", "actor": "you", "token": true}, "objects": {"self": {"type_line": "Creature — Dinosaur"}}}
+    ]
+  },
+  {
+    "id": "myrkul-exile",
+    "card": "case-0",
+    "line": 2,
+    "why": "The optional exile concerns another nontoken creature you controlled that died.",
+    "match": {"trigger": "permanent-dies", "output": "card-exiled"},
+    "expect": {"trigger.subject": "other"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — God"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "myrkul-token",
+    "card": "case-0",
+    "line": 2,
+    "why": "On successful exile the copy is an enchantment token.",
+    "match": {"trigger": "permanent-dies", "output": "token-created"},
+    "expect": {"trigger.subject": "other", "output.subject": "created", "rule": "copy", "output.token_type": "Enchantment"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — God"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "myrkul-entry",
+    "card": "case-0",
+    "line": 2,
+    "why": "On successful exile the copy enters as an enchantment with the old card types removed.",
+    "match": {"trigger": "permanent-dies", "output": "permanent-enters-battlefield"},
+    "expect": {"trigger.subject": "other", "output.subject": "created", "rule": "copy", "output.token_type": "Enchantment"}
+  },
+  {
+    "id": "jaheira-mana",
+    "card": "05-71",
+    "line": 1,
+    "why": "The granted ability taps the recipient token for one green mana.",
+    "match": {"output": "ability-granted"},
+    "expect": {"mana.symbol": "G", "mana.cost.tap": true},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Cat"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Food"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact — Food"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": true}, "objects": {"other": {"type_line": "Creature — Cat"}}}
+    ]
+  },
+  {
+    "id": "jaheira-recipients",
+    "card": "05-71",
+    "line": 1,
+    "why": "A token copy of Jaheira qualifies for its own grant. The printed nontoken Jaheira does not.",
+    "match": {"output": "ability-granted"},
+    "expect": {"mana.symbol": "G"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "self", "actor": "you", "token": true}, "objects": {"self": {"type_line": "Legendary Creature — Human Elf Druid"}}},
+      {"port": "output", "want": false, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Human Elf Druid"}}}
+    ]
+  },
+  {
+    "id": "cloak-shroud-keyword",
+    "card": "05-48",
+    "line": 1,
+    "why": "The granted keyword is part of the effect.",
+    "match": {"output": "ability-granted", "keyword": "shroud"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you"}, "objects": {"other": {"type_line": "Creature — Human"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you"}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you"}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "cloak-shroud",
+    "card": "05-48",
+    "line": 1,
+    "why": "The equipped creature gains shroud.",
+    "match": {"output": "ability-granted"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you"}, "objects": {"other": {"type_line": "Creature — Human"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you"}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you"}, "objects": {"other": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "cloak-equip",
+    "card": "05-48",
+    "line": 2,
+    "why": "Equipping the Cloak costs two generic mana.",
+    "match": {"trigger": null},
+    "expect": {"cost.mana": "{2}"}
+  },
+  {
+    "id": "elite-self",
+    "card": "05-3",
+    "line": 2,
+    "why": "Only this Elite entering can start its land comparison, even if another Human Warrior enters.",
+    "match": {"trigger": "creature-enters-battlefield"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}}
+    ]
+  },
+  {
+    "id": "elite-vibranium",
+    "card": "05-3",
+    "line": 2,
+    "why": "When the opponent has more lands, the entry produces one tapped Vibranium artifact for you.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "artifact-enters"},
+    "expect": {"output.subject": "created", "output.actor": "you", "output.token_type": "Artifact — Vibranium", "quantity": 1, "tapped": true}
+  },
+  {
+    "id": "vibranium-mana",
+    "card": "05-3",
+    "line": 2,
+    "why": "The defined Vibranium token taps to add colorless mana.",
+    "match": {"rule": "vibranium"},
+    "expect": {"mana.symbol": "C", "mana.cost.tap": true}
+  },
+  {
+    "id": "elite-event",
+    "card": "05-3",
+    "line": 3,
+    "why": "The cost also produces an Event on the source itself.",
+    "match": {"output": "permanent-sacrificed"},
+    "expect": {"output.subject": "self"}
+  },
+  {
+    "id": "elite-sacrifice",
+    "card": "05-3",
+    "line": 3,
+    "why": "Activating the protection ability consumes the Elite itself.",
+    "expect": {"cost.sacrifice_self": true}
+  },
+  {
+    "id": "elite-recipients",
+    "card": "05-3",
+    "line": 3,
+    "why": "The protection applies to your legendary permanents of any permanent type.",
+    "match": {"output": "ability-granted"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Legendary Creature — Human Noble Hero"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Legendary Land"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Legendary Creature — Human Noble Hero"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Basic Land — Forest"}}}
+    ]
+  },
+  {
+    "id": "colossus-payment-cost",
+    "card": "05-10",
+    "line": 2,
+    "why": "The result must retain the required payment.",
+    "match": {"output": "recursion-from-graveyard"},
+    "tests": [
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "second": "another"}, "objects": {"other": {"type_line": "Artifact"}, "another": {"type_line": "Artifact"}}},
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": true, "second": "another"}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}, "another": {"type_line": "Artifact"}}},
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "second": "another"}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}, "another": {"type_line": "Artifact"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "second": "another"}, "objects": {"other": {"type_line": "Creature — Human Warrior"}, "another": {"type_line": "Artifact"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "second": "another"}, "objects": {"other": {"type_line": "Enchantment"}, "another": {"type_line": "Artifact"}}}
+    ]
+  },
+  {
+    "id": "colossus-payment",
+    "card": "05-10",
+    "line": 2,
+    "why": "Each of the two sacrifices may be any artifact, including an artifact creature or a token.",
+    "match": {"output": "permanent-sacrificed"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "second": "another", "second_controller": "you"}, "objects": {"other": {"type_line": "Artifact"}, "another": {"type_line": "Artifact"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true, "second": "another", "second_controller": "you"}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}, "another": {"type_line": "Artifact"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "second": "another", "second_controller": "you"}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}, "another": {"type_line": "Artifact"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "second": "another", "second_controller": "you"}, "objects": {"other": {"type_line": "Creature — Human Warrior"}, "another": {"type_line": "Artifact"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "second": "another", "second_controller": "you"}, "objects": {"other": {"type_line": "Enchantment"}, "another": {"type_line": "Artifact"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "second": "another", "second_controller": "you"}, "objects": {"other": {"type_line": "Artifact"}, "another": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "second": "another", "second_controller": "you"}, "objects": {"other": {"type_line": "Artifact"}, "another": {"type_line": "Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "second": "other", "second_controller": "you"}, "objects": {"other": {"type_line": "Artifact"}, "another": {"type_line": "Artifact"}}}
+    ],
+    "expect": {"output.subject": "deck"}
+  },
+  {
+    "id": "return-to-hand",
+    "card": "05-10",
+    "line": 2,
+    "why": "The artifact returns to hand.",
+    "match": {"output": "recursion-from-graveyard"},
+    "expect": {"output.destination": "hand"}
+  },
+  {
+    "id": "colossus-return",
+    "card": "05-10",
+    "line": 2,
+    "why": "Recursion retrieves this card from your graveyard, never a second identical Construct.",
+    "match": {"output": "recursion-from-graveyard"},
+    "expect": {"output.subject": "self"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "self", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"self": {"type_line": "Artifact Creature — Construct"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "origin": "graveyard"}, "objects": {"other": {"type_line": "Artifact Creature — Construct"}}}
+    ]
+  },
+  {
+    "id": "beast-destruction",
+    "card": "05-16",
+    "line": 1,
+    "why": "An ordinary destructible target may be any permanent controlled by either player.",
+    "match": {"output": "permanent-dies"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "origin": "battlefield"}, "objects": {"other": {"type_line": "Basic Land — Forest"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "opponent", "token": false, "origin": "battlefield"}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "opponent", "token": false, "origin": "battlefield"}, "objects": {"other": {"type_line": "Enchantment"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true, "origin": "battlefield"}, "objects": {"other": {"type_line": "Artifact — Blood"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "origin": "battlefield"}, "objects": {"other": {"type_line": "Instant"}}}
+    ],
+    "expect": {"output.event": "permanent-dies"}
+  },
+  {
+    "id": "beast-entry",
+    "card": "05-16",
+    "line": 1,
+    "why": "The target's controller, who may be either player, gets one green 3/3 Beast.",
+    "match": {"output": "creature-enters-battlefield"},
+    "expect": {"output.subject": "created", "output.actor": "either", "output.token_type": "Creature — Beast", "quantity": 1, "output.token_power": 3, "output.token_toughness": 3, "output.token_colors": ["G"]}
+  },
+  {
+    "id": "alarm-trigger",
+    "card": "02-24",
+    "line": 2,
+    "why": "Any player's creature entering triggers the Alarm, including an artifact creature token.",
+    "match": {"trigger": "creature-enters-battlefield"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Basic Land — Forest"}}}
+    ]
+  },
+  {
+    "id": "alarm-untap",
+    "card": "02-24",
+    "line": 2,
+    "why": "The entry untaps creatures on both sides, including creatures other than the entrant.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "untap"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "ally", "actor": "you", "token": false}, "objects": {"ally": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "output", "want": true, "facts": {"object": "rival", "actor": "opponent", "token": false}, "objects": {"rival": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Basic Land — Forest"}}}
+    ]
+  },
+  {
+    "id": "promise-offering-cost",
+    "card": "07-58",
+    "line": 1,
+    "why": "The result must retain the required payment.",
+    "match": {"rule": "populate"},
+    "tests": [
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Vampire"}}},
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Demon"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Vampire Demon"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}}
+    ]
+  },
+  {
+    "id": "promise-offering",
+    "card": "07-58",
+    "line": 1,
+    "why": "For the optional end-step sacrifice, a creature with any Demon subtype is ineligible.",
+    "match": {"output": "permanent-sacrificed"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Vampire"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Demon"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Vampire Demon"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}}
+    ],
+    "expect": {"output.subject": "deck"}
+  },
+  {
+    "id": "promise-selection",
+    "card": "07-58",
+    "line": 1,
+    "why": "After a valid sacrifice you can copy a creature token you control, even a Demon remaining in play.",
+    "match": {"rule": "populate"},
+    "tests": [
+      {"port": "selection", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Vampire Demon"}}},
+      {"port": "selection", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Vampire Demon"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "opponent", "token": true}, "objects": {"other": {"type_line": "Creature — Vampire Demon"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}}
+    ]
+  },
+  {
+    "id": "promise-entry",
+    "card": "07-58",
+    "line": 1,
+    "why": "With an eligible choice, populate puts a new creature token onto the battlefield under your control.",
+    "match": {"rule": "populate", "output": "creature-enters-battlefield"},
+    "expect": {"output.actor": "you", "quantity": 1},
+    "maker": "02-33"
+  },
+  {
+    "id": "rebirth-offering-cost",
+    "card": "07-58",
+    "line": 3,
+    "why": "The result must retain the required payment.",
+    "match": {"output": "token-created"},
+    "tests": [
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Vampire"}}},
+      {"port": "sacrifice", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Demon"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Vampire Demon"}}},
+      {"port": "sacrifice", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}}
+    ]
+  },
+  {
+    "id": "rebirth-offering",
+    "card": "07-58",
+    "line": 3,
+    "why": "The Adventure also requires a non-Demon creature to be sacrificed for its effect.",
+    "match": {"output": "permanent-sacrificed"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Vampire"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Demon"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Vampire Demon"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}}
+    ],
+    "expect": {"output.subject": "deck"}
+  },
+  {
+    "id": "rebirth-token",
+    "card": "07-58",
+    "line": 3,
+    "why": "After that sacrifice Foul Rebirth creates one white and black 4/3 Vampire Demon for you.",
+    "match": {"output": "creature-enters-battlefield"},
+    "expect": {"output.subject": "created", "output.actor": "you", "output.token_type": "Creature — Vampire Demon", "quantity": 1, "output.token_power": 4, "output.token_toughness": 3, "output.token_colors": ["W", "B"]}
+  },
+  {
+    "id": "heart-attacker",
+    "card": "07-28",
+    "line": 1,
+    "why": "An attacking Vampire must be yours and may have another subtype or be a token.",
+    "match": {"trigger": "creature-attacks", "output": "artifact-enters"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Vampire"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Vampire Demon"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Vampire"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Beast"}}}
+    ]
+  },
+  {
+    "id": "heart-blood",
+    "card": "07-28",
+    "line": 1,
+    "why": "A qualifying attack creates a single Blood artifact under your control.",
+    "match": {"trigger": "creature-attacks", "output": "artifact-enters"},
+    "expect": {"output.subject": "created", "output.actor": "you", "output.token_type": "Artifact — Blood", "quantity": 1}
+  },
+  {
+    "id": "heart-vampire-cost",
+    "card": "07-28",
+    "line": 2,
+    "why": "Making a Vampire costs one black mana, tapping the Heart and paying one life.",
+    "expect": {"cost.mana": "{B}", "cost.tap": true, "cost.life": 1}
+  },
+  {
+    "id": "heart-vampire",
+    "card": "07-28",
+    "line": 2,
+    "why": "The second ability puts one white and black 1/1 Vampire creature token under your control.",
+    "match": {"output": "creature-enters-battlefield"},
+    "expect": {"output.subject": "created", "output.actor": "you", "output.token_type": "Creature — Vampire", "quantity": 1, "output.token_power": 1, "output.token_toughness": 1, "output.token_colors": ["W", "B"], "cost.mana": "{B}", "cost.tap": true, "cost.life": 1}
+  },
+  {
+    "id": "heart-drain-cost",
+    "card": "07-28",
+    "line": 3,
+    "why": "The final activation costs two black mana, a tap and the Heart itself in addition to the Blood.",
+    "expect": {"cost.mana": "{B}{B}", "cost.tap": true, "cost.sacrifice_self": true}
+  },
+  {
+    "id": "heart-blood-payment",
+    "card": "07-28",
+    "line": 3,
+    "why": "Each of the thirteen additional sacrifices must be a Blood token.",
+    "match": {"output": "permanent-sacrificed"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Artifact — Blood"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Treasure"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Vampire"}}}
+    ],
+    "expect": {"output.subject": "deck"}
+  },
+  {
+    "id": "heart-loss",
+    "card": "07-28",
+    "line": 3,
+    "why": "The life loss applies to opponents.",
+    "match": {"output": "life-loss-drain"},
+    "expect": {"output.actor": "opponent", "cost.mana": "{B}{B}", "cost.tap": true, "cost.sacrifice_self": true}
+  },
+  {
+    "id": "heart-gain",
+    "card": "07-28",
+    "line": 3,
+    "why": "The activating player gains life.",
+    "match": {"output": "lifegain"},
+    "expect": {"output.actor": "you", "cost.mana": "{B}{B}", "cost.tap": true, "cost.sacrifice_self": true}
+  },
+  {
+    "id": "accord-centaur",
+    "card": "case-1",
+    "line": 1,
+    "why": "The initial token is a single green 3/3 Centaur creature under your control.",
+    "match": {"output": "creature-enters-battlefield"},
+    "expect": {"output.subject": "created", "output.actor": "you", "output.token_type": "Creature — Centaur", "quantity": 1, "output.token_power": 3, "output.token_toughness": 3, "output.token_colors": ["G"]}
+  },
+  {
+    "id": "accord-selection",
+    "card": "case-1",
+    "line": 1,
+    "why": "Populate can select the new Centaur or a different creature token you control.",
+    "match": {"rule": "populate"},
+    "tests": [
+      {"port": "selection", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Centaur"}}},
+      {"port": "selection", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Centaur"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "opponent", "token": true}, "objects": {"other": {"type_line": "Creature — Centaur"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}}
+    ]
+  },
+  {
+    "id": "accord-entry",
+    "card": "case-1",
+    "line": 1,
+    "why": "With an eligible choice, populate puts a new creature token onto the battlefield under your control.",
+    "match": {"rule": "populate", "output": "creature-enters-battlefield"},
+    "expect": {"output.actor": "you", "quantity": 1}
+  },
+  {
+    "id": "survey-entrant",
+    "card": "case-2",
+    "line": 2,
+    "why": "The King himself and other creatures entering under your control qualify.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "counter-placed"},
+    "tests": [
+      {"port": "trigger", "want": true, "facts": {"object": "self", "actor": "you", "token": false}, "objects": {"self": {"type_line": "Legendary Creature — Human Noble Hero"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "trigger", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}},
+      {"port": "trigger", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Basic Land — Forest"}}}
+    ]
+  },
+  {
+    "id": "survey-land",
+    "card": "case-2",
+    "line": 2,
+    "why": "A qualifying entry places a counter on a land you control, including a land creature.",
+    "match": {"trigger": "creature-enters-battlefield", "output": "counter-placed"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Basic Land — Forest"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Land Creature — Forest Dryad"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "opponent", "token": false}, "objects": {"other": {"type_line": "Basic Land — Forest"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Human Warrior"}}}
+    ]
+  },
+  {
+    "id": "mine-cost",
+    "card": "case-2",
+    "line": 3,
+    "why": "Moving counters requires three generic mana.",
+    "expect": {"cost.mana": "{3}"}
+  },
+  {
+    "id": "mine-land",
+    "card": "case-2",
+    "line": 3,
+    "why": "Moving the counters changes the source land's counters. The source must be a land you control.",
+    "match": {"output": "counter-placed"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "recipient", "actor": "opponent", "token": false, "counter_source": "other", "counter_source_controller": "you"}, "objects": {"other": {"type_line": "Basic Land — Forest"}, "recipient": {"type_line": "Creature — Human"}}},
+      {"port": "output", "want": true, "facts": {"object": "recipient", "actor": "opponent", "token": false, "counter_source": "other", "counter_source_controller": "you"}, "objects": {"other": {"type_line": "Artifact Land"}, "recipient": {"type_line": "Creature — Human"}}},
+      {"port": "output", "want": false, "facts": {"object": "recipient", "actor": "opponent", "token": false, "counter_source": "other", "counter_source_controller": "opponent"}, "objects": {"other": {"type_line": "Basic Land — Forest"}, "recipient": {"type_line": "Creature — Human"}}},
+      {"port": "output", "want": false, "facts": {"object": "recipient", "actor": "opponent", "token": false, "counter_source": "other", "counter_source_controller": "you"}, "objects": {"other": {"type_line": "Artifact"}, "recipient": {"type_line": "Creature — Human"}}}
+    ]
+  },
+  {
+    "id": "mine-recipient",
+    "card": "case-2",
+    "line": 3,
+    "why": "Moving counters places them on a target creature, which may be the King or an opposing creature.",
+    "match": {"output": "counter-placed"},
+    "tests": [
+      {"port": "output", "want": true, "facts": {"object": "self", "actor": "you", "token": false, "counter_source": "donor", "counter_source_controller": "you"}, "objects": {"self": {"type_line": "Legendary Creature — Human Noble Hero"}, "donor": {"type_line": "Land"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": false, "counter_source": "donor", "counter_source_controller": "you"}, "objects": {"other": {"type_line": "Creature — Human Warrior"}, "donor": {"type_line": "Land"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "opponent", "token": false, "counter_source": "donor", "counter_source_controller": "you"}, "objects": {"other": {"type_line": "Creature — Human Warrior"}, "donor": {"type_line": "Land"}}},
+      {"port": "output", "want": true, "facts": {"object": "other", "actor": "you", "token": true, "counter_source": "donor", "counter_source_controller": "you"}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}, "donor": {"type_line": "Land"}}},
+      {"port": "output", "want": false, "facts": {"object": "other", "actor": "you", "token": false, "counter_source": "donor", "counter_source_controller": "you"}, "objects": {"other": {"type_line": "Basic Land — Forest"}, "donor": {"type_line": "Land"}}}
+    ]
+  },
+  {
+    "id": "mine-gain",
+    "card": "case-2",
+    "line": 3,
+    "why": "If counters move, you gain life.",
+    "match": {"output": "lifegain"},
+    "expect": {"output.actor": "you"}
+  },
+  {
+    "id": "mine-draw",
+    "card": "case-2",
+    "line": 3,
+    "why": "If counters move, you also draw a card.",
+    "match": {"output": "draw-a-card"},
+    "expect": {"output.actor": "you"}
+  },
+  {
+    "id": "ranks-selection",
+    "card": "case-3",
+    "line": 1,
+    "why": "At your upkeep you may select any creature token you control, without a specific token maker.",
+    "match": {"rule": "populate"},
+    "tests": [
+      {"port": "selection", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Creature — Beast"}}},
+      {"port": "selection", "want": true, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact Creature — Servo"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "you", "token": false}, "objects": {"other": {"type_line": "Creature — Beast"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "opponent", "token": true}, "objects": {"other": {"type_line": "Creature — Beast"}}},
+      {"port": "selection", "want": false, "facts": {"object": "other", "actor": "you", "token": true}, "objects": {"other": {"type_line": "Artifact — Blood"}}}
+    ]
+  },
+  {
+    "id": "ranks-entry",
+    "card": "case-3",
+    "line": 1,
+    "why": "With an eligible choice, populate puts a new creature token onto the battlefield under your control.",
+    "match": {"rule": "populate", "output": "creature-enters-battlefield"},
+    "expect": {"output.actor": "you", "quantity": 1},
+    "maker": "02-33"
+  }
+]

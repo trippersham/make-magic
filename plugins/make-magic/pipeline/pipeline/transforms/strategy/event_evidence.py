@@ -38,6 +38,9 @@ class Ability:
     mode: str | None = None
     holder: AbilityKey | None = None
     template: AbilityKey | None = None
+    # A granted instruction belongs to the recipient. Its cited line belongs to the grantor.
+    granted_by: AbilityKey | None = None
+    counter_kind: str | None = None
 
     @property
     def binds_input(self) -> bool:
@@ -73,7 +76,7 @@ class Observation:
     objects: dict[str, dict]
     resolution: dict[str, dict] | None = None
 
-    def check(self, port: Endpoint, *, holder: str, producer: bool = False) -> bool | None:
+    def check(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
         """Return True only when all predicates hold on the same subject."""
         if port.event != self.event:
             return False

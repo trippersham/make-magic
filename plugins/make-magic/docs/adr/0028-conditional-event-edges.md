@@ -147,3 +147,28 @@ identity, parity fixtures and Engine election use the existing contracts. The
 [consumer guide](../strategy-engine-output-contract.md#token-evidence) describes the
 supported slice and its limits. Run `pytest -k 'rule_derivation or rule_sources or selected_face'`
 from the pipeline package to exercise the controls.
+
+## Verify meaning separately from admission
+
+A source can be well formed while its effect is incomplete. Compare the resulting
+[qualified graph](../../pipeline/pipeline/transforms/strategy/conditional_edges.py) with
+[independent source obligations](../../pipeline/pipeline/transforms/strategy/semantic_verification.py).
+A positive example requires an eligible branch. A negative example requires every
+matching branch to reject the participant. Missing branches and unknown facts fail
+verification. Check the payment, the corresponding Event, and the consequence on the
+same numbered instruction separately. They can fail independently.
+
+- A graveyard origin does not imply entry. A return to the battlefield projects to the
+  eligible entry Events on the selected object. Keep the origin and the actual subject.
+  A return to hand does not supply entry.
+- A static grant can have its own recipient restriction. For a known Fabricate grant
+  to nontoken creatures you control, bind the eligible printed holder before deriving
+  the counter and Servo alternatives. Keep the grantor's position, line and branch in
+  `granted_by`. A permission does not prove activation or a chosen mode. Named grants
+  without a supported definition supply no invented effect.
+- A transfer from a land you control to a creature has two participants. A guard checks
+  the land and its controller. Restricting the creature to your side changes the answer.
+
+The [source panels and replay instructions](../../pipeline/pipeline/transforms/strategy/tests/fixtures/semantic/README.md)
+are part of the ordinary offline suite. They test the reviewed scope. Admission without
+independent expectations still cannot certify semantic completeness.

@@ -88,6 +88,7 @@ class Definition(_Fact):
     mana: Mana | None = None
     life: Life | None = None
     selection: str | None = None
+    counter_kind: str | None = None
     controller: Literal['you'] | None = None
     trigger: Literal['permanent-dies', 'creature-enters-battlefield'] | None = None
 

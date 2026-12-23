@@ -1,0 +1,162 @@
+"""Evaluate independently supplied expectations against source-bound graph evidence.
+
+The reviewer supplies explicit examples. No Oracle parser, network access or inference
+runs here. An absent branch or unresolved participant cannot pass a negative example.
+"""
+
+from dataclasses import dataclass
+from typing import Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from pipeline.transforms.strategy.bindings import conjunction
+from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, candidate_events, event_accepts
+from pipeline.transforms.strategy.event_evidence import Ability, Observation
+from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.token_derivation import Candidate, selection_result
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Missing support, an observed contradiction and an unresolved probe are distinct failures."""
+
+    kind: Literal['missing', 'contradiction', 'unknown']
+    detail: str
+
+
+class Probe(BaseModel):
+    """A single participant observation with a known answer."""
+
+    model_config = ConfigDict(extra='forbid', strict=True)
+    port: Literal['trigger', 'output', 'selection', 'sacrifice']
+    want: bool
+    facts: dict[str, Any]
+    objects: dict[str, dict]
+
+
+class Obligation(BaseModel):
+    """Check one consequence on one numbered line. Multiple branches can implement it."""
+
+    model_config = ConfigDict(extra='forbid', strict=True)
+    id: str = Field(min_length=1)
+    why: str = Field(min_length=1)
+    line: int = Field(ge=1)
+    match: dict[Literal['trigger', 'output', 'rule', 'mode', 'keyword', 'quantity'], str | int | None] = Field(
+        default_factory=dict
+    )
+    expect: dict[str, str | bool | int | list[str]] = Field(default_factory=dict)
+    tests: list[Probe] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def require_expectation(self) -> Self:
+        if not (self.match or self.expect or self.tests):
+            raise ValueError('Supply a branch selector, fact or participant expectation')
+        return self
+
+
+def _matches(graph: ConditionalGraph, branch: Ability, claim: Obligation) -> bool:
+    """Keep projections and intrinsic mana tied to the maker on this very branch."""
+    if branch.line != claim.line or branch.holder or branch.granted_by:
+        return False
+    out = branch.output
+    token = next((t for t in graph.tokens if t.maker == branch.key), None)
+    for key, expected in claim.match.items():
+        if key == 'keyword':
+            if not out or out.granted_keyword != expected:
+                return False
+        elif key == 'output' and isinstance(expected, str) and out:
+            if expected not in candidate_events(out):
+                return False
+            if token and event_accepts(out.event, token.subject(), expected) is not True:
+                return False
+        elif key in ('trigger', 'output'):
+            endpoint = getattr(branch, key)
+            if (endpoint and endpoint.event) != expected:
+                return False
+        elif getattr(branch, key) != expected:
+            return False
+    return True
+
+
+def _has_facts(graph: ConditionalGraph, branch: Ability, claim: Obligation) -> bool:
+    out = branch.output
+    token = next((t for t in graph.tokens if t.maker == branch.key), None)
+    for key, want in claim.expect.items():
+        value: Any = branch
+        for field in key.split('.'):
+            if field.startswith('_'):
+                return False
+            if value is branch and field == 'mana' and token:
+                value = next((r.ability for r in token.mana if r.source == branch.key), None)
+            elif value is branch and field == 'cost' and branch.mana and out and out.event == 'mana-produced':
+                value = branch.mana.cost
+            else:
+                value = getattr(value, field, None)
+        if key == 'output.token_colors' and isinstance(value, list) and isinstance(want, list):
+            if sorted(value) != sorted(want):
+                return False
+        elif type(value) is not type(want) or value != want:
+            return False
+    return True
+
+
+def _observe(a: Ability, probe: Probe, projection: str | None) -> bool | None:
+    """A payment filter, sacrifice Event and token selection answer different questions."""
+    facts = probe.facts
+    key = facts.get('object')
+    subject = probe.objects.get(key, {}) if isinstance(key, str) else {}
+    if probe.port == 'sacrifice':
+        if not a.cost or a.cost.sacrifice is None:
+            return None
+        return compile_fragment(a.cost.sacrifice)(subject)
+    if probe.port == 'selection':
+        candidate = Candidate(subject, facts.get('actor'), facts.get('token'))
+        return selection_result(a, [candidate], paid=True, mode=a.mode)
+    port = a.trigger if probe.port == 'trigger' else a.output
+    if not port:
+        return None
+    producer = probe.port == 'output'
+    # The card owns the output or listens for the input. The other role is
+    # independent and must remain unknown unless the example supplies it.
+    obs = Observation(port.event, {**facts, 'source': 'self'} if producer else facts, probe.objects)
+    return conjunction(
+        (
+            event_accepts(port.event, subject, projection if producer else None),
+            obs.check(port, holder=facts.get('listener') if producer else 'self', producer=producer),
+        )
+    )
+
+
+def verify(graph: ConditionalGraph, position: int, claim: Obligation) -> tuple[Finding, ...]:
+    """Return unmet expectations, including unresolved evidence, scoped to this deck position."""
+    branches = [a for a in graph.abilities if a.position == position and _matches(graph, a, claim)]
+    supported = [b for b in branches if _has_facts(graph, b, claim)]
+    if not supported:
+        return (Finding('missing', f'Line {claim.line} lacks a branch matching {claim.match} with {claim.expect}'),)
+    projection = claim.match.get('output')
+    # candidate_events enumerates possible listeners before filtering the subject.
+    # A printed token, a qualified path or a positive probe must supply that subject.
+    if isinstance(projection, str) and not any(p.want and p.port == 'output' for p in claim.tests):
+        witnessed = any(
+            (b.output and b.output.event == projection)
+            or any(t.maker == b.key for t in graph.tokens)
+            or any(path.source.key == b.key and path.event == projection for path in graph.paths)
+            for b in supported
+        )
+        if not witnessed:
+            return (Finding('unknown', f'Line {claim.line} lacks a participant for {projection}'),)
+    failures = []
+    for i, probe in enumerate(claim.tests):
+        # A sibling with the wrong restriction can still admit a forbidden
+        # participant. Require the expected fields only for positive examples.
+        choices = supported if probe.want else branches
+        results = [_observe(a, probe, projection if isinstance(projection, str) else None) for a in choices]
+        observed = True if True in results else None if None in results else False
+        if observed is not probe.want:
+            failures.append(
+                Finding(
+                    'unknown' if observed is None else 'contradiction',
+                    f'Line {claim.line} {probe.port} example {i + 1} expected {probe.want}, observed {observed}',
+                )
+            )
+    return tuple(failures)

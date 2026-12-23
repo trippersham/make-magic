@@ -114,7 +114,11 @@ outcome, including alternatives on one line, with these additional fields when a
   Never put quantity, tapped or rule inside output. No rule for an ordinary custom token.
 - Own Fabricate N has two branches with self creature-enters-battlefield trigger. Give its token branch
   rule "fabricate", mode "tokens" and quantity N. Give its counter placement mode "counters".
-  A grant of fabricate is an ability-granted output only.
+  Name each granted keyword on its own ability-granted output using granted_keyword (a lowercase slug).
+  A continuous grant of fabricate N to nontoken creatures you control uses granted_keyword "fabricate",
+  grant_amount N, subject "deck", actor "you", token false and the printed creature filter. For "other",
+  exclude the grantor with {"bind":{"object":{"ne":"$source"}}} in guards. The reader derives the two
+  choices on qualifying recipients. Mark other kinds of Fabricate grants unsupported.
 - For populate emit a branch with rule "populate" and output null. Do not guess a token or supply
   the selection yourself. For Choose one, put the mode's own number in line, put the header line
   number in ability_line, and use a short mode slug. Repeat the identical cost on each mode.
@@ -139,4 +143,11 @@ outcome, including alternatives on one line, with these additional fields when a
   Do not apply the source type to the victim. Mark any unrepresentable exception unsupported.
 - Self-entry triggers have fragment "" (including "this creature"). Separate each opponent's loss
   (life-loss-drain) from your gain (lifegain). For return from graveyard specify origin graveyard on
-  the returning output. Keep the activation payment attached to that output.
+  a single recursion-from-graveyard output with destination battlefield, hand, library or exile.
+  The reader projects battlefield entry from that output. Do not also supply a second entry branch.
+  Keep the actual target filter and activation payment. A permanent that must remain on the battlefield
+  to pay cannot itself be the targeted graveyard card. Exclude it with a guard on object ne $source.
+- When moving counters, describe the counter-placed recipient independently of the donor. Use an output
+  guard with slot counter_source, its own fragment and any counter_source_controller restriction in bind.
+  For instance a land you control requires {"slot":"counter_source","fragment":"t:land",
+  "bind":{"counter_source_controller":"you"}}. Never transfer this controller restriction to the recipient.

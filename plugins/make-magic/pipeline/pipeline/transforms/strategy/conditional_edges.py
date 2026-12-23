@@ -147,7 +147,7 @@ def candidate_events(output: Endpoint) -> tuple[str, ...]:
         return output.event, 'permanent-dies'
     if output.event in ('creature-enters-battlefield', 'land-enters-battlefield', 'artifact-enters'):
         return output.event, 'permanent-enters-battlefield'
-    if output.event == 'token-created':
+    if output.event == 'token-created' or output.destination == 'battlefield':
         return (
             output.event,
             'permanent-enters-battlefield',
@@ -158,13 +158,23 @@ def candidate_events(output: Endpoint) -> tuple[str, ...]:
     return (output.event,)
 
 
+def event_accepts(event: str, subject: dict, projection: str | None = None) -> bool | None:
+    """The same participant must qualify for both the source Event and its projection."""
+    restrictions = [_EVENT_TYPES.get(event, '')]
+    if projection and projection != event:
+        restrictions.append(_EVENT_TYPES.get(projection, ''))
+        if event == 'permanent-sacrificed' and projection == 'permanent-dies':
+            restrictions.append('t:creature')
+    return conjunction(compile_fragment(fragment)(subject) for fragment in restrictions)
+
+
 def _occurrence(path: Path, subject: dict) -> dict:
     """Facts explicitly supplied by the instruction, never an assumed board state."""
     if path.producer.subject == 'created':
         return {'tapped': path.source.tapped} if path.source.tapped is not None else {}
     text = path.source.evidence.lower()
     if path.event == 'counter-placed':
-        return {'counter_kind': counter_kind(text)}
+        return {'counter_kind': path.source.counter_kind or counter_kind(text)}
     if path.event == 'draw-a-card' and path.source.trigger and path.source.trigger.event == 'combat-damage-dealt':
         return {'first_in_own_draw_step': False}
     if path.event == 'permanent-enters-battlefield':
@@ -189,15 +199,18 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
         return False
     if path.event in ('spell-cast', 'spell-copied', 'spell-on-stack') and '{X}' in (subject.get('mana_cost') or ''):
         subject = {**subject, 'cmc': None}
-    base = conjunction(
-        (
-            compile_fragment(_EVENT_TYPES.get(out.event, ''))(subject),
-            compile_fragment(_EVENT_TYPES.get(path.event, ''))(subject),
-        )
-    )
-    if path.event == 'permanent-dies' and out.event == 'permanent-sacrificed':
-        base = conjunction((base, compile_fragment('t:creature')(subject)))
+    base = event_accepts(out.event, subject, path.event)
     if base is False:
+        return False
+    # Paying a tap cost with this permanent and selecting a card in a graveyard
+    # as part of the same activation require different objects.
+    if (
+        out.origin == 'graveyard'
+        and out.subject == 'deck'
+        and path.position == path.source.position
+        and path.source.cost
+        and path.source.cost.tap
+    ):
         return False
     trigger = path.source.trigger
     if (
@@ -265,7 +278,10 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
         producer = Observation(out.event, facts, effective if path.origin_support else objects)
         if out.event != path.event:
             origin = (
-                out.origin if path.event == 'permanent-enters-battlefield' and out.event != 'token-created' else None
+                out.origin
+                if out.destination == 'battlefield'
+                or (path.event == 'permanent-enters-battlefield' and out.event != 'token-created')
+                else None
             )
             facts = {**facts, 'ordinal': None, 'origin': origin}
         facts = {**facts, **_occurrence(path, subject)}

@@ -1,0 +1,483 @@
+{
+  "05-0": {
+    "oracle_id": "ae10eb15-28e7-46d1-9a2e-85763d93febf",
+    "otags": ["attack-trigger", "attacking-matters-self", "card-names", "cast-trigger", "cast-trigger-you", "cycle", "cycle-msc-face-commander", "face-commander", "gains-pp-counters", "high-mana-value-matters", "mana-value-matters", "misnomer", "powerstone-mana", "repeatable-artifact-tokens", "repeatable-noncreature-tokens", "repeatable-pp-counters", "repeatable-token-generator", "repeatable-vibranium", "restricted-mana", "synergy-artifact", "titan-trigger", "triggered-ability"],
+    "cmc": 3.0,
+    "mana_cost": "{1}{G}{W}",
+    "name": "T'Challa, the Black Panther",
+    "type_line": "Legendary Creature — Human Noble Hero",
+    "keywords": [],
+    "lines": [
+      "Whenever T'Challa enters or attacks, create a tapped Vibranium token. (It's an artifact with indestructible and \"{T}: Add {C}. This mana can't be spent to cast a nonartifact spell.\")",
+      "Whenever you cast an artifact spell with mana value 4 or greater, put two +1/+1 counters on T'Challa."
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "enter-vibranium", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"},
+        {"line": 1, "branch": "attack-vibranium", "trigger": {"event": "creature-attacks", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"},
+        {"line": 2, "branch": "artifact-cast-counters", "trigger": {"event": "spell-cast", "subject": "any", "actor": "you", "fragment": "t:artifact mv>=4"}, "output": {"event": "counter-placed", "subject": "self", "actor": "you", "fragment": ""}, "conditions": ["Put two +1/+1 counters on T'Challa."]}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "05-31": {
+    "oracle_id": "127f6985-c1f4-487f-b5ee-c84524cd6c55",
+    "otags": ["activated-ability", "card-names", "finality", "finality-counter", "mana-producer", "mana-rock", "mana-sink", "namesake-spell", "powerstone-mana", "ramp", "reanimate", "reanimate-artifact", "recursion", "recursion-artifact", "restricted-mana", "triggered-ability", "utility-mana-rock"],
+    "cmc": 4.0,
+    "mana_cost": "{4}",
+    "name": "Shuri's Fabricator",
+    "type_line": "Artifact",
+    "keywords": [],
+    "lines": [
+      "When this artifact enters, create two tapped Vibranium tokens. (They're artifacts with indestructible and \"{T}: Add {C}. This mana can't be spent to cast a nonartifact spell.\")",
+      "{6}, {T}: Return target artifact card from your graveyard to the battlefield with a finality counter on it. Activate only as a sorcery. (If a permanent with a finality counter on it would be put into a graveyard, exile it instead.)"
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "create-vibranium", "trigger": {"event": "artifact-enters", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 2, "tapped": true, "rule": "vibranium"},
+        {"line": 2, "branch": "tap-fabricator", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery with a target artifact card in your graveyard."]},
+        {"line": 2, "branch": "return-artifact", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "deck", "actor": "you", "fragment": "t:artifact", "origin": "graveyard"}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery.", "Return the target from your graveyard to the battlefield with a finality counter on it."]},
+        {"line": 2, "branch": "finality-counter", "trigger": null, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:artifact"}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery.", "Place one finality counter on the targeted artifact as it enters from your graveyard."]}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "05-34": {
+    "oracle_id": "1bea6d02-186e-46d8-b788-d4cc37dbb480",
+    "otags": ["activated-ability", "alliteration", "animate", "animate-self", "attack-trigger", "attacking-matters-self", "bottomless-mana-sink", "card-names", "crew", "firebreathing", "mana-producer", "mana-rock", "mana-sink", "power-matters", "powerstone-mana", "ramp", "repeatable-artifact-tokens", "repeatable-noncreature-tokens", "repeatable-token-generator", "repeatable-vibranium", "restricted-mana", "tap-fuel-creature", "tap-fuel-power", "tap-outlet", "titan-trigger", "triggered-ability", "type-change", "utility-mana-rock"],
+    "cmc": 4.0,
+    "mana_cost": "{4}",
+    "name": "Vibranium Mining Mech",
+    "type_line": "Artifact — Vehicle",
+    "keywords": ["Crew", "Trample"],
+    "lines": [
+      "Trample",
+      "Whenever this Vehicle enters or attacks, create a tapped Vibranium token. (It's an artifact with indestructible and \"{T}: Add {C}. This mana can't be spent to cast a nonartifact spell.\")",
+      "{2}: This Vehicle gets +1/+0 until end of turn.",
+      "Crew 2"
+    ],
+    "record": {
+      "branches": [
+        {"line": 2, "branch": "enter-vibranium", "trigger": {"event": "artifact-enters", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"},
+        {"line": 2, "branch": "attack-vibranium", "trigger": {"event": "creature-attacks", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"},
+        {"line": 4, "branch": "crew-payment", "trigger": null, "output": {"event": "became-tapped", "subject": "deck", "actor": "you", "fragment": "t:creature", "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["Activate Crew 2 by tapping other untapped creatures you control with total power 2 or greater."]},
+        {"line": 4, "branch": "crew-animation", "trigger": null, "output": {"event": "type-granted", "subject": "self", "actor": "you", "fragment": "", "granted_type": "Creature"}, "conditions": ["Pay Crew 2 by tapping other untapped creatures you control with total power 2 or greater.", "This Vehicle becomes an artifact creature until end of turn."]}
+      ],
+      "unsupported": [],
+      "ignored": [1, 3]
+    }
+  },
+  "04-49": {
+    "oracle_id": "a7dc2e62-1c50-4ed7-b71f-2d782a447a5e",
+    "otags": ["activate-from-graveyard", "activated-ability", "drain-life", "free-sacrifice-outlet", "group-slug", "inverted-effects", "lifegain", "manaless-value", "opponent-loses-life", "reanimate", "reanimate-self", "recursion", "recursion-self", "recycle", "repeatable-sacrifice-outlet", "sacrifice-outlet", "synergy-food", "triggered-ability"],
+    "cmc": 1.0,
+    "mana_cost": "{B}",
+    "name": "Cauldron Familiar",
+    "type_line": "Creature — Cat",
+    "keywords": [],
+    "lines": [
+      "When this creature enters, each opponent loses 1 life and you gain 1 life.",
+      "Sacrifice a Food: Return this card from your graveyard to the battlefield."
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "opponent-loss", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "life-loss-drain", "subject": "player", "actor": "opponent", "fragment": ""}},
+        {"line": 1, "branch": "gain-life", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}},
+        {"line": 2, "branch": "sacrifice-food", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:food"}, "conditions": ["Activate from your graveyard."]},
+        {"line": 2, "branch": "return-self", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "self", "actor": "you", "origin": "graveyard", "fragment": ""}, "cost": {"sacrifice": "t:food"}},
+        {"line": 2, "branch": "enter-from-graveyard", "trigger": null, "output": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "origin": "graveyard", "fragment": ""}, "cost": {"sacrifice": "t:food"}}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "02-33": {
+    "oracle_id": "d18a014e-16a0-4641-9546-ff3729437eed",
+    "otags": ["activated-ability", "alt-commander", "copy", "copy-token", "counters-matter", "cycle", "cycle-m3c-alt-commander", "enters-in-company", "gains-pp-counters", "gives-fabricate", "gives-pp-counters", "keyword-anthem", "mix-and-match", "modal", "multiple-bodies", "repeatable-creature-tokens", "repeatable-modal-choice", "repeatable-pp-counters", "repeatable-proliferate", "repeatable-token-generator", "synergy-token", "synergy-token-creature", "triggered-ability"],
+    "cmc": 4.0,
+    "mana_cost": "{1}{U}{R}{W}",
+    "name": "Cayth, Famed Mechanist",
+    "type_line": "Legendary Creature — Dwarf Artificer",
+    "keywords": ["Fabricate", "Populate", "Proliferate"],
+    "lines": [
+      "Fabricate 1 (When this creature enters, put a +1/+1 counter on it or create a 1/1 colorless Servo artifact creature token.)",
+      "Other nontoken creatures you control have fabricate 1.",
+      "{2}, {T}: Choose one —",
+      "• Populate.",
+      "• Proliferate."
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "fabricate-tokens", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact Creature — Servo", "token_power": 1, "token_toughness": 1, "token_colors": []}, "relation": "independent", "rule": "fabricate", "mode": "tokens", "quantity": 1},
+        {"line": 1, "branch": "fabricate-counters", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "counter-placed", "subject": "self", "actor": "you", "fragment": ""}, "relation": "same", "mode": "counters", "conditions": ["Put one +1/+1 counter on Cayth."]},
+        {"line": 2, "branch": "grant-fabricate", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:creature", "token": false, "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["While Cayth is active, grant fabricate 1."]},
+        {"line": 3, "branch": "tap-cost", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{2}", "tap": true}},
+        {"line": 4, "ability_line": 3, "branch": "populate", "mode": "populate", "trigger": null, "output": null, "rule": "populate", "cost": {"mana": "{2}", "tap": true}},
+        {"line": 5, "ability_line": 3, "branch": "proliferate", "mode": "proliferate", "trigger": null, "output": {"event": "proliferate", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{2}", "tap": true}}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "04-0": {
+    "oracle_id": "8372115d-c963-4a41-8759-72f7f6a8935a",
+    "otags": ["artifactify", "copy", "copy-creature", "cycle", "cycle-ltr-r-two-color", "deanimate", "death-trigger", "fun-ruling", "gives-deathtouch", "gives-ward", "hate", "hate-target", "hunger-reanimation", "hunger-trigger", "keyword-anthem", "lifegain", "noncreature-typal", "protection", "protects-all", "protects-self", "repeatable-artifact-tokens", "repeatable-food", "repeatable-lifegain", "repeatable-noncreature-tokens", "repeatable-token-generator", "rhystic", "tax", "triggered-ability", "typal", "typal-creature", "typal-spider", "type-change", "ward"],
+    "cmc": 6.0,
+    "mana_cost": "{4}{B}{G}",
+    "name": "Shelob, Child of Ungoliant",
+    "type_line": "Legendary Creature — Spider Demon",
+    "keywords": ["Deathtouch", "Food", "Ward"],
+    "lines": [
+      "Deathtouch, ward {2}",
+      "Other Spiders you control have deathtouch and ward {2}.",
+      "Whenever another creature dealt damage this turn by a Spider you controlled dies, create a token that's a copy of that creature, except it's a Food artifact with \"{2}, {T}, Sacrifice this token: You gain 3 life,\" and it loses all other card types."
+    ],
+    "record": {
+      "branches": [
+        {"line": 2, "branch": "grant-deathtouch", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:spider", "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["While Shelob is active, the other Spider has deathtouch."]},
+        {"line": 2, "branch": "grant-ward", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:spider", "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["While Shelob is active, the other Spider has ward {2}."]},
+        {"line": 3, "branch": "food-copy", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "either", "fragment": "t:creature", "guards": [{"slot": "dealer", "fragment": "t:spider", "bind": {"damaged": "$object", "this_turn": true, "dealer_controller": "you"}}]}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food"}, "relation": "independent", "rule": "copy", "quantity": 1, "added_ability": "food"}
+      ],
+      "unsupported": [],
+      "ignored": [1]
+    }
+  },
+  "04-57": {
+    "oracle_id": "8fa0fe02-2452-4386-8e0c-165757b0f0a3",
+    "otags": ["activated-ability", "fun-ruling", "lifegain", "repeatable-artifact-tokens", "repeatable-food", "repeatable-lifegain", "repeatable-noncreature-tokens", "repeatable-sacrifice-outlet", "repeatable-token-generator", "sacrifice-outlet", "sacrifice-outlet-creature", "self-replacement-effect"],
+    "cmc": 1.0,
+    "mana_cost": "{1}",
+    "name": "Witch's Oven",
+    "type_line": "Artifact",
+    "keywords": ["Food"],
+    "lines": [
+      "{T}, Sacrifice a creature: Create a Food token. If the sacrificed creature's toughness was 4 or greater, create two Food tokens instead. (They're artifacts with \"{2}, {T}, Sacrifice this token: You gain 3 life.\")"
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "tap-oven", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"tap": true, "sacrifice": "t:creature"}},
+        {"line": 1, "branch": "sacrifice-creature", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:creature"}, "cost": {"tap": true, "sacrifice": "t:creature"}},
+        {"line": 1, "branch": "one-food", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food", "token_colors": []}, "rule": "food", "quantity": 1, "cost": {"tap": true, "sacrifice": "t:creature tou<4"}, "conditions": ["The sacrificed creature's toughness was less than 4."]},
+        {"line": 1, "branch": "two-food", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food", "token_colors": []}, "rule": "food", "quantity": 2, "cost": {"tap": true, "sacrifice": "t:creature tou>=4"}, "conditions": ["The sacrificed creature's toughness was 4 or greater."]}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "05-42": {
+    "oracle_id": "6b78e417-44f8-4ab6-9d3c-e71704fc648e",
+    "otags": ["activated-ability", "card-advantage", "draw", "draw-engine", "mana-sink", "powerstone-mana", "pure-draw", "ramp", "repeatable-artifact-tokens", "repeatable-card-advantage", "repeatable-draw", "repeatable-noncreature-tokens", "repeatable-pure-draw", "repeatable-token-generator", "repeatable-vibranium", "restricted-mana", "utility-land"],
+    "cmc": 0.0,
+    "mana_cost": "",
+    "name": "The Great Mound",
+    "type_line": "Land",
+    "keywords": [],
+    "lines": [
+      "{T}: Add {C}.",
+      "{3}, {T}: Create a tapped Vibranium token. (It's an artifact with indestructible and \"{T}: Add {C}. This mana can't be spent to cast a nonartifact spell.\")",
+      "{6}, {T}: Draw a card."
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "tap-for-mana", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}},
+        {"line": 1, "branch": "produce-colorless", "trigger": null, "output": {"event": "mana-produced", "subject": "self", "actor": "you", "fragment": ""}, "mana": {"symbol": "C", "cost": {"tap": true}}},
+        {"line": 2, "branch": "tap-for-vibranium", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{3}", "tap": true}},
+        {"line": 2, "branch": "create-vibranium", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "quantity": 1, "tapped": true, "rule": "vibranium", "cost": {"mana": "{3}", "tap": true}},
+        {"line": 3, "branch": "tap-to-draw", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{6}", "tap": true}},
+        {"line": 3, "branch": "draw-card", "trigger": null, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{6}", "tap": true}}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "case-4": {
+    "oracle_id": "e8d0accc-b320-4c07-8a71-a09db860351e",
+    "otags": [],
+    "cmc": 7.0,
+    "mana_cost": "{5}{G}{G}",
+    "name": "Vaultborn Tyrant",
+    "type_line": "Creature — Dinosaur",
+    "keywords": ["Trample"],
+    "lines": [
+      "Trample",
+      "Whenever this creature or another creature you control with power 4 or greater enters, you gain 3 life and draw a card.",
+      "When this creature dies, if it's not a token, create a token that's a copy of it, except it's an artifact in addition to its other types."
+    ],
+    "record": {
+      "branches": [
+        {"line": 2, "branch": "self-gain", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}},
+        {"line": 2, "branch": "self-draw", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}},
+        {"line": 2, "branch": "other-gain", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "t:creature pow>=4"}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}},
+        {"line": 2, "branch": "other-draw", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "t:creature pow>=4"}, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}},
+        {"line": 3, "branch": "artifact-copy", "trigger": {"event": "permanent-dies", "subject": "self", "actor": "you", "fragment": "t:creature", "token": false}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact Creature — Dinosaur"}, "relation": "independent", "rule": "copy", "quantity": 1}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "case-0": {
+    "oracle_id": "11329dd8-b10b-4659-b747-fbdbecf16308",
+    "otags": [],
+    "cmc": 7.0,
+    "mana_cost": "{4}{W}{B}{G}",
+    "name": "Myrkul, Lord of Bones",
+    "type_line": "Legendary Creature — God",
+    "keywords": [],
+    "lines": [
+      "As long as your life total is less than or equal to half your starting life total, Myrkul has indestructible.",
+      "Whenever another nontoken creature you control dies, you may exile it. If you do, create a token that's a copy of that card, except it's an enchantment and loses all other card types."
+    ],
+    "record": {
+      "branches": [
+        {"line": 2, "branch": "exile-creature", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "you", "fragment": "t:creature", "token": false}, "output": {"event": "card-exiled", "subject": "deck", "actor": "you", "fragment": "", "origin": "graveyard"}, "relation": "same", "conditions": ["You choose to exile the card that died."]},
+        {"line": 2, "branch": "enchantment-copy", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "you", "fragment": "t:creature", "token": false}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Enchantment"}, "relation": "independent", "rule": "copy", "quantity": 1, "conditions": ["You exiled that card with this ability.", "The copy is an enchantment and loses all other card types."]}
+      ],
+      "unsupported": [],
+      "ignored": [1]
+    }
+  },
+  "05-71": {
+    "oracle_id": "0aeeb0d7-15a3-4722-ad67-8fc7fe89220d",
+    "otags": ["alliteration", "card-names", "cycle", "cycle-clb-r-mono-legend", "dnd", "dnd-character", "gives-mana-ability", "gives-tap-ability", "multiple-species-types", "pair-commander", "ramp", "synergy-token", "tap-fuel-token", "tap-outlet"],
+    "cmc": 3.0,
+    "mana_cost": "{2}{G}",
+    "name": "Jaheira, Friend of the Forest",
+    "type_line": "Legendary Creature — Human Elf Druid",
+    "keywords": ["Choose a background"],
+    "lines": [
+      "Tokens you control have \"{T}: Add {G}.\"",
+      "Choose a Background (You can have a Background as a second commander.)"
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "grant-green-mana", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "", "token": true}, "mana": {"symbol": "G", "cost": {"tap": true}}}
+      ],
+      "unsupported": [],
+      "ignored": [2]
+    }
+  },
+  "05-48": {
+    "oracle_id": "9ad4f730-a18e-4a7c-a468-a926c718c741",
+    "otags": ["activated-ability", "gives-evasion", "gives-shroud", "gives-unblockable", "protection", "protects-creature"],
+    "cmc": 3.0,
+    "mana_cost": "{3}",
+    "name": "Whispersilk Cloak",
+    "type_line": "Artifact — Equipment",
+    "keywords": ["Equip"],
+    "lines": [
+      "Equipped creature can't be blocked and has shroud. (It can't be the target of spells or abilities.)",
+      "Equip {2}"
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "grant-shroud", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "either", "fragment": "t:creature"}, "conditions": ["Whispersilk Cloak must be attached to the creature for it to have shroud and be unblockable."]},
+        {"line": 2, "branch": "equip", "trigger": null, "output": {"event": "ability-activated", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{2}"}}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "05-3": {
+    "oracle_id": "406f1982-5d0c-4dba-9010-28b1c6a3602c",
+    "otags": ["activated-ability", "catch-up", "gives-indestructible", "intervening-if-clause", "mana-producer", "mana-rock", "martyr", "opponent-land-count-matters", "powerstone-mana", "protection", "protects-all", "protects-creature", "protects-permanent", "ramp", "restricted-mana", "sacrifice-self", "synergy-legendary", "triggered-ability", "utility-mana-rock"],
+    "cmc": 2.0,
+    "mana_cost": "{1}{W}",
+    "name": "Dora Milaje Elite",
+    "type_line": "Creature — Human Warrior",
+    "keywords": ["First strike"],
+    "lines": [
+      "First strike",
+      "When this creature enters, if an opponent controls more lands than you, create a tapped Vibranium token. (It's an artifact with indestructible and \"{T}: Add {C}. This mana can't be spent to cast a nonartifact spell.\")",
+      "Sacrifice this creature: Legendary permanents you control gain indestructible until end of turn."
+    ],
+    "record": {
+      "branches": [
+        {"line": 2, "branch": "create-vibranium", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium", "conditions": ["An opponent controls more lands than you both when this creature enters and when the ability resolves."]},
+        {"line": 3, "branch": "sacrifice-self", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"sacrifice_self": true}},
+        {"line": 3, "branch": "grant-indestructible", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:legendary (t:artifact or t:creature or t:enchantment or t:land or t:planeswalker or t:battle)"}, "cost": {"sacrifice_self": true}, "conditions": ["Legendary permanents you control gain indestructible until end of turn."]}
+      ],
+      "unsupported": [],
+      "ignored": [1]
+    }
+  },
+  "05-10": {
+    "oracle_id": "64ffe529-ba53-48ec-8af1-b046fbd1f0cc",
+    "otags": ["activate-from-graveyard", "activated-ability", "affinity", "affinity-for-artifacts", "artifact-count-matters", "cheaper-than-mv", "discount-self", "free-sacrifice-outlet", "mana-value-matters", "potentially-free", "recursion", "recursion-self", "recycle", "regrowth-self", "repeatable-sacrifice-outlet", "sacrifice-outlet", "sacrifice-outlet-artifact", "scales-with-mana-value", "synergy-artifact"],
+    "cmc": 11.0,
+    "mana_cost": "{11}",
+    "name": "Metalwork Colossus",
+    "type_line": "Artifact Creature — Construct",
+    "keywords": [],
+    "lines": [
+      "This spell costs {X} less to cast, where X is the total mana value of noncreature artifacts you control.",
+      "Sacrifice two artifacts: Return this card from your graveyard to your hand."
+    ],
+    "record": {
+      "branches": [
+        {"line": 2, "branch": "sacrifice-artifacts", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:artifact", "guards": [{"slot": "second", "fragment": "t:artifact", "bind": {"object": {"ne": "$second"}}}]}, "conditions": ["Activate from your graveyard by sacrificing two distinct artifacts you control."]},
+        {"line": 2, "branch": "return-to-hand", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "self", "actor": "you", "fragment": "", "origin": "graveyard"}, "cost": {"sacrifice": "t:artifact"}, "conditions": ["Sacrifice two distinct artifacts you control to return this card from your graveyard to your hand."]}
+      ],
+      "unsupported": [2],
+      "ignored": [1]
+    }
+  },
+  "05-16": {
+    "oracle_id": "7735eeba-693b-47e2-bd51-414379cf1016",
+    "otags": ["color-break", "donate-token", "removal", "removal-artifact", "removal-aura", "removal-battle", "removal-creature", "removal-destroy", "removal-enchantment", "removal-equipment", "removal-land", "removal-permanent", "removal-planeswalker", "removal-spacecraft", "removal-vehicle", "single-target-instant-sorcery", "spot-removal", "swap-removal"],
+    "cmc": 3.0,
+    "mana_cost": "{2}{G}",
+    "name": "Beast Within",
+    "type_line": "Instant",
+    "keywords": [],
+    "lines": [
+      "Destroy target permanent. Its controller creates a 3/3 green Beast creature token."
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "destroy-permanent", "trigger": null, "output": {"event": "permanent-dies", "subject": "deck", "actor": "either", "fragment": "", "origin": "battlefield"}, "conditions": ["The targeted permanent is destroyed and goes to the graveyard."]},
+        {"line": 1, "branch": "create-beast", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "either", "fragment": "", "token_type": "Creature — Beast", "token_power": 3, "token_toughness": 3, "token_colors": ["G"]}, "quantity": 1, "conditions": ["The target must be legal on resolution. Its controller creates the token even if the permanent survives."]}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "02-24": {
+    "oracle_id": "1e943e04-e213-4781-b1a7-935aad8790e1",
+    "otags": ["creaturefall", "extra-untap", "lockdown", "lockdown-creature", "stasis", "sth-storyline-in-cards", "symmetrical", "thingfall", "triggered-ability", "untapper", "untapper-creature"],
+    "cmc": 3.0,
+    "mana_cost": "{2}{U}",
+    "name": "Intruder Alarm",
+    "type_line": "Enchantment",
+    "keywords": [],
+    "lines": [
+      "Creatures don't untap during their controllers' untap steps.",
+      "Whenever a creature enters, untap all creatures."
+    ],
+    "record": {
+      "branches": [
+        {"line": 2, "branch": "untap-all-creatures", "trigger": {"event": "creature-enters-battlefield", "subject": "any", "actor": "either", "fragment": "t:creature"}, "output": {"event": "untap", "subject": "deck", "actor": "either", "fragment": "t:creature"}, "relation": "independent"}
+      ],
+      "unsupported": [1],
+      "ignored": []
+    }
+  },
+  "07-58": {
+    "oracle_id": "4ef4b4f9-47cd-4862-8cbb-b6e624d6e6fc",
+    "otags": ["card-names", "castable-from-exile", "castable-from-nonhand", "copy", "copy-token", "evasion", "exile-self", "more-expensive-than-mv", "namesake-spell", "out-of-color-token", "repeatable-creature-tokens", "repeatable-sacrifice-outlet", "repeatable-token-generator", "sacrifice-outlet", "sacrifice-outlet-creature", "synergy-token", "synergy-token-creature", "triggered-ability", "unexile"],
+    "cmc": 2.0,
+    "mana_cost": "{1}{B} // {2}{B}",
+    "name": "Promise of Aclazotz // Foul Rebirth",
+    "type_line": "Enchantment // Sorcery — Adventure",
+    "keywords": ["Populate"],
+    "lines": [
+      "At the beginning of your end step, you may sacrifice a non-Demon creature. If you do, populate. (Create a token that's a copy of a creature token you control.)",
+      "//",
+      "Sacrifice a non-Demon creature. If you do, create a 4/3 white and black Vampire Demon creature token with flying."
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "end-step-sacrifice", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:creature -t:demon"}, "conditions": ["At the beginning of your end step, you choose to sacrifice a creature."]},
+        {"line": 1, "branch": "end-step-populate", "trigger": null, "output": null, "rule": "populate", "cost": {"sacrifice": "t:creature -t:demon"}, "conditions": ["At the beginning of your end step, you make the optional sacrifice."]},
+        {"line": 3, "branch": "rebirth-sacrifice", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:creature -t:demon"}},
+        {"line": 3, "branch": "vampire-demon", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Vampire Demon", "token_power": 4, "token_toughness": 3, "token_colors": ["W", "B"]}, "quantity": 1, "cost": {"sacrifice": "t:creature -t:demon"}}
+      ],
+      "unsupported": [],
+      "ignored": [2]
+    }
+  },
+  "07-28": {
+    "oracle_id": "3edd6272-20fa-4c3a-bf34-2f253cc8ac9e",
+    "otags": ["activated-ability", "attack-trigger", "attacking-matters", "card-advantage", "discard-outlet", "drain-life", "draw", "egg", "group-slug", "inverted-effects", "life-payment", "lifegain", "opponent-loses-life", "out-of-color-token", "red-effect", "repeatable-artifact-tokens", "repeatable-blood", "repeatable-card-advantage", "repeatable-creature-tokens", "repeatable-draw", "repeatable-lifegain", "repeatable-noncreature-tokens", "repeatable-rummage", "repeatable-token-generator", "rummage", "sacrifice-self", "synergy-blood", "triggered-ability", "typal", "typal-creature", "typal-vampire"],
+    "cmc": 3.0,
+    "mana_cost": "{2}{B}",
+    "name": "Glass-Cast Heart",
+    "type_line": "Artifact",
+    "keywords": [],
+    "lines": [
+      "Whenever one or more Vampires you control attack, create a Blood token. (It's an artifact with \"{1}, {T}, Discard a card, Sacrifice this token: Draw a card.\")",
+      "{B}, {T}, Pay 1 life: Create a 1/1 white and black Vampire creature token with lifelink.",
+      "{B}{B}, {T}, Sacrifice this artifact and thirteen Blood tokens: Each opponent loses 13 life and you gain 13 life."
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "vampire-attack-blood", "trigger": {"event": "creature-attacks", "subject": "any", "actor": "you", "fragment": "t:vampire"}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Blood", "token_colors": []}, "relation": "independent", "quantity": 1, "conditions": ["Triggers once when one or more Vampires you control attack together."]},
+        {"line": 2, "branch": "tap-heart", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}", "tap": true, "life": 1}},
+        {"line": 2, "branch": "pay-life", "trigger": null, "output": {"event": "life-loss-drain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}", "tap": true, "life": 1}, "conditions": ["Pay 1 life as part of the activation cost."]},
+        {"line": 2, "branch": "create-vampire", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Vampire", "token_power": 1, "token_toughness": 1, "token_colors": ["W", "B"]}, "quantity": 1, "cost": {"mana": "{B}", "tap": true, "life": 1}},
+        {"line": 3, "branch": "tap-heart", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+        {"line": 3, "branch": "sacrifice-heart", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+        {"line": 3, "branch": "sacrifice-blood", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:blood", "token": true}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+        {"line": 3, "branch": "opponents-lose-life", "trigger": null, "output": {"event": "life-loss-drain", "subject": "player", "actor": "opponent", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens.", "Each opponent loses 13 life."]},
+        {"line": 3, "branch": "gain-life", "trigger": null, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens.", "You gain 13 life."]}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "case-1": {
+    "oracle_id": "23674648-d1a0-437d-8a0b-4173c75b4507",
+    "otags": [],
+    "cmc": 6.0,
+    "mana_cost": "{4}{G}{W}",
+    "name": "Coursers' Accord",
+    "type_line": "Sorcery",
+    "keywords": ["Populate"],
+    "lines": [
+      "Create a 3/3 green Centaur creature token, then populate. (Create a token that's a copy of a creature token you control.)"
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "create-centaur", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Centaur", "token_power": 3, "token_toughness": 3, "token_colors": ["G"]}, "quantity": 1},
+        {"line": 1, "branch": "populate", "trigger": null, "output": null, "rule": "populate"}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  },
+  "case-2": {
+    "oracle_id": "48deff27-b421-430b-a484-55b4a593010a",
+    "otags": [],
+    "cmc": 2.0,
+    "mana_cost": "{G}{W}",
+    "name": "Black Panther, Wakandan King",
+    "type_line": "Legendary Creature — Human Noble Hero",
+    "keywords": ["Mine Vibranium", "First strike", "Survey the Realm"],
+    "lines": [
+      "First strike",
+      "Survey the Realm — Whenever Black Panther or another creature you control enters, put a +1/+1 counter on target land you control.",
+      "Mine Vibranium — {3}: Move all +1/+1 counters from target land you control onto target creature. If one or more +1/+1 counters are moved this way, you gain that much life and draw a card."
+    ],
+    "record": {
+      "branches": [
+        {"line": 2, "branch": "self-entry", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:land"}, "relation": "independent", "conditions": ["Put one +1/+1 counter on target land you control."]},
+        {"line": 2, "branch": "other-entry", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "t:creature"}, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:land"}, "relation": "independent", "conditions": ["Put one +1/+1 counter on target land you control."]},
+        {"line": 3, "branch": "move-counters", "trigger": null, "output": {"event": "counter-placed", "subject": "deck", "actor": "either", "fragment": "t:creature"}, "cost": {"mana": "{3}"}, "conditions": ["Move all +1/+1 counters from target land you control onto target creature."]},
+        {"line": 3, "branch": "gain-life", "trigger": null, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{3}"}, "conditions": ["If one or more +1/+1 counters moved from target land you control onto target creature this way, gain that much life."]},
+        {"line": 3, "branch": "draw-card", "trigger": null, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{3}"}, "conditions": ["Draw one card if one or more +1/+1 counters moved from target land you control onto target creature this way."]}
+      ],
+      "unsupported": [],
+      "ignored": [1]
+    }
+  },
+  "case-3": {
+    "oracle_id": "bec6fb31-60a3-432f-ba36-aebf172f8b27",
+    "otags": [],
+    "cmc": 4.0,
+    "mana_cost": "{2}{G/W}{G/W}",
+    "name": "Growing Ranks",
+    "type_line": "Enchantment",
+    "keywords": ["Populate"],
+    "lines": [
+      "At the beginning of your upkeep, populate. (Create a token that's a copy of a creature token you control.)"
+    ],
+    "record": {
+      "branches": [
+        {"line": 1, "branch": "upkeep-populate", "trigger": null, "output": null, "rule": "populate", "conditions": ["At the beginning of your upkeep."]}
+      ],
+      "unsupported": [],
+      "ignored": []
+    }
+  }
+}

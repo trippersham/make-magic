@@ -76,7 +76,11 @@ def extraction_prompt(data: dict) -> str:
     """Give the author source lines, the allowed vocabulary and no proposed pairings."""
     rules = _PROMPT.read_text(encoding='utf-8')
     events = sorted(set(load_assets().events) | EXTRA_EVENTS)
-    catalog = {key: row.model_dump(exclude_none=True, exclude_defaults=True) for key, row in definitions().items()}
+    # The rules supply the counter kind during derivation. The author only identifies the grant.
+    catalog = {
+        key: row.model_dump(exclude_none=True, exclude_defaults=True, exclude={'counter_kind'})
+        for key, row in definitions().items()
+    }
     rules += '\nAvailable definitions (CR references): ' + json.dumps(catalog, separators=(',', ':'))
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
 
