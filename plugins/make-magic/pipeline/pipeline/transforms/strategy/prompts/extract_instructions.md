@@ -45,10 +45,23 @@ lines. ignored and unsupported contain integers. Ignore a standalone evasion key
 Event. Mark an unrepresentable clause unsupported and preserve any supported siblings on that line.
 An extra land play is a potential land entry with a t:land subject and the permission as a condition.
 
-Each instruction has line (positive integer), effects (nonempty array), and OPTIONAL trigger (Event),
+For a standalone Firebending N, Crew N or Fabricate N, including in a comma-separated list with evergreen
+keywords, supply ONLY {"line":1,"keyword":{"name":"firebending","value":4}} using the actual
+line, lowercase keyword and printed integer. Use this form for Crew even without reminder text. For standalone "Populate." use
+{"line":1,"keyword":{"name":"populate"}}. The reader supplies the trigger and effects from the rules.
+Do not duplicate them, expand reminder text, or use this form for mentions or grants.
+
+Each other instruction has line (positive integer), effects (nonempty array), and OPTIONAL trigger (Event),
 cost, sacrifice_token (boolean restriction on the selected sacrifice), sacrifice_guards (array of guards
 on that sacrifice), conditions (array of short prerequisites). No id, name or branch. One instruction
 per ability or distinct trigger alternative. Keep the trigger and payment once, with all their results.
+Set instruction kind for every mana source and activation. Allowed values are activated, loyalty,
+triggered, delayed (delayed trigger), spell (direct spell effect), upkeep-payment (adding mana itself
+pays cumulative upkeep). Put a phase trigger or a delay in instruction conditions when there is no
+matching Event. Use trigger only for the actual cause of the effect. A selected spell does not
+trigger a later payment. For activations and triggers set targets to true if the ability requires targets
+(even "up to one target"), else false. For activated abilities set moves_library to true if the cost
+or effect moves cards to or from a library, else false. The reader determines mana ability status.
 A trigger is an incoming Event. Omit it on activations, standalone effects and static grants.
 
 Each effect contains output (Event, or null for a listener with no representable outcome or for populate).
@@ -86,7 +99,10 @@ For outputs, token-created always uses created. Grounds for a trigger restrictio
   relationship matters. Each guard takes a `fragment` on a participant `slot` (default object), optional
   `snapshot`, and/or a `bind` object comparing Event facts. A guard may specify `mv_above` with the name of
   a counter quantity. An absent fact leaves that check unresolved. Do not manufacture turn or board facts.
-- Static facts are object, source, listener, actor, origin, token and ordinal. A dollar sign references another
+- Static facts include object, source, listener, actor, origin, token and ordinal.
+  For "whenever you activate an ability, if it isn't a mana ability" use ability-activated with
+  {"bind":{"mana_ability":false}}. For "whenever you tap a ... for mana" use mana-produced
+  with {"bind":{"tapped_for_mana":true}} on that object. A mere tap is insufficient. A dollar sign references another
   participant. A literal requires equality. Other comparisons take one key, ne, min, max or in (nonempty list).
   For example `{"slot":"second","fragment":"t:creature","bind":{"object":{"ne":"$second"}}}` requires
   a second distinct creature in a supplied observation. Never encode these bindings in Scryfall syntax.
@@ -145,23 +161,29 @@ Do not expand reminder text as an ability of the creator.
 - On creation use output token-created, subject created, fragment "", actor the token controller.
   Set effect fields `quantity` (positive integer per resolution if fixed), `tapped` (boolean if specified),
   and `rule` for a matching predefined token. Copy its EXACT token_type from the definition's type_line.
-  Use quantity ONLY for token creation. On every other effect leave printed amounts in the source.
+  Use quantity for token creation or a fixed amount of mana produced. For direct land or permanent
+  placement also use tapped on the effect if specified. Do not emit a tap Event for entering tapped.
   Never put quantity, tapped or rule inside output. No rule for an ordinary custom token.
-- Own Fabricate N has two effects with self creature-enters-battlefield trigger. Give its token effect
-  rule "fabricate", mode "tokens" and quantity N. Give its counter placement mode "counters".
-  Name each granted keyword on its own ability-granted output using granted_keyword (a lowercase slug).
+- Name each granted keyword on its own ability-granted output using granted_keyword (a lowercase slug).
   A continuous grant of fabricate N to nontoken creatures you control uses granted_keyword "fabricate",
   grant_amount N, subject "deck", actor "you", token false and the printed creature filter. For "other",
   exclude the grantor with {"bind":{"object":{"ne":"$source"}}} in guards. The reader derives the two
   choices on qualifying recipients. Mark other kinds of Fabricate grants unsupported.
-- For populate emit an effect with rule "populate" and output null. Do not guess a token or supply
+- For populate embedded in another instruction, emit an effect with rule "populate" and output null. Do not guess a token or supply
   the selection yourself. For Choose one, set instruction line to the header number and put
   each bullet in effects with its own line number and short mode slug. Account for every line.
 - Record payments for activations and required payments including "if you do" in instruction cost.
   Its only keys are mana (literal symbols like "{2}{B}"), tap (true for {T}), sacrifice_self (true
   for the holder), sacrifice (pasteable filter on the chosen permanent, e.g. "t:creature -t:demon"),
   life (positive integer), discard (true for one unrestricted card, or a positive integer
-  for a fixed number of cards). Record any printed number of discards. A payment of several
+  for a fixed number of cards), remove_counter (name of the one counter removed from self),
+  exile_self_from_hand (true), tap_permanent (filter for an untapped permanent you control,
+  e.g. "t:legendary t:creature", distinct from {T}), loyalty (signed integer, e.g. 1 for +1).
+  Use kind loyalty for a loyalty activation. Always identify the activation payment. When an
+  activation only changes stats, keep ability-activated on self and flag the unrepresented effect.
+  If an action consumes several tokens, represent the selected sacrifice once with its type and
+  sacrifice_token true. State the count in conditions. Keep other effects and flag missing details.
+  Record any printed number of discards. A payment of several
   cards is one cost and supplies one discard operation, not repeated output rows.
   Use cost even on optional "you may ... if you do" payments. Put the joint payment and its
   gated results in a single instruction. Put any unconditional results on the same line in
@@ -176,11 +198,13 @@ Do not expand reminder text as an ability of the creator.
   effect in sacrifice_filter. State alternative conditions separately on each effect.
   Do NOT emit became-tapped, life-loss-drain or permanent-sacrificed from payments. The reader
   derives these. Still record a tap, life loss or forced sacrifice caused by an effect.
-- For an intrinsic tap mana ability use output mana-produced, self, actor you, fragment "",
-  with symbol on the effect and cost on the instruction. Only for a granted mana activation use
+- For each intrinsic mana result, including spells and triggered abilities, use mana-produced,
+  self, actor you, fragment "" and symbol on the effect. Include the cost on the instruction only
+  for an activation or explicit payment. Never add a cost for casting the spell or for an attack.
+  Preserve explicit spending and duration restrictions. Only for a granted mana activation use
   ability-granted on deck with the recipient fragment, token:true if restricted to tokens and
   "mana":{"symbol":"U","cost":{"tap":true}} on the effect. Never tap the grantor.
-  Valid symbol is W U B R G C or any-color. Optional spell_filter restricts spending.
+  Valid symbol is W U B R G C, any-color, or produced-type for a type the triggering object produced. Optional spell_filter restricts spending.
   Never emit abilities supplied by a predefined token. Keep all keyword grants named.
 - For a modified token copy of the creature that dies, use rule "copy", relation "independent", trigger
   permanent-dies with the appropriate creature fragment and actor, output token-created with the
@@ -206,4 +230,4 @@ Do not expand reminder text as an ability of the creator.
   counter_source guard represents the transfer. Omit counter inventory and implicit removal.
 
 Before answering, check each result has the right recipient and controller, each payment belongs
-to its own ability, and no payment is repeated in effects. Only token creation uses quantity.
+to its own ability, and no payment is repeated in effects. Only token creation and fixed mana output use quantity.

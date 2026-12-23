@@ -1,0 +1,65 @@
+{
+  "firebending": {
+    "verification": "21a28bd53979581c0ec328c4fa8a0fd2357b253e1b9b21672337314c47efd11c",
+    "clauses": [
+      "702.189a"
+    ],
+    "kind": "triggered",
+    "targets": false,
+    "trigger": {
+      "event": "creature-attacks",
+      "subject": "self",
+      "actor": "you",
+      "fragment": ""
+    },
+    "effect": {
+      "output": {
+        "event": "mana-produced",
+        "subject": "self",
+        "actor": "you",
+        "fragment": ""
+      },
+      "symbol": "R",
+      "conditions": [
+        "Until end of combat, you do not lose this mana as steps and phases end."
+      ]
+    }
+  },
+  "crew": {
+    "verification": "14abfc0aef5b9c02d8c3b797835d084c8a00165abc0ff2ad08b29be3a26bfd6f",
+    "clauses": [
+      "702.122a"
+    ],
+    "cost_parameter": "crew_power",
+    "instruction": {
+      "kind": "activated",
+      "targets": false,
+      "moves_library": false,
+      "conditions": [
+        "Tap other untapped creatures you control with total power at least the crew cost."
+      ],
+      "effects": [
+        {
+          "output": {
+            "event": "ability-activated",
+            "subject": "self",
+            "actor": "you",
+            "fragment": ""
+          }
+        },
+        {
+          "output": {
+            "event": "type-granted",
+            "subject": "self",
+            "actor": "you",
+            "fragment": "",
+            "granted_type": "Creature"
+          },
+          "conditions": [
+            "The Vehicle becomes an artifact creature until end of turn."
+          ]
+        }
+      ]
+    }
+  }
+}

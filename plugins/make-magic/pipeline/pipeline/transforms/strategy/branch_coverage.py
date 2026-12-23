@@ -28,7 +28,6 @@ _EFFECTS = {
 
 def _review(text: str, outputs: set[str]) -> tuple[bool, str | None]:
     """Return a gap flag and any output contradicted by a single explicit instruction."""
-    text = re.sub(r'\([^()]*\)', '', text.lower()).strip()
     if re.search(r'\bwould\b[^.]*\binstead\b', text):
         # Replacing an event is not listening for it. A counter modifier has
         # its own representation and does not place counters independently.
@@ -69,7 +68,12 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
         if number not in by_line and number not in ignored:
             continue
         outputs = {b.output.event for b in by_line[number] if b.output}
-        partial, conflict = _review(text, outputs)
+        body = re.sub(r'\([^()]*\)', '', text.lower()).strip()
+        partial, conflict = _review(body, outputs)
+        # CR 118.12a treats the alternative as a cost. If a sacrifice
+        # is present without a payment, preserve its Event and flag the gap.
+        if ' unless ' in body and 'permanent-sacrificed' in outputs:
+            partial |= not any(b.cost for b in by_line[number])
         if partial and number not in unsupported:
             gaps.append(number)
         if conflict in outputs:
@@ -111,9 +115,9 @@ def qualify_branch(branch: Branch, text: str) -> Branch:
     """Retain explicit occurrence predicates even if an author put them only in prose."""
     text = text.lower()
     output = branch.output
-    if output and output.destination == 'battlefield' and (status := entry_status(text)) is not None:
+    if output and output.is_battlefield_entry and (status := entry_status(text)) is not None:
         if branch.tapped is not None and branch.tapped != status:
-            raise ValueError('Return status conflicts with the printed destination')
+            raise ValueError('Entry status conflicts with the printed destination')
         branch = branch.model_copy(update={'tapped': status})
     if output and output.event == 'permanent-sacrificed' and 'sacrifices all other creatures' in text:
         # "Other" in a source instruction excludes its holder. A later

@@ -22,7 +22,7 @@ in the source evidence. Leave payment, availability and the actual game state co
 No agent chooses the outcome of an edge during traversal.
 
 1. Native actions come from card characteristics. Phase A supplies missing ability information
-   in **one extraction per Oracle identity**. The [prompt](../../pipeline/pipeline/transforms/strategy/prompts/extract_card_branches.md)
+   in **one extraction per Oracle identity**. The [instruction prompt](../../pipeline/pipeline/transforms/strategy/prompts/extract_instructions.md)
    sees one intrinsic source with numbered lines. Each branch pairs at most one trigger with
    one output. Multiple branches can cite the same line. There is no global join of every
    trigger on the card with every result. A line must be represented, explicitly ignored as
@@ -30,7 +30,7 @@ No agent chooses the outcome of an edge during traversal.
 2. A fragment constrains the participating object. It is a bounded, local subset of Scryfall
    syntax. Use type terms, single-color inclusion, numeric mana value or power/toughness,
    negation, grouping and conjunction or disjunction. Empty means no extra card restriction.
-   Compiler errors reject the extraction. The compiler matches effective characteristics
+   A fragment error blocks every dependent instruction. The compiler matches effective characteristics
    on a single object. A combined face, absent color, variable power or unspecified X cannot
    establish a comparison. This language is separate from the carrier query in ADR 0009.
 3. Identity, controller or player, origin, ordinal, token status and other bindings belong to
@@ -103,6 +103,37 @@ Vaultborn Tyrant illustrates the boundary. An omitted first line leaves a visibl
 coverage gap while the entry branches and conditional copy remain usable. The
 nontoken restriction on the death trigger still requires evidence at the Event.
 See [the captured regression and controls](../../pipeline/pipeline/transforms/strategy/tests/test_extraction_omissions.py).
+
+### Admission by independent source group
+
+The modern author supplies instructions. The [archive prompt](../../pipeline/pipeline/transforms/strategy/prompts/extract_card_branches.md)
+only supports replay of older branch captures. Validate the whole response first.
+If validation fails, isolate groups connected by a shared printed line, header or mode.
+Apply the same checks to each group and then to the assembled record. Reject malformed
+envelopes, ambiguous source references and repairs with no useful evidence. A failed
+group leaves unsupported lines and a reason. Keep the original instruction indices
+so the remaining costs and branches have stable identities. Never discard a filter
+to save a result. An omitted or rejected group cannot overwrite a current record.
+
+### Derive the distinction that changes an answer
+
+- An entering object carries its origin and known tapped status across typed and
+  general entry projections. A tapped entry supplies no tap transition.
+- Record the source kind, cost and result separately. CR 605 classifies the whole
+  ability. A mana result can come from a spell, a loyalty ability or a landfall
+  trigger. None qualifies as a mana ability. A listener that checks CR 106.12a
+  requires the producing holder's own tap symbol and a qualifying mana ability.
+  Incomplete activation evidence leaves this distinction unresolved.
+- A supported standalone keyword has a source line, name and printed parameter
+  where applicable. A reviewed definition generates the ordinary instructions.
+  Use the same checks for each derived result. A grant has its own recipient.
+  Reject a contradictory parameter or a second expansion of the same receipt.
+  A missed keyword leaves a gap. Never invent an ability from a card tag.
+- Use the [pinned rules](../../pipeline/pipeline/transforms/strategy/data/rule_sources.json)
+  and a tested interpretation. A new definition needs a positive example, a
+  disqualifying neighbor, a variant without reminder text where applicable and a
+  path through the actual consumer. Check the keyword and its expansion separately.
+  Apply the same scope to each side of any direct-text comparison.
 
 ## Storage and refresh
 

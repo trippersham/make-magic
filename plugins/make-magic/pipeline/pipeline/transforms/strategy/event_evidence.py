@@ -8,6 +8,7 @@ from typing import Any
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.token_rules import Cost, Mana
 
 type AbilityKey = tuple[int, int, str]
@@ -34,6 +35,10 @@ class Ability:
     tapped: bool | None = None
     cost: Cost | None = None
     mana: Mana | None = None
+    production: ManaProduction | None = None
+    kind: SourceKind | None = None
+    is_mana_ability: bool | None = None
+    keyword_rule: str | None = None
     ability_line: int | None = None
     mode: str | None = None
     holder: AbilityKey | None = None

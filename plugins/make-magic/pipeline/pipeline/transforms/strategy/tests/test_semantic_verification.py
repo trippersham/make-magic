@@ -313,21 +313,27 @@ class InstructionAuthor(Captured):
     """One captured first response per source, including any unsupported clauses."""
 
     replay_branches = False
-    answers = json.loads((FIXTURES / 'instructions.json').read_bytes())
+    answers = json.loads((FIXTURES / 'instructions-v7.json').read_bytes())
 
     def synthesize(self, prompt: str) -> str:
         oid = json.loads(prompt.splitlines()[-1])['oracle_id']
         key = next(k for k, v in CARDS.items() if v['oracle_id'] == oid)
         self.calls.append(key)
-        row = self.answers[key]
-        assert sha256(prompt.encode()).hexdigest() == row['prompt_sha256']
-        return json.dumps(row['reply'])
+        # Every invocation checks the current production prompt. The archive
+        # exercises the same reader on replies captured with the earlier schema.
+        assert sha256(prompt.encode()).hexdigest() == InstructionAuthor.answers[key]['prompt_sha256']
+        return json.dumps(self.answers[key]['reply'])
+
+
+class ArchivedInstructionAuthor(InstructionAuthor):
+    answers = json.loads((FIXTURES / 'instructions.json').read_bytes())
 
 
 @pytest.mark.parametrize('key', CARDS)
-def test_instruction_author_meets_source_obligations(tmp_path: Path, key: str):
-    assert set(InstructionAuthor.answers) == set(CARDS)
-    assert not check_card(tmp_path, key, InstructionAuthor())
+@pytest.mark.parametrize('author', [ArchivedInstructionAuthor, InstructionAuthor])
+def test_instruction_author_meets_source_obligations(tmp_path: Path, key: str, author):
+    assert set(author.answers) == set(CARDS)
+    assert not check_card(tmp_path, key, author())
 
 
 def test_paid_sacrifice_reaches_only_the_damaged_creature(tmp_path: Path):
@@ -357,26 +363,28 @@ def test_paid_sacrifice_reaches_only_the_damaged_creature(tmp_path: Path):
     assert len(author.calls) == len(cards)
 
 
-def test_each_authored_result_is_verified_or_marked_incomplete(tmp_path: Path):
+@pytest.mark.parametrize('author,count_expected', [(ArchivedInstructionAuthor, 58), (InstructionAuthor, 56)])
+def test_each_authored_result_is_verified_or_marked_incomplete(tmp_path: Path, author, count_expected):
     """Delete one result without changing any other available instruction."""
 
-    class Delete(InstructionAuthor):
+    class Delete(author):
         def synthesize(self, prompt: str) -> str:
             packet = json.loads(super().synthesize(prompt))
             if self.calls[-1] == key:
                 instructions = packet['instructions']
                 row = instructions[index]
-                row['effects'].pop(effect)
-                if not row['effects']:
+                if 'keyword' not in row:
+                    row['effects'].pop(effect)
+                if not row.get('effects'):
                     instructions.pop(index)
             return json.dumps(packet)
 
     missed = []
     count = 0
-    for key, example in InstructionAuthor.answers.items():
+    for key, example in author.answers.items():
         reply = example['reply']
         for index, instruction in enumerate(reply['instructions']):
-            for effect in range(len(instruction['effects'])):
+            for effect in range(1 if 'keyword' in instruction else len(instruction['effects'])):
                 count += 1
                 store = tmp_path / str(count)
                 try:
@@ -391,4 +399,4 @@ def test_each_authored_result_is_verified_or_marked_incomplete(tmp_path: Path):
                 if line not in cached.unsupported or line in reply['unsupported']:
                     missed.append((key, line, index, effect))
     assert not missed
-    assert count == 58
+    assert count == count_expected

@@ -31,6 +31,11 @@ class Cost(_Fact):
 
     mana: str | None = Field(default=None, pattern=r'^(\{[A-Z0-9/]+\})+$')
     tap: bool = False
+    tap_permanent: str | None = None
+    remove_counter: str | None = Field(default=None, min_length=1)
+    exile_self_from_hand: bool = False
+    loyalty: int | None = None
+    crew_power: int | None = Field(default=None, ge=0)
     sacrifice_self: bool = False
     discard: bool | Annotated[int, Field(gt=0)] = False
     sacrifice_token: bool | None = None
@@ -42,12 +47,22 @@ class Cost(_Fact):
         if self.sacrifice_token is not None and self.sacrifice is None:
             raise ValueError('Token status requires a selected sacrifice')
         if not (
-            self.mana or self.tap or self.discard or self.sacrifice_self or self.sacrifice is not None or self.life
+            self.mana
+            or self.tap
+            or self.discard
+            or self.sacrifice_self
+            or self.sacrifice is not None
+            or self.life
+            or self.tap_permanent is not None
+            or self.remove_counter
+            or self.exile_self_from_hand
+            or self.loyalty is not None
+            or self.crew_power is not None
         ):
             raise ValueError('An empty cost is not evidence of a payment')
         return self
 
-    @field_validator('sacrifice')
+    @field_validator('sacrifice', 'tap_permanent')
     @classmethod
     def eligible(cls, value: str | None) -> str | None:
         if value is None:
