@@ -70,11 +70,11 @@ from pipeline.transforms.strategy.card_rules import CardRecord
 #: Bump when text-to-features extraction logic or prompt changes.
 #: This is the only layer that can trigger a haiku re-run (and then only for
 #: candidate cards whose text could carry a newly-added concept).
-EXTRACTION_VERSION: int = 3
+EXTRACTION_VERSION: int = 4
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 1
+DERIVATION_VERSION: int = 2
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,101 @@
+"""Shared evidence for a printed or copied ability and one observed Event."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from pipeline.transforms.strategy.bindings import conjunction
+from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.token_rules import Cost, Mana
+
+type AbilityKey = tuple[int, int, str]
+
+
+@dataclass(frozen=True)
+class Ability:
+    """One branch on a specific holder. Two instances with the same Oracle ID stay distinct."""
+
+    card: str
+    position: int
+    line: int
+    branch: str
+    evidence: str
+    oracle_id: str | None
+    trigger: Endpoint | None = None
+    output: Endpoint | None = None
+    conditions: tuple[str, ...] = ()
+    relation: str | None = None
+
+    rule: str | None = None
+    added_ability: str | None = None
+    quantity: int | None = None
+    tapped: bool | None = None
+    cost: Cost | None = None
+    mana: Mana | None = None
+    ability_line: int | None = None
+    mode: str | None = None
+    holder: AbilityKey | None = None
+    template: AbilityKey | None = None
+
+    @property
+    def binds_input(self) -> bool:
+        """A selected spell is the implicit original unless the branch selects independently."""
+        if self.relation:
+            return self.relation != 'independent'
+        return bool(
+            self.trigger
+            and self.trigger.event in ('spell-on-stack', 'spell-cast', 'spell-copied')
+            and self.output
+            and self.output.event == 'spell-copied'
+            and self.output.subject == 'deck'
+        )
+
+    @property
+    def key(self) -> tuple[int, int, str]:
+        """Identity within this deck, independent of endpoint payloads."""
+        if self.holder:
+            return self.position, self.line, f'{self.branch}@{self.holder}'
+        return self.position, self.line, self.branch
+
+
+@dataclass
+class Observation:
+    """One bound Event. The caller chooses the listener for each branch independently.
+
+    A supplied occurrence can carry characteristics at resolution or additional
+    participant slots. The static deck walk only supplies facts it can establish.
+    """
+
+    event: str
+    facts: dict[str, Any]
+    objects: dict[str, dict]
+    resolution: dict[str, dict] | None = None
+
+    def check(self, port: Endpoint, *, holder: str, producer: bool = False) -> bool | None:
+        """Return True only when all predicates hold on the same subject."""
+        if port.event != self.event:
+            return False
+        facts = {**self.facts, 'listener': holder}
+        obj = facts.get('object')
+        results: list[bool | None] = []
+        if port.subject in ('self', 'other'):
+            owner = facts.get('source') if producer else holder
+            known = all(isinstance(v, str) and v.strip() for v in (obj, owner))
+            results.append((obj == owner) == (port.subject == 'self') if known else None)
+        for key, required in (
+            ('actor', port.actor),
+            ('origin', port.origin),
+            ('ordinal', port.ordinal),
+            ('token', port.token),
+        ):
+            if required is None or required == 'either':
+                continue
+            actual = facts.get(key)
+            results.append(actual == required if type(required) is type(actual) else None)
+        snapshot = self.resolution if port.snapshot == 'resolution' else self.objects
+        subject = (snapshot or {}).get(obj, {}) if isinstance(obj, str) else {}
+        results.append(compile_fragment(port.fragment)(subject))
+        results.extend(guard.check(facts, self.objects, self.resolution) for guard in port.guards)
+        return conjunction(results)

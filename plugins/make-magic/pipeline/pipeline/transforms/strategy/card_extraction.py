@@ -19,6 +19,7 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
 from pipeline.transforms.strategy.card_rules import CardRecord, Extraction
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
+from pipeline.transforms.strategy.token_rules import definitions
 
 _PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
 
@@ -75,7 +76,30 @@ def extraction_prompt(data: dict) -> str:
     """Give the author source lines, the allowed vocabulary and no proposed pairings."""
     rules = _PROMPT.read_text(encoding='utf-8')
     events = sorted(set(load_assets().events) | EXTRA_EVENTS)
+    catalog = {key: row.model_dump(exclude_none=True, exclude_defaults=True) for key, row in definitions().items()}
+    rules += '\nAvailable definitions (CR references): ' + json.dumps(catalog, separators=(',', ':'))
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
+
+
+def _admit_response(data: dict, response: str, path: Path) -> Extraction:
+    """Recover independent evidence only at ingestion. Stored records must already be accountable."""
+    lines = data['lines']
+    events = set(load_assets().events) | EXTRA_EVENTS
+    result = Extraction.model_validate_json(response)
+    missing = result.unaccounted_lines(lines)
+    if missing:
+        # An omission cannot erase a current record during an explicit refresh.
+        if path.exists() and fresh(CardRecord.model_validate_json(path.read_bytes()), data):
+            raise ValueError(f'Oracle lines unaccounted for: {sorted(missing)}')
+        result = result.model_copy(update={'unsupported': [*result.unsupported, *sorted(missing)]})
+
+    result.validate_source(lines, events)
+    result = check_coverage(data, result)
+    if missing and not result.supported_branches(lines):
+        raise ValueError(f'Oracle lines unaccounted for: {sorted(missing)}')
+    result = result.model_copy(update={'branches': [qualify_branch(b, lines[b.line - 1]) for b in result.branches]})
+    result.validate_source(lines, events)
+    return result
 
 
 def _materialize(data: dict, path: Path, backend: SynthBackend, model_id: str, force: bool) -> CardRecord:
@@ -91,11 +115,7 @@ def _materialize(data: dict, path: Path, backend: SynthBackend, model_id: str, f
         author = 'native'
     else:
         response = backend.synthesize(extraction_prompt(data))
-        result = Extraction.model_validate_json(response)
-        result.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
-        result = check_coverage(data, result)
-        result = result.model_copy(update={'branches': [qualify_branch(b, lines[b.line - 1]) for b in result.branches]})
-        result.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
+        result = _admit_response(data, response, path)
         author = model_id
 
     record = CardRecord(

@@ -291,9 +291,13 @@ def test_engine_report_suppresses_unwitnessed_covered_catalog_pair(tmp_path: Pat
 def test_omitting_an_ability_cannot_silently_clear_the_frontier(tmp_path: Path):
     cards = lands()
     cards[0]['oracle_text'] += '\nYou may play an additional land.'
-    with pytest.raises(ValueError, match='unaccounted'):
-        hydrate(tmp_path, cards, author())
-    assert load_store(tmp_path).is_empty
+    records = hydrate(tmp_path, cards, author())
+    assert records['Hazezon'].extraction.unsupported == [2]
+    assert records['Hazezon'].extraction.ignored == []
+    report = identify_engines({'cards': cards}, store_dir=tmp_path)
+    assert report.dark_cards == ['Hazezon']
+    assert report.conditional.incomplete == (0,)
+    assert any(p.source.card == 'Reclaimer' and p.target.card == 'Hazezon' for p in report.conditional.paths)
 
 
 def test_unsupported_partial_extraction_keeps_receipts_and_coverage(tmp_path: Path):

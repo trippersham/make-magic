@@ -206,8 +206,77 @@ Line zero denotes a native action. Positive line numbers refer to the supplied n
 Oracle lines. Follow only the matching ability when continuing a path. Endpoint fragments
 are pasteable card tests. Player and identity bindings remain separate.
 
+When an author skips a numbered line, look in `record.extraction.unsupported` for
+the one-based line number and `record.lines[number - 1]` for the source. The card
+stays in `incomplete` while the graph can use independent branches. A missing
+header blocks its modes. A response with omissions and no independent evidence
+fails validation. To replace a partial record, use an explicit correction that
+accounts for every line. Cache reads never request a correction.
+
 For additional evidence construct an `Observation` with an Event name, participant facts
 (including the object ID and actor), a map of object IDs to effective characteristics
 and an optional resolution map. Use `observation.check(endpoint, holder=instance_id)`
 on the specific branch. The three outcomes are `True`, `False` and `None` for a missing
 required fact. See [ADR 0028](adr/0028-conditional-event-edges.md) for what these checks prove.
+
+### Token evidence
+
+Supply a resolved `cards` array. For a multiface card the optional `selected_face` on
+that card is the exact face name. Without an unambiguous choice its branches remain
+unavailable. Load offline through `identify_engines(deck, store_dir=directory).conditional`
+or run the same reader from the pipeline directory.
+
+```sh
+uv run python -m pipeline.transforms.strategy.card_edges deck.json --store-dir ./card-store
+```
+
+The graph's `tokens` rows refer to `abilities` by `(position, line, branch)`. Deck
+positions start at zero. A row represents a possible creation under the maker's
+conditions. `quantity` counts objects per resolution where known. The row's
+`mana` routes name the activation source, cost, symbol and restriction. A granted
+activation belongs to the token while the grant applies. To check whether one unit
+can contribute to a generic payment after activation, call
+`route.ability.permits_generic('cast', spell)` or
+`route.ability.permits_generic('activate', permanent)`. This tests spending
+permission only. A tapped holder still needs a legal opportunity to activate.
+
+`selection_result(action, survivors, paid=True, mode=action.mode)` in
+`pipeline.transforms.strategy.token_derivation` checks an instruction against a list of
+`Candidate(card, actor, token, maker)` objects remaining after payment. Use the
+instruction for any eligible choice. A derived path with `template` needs the
+matching maker key as well. An empty list means none remain. A missing list
+means unknown. Each asserted payment applies to that instruction alone.
+`token.can_pay_sacrifice(result)` checks whether a single controlled token fits
+the sacrifice filter on that result, without claiming all costs are covered.
+
+For a single death, the optional top-level `death` field on the deck takes facts
+such as the following. Here slot 0 dealt damage and slot 1 died.
+
+```json
+{"victim":1,"actor":"you","dealer":0,"damaged":1,"this_turn":true,"dealer_controller":"you"}
+```
+
+The victim is a deck position. `actor` identifies its controller and
+`dealer_controller` identifies control at damage time. Missing facts stay unknown.
+A supported self-entry branch on the copy retains its source and names its new
+`holder`. Follow the new holder for entry and the original position for source text.
+This slice covers printed characteristics and self-entry effects on players. It
+does not model arbitrary copy layers, optional moves through other zones, actual
+payment, timing, or the order in which several effects resolve. Conditions in
+prose explain prerequisites and cannot prove them.
+
+#### Verify the sources
+
+Download the [pinned Wizards rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt)
+locally. From the pipeline directory run
+
+```sh
+uv run python -m pipeline.transforms.strategy.sync_rule_sources CR.txt --check
+```
+
+Omit `--check` to refresh the pinned edition. Review the imported clause changes,
+test a positive example and a disqualifying neighbor, then compute
+`token_rules.verification(key, row, sources)` on the definition without its
+`verification` field. An unreviewed mismatch fails loading. An absent definition
+leaves the source instruction incomplete. A digest detects changed inputs and
+cannot certify the accuracy of a model's interpretation.

@@ -46,6 +46,7 @@ from pipeline.transforms.strategy.machine_vocab import (
 from pipeline.transforms.strategy.query import CardView, compile_query
 from pipeline.transforms.strategy.relay import catalog_relay_directions, elect_engine_units_with_relay
 from pipeline.transforms.strategy.strategy_graph import compute_facts, determine_node_admitted
+from pipeline.transforms.strategy.token_derivation import Death
 
 # ---------------------------------------------------------------------------
 # Types
@@ -453,7 +454,8 @@ def identify_engines(
     # 2. Load authored edges = curated edge attrs + machine-store attrs.
     if store is None:
         store = load_store(store_dir, card_ids=(c['oracle_id'] for c in ctx.cards if c.get('oracle_id')))
-    conditional = conditional_graph(ctx.cards, store.cards, set(ctx.assets.events))
+    death = Death.model_validate(deck['death']) if deck.get('death') is not None else None
+    conditional = conditional_graph(ctx.cards, store.cards, set(ctx.assets.events), death=death)
 
     # 2a. Phase-B assembly (ADR 0021 B1): keep only the cached combo-implied
     # edges (source='spellbook', provenance.combo_variant_id set) whose combo

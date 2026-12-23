@@ -18,7 +18,11 @@ from pipeline.transforms.strategy.branch_coverage import counter_kind
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS, card_input, fresh
 from pipeline.transforms.strategy.card_rules import CardRecord, Endpoint
 from pipeline.transforms.strategy.enablement import Enablement, enablements
+from pipeline.transforms.strategy.event_evidence import Ability as Ability
+from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.selected_face import select_face
+from pipeline.transforms.strategy.token_derivation import Death, Token, expand_tokens
 
 # These restrictions belong to the Event regardless of which ability supplies it.
 _NATIVE_EVENTS = {
@@ -45,40 +49,6 @@ _EVENT_TYPES = {
         _PERMANENT,
     ),
 }
-
-
-@dataclass(frozen=True)
-class Ability:
-    """One branch on a specific holder. Two instances with the same Oracle ID stay distinct."""
-
-    card: str
-    position: int
-    line: int
-    branch: str
-    evidence: str
-    oracle_id: str | None
-    trigger: Endpoint | None = None
-    output: Endpoint | None = None
-    conditions: tuple[str, ...] = ()
-    relation: str | None = None
-
-    @property
-    def binds_input(self) -> bool:
-        """A selected spell is the implicit original unless the branch selects independently."""
-        if self.relation:
-            return self.relation != 'independent'
-        return bool(
-            self.trigger
-            and self.trigger.event in ('spell-on-stack', 'spell-cast', 'spell-copied')
-            and self.output
-            and self.output.event == 'spell-copied'
-            and self.output.subject == 'deck'
-        )
-
-    @property
-    def key(self) -> tuple[int, int, str]:
-        """Identity within this deck, independent of endpoint payloads."""
-        return self.position, self.line, self.branch
 
 
 @dataclass(frozen=True)
@@ -130,6 +100,7 @@ class ConditionalGraph:
     incomplete: tuple[int, ...] = ()
     abilities: tuple[Ability, ...] = ()
     enablements: tuple[Enablement, ...] = ()
+    tokens: tuple[Token, ...] = ()
 
     @cached_property
     def _outgoing(self) -> dict[tuple[int, int, str], list[Path]]:
@@ -149,47 +120,6 @@ class ConditionalGraph:
         )
 
 
-@dataclass
-class Observation:
-    """One bound Event. The caller chooses the listener for each branch independently.
-
-    A supplied occurrence can carry characteristics at resolution or additional
-    participant slots. The static deck walk only supplies facts it can establish.
-    """
-
-    event: str
-    facts: dict[str, Any]
-    objects: dict[str, dict]
-    resolution: dict[str, dict] | None = None
-
-    def check(self, port: Endpoint, *, holder: str, producer: bool = False) -> bool | None:
-        """Return True only when all predicates hold on the same subject."""
-        if port.event != self.event:
-            return False
-        facts = {**self.facts, 'listener': holder}
-        obj = facts.get('object')
-        results: list[bool | None] = []
-        if port.subject in ('self', 'other'):
-            owner = facts.get('source') if producer else holder
-            known = all(isinstance(v, str) and v.strip() for v in (obj, owner))
-            results.append((obj == owner) == (port.subject == 'self') if known else None)
-        for key, required in (
-            ('actor', port.actor),
-            ('origin', port.origin),
-            ('ordinal', port.ordinal),
-            ('token', port.token),
-        ):
-            if required is None or required == 'either':
-                continue
-            actual = facts.get(key)
-            results.append(actual == required if type(required) is type(actual) else None)
-        snapshot = self.resolution if port.snapshot == 'resolution' else self.objects
-        subject = (snapshot or {}).get(obj, {}) if isinstance(obj, str) else {}
-        results.append(compile_fragment(port.fragment)(subject))
-        results.extend(guard.check(facts, self.objects, self.resolution) for guard in port.guards)
-        return conjunction(results)
-
-
 def _native(card: dict, position: int) -> Iterator[tuple[Ability, Endpoint]]:
     """Normal use of a printed object. A search or a stack copy is a different producer."""
     types = card.get('type_line') or ''
@@ -207,27 +137,6 @@ def _native(card: dict, position: int) -> Iterator[tuple[Ability, Endpoint]]:
                     origin='hand' if event in ('spell-cast', 'land-enters-battlefield') else None,
                 ),
             )
-
-
-def _subjects(end: Endpoint, owner: int, cards: list[dict]) -> Iterator[tuple[int | None, dict]]:
-    if end.subject == 'deck':
-        yield from enumerate(cards)
-    elif end.subject == 'self':
-        yield owner, cards[owner]
-    elif end.subject == 'created':
-        yield (
-            None,
-            {
-                'name': end.token_type,
-                'type_line': end.token_type,
-                'power': end.token_power,
-                'toughness': end.token_toughness,
-                'colors': end.token_colors,
-                'cmc': 0,
-            },
-        )
-    elif end.subject == 'player':
-        yield None, {'name': end.actor}
 
 
 def candidate_events(output: Endpoint) -> tuple[str, ...]:
@@ -251,6 +160,8 @@ def candidate_events(output: Endpoint) -> tuple[str, ...]:
 
 def _occurrence(path: Path, subject: dict) -> dict:
     """Facts explicitly supplied by the instruction, never an assumed board state."""
+    if path.producer.subject == 'created':
+        return {'tapped': path.source.tapped} if path.source.tapped is not None else {}
     text = path.source.evidence.lower()
     if path.event == 'counter-placed':
         return {'counter_kind': counter_kind(text)}
@@ -269,9 +180,11 @@ def _occurrence(path: Path, subject: dict) -> dict:
     return {}
 
 
-def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict]) -> bool | None:
+def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Observation | None = None) -> bool | None:
     """Use one witness for both ends. Either denotes a domain of possible actors."""
     out, need = path.producer, path.listener
+    if path.target.holder and (out.subject != 'created' or path.source.key != path.target.holder):
+        return False
     if (out.subject == 'player') != (need.subject == 'player'):
         return False
     if path.event in ('spell-cast', 'spell-copied', 'spell-on-stack') and '{X}' in (subject.get('mana_cost') or ''):
@@ -302,9 +215,24 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict]) -> bool |
     key = str(path.position) if path.position is not None else out.subject
     source, listener = str(path.source.position), str(path.target.position)
     objects = {source: cards[path.source.position], listener: cards[path.target.position], key: subject}
+    if path.target.holder:
+        listener = key
+    if path.support and path.support.output and path.support.output.event == 'token-created':
+        owner = path.support.output.actor
+        if owner != 'either' and out.actor not in ('either', owner):
+            return False
+    if path.event != 'permanent-dies':
+        death = None
+    if death:
+        if key != death.facts['object']:
+            return False
+        objects.update(death.objects)
 
     def witness(actor: str) -> bool | None:
+        if death and death.facts.get('actor', actor) != actor:
+            return False
         facts = {
+            **(death.facts if death else {}),
             'actor': actor,
             'origin': out.origin,
             'token': token,
@@ -365,11 +293,14 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict]) -> bool |
     return True if True in outcomes else None if None in outcomes else False
 
 
-def conditional_graph(cards: list[dict], records: dict[str, CardRecord], events: set[str]) -> ConditionalGraph:
+def conditional_graph(
+    cards: list[dict], records: dict[str, CardRecord], events: set[str], *, death: Death | None = None
+) -> ConditionalGraph:
     """Bind cached abilities to deck positions, then join only matching Event buckets."""
     if not any(c.get('oracle_id') in records for c in cards):
         return ConditionalGraph(incomplete=tuple(range(len(cards))))
 
+    cards = list(cards)
     supplies: list[tuple[Ability, Endpoint]] = []
     consumers: dict[str, list[tuple[Ability, Endpoint]]] = defaultdict(list)
     abilities = []
@@ -385,13 +316,20 @@ def conditional_graph(cards: list[dict], records: dict[str, CardRecord], events:
             continue
         extraction = record.extraction
         extraction.validate_source(record.lines, events | EXTRA_EVENTS)
-        # Without a selected face, a back-face ability cannot speak for the front.
+        lines = set(range(1, len(record.lines) + 1))
         if card.get('card_faces') or '//' in (card.get('type_line') or ''):
+            selection = select_face(card, record.lines)
+            if not selection:
+                incomplete.append(pos)
+                continue
+            card, lines = selection
+            cards[pos] = card
+            supplies.extend(_native(card, pos))
+        if lines.intersection(extraction.unsupported):
             incomplete.append(pos)
-            continue
-        if extraction.unsupported:
-            incomplete.append(pos)
-        for branch in extraction.branches:
+        for branch in extraction.supported_branches(record.lines):
+            if branch.line not in lines or (branch.ability_line and branch.ability_line not in lines):
+                continue
             ref = Ability(
                 card['name'],
                 pos,
@@ -403,17 +341,33 @@ def conditional_graph(cards: list[dict], records: dict[str, CardRecord], events:
                 branch.output,
                 tuple(branch.conditions),
                 branch.relation,
+                rule=branch.rule,
+                added_ability=branch.added_ability,
+                cost=branch.cost,
+                mana=branch.mana,
+                quantity=branch.quantity,
+                tapped=branch.tapped,
+                ability_line=branch.ability_line,
+                mode=branch.mode,
             )
             abilities.append(ref)
-            if branch.trigger:
-                consumers[branch.trigger.event].append((ref, branch.trigger))
-            if branch.output:
-                supplies.append((ref, branch.output))
+
+    observed = death.observe(cards) if death else None
+    abilities, derived, gaps = expand_tokens(abilities, cards, observed)
+    incomplete = sorted(set(incomplete).union(gaps))
+    for ref in abilities:
+        if ref.trigger:
+            consumers[ref.trigger.event].append((ref, ref.trigger))
+        if ref.output:
+            supplies.append((ref, ref.output))
 
     paths = []
     unresolved = []
-    tokens = [ref for ref, port in supplies if port.event == 'token-created' and port.subject == 'created']
-    grants = [ref for ref, port in supplies if port.event == 'type-granted' and not ref.trigger]
+    holders = {token.maker: token for token in derived if not token.unresolved_rule}
+    makers = {ref.key: ref for ref in abilities if ref.key in holders}
+    grants = [
+        ref for ref, port in supplies if port.event == 'type-granted' and port.subject == 'deck' and not ref.trigger
+    ]
     for source, out in supplies:
         relevant = [
             event
@@ -422,11 +376,11 @@ def conditional_graph(cards: list[dict], records: dict[str, CardRecord], events:
         ]
         if not relevant:
             continue
-        for pos, subject, support in _participants(source, out, cards, tokens):
+        for pos, subject, support in _participants(source, out, cards, holders, makers):
             for event in relevant:
                 for target, need in consumers[event]:
                     path = Path(source, target, event, subject.get('name', ''), pos, out, need, support)
-                    result = _qualifies(path, subject, cards)
+                    result = _qualifies(path, subject, cards, observed)
                     if result is True:
                         paths.append(path)
                         continue
@@ -436,7 +390,9 @@ def conditional_graph(cards: list[dict], records: dict[str, CardRecord], events:
                         paths.extend(_granted_entries(path, subject, cards, grants))
     bound = tuple(paths)
     refs = tuple(abilities)
-    return ConditionalGraph(bound, tuple(unresolved), tuple(incomplete), refs, enablements(refs, bound, cards))
+    return ConditionalGraph(
+        bound, tuple(unresolved), tuple(incomplete), refs, enablements(refs, bound, cards), tuple(derived)
+    )
 
 
 def _granted_entries(path: Path, subject: dict, cards: list[dict], grants: list[Ability]) -> Iterator[Path]:
@@ -469,16 +425,40 @@ def _same_grant(prior: Ability, grant: Ability) -> bool:
 
 
 def _participants(
-    source: Ability, out: Endpoint, cards: list[dict], tokens: list[Ability]
+    source: Ability,
+    out: Endpoint,
+    cards: list[dict],
+    holders: dict[tuple[int, int, str], Token],
+    makers: dict[tuple[int, int, str], Ability],
 ) -> Iterator[tuple[int | None, dict, Ability | None]]:
-    """A token can be used on the battlefield, never as a card in a library or a spell."""
-    for pos, subject in _subjects(out, source.position, cards):
-        yield pos, subject, None
-    token_use = out.event == 'permanent-sacrificed' or (
-        source.relation == 'same' and out.event in ('untap', 'became-tapped', 'counter-placed')
-    )
-    if token_use and out.subject == 'deck' and out.origin in (None, 'battlefield'):
-        for maker in tokens:
-            if maker.output and (maker.position, maker.line) != (source.position, source.line):
-                for _, subject in _subjects(maker.output, maker.position, cards):
-                    yield None, subject, maker
+    """Use the same derived characteristics at entry and on subsequent use."""
+    if out.subject == 'self':
+        yield source.position, cards[source.position], None
+    elif out.subject == 'player':
+        yield None, {'name': out.actor}, None
+    elif out.subject == 'created':
+        if source.key in holders:
+            yield None, holders[source.key].subject(), None
+        else:
+            # Legacy ports can refer directly to an already-created holder.
+            yield (
+                None,
+                {
+                    'name': out.token_type,
+                    'type_line': out.token_type,
+                    'colors': out.token_colors,
+                    'power': out.token_power,
+                    'toughness': out.token_toughness,
+                },
+                None,
+            )
+    elif out.subject == 'deck':
+        for position, card in enumerate(cards):
+            yield position, card, None
+        token_use = out.event == 'permanent-sacrificed' or (
+            source.relation == 'same' and out.event in ('untap', 'became-tapped', 'counter-placed')
+        )
+        if token_use and out.origin in (None, 'battlefield'):
+            for key, token in holders.items():
+                if key[:2] != source.key[:2]:
+                    yield None, token.subject(), makers[key]

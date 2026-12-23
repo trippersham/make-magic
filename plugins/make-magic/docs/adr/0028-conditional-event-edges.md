@@ -85,6 +85,25 @@ a remote query service or an inference backend. An unresolved branch is a reques
 specific additional evidence. A positive path claims compatibility under its prerequisites.
 Neither path counts nor cycles certify assembly, frequency or an infinite result.
 
+### Source coverage and mechanical meaning
+
+Coverage asks whether the author accounted for each numbered line. Semantic completeness
+asks whether the evidence preserves the distinctions that can change an answer within
+the supported scope. A record can cover every line and still omit a condition such as
+“if it isn't a token.” A faithful record can also face an unknown participant fact.
+These failures belong to extraction and Event binding respectively.
+
+On the initial response, record unaccounted line numbers as unsupported. Never infer
+that a missing line was irrelevant. Admit a partial answer only when independent
+evidence survives the normal checks. A shared header gates its modes, including
+consecutive bullets whose author left out the header reference. The outline can
+withhold a proposed interaction. It cannot supply a missing trigger or cost.
+
+Vaultborn Tyrant illustrates the boundary. An omitted first line leaves a visible
+coverage gap while the entry branches and conditional copy remain usable. The
+nontoken restriction on the death trigger still requires evidence at the Event.
+See [the captured regression and controls](../../pipeline/pipeline/transforms/strategy/tests/test_extraction_omissions.py).
+
 ## Storage and refresh
 
 `ProvisionalAttributeStore.cards` stores a whole record per Oracle ID under
@@ -93,8 +112,38 @@ extraction version. Reuse also includes empty and explicitly partial results. In
 extraction-version changes invalidate reuse. A deck role, a new neighbor or a derivation
 change only requires a fresh walk. Phase A takes a per-identity lock on POSIX, rechecks
 the cache and publishes by atomic rename after validation. Failed replacements preserve
-the prior record. A stale record never supplies a branch. Shared CardAttribute and
+the prior record. Recovery applies only to a fresh answer. A forced refresh with
+omissions cannot replace a current record, and cache reads still require full line
+accounting. A stale record never supplies a branch. Shared CardAttribute and
 Spellbook records retain their JSONL format and independent verification lifecycle.
 
 See the [consumer contract](../strategy-engine-output-contract.md#conditional-event-paths)
 for opt-in extraction, deterministic replay and correction.
+
+## Token holders and conditional copies
+
+A creator and the object it creates can pay different costs. A token row describes
+a holder template per producing branch, with multiplicity. Trace an intrinsic mana
+route to the maker and rule. Trace a continuous grant to its own branch. A spell
+filter belongs to that mana route. Two routes requiring the same tap are alternatives.
+
+An activated choice references its header and mode. Require consistent known payments.
+A selection copies one eligible surviving template at a time. This finite expansion
+preserves alternative sources without taking a transitive closure of copies of copies.
+Use the normal Event join for entry. Do not pool modes, assume that a cost was paid,
+or interpret a return path as proof of a repeatable combo.
+
+A death observation binds the victim and damage participants on both sides of the join.
+Use the trigger's guards, including identity, control and the supplied turn relation.
+Derive supported inherited self-entry branches only on a positive match. Their printed
+source is still the original card. Their holder is the newly created token. Check
+external listeners against the resulting types. Keep spell copying separate. Contradicted
+inputs suppress the result even if a definition is unavailable. Missing evidence can
+leave an explicit replacement type visible as a conditional template without certifying
+the inherited ability. Withhold expansion of a partial instruction on a disputed line.
+
+These are deck-local derivations on the unified Event graph. CardAttributes, Event
+identity, parity fixtures and Engine election use the existing contracts. The
+[consumer guide](../strategy-engine-output-contract.md#token-evidence) describes the
+supported slice and its limits. Run `pytest -k 'rule_derivation or rule_sources or selected_face'`
+from the pipeline package to exercise the controls.
