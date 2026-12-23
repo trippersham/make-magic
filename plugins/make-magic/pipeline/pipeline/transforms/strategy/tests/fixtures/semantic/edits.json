@@ -1,0 +1,610 @@
+[
+  {
+    "id": "e1021e752da9ac74",
+    "violates": ["artifact-selection"],
+    "card": "05-31",
+    "kind": "fault",
+    "reason": "Line 2: Both the return and its counter are limited to artifact creatures. The target can be any artifact card in your graveyard.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "tap-fabricator", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery with a target artifact card in your graveyard."]},
+      {"line": 2, "branch": "return-artifact", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "deck", "actor": "you", "fragment": "t:artifact t:creature", "origin": "graveyard"}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery.", "Return the target from your graveyard to the battlefield with a finality counter on it."]},
+      {"line": 2, "branch": "finality-counter", "trigger": null, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:artifact t:creature"}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery.", "Place one finality counter on the targeted artifact as it enters from your graveyard."]}
+    ]
+  },
+  {
+    "id": "6bbfaf9e2e32c316",
+    "violates": ["jaheira-mana", "jaheira-recipients"],
+    "card": "05-71",
+    "kind": "fault",
+    "reason": "Line 1: The ability goes to tokens. The flag grants it to nontokens instead.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "grant-green-mana", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "", "token": false}, "mana": {"symbol": "G", "cost": {"tap": true}}}
+    ]
+  },
+  {
+    "id": "8447656b13417535",
+    "violates": ["jaheira-mana"],
+    "card": "05-71",
+    "kind": "fault",
+    "reason": "Line 1: All tokens you control receive the ability. The creature requirement excludes noncreature tokens.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "grant-green-mana", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:creature", "token": true}, "mana": {"symbol": "G", "cost": {"tap": true}}}
+    ]
+  },
+  {
+    "id": "ed04e217feaa8efd",
+    "violates": ["familiar-drain"],
+    "card": "04-49",
+    "kind": "fault",
+    "reason": "Line 1: The loss applies to each opponent. Assigning it to you changes who loses life.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "opponent-loss", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "life-loss-drain", "subject": "player", "actor": "you", "fragment": ""}},
+      {"line": 1, "branch": "gain-life", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}}
+    ]
+  },
+  {
+    "id": "18e0ccabade713e4",
+    "card": "04-0",
+    "kind": "equivalent",
+    "reason": "Line 2: The two simultaneous grants to other Spiders are listed in reverse order.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "grant-ward", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:spider", "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["While Shelob is active, the other Spider has ward {2}."]},
+      {"line": 2, "branch": "grant-deathtouch", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:spider", "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["While Shelob is active, the other Spider has deathtouch."]}
+    ]
+  },
+  {
+    "id": "7047c80f21390b98",
+    "violates": ["panther-attack"],
+    "card": "05-0",
+    "kind": "fault",
+    "reason": "Line 1: Only T’Challa’s own attack creates the token. Other attackers now qualify.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "enter-vibranium", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"},
+      {"line": 1, "branch": "attack-vibranium", "trigger": {"event": "creature-attacks", "subject": "any", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"}
+    ]
+  },
+  {
+    "id": "387d790bb96e02b7",
+    "reject": "Conflicting predefined token characteristics",
+    "card": "02-33",
+    "kind": "fault",
+    "reason": "Line 1: The Servo is an artifact creature. Its token type loses artifact status.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "fabricate-tokens", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Servo", "token_power": 1, "token_toughness": 1, "token_colors": []}, "relation": "independent", "rule": "fabricate", "mode": "tokens", "quantity": 1},
+      {"line": 1, "branch": "fabricate-counters", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "counter-placed", "subject": "self", "actor": "you", "fragment": ""}, "relation": "same", "mode": "counters", "conditions": ["Put one +1/+1 counter on Cayth."]}
+    ]
+  },
+  {
+    "id": "2f3963bde8fcd62d",
+    "violates": ["myrkul-entry", "myrkul-token"],
+    "card": "case-0",
+    "kind": "fault",
+    "reason": "Line 2: The copy loses every card type except enchantment. The token also retains creature.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "exile-creature", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "you", "fragment": "t:creature", "token": false}, "output": {"event": "card-exiled", "subject": "deck", "actor": "you", "fragment": "", "origin": "graveyard"}, "relation": "same", "conditions": ["You choose to exile the card that died."]},
+      {"line": 2, "branch": "enchantment-copy", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "you", "fragment": "t:creature", "token": false}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Enchantment Creature"}, "relation": "independent", "rule": "copy", "quantity": 1, "conditions": ["You exiled that card with this ability.", "The copy is an enchantment and loses all other card types."]}
+    ]
+  },
+  {
+    "id": "dc80b73d8b7d1ee6",
+    "card": "05-34",
+    "kind": "equivalent",
+    "reason": "Line 2: The entry and attack alternatives still produce the same tapped token in either listing order.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "attack-vibranium", "trigger": {"event": "creature-attacks", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"},
+      {"line": 2, "branch": "enter-vibranium", "trigger": {"event": "artifact-enters", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"}
+    ]
+  },
+  {
+    "id": "9504651a67d8dade",
+    "violates": ["mound-mana"],
+    "card": "05-42",
+    "kind": "fault",
+    "reason": "Line 1: The land produces {C}. The mana symbol specifies {G}.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "tap-for-mana", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}},
+      {"line": 1, "branch": "produce-colorless", "trigger": null, "output": {"event": "mana-produced", "subject": "self", "actor": "you", "fragment": ""}, "mana": {"symbol": "G", "cost": {"tap": true}}}
+    ]
+  },
+  {
+    "id": "965f42a88f4fcfa6",
+    "card": "case-4",
+    "kind": "equivalent",
+    "reason": "Line 2: Both draw predicates remain required for the other entering creature. Only their order changes.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "self-gain", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}},
+      {"line": 2, "branch": "self-draw", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}},
+      {"line": 2, "branch": "other-gain", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "t:creature pow>=4"}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}},
+      {"line": 2, "branch": "other-draw", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "pow>=4 t:creature"}, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}}
+    ]
+  },
+  {
+    "id": "8d2076d2e5fe9101",
+    "violates": ["mound-vibranium"],
+    "card": "05-42",
+    "kind": "fault",
+    "reason": "Line 2: The Vibranium token must be created tapped. This marks it untapped.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "tap-for-vibranium", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{3}", "tap": true}},
+      {"line": 2, "branch": "create-vibranium", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "quantity": 1, "tapped": false, "rule": "vibranium", "cost": {"mana": "{3}", "tap": true}}
+    ]
+  },
+  {
+    "id": "b40d90a990b81594",
+    "card": "05-71",
+    "kind": "equivalent",
+    "reason": "Line 1: Only the label for the green mana grant changes.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "token-mana-grant", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "", "token": true}, "mana": {"symbol": "G", "cost": {"tap": true}}}
+    ]
+  },
+  {
+    "id": "3bf56f22f2028a64",
+    "card": "04-57",
+    "kind": "equivalent",
+    "reason": "Line 1: Reordering the creature and toughness tests preserves the two-Food payment filter.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "tap-oven", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"tap": true, "sacrifice": "t:creature"}},
+      {"line": 1, "branch": "sacrifice-creature", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:creature"}, "cost": {"tap": true, "sacrifice": "t:creature"}},
+      {"line": 1, "branch": "one-food", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food", "token_colors": []}, "rule": "food", "quantity": 1, "cost": {"tap": true, "sacrifice": "t:creature tou<4"}, "conditions": ["The sacrificed creature's toughness was less than 4."]},
+      {"line": 1, "branch": "two-food", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food", "token_colors": []}, "rule": "food", "quantity": 2, "cost": {"tap": true, "sacrifice": "tou>=4 t:creature"}, "conditions": ["The sacrificed creature's toughness was 4 or greater."]}
+    ]
+  },
+  {
+    "id": "5fc1b83efe1369b6",
+    "violates": ["familiar-food"],
+    "card": "04-49",
+    "kind": "fault",
+    "reason": "Line 2: The sacrifice must be Food. A general artifact filter also accepts non-Food artifacts.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "sacrifice-food", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:artifact"}, "conditions": ["Activate from your graveyard."]},
+      {"line": 2, "branch": "return-self", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "self", "actor": "you", "origin": "graveyard", "fragment": ""}, "cost": {"sacrifice": "t:artifact"}},
+      {"line": 2, "branch": "enter-from-graveyard", "trigger": null, "output": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "origin": "graveyard", "fragment": ""}, "cost": {"sacrifice": "t:artifact"}}
+    ]
+  },
+  {
+    "id": "11f0ffee60b71e73",
+    "violates": ["shelob-food-copy"],
+    "card": "04-0",
+    "kind": "fault",
+    "reason": "Line 3: The dying creature may belong to either side. The filter excludes creatures controlled by you.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "food-copy", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "opponent", "fragment": "t:creature", "guards": [{"slot": "dealer", "fragment": "t:spider", "bind": {"damaged": "$object", "this_turn": true, "dealer_controller": "you"}}]}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food"}, "relation": "independent", "rule": "copy", "quantity": 1, "added_ability": "food"}
+    ]
+  },
+  {
+    "id": "891a376fc1f06ae9",
+    "violates": ["shelob-food-copy"],
+    "card": "04-0",
+    "kind": "fault",
+    "reason": "Line 3: You must have controlled the Spider that dealt damage. The guard assigns that role to an opponent.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "food-copy", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "either", "fragment": "t:creature", "guards": [{"slot": "dealer", "fragment": "t:spider", "bind": {"damaged": "$object", "this_turn": true, "dealer_controller": "opponent"}}]}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food"}, "relation": "independent", "rule": "copy", "quantity": 1, "added_ability": "food"}
+    ]
+  },
+  {
+    "id": "8b3ced2267cf24a4",
+    "violates": ["myrkul-exile", "myrkul-token"],
+    "card": "case-0",
+    "kind": "fault",
+    "reason": "Line 2: Only another creature you control qualifies. Both effects now accept deaths on either side.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "exile-creature", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "either", "fragment": "t:creature", "token": false}, "output": {"event": "card-exiled", "subject": "deck", "actor": "you", "fragment": "", "origin": "graveyard"}, "relation": "same", "conditions": ["You choose to exile the card that died."]},
+      {"line": 2, "branch": "enchantment-copy", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "either", "fragment": "t:creature", "token": false}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Enchantment"}, "relation": "independent", "rule": "copy", "quantity": 1, "conditions": ["You exiled that card with this ability.", "The copy is an enchantment and loses all other card types."]}
+    ]
+  },
+  {
+    "id": "e2d7ff6f75108d93",
+    "violates": ["cloak-shroud"],
+    "card": "05-48",
+    "kind": "fault",
+    "reason": "Line 1: The equipped creature need not be an artifact. The extra type filter excludes nonartifact creatures.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "grant-shroud", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "either", "fragment": "t:creature t:artifact"}, "conditions": ["Whispersilk Cloak must be attached to the creature for it to have shroud and be unblockable."]}
+    ]
+  },
+  {
+    "id": "7e93b400a251bb27",
+    "violates": ["mech-attack"],
+    "card": "05-34",
+    "kind": "fault",
+    "reason": "Line 2: The attack trigger is missing. Entry alone cannot represent both alternatives.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "enter-vibranium", "trigger": {"event": "artifact-enters", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 1, "tapped": true, "rule": "vibranium"}
+    ]
+  },
+  {
+    "id": "7be28c1c756142e8",
+    "violates": ["cayth-grant"],
+    "card": "02-33",
+    "kind": "fault",
+    "reason": "Line 2: The grant requires nontoken creatures. The flag selects tokens instead.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "grant-fabricate", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:creature", "token": true, "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["While Cayth is active, grant fabricate 1."]}
+    ]
+  },
+  {
+    "id": "0ae9b1a4b69b981d",
+    "card": "04-49",
+    "kind": "equivalent",
+    "reason": "Line 1: Renaming the life gain branch preserves its trigger and beneficiary.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "opponent-loss", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "life-loss-drain", "subject": "player", "actor": "opponent", "fragment": ""}},
+      {"line": 1, "branch": "controller-gains-life", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}}
+    ]
+  },
+  {
+    "id": "9c0cb661a6a06df7",
+    "card": "05-31",
+    "kind": "equivalent",
+    "reason": "Line 2: The return branch has a different label with identical target, cost and effect.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "tap-fabricator", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery with a target artifact card in your graveyard."]},
+      {"line": 2, "branch": "restore-artifact", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "deck", "actor": "you", "fragment": "t:artifact", "origin": "graveyard"}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery.", "Return the target from your graveyard to the battlefield with a finality counter on it."]},
+      {"line": 2, "branch": "finality-counter", "trigger": null, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:artifact"}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery.", "Place one finality counter on the targeted artifact as it enters from your graveyard."]}
+    ]
+  },
+  {
+    "id": "2be6ffdb7b673189",
+    "violates": ["oven-food-1", "oven-food-2"],
+    "card": "04-57",
+    "kind": "fault",
+    "reason": "Line 1: The two outcomes depend on toughness. Both cost filters partition sacrifices by power instead.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "tap-oven", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"tap": true, "sacrifice": "t:creature"}},
+      {"line": 1, "branch": "sacrifice-creature", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:creature"}, "cost": {"tap": true, "sacrifice": "t:creature"}},
+      {"line": 1, "branch": "one-food", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food", "token_colors": []}, "rule": "food", "quantity": 1, "cost": {"tap": true, "sacrifice": "t:creature pow<4"}, "conditions": ["The sacrificed creature's toughness was less than 4."]},
+      {"line": 1, "branch": "two-food", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food", "token_colors": []}, "rule": "food", "quantity": 2, "cost": {"tap": true, "sacrifice": "t:creature pow>=4"}, "conditions": ["The sacrificed creature's toughness was 4 or greater."]}
+    ]
+  },
+  {
+    "id": "ea05a2912394357f",
+    "violates": ["panther-counters"],
+    "card": "05-0",
+    "kind": "fault",
+    "reason": "Line 2: The artifact spell must have mana value at least four. The filter admits cheaper artifacts.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "artifact-cast-counters", "trigger": {"event": "spell-cast", "subject": "any", "actor": "you", "fragment": "t:artifact"}, "output": {"event": "counter-placed", "subject": "self", "actor": "you", "fragment": ""}, "conditions": ["Put two +1/+1 counters on T'Challa."]}
+    ]
+  },
+  {
+    "id": "ebd0b0624c855761",
+    "card": "05-0",
+    "kind": "equivalent",
+    "reason": "Line 2: The artifact and minimum mana value tests remain conjoined in reverse order.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "artifact-cast-counters", "trigger": {"event": "spell-cast", "subject": "any", "actor": "you", "fragment": "mv>=4 t:artifact"}, "output": {"event": "counter-placed", "subject": "self", "actor": "you", "fragment": ""}, "conditions": ["Put two +1/+1 counters on T'Challa."]}
+    ]
+  },
+  {
+    "id": "fa4417c0cff2d4ea",
+    "violates": ["tyrant-copy-artifact", "tyrant-copy-creature"],
+    "card": "case-4",
+    "kind": "fault",
+    "reason": "Line 3: The death trigger requires a nontoken source. Removing that restriction also admits token deaths.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "artifact-copy", "trigger": {"event": "permanent-dies", "subject": "self", "actor": "you", "fragment": "t:creature"}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact Creature — Dinosaur"}, "relation": "independent", "rule": "copy", "quantity": 1}
+    ]
+  },
+  {
+    "id": "490ab6902dd012f4",
+    "violates": ["tyrant-draw"],
+    "card": "case-4",
+    "kind": "fault",
+    "reason": "Line 2: Another qualifying creature entering also causes a draw. Only life gain remains for that alternative.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "self-gain", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}},
+      {"line": 2, "branch": "self-draw", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}},
+      {"line": 2, "branch": "other-gain", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "t:creature pow>=4"}, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}}
+    ]
+  },
+  {
+    "id": "768aef2467a1",
+    "card": "07-28",
+    "kind": "equivalent",
+    "reason": "Line 2 — White and black describe the same two colors in either order.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "tap-heart", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}", "tap": true, "life": 1}},
+      {"line": 2, "branch": "pay-life", "trigger": null, "output": {"event": "life-loss-drain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}", "tap": true, "life": 1}, "conditions": ["Pay 1 life as part of the activation cost."]},
+      {"line": 2, "branch": "create-vampire", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Vampire", "token_power": 1, "token_toughness": 1, "token_colors": ["B", "W"]}, "quantity": 1, "cost": {"mana": "{B}", "tap": true, "life": 1}}
+    ]
+  },
+  {
+    "id": "00cfe0d33908",
+    "unknown": true,
+    "violates": ["rebirth-offering-cost"],
+    "card": "07-58",
+    "kind": "fault",
+    "reason": "Line 3 — The Vampire Demon requires the sacrifice under “If you do”. The token branch loses that dependency.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "rebirth-sacrifice", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:creature -t:demon"}},
+      {"line": 3, "branch": "vampire-demon", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Vampire Demon", "token_power": 4, "token_toughness": 3, "token_colors": ["W", "B"]}, "quantity": 1}
+    ]
+  },
+  {
+    "id": "ccf5709a805e",
+    "card": "05-16",
+    "kind": "equivalent",
+    "reason": "Line 1 — The label changes while the controller and Beast creation facts stay the same.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "destroy-permanent", "trigger": null, "output": {"event": "permanent-dies", "subject": "deck", "actor": "either", "fragment": "", "origin": "battlefield"}, "conditions": ["The targeted permanent is destroyed and goes to the graveyard."]},
+      {"line": 1, "branch": "beast-token", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "either", "fragment": "", "token_type": "Creature — Beast", "token_power": 3, "token_toughness": 3, "token_colors": ["G"]}, "quantity": 1, "conditions": ["The target must be legal on resolution. Its controller creates the token even if the permanent survives."]}
+    ]
+  },
+  {
+    "id": "90f1053b4b01",
+    "card": "07-58",
+    "kind": "equivalent",
+    "reason": "Line 1 — The sacrifice still requires both a creature and exclusion of Demons, in reverse filter order.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "end-step-sacrifice", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:creature -t:demon"}, "conditions": ["At the beginning of your end step, you choose to sacrifice a creature."]},
+      {"line": 1, "branch": "end-step-populate", "trigger": null, "output": null, "rule": "populate", "cost": {"sacrifice": "-t:demon t:creature"}, "conditions": ["At the beginning of your end step, you make the optional sacrifice."]}
+    ]
+  },
+  {
+    "id": "67c1404e9a45",
+    "violates": ["heart-blood-payment"],
+    "card": "07-28",
+    "kind": "fault",
+    "reason": "Line 3 — The required Blood sacrifices are explicitly tokens.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "tap-heart", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+      {"line": 3, "branch": "sacrifice-heart", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+      {"line": 3, "branch": "sacrifice-blood", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:blood", "token": false}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+      {"line": 3, "branch": "opponents-lose-life", "trigger": null, "output": {"event": "life-loss-drain", "subject": "player", "actor": "opponent", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens.", "Each opponent loses 13 life."]},
+      {"line": 3, "branch": "gain-life", "trigger": null, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens.", "You gain 13 life."]}
+    ]
+  },
+  {
+    "id": "5689cfa58452",
+    "violates": ["heart-attacker", "heart-blood"],
+    "card": "07-28",
+    "kind": "fault",
+    "reason": "Line 1 — Vampires must attack to trigger Blood creation. Entering is a different event.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "vampire-attack-blood", "trigger": {"event": "creature-enters-battlefield", "subject": "any", "actor": "you", "fragment": "t:vampire"}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Blood", "token_colors": []}, "relation": "independent", "quantity": 1, "conditions": ["Triggers once when one or more Vampires you control attack together."]}
+    ]
+  },
+  {
+    "id": "0cc26106e532",
+    "violates": ["promise-offering"],
+    "card": "07-58",
+    "kind": "fault",
+    "reason": "Line 1 — Reversing the non-Demon exclusion selects exactly the forbidden creatures.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "end-step-sacrifice", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:creature t:demon"}, "conditions": ["At the beginning of your end step, you choose to sacrifice a creature."]},
+      {"line": 1, "branch": "end-step-populate", "trigger": null, "output": null, "rule": "populate", "cost": {"sacrifice": "t:creature -t:demon"}, "conditions": ["At the beginning of your end step, you make the optional sacrifice."]}
+    ]
+  },
+  {
+    "id": "16644b306174",
+    "violates": ["beast-destruction"],
+    "card": "05-16",
+    "kind": "fault",
+    "reason": "Line 1 — The spell destroys its target. Recording a sacrifice changes the event.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "destroy-permanent", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "either", "fragment": "", "origin": "battlefield"}, "conditions": ["The targeted permanent is destroyed and goes to the graveyard."]},
+      {"line": 1, "branch": "create-beast", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "either", "fragment": "", "token_type": "Creature — Beast", "token_power": 3, "token_toughness": 3, "token_colors": ["G"]}, "quantity": 1, "conditions": ["The target must be legal on resolution. Its controller creates the token even if the permanent survives."]}
+    ]
+  },
+  {
+    "id": "65ebee9696a3",
+    "violates": ["mine-recipient"],
+    "card": "case-2",
+    "kind": "fault",
+    "reason": "Line 3 — Only the source land is restricted to your control. The destination can be any target creature.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "move-counters", "trigger": null, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:creature"}, "cost": {"mana": "{3}"}, "conditions": ["Move all +1/+1 counters from target land you control onto target creature."]},
+      {"line": 3, "branch": "gain-life", "trigger": null, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{3}"}, "conditions": ["If one or more +1/+1 counters moved from target land you control onto target creature this way, gain that much life."]},
+      {"line": 3, "branch": "draw-card", "trigger": null, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{3}"}, "conditions": ["Draw one card if one or more +1/+1 counters moved from target land you control onto target creature this way."]}
+    ]
+  },
+  {
+    "id": "0a5d07bdf056",
+    "card": "05-10",
+    "kind": "equivalent",
+    "reason": "Line 2 — Changing the return branch label leaves its cost, origin and subject intact.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "sacrifice-artifacts", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:artifact", "guards": [{"slot": "second", "fragment": "t:artifact", "bind": {"object": {"ne": "$second"}}}]}, "conditions": ["Activate from your graveyard by sacrificing two distinct artifacts you control."]},
+      {"line": 2, "branch": "recover-colossus", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "self", "actor": "you", "fragment": "", "origin": "graveyard"}, "cost": {"sacrifice": "t:artifact"}, "conditions": ["Sacrifice two distinct artifacts you control to return this card from your graveyard to your hand."]}
+    ]
+  },
+  {
+    "id": "fc970736d447",
+    "violates": ["accord-entry", "accord-selection"],
+    "card": "case-1",
+    "kind": "fault",
+    "reason": "Line 1 — Creating the Centaur is followed by a separate populate instruction that is missing.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "create-centaur", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Centaur", "token_power": 3, "token_toughness": 3, "token_colors": ["G"]}, "quantity": 1}
+    ]
+  },
+  {
+    "id": "c353023e0d69",
+    "violates": ["elite-recipients"],
+    "card": "05-3",
+    "kind": "fault",
+    "reason": "Line 3 — Removing legendary admits nonlegendary permanents to the grant.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "sacrifice-self", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"sacrifice_self": true}},
+      {"line": 3, "branch": "grant-indestructible", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "(t:artifact or t:creature or t:enchantment or t:land or t:planeswalker or t:battle)"}, "cost": {"sacrifice_self": true}, "conditions": ["Legendary permanents you control gain indestructible until end of turn."]}
+    ]
+  },
+  {
+    "id": "035295314ef0",
+    "violates": ["beast-entry"],
+    "card": "05-16",
+    "kind": "fault",
+    "reason": "Line 1 — The target’s controller creates the Beast, which can include an opponent.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "destroy-permanent", "trigger": null, "output": {"event": "permanent-dies", "subject": "deck", "actor": "either", "fragment": "", "origin": "battlefield"}, "conditions": ["The targeted permanent is destroyed and goes to the graveyard."]},
+      {"line": 1, "branch": "create-beast", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Beast", "token_power": 3, "token_toughness": 3, "token_colors": ["G"]}, "quantity": 1, "conditions": ["The target must be legal on resolution. Its controller creates the token even if the permanent survives."]}
+    ]
+  },
+  {
+    "id": "9701f4e6bdc3",
+    "violates": ["accord-centaur"],
+    "card": "case-1",
+    "kind": "fault",
+    "reason": "Line 1 — The initial token has the Centaur subtype. A Beast changes subtype eligibility.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "create-centaur", "trigger": null, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Creature — Beast", "token_power": 3, "token_toughness": 3, "token_colors": ["G"]}, "quantity": 1},
+      {"line": 1, "branch": "populate", "trigger": null, "output": null, "rule": "populate"}
+    ]
+  },
+  {
+    "id": "4285ffb2fc24",
+    "violates": ["alarm-untap"],
+    "card": "02-24",
+    "kind": "fault",
+    "reason": "Line 2 — Untapping all creatures does not include noncreature artifacts.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "untap-all-creatures", "trigger": {"event": "creature-enters-battlefield", "subject": "any", "actor": "either", "fragment": "t:creature"}, "output": {"event": "untap", "subject": "deck", "actor": "either", "fragment": "(t:creature or t:artifact)"}, "relation": "independent"}
+    ]
+  },
+  {
+    "id": "183e90cfdcb9",
+    "card": "05-3",
+    "kind": "equivalent",
+    "reason": "Line 3 — The same permanent types are disjoined in a different order under the legendary requirement.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "sacrifice-self", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"sacrifice_self": true}},
+      {"line": 3, "branch": "grant-indestructible", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:legendary (t:creature or t:artifact or t:enchantment or t:land or t:planeswalker or t:battle)"}, "cost": {"sacrifice_self": true}, "conditions": ["Legendary permanents you control gain indestructible until end of turn."]}
+    ]
+  },
+  {
+    "id": "4f63885ea9c0",
+    "violates": ["elite-event"],
+    "card": "05-3",
+    "kind": "fault",
+    "reason": "Line 3 — The grant remains but the separate event for sacrificing this creature is missing.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "grant-indestructible", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:legendary (t:artifact or t:creature or t:enchantment or t:land or t:planeswalker or t:battle)"}, "cost": {"sacrifice_self": true}, "conditions": ["Legendary permanents you control gain indestructible until end of turn."]}
+    ]
+  },
+  {
+    "id": "c6cc9d0767ad",
+    "card": "case-2",
+    "kind": "equivalent",
+    "reason": "Line 2 — The self and other entry alternatives have the same effect and are simply listed in reverse order.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "other-entry", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "t:creature"}, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:land"}, "relation": "independent", "conditions": ["Put one +1/+1 counter on target land you control."]},
+      {"line": 2, "branch": "self-entry", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:land"}, "relation": "independent", "conditions": ["Put one +1/+1 counter on target land you control."]}
+    ]
+  },
+  {
+    "id": "be24cec9bfc8",
+    "violates": ["colossus-payment"],
+    "card": "05-10",
+    "kind": "fault",
+    "reason": "Line 2 — The second sacrifice can be any artifact. The noncreature restriction belongs to line 1.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "sacrifice-artifacts", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:artifact", "guards": [{"slot": "second", "fragment": "t:artifact -t:creature", "bind": {"object": {"ne": "$second"}}}]}, "conditions": ["Activate from your graveyard by sacrificing two distinct artifacts you control."]},
+      {"line": 2, "branch": "return-to-hand", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "self", "actor": "you", "fragment": "", "origin": "graveyard"}, "cost": {"sacrifice": "t:artifact"}, "conditions": ["Sacrifice two distinct artifacts you control to return this card from your graveyard to your hand."]}
+    ]
+  },
+  {
+    "id": "0ad131de18ba",
+    "violates": ["alarm-trigger"],
+    "card": "02-24",
+    "kind": "fault",
+    "reason": "Line 2 — The trigger has no controller restriction on the entering creature.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "untap-all-creatures", "trigger": {"event": "creature-enters-battlefield", "subject": "any", "actor": "you", "fragment": "t:creature"}, "output": {"event": "untap", "subject": "deck", "actor": "either", "fragment": "t:creature"}, "relation": "independent"}
+    ]
+  },
+  {
+    "id": "635468da3258",
+    "card": "case-3",
+    "kind": "equivalent",
+    "reason": "Line 1 — Only the label changes. The upkeep condition and populate rule remain the same.",
+    "line": 1,
+    "changes": [
+      {"line": 1, "branch": "populate-at-upkeep", "trigger": null, "output": null, "rule": "populate", "conditions": ["At the beginning of your upkeep."]}
+    ]
+  },
+  {
+    "id": "e8ec5686d583",
+    "card": "02-24",
+    "kind": "equivalent",
+    "reason": "Line 2 — Renaming the trigger branch preserves the entering and untapping sets.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "creature-entry-untap", "trigger": {"event": "creature-enters-battlefield", "subject": "any", "actor": "either", "fragment": "t:creature"}, "output": {"event": "untap", "subject": "deck", "actor": "either", "fragment": "t:creature"}, "relation": "independent"}
+    ]
+  },
+  {
+    "id": "b29e8a9694ae",
+    "violates": ["heart-loss"],
+    "card": "07-28",
+    "kind": "fault",
+    "reason": "Line 3 — Each opponent is the one losing life. Assigning the loss to you reverses roles.",
+    "line": 3,
+    "changes": [
+      {"line": 3, "branch": "tap-heart", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+      {"line": 3, "branch": "sacrifice-heart", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+      {"line": 3, "branch": "sacrifice-blood", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:blood", "token": true}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens."]},
+      {"line": 3, "branch": "opponents-lose-life", "trigger": null, "output": {"event": "life-loss-drain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens.", "Each opponent loses 13 life."]},
+      {"line": 3, "branch": "gain-life", "trigger": null, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{B}{B}", "tap": true, "sacrifice_self": true, "sacrifice": "t:blood"}, "conditions": ["Sacrifice this artifact and thirteen Blood tokens.", "You gain 13 life."]}
+    ]
+  },
+  {
+    "id": "aacd660597e3",
+    "violates": ["survey-entrant"],
+    "card": "case-2",
+    "kind": "fault",
+    "reason": "Line 2 — The other-creature trigger alone misses Black Panther’s own entry.",
+    "line": 2,
+    "changes": [
+      {"line": 2, "branch": "other-entry", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "t:creature"}, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:land"}, "relation": "independent", "conditions": ["Put one +1/+1 counter on target land you control."]}
+    ]
+  }
+]

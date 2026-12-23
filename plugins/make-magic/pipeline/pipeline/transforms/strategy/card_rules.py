@@ -25,6 +25,9 @@ class Endpoint(_Record):
     guards: list[Guard] = Field(default_factory=list, max_length=8)
     actor: Literal['you', 'opponent', 'either']
     origin: Literal['hand', 'library', 'graveyard', 'exile', 'battlefield', 'stack'] | None = None
+    destination: Literal['hand', 'battlefield', 'library', 'exile'] | None = None
+    granted_keyword: RuleId | None = None
+    grant_amount: int | None = Field(default=None, ge=1)
     ordinal: int | None = Field(default=None, ge=1)
     token: bool | None = None
     granted_type: str | None = Field(default=None, pattern=r'^[A-Za-z][A-Za-z-]{0,60}$')
@@ -61,6 +64,16 @@ class Endpoint(_Record):
             raise ValueError('Only a type grant declares an additional subtype')
         if self.granted_type and self.subject not in ('deck', 'self'):
             raise ValueError('A type grant needs a holder or eligible deck objects')
+        if self.destination and (
+            self.event != 'recursion-from-graveyard'
+            or self.origin != 'graveyard'
+            or self.subject not in ('self', 'deck')
+        ):
+            raise ValueError('A return destination needs a selected object from the graveyard')
+        if self.granted_keyword and self.event != 'ability-granted':
+            raise ValueError('A granted keyword needs an ability grant')
+        if (self.granted_keyword == 'fabricate') != (self.grant_amount is not None):
+            raise ValueError('A Fabricate grant needs its printed amount')
         if self.subject == 'created':
             if not self.token_type or self.token is False or '//' in self.token_type:
                 raise ValueError('A created token needs its own effective type line')
@@ -91,6 +104,22 @@ class Branch(_Record):
     @model_validator(mode='after')
     def check_instruction(self) -> Self:
         out = self.output
+        if self.trigger and (self.trigger.destination or self.trigger.granted_keyword):
+            raise ValueError('Return destinations and keyword grants describe outputs')
+        if (
+            out
+            and out.granted_keyword == 'fabricate'
+            and (
+                self.trigger
+                or self.cost
+                or self.mana
+                or out.subject != 'deck'
+                or out.token is not False
+                or out.actor != 'you'
+                or out.origin not in (None, 'battlefield')
+            )
+        ):
+            raise ValueError('Only continuous Fabricate grants to nontoken creatures you control are supported')
         created = out is not None and out.event == 'token-created'
         definition = definitions().get(self.rule) if self.rule else None
         if self.ability_line and (self.ability_line > self.line or not self.mode):
@@ -222,7 +251,10 @@ class Extraction(_Record):
             for b in self.branches
             if b.ability_line not in gaps
             and b.line not in blocked_modes
-            and (b.line not in gaps or (b.rule is None and b.mana is None))
+            and (
+                b.line not in gaps
+                or (b.rule is None and b.mana is None and not (b.output and b.output.granted_keyword))
+            )
         ]
 
     def validate_source(self, lines: list[str], events: set[str]) -> None:

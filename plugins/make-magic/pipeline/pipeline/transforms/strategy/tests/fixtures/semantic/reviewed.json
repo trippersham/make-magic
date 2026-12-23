@@ -1,0 +1,60 @@
+{
+  "02-33": {
+    "branches": [
+      {"line": 1, "branch": "fabricate-counters", "mode": "counters", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "counter-placed", "subject": "self", "actor": "you", "fragment": ""}, "relation": "same", "conditions": ["Choose to put one +1/+1 counter on this creature."]},
+      {"line": 1, "branch": "fabricate-tokens", "mode": "tokens", "rule": "fabricate", "quantity": 1, "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact Creature — Servo", "token_power": 1, "token_toughness": 1, "token_colors": []}, "relation": "independent", "conditions": ["Create the Servo if you do not put the counter on this creature."]},
+      {"line": 2, "branch": "grant-fabricate", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:creature", "token": false, "granted_keyword": "fabricate", "grant_amount": 1, "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["Cayth must be active on the battlefield."]},
+      {"line": 3, "branch": "tap-cost", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{2}", "tap": true}, "conditions": ["Tap Cayth to activate the modal ability."]},
+      {"line": 4, "ability_line": 3, "branch": "populate", "mode": "populate", "trigger": null, "output": null, "rule": "populate", "cost": {"mana": "{2}", "tap": true}},
+      {"line": 5, "ability_line": 3, "branch": "proliferate", "mode": "proliferate", "trigger": null, "output": {"event": "proliferate", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{2}", "tap": true}}
+    ],
+    "unsupported": [],
+    "ignored": []
+  },
+  "04-0": {
+    "branches": [
+      {"line": 2, "branch": "grant-deathtouch", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:spider", "granted_keyword": "deathtouch", "guards": [{"bind": {"object": {"ne": "$source"}}}]}},
+      {"line": 2, "branch": "grant-ward", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "you", "fragment": "t:spider", "granted_keyword": "ward", "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "conditions": ["The granted ward cost is {2}."]},
+      {"line": 3, "branch": "food-copy", "trigger": {"event": "permanent-dies", "subject": "other", "actor": "either", "fragment": "t:creature", "guards": [{"slot": "dealer", "fragment": "t:spider", "bind": {"damaged": "$object", "this_turn": true, "dealer_controller": "you"}}]}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Food"}, "relation": "independent", "rule": "copy", "added_ability": "food", "quantity": 1}
+    ],
+    "unsupported": [],
+    "ignored": [1]
+  },
+  "05-10": {
+    "branches": [
+      {"line": 2, "branch": "sacrifice-artifacts", "trigger": null, "output": {"event": "permanent-sacrificed", "subject": "deck", "actor": "you", "fragment": "t:artifact", "guards": [{"slot": "second", "fragment": "t:artifact", "bind": {"object": {"ne": "$second"}, "second_controller": "you"}}]}, "cost": {"sacrifice": "t:artifact"}, "conditions": ["Activate from your graveyard by sacrificing two artifacts you control."]},
+      {"line": 2, "branch": "return-to-hand", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "self", "actor": "you", "fragment": "", "origin": "graveyard", "destination": "hand"}, "cost": {"sacrifice": "t:artifact"}, "conditions": ["Sacrifice two artifacts you control to return this card from your graveyard to your hand."]}
+    ],
+    "unsupported": [],
+    "ignored": [1]
+  },
+  "05-31": {
+    "branches": [
+      {"line": 1, "branch": "create-vibranium", "trigger": {"event": "artifact-enters", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "token-created", "subject": "created", "actor": "you", "fragment": "", "token_type": "Artifact — Vibranium", "token_colors": []}, "relation": "independent", "quantity": 2, "tapped": true, "rule": "vibranium"},
+      {"line": 2, "branch": "tap-fabricator", "trigger": null, "output": {"event": "became-tapped", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery."]},
+      {"line": 2, "branch": "return-artifact", "trigger": null, "output": {"event": "recursion-from-graveyard", "subject": "deck", "actor": "you", "fragment": "t:artifact", "origin": "graveyard", "destination": "battlefield", "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery.", "Return the target from your graveyard with a finality counter on it."]},
+      {"line": 2, "branch": "finality-counter", "trigger": null, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:artifact", "origin": "graveyard", "guards": [{"bind": {"object": {"ne": "$source"}}}]}, "cost": {"mana": "{6}", "tap": true}, "conditions": ["Activate only as a sorcery.", "Put one finality counter on the targeted artifact as it returns from your graveyard to the battlefield."]}
+    ],
+    "unsupported": [],
+    "ignored": []
+  },
+  "05-48": {
+    "branches": [
+      {"line": 1, "branch": "grant-shroud", "trigger": null, "output": {"event": "ability-granted", "subject": "deck", "actor": "either", "fragment": "t:creature", "granted_keyword": "shroud"}, "conditions": ["Whispersilk Cloak must be attached to the creature."]},
+      {"line": 2, "branch": "equip", "trigger": null, "output": {"event": "ability-activated", "subject": "self", "actor": "you", "fragment": ""}, "cost": {"mana": "{2}"}}
+    ],
+    "unsupported": [],
+    "ignored": []
+  },
+  "case-2": {
+    "branches": [
+      {"line": 2, "branch": "self-entry", "trigger": {"event": "creature-enters-battlefield", "subject": "self", "actor": "you", "fragment": ""}, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:land"}, "relation": "independent", "conditions": ["Put one +1/+1 counter on the target land."]},
+      {"line": 2, "branch": "other-creature-entry", "trigger": {"event": "creature-enters-battlefield", "subject": "other", "actor": "you", "fragment": "t:creature"}, "output": {"event": "counter-placed", "subject": "deck", "actor": "you", "fragment": "t:land"}, "relation": "independent", "conditions": ["Put one +1/+1 counter on the target land."]},
+      {"line": 3, "branch": "move-counters", "trigger": null, "output": {"event": "counter-placed", "subject": "deck", "actor": "either", "fragment": "t:creature", "guards": [{"slot": "counter_source", "fragment": "t:land", "bind": {"counter_source_controller": "you"}}]}, "cost": {"mana": "{3}"}, "conditions": ["Move all +1/+1 counters from the target land onto the target creature."]},
+      {"line": 3, "branch": "gain-life", "trigger": null, "output": {"event": "lifegain", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{3}"}, "conditions": ["If this activation moves one or more +1/+1 counters, gain that much life."]},
+      {"line": 3, "branch": "draw-card", "trigger": null, "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}, "cost": {"mana": "{3}"}, "conditions": ["Draw one card if this activation moves one or more +1/+1 counters."]}
+    ],
+    "unsupported": [],
+    "ignored": [1]
+  }
+}

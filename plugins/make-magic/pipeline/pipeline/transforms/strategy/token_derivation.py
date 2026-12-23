@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from pipeline.transforms.strategy.bindings import conjunction
+from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.token_rules import Definition, Life, Mana, definitions
@@ -177,6 +178,70 @@ def _inherited(source: Ability, victim: int, refs: list[Ability]) -> list[Abilit
     return result
 
 
+def _granted_fabricate(refs: list[Ability], cards: list[dict], gaps: set[int]) -> list[Ability]:
+    """Derive the alternatives on each eligible printed holder, retaining the grant as evidence."""
+    result = []
+    for grant in refs:
+        port = grant.output
+        if not port or port.granted_keyword != 'fabricate':
+            continue
+        rule = definitions().get('fabricate')
+        if not rule or not rule.type_line or not rule.trigger:
+            gaps.add(grant.position)
+            continue
+        source = str(grant.position)
+        for pos, card in enumerate(cards):
+            if not card.get('name') or compile_fragment('t:creature')(card) is not True:
+                continue
+            facts = {'source': source, 'object': str(pos), 'actor': 'you', 'token': False, 'origin': 'battlefield'}
+            obs = Observation(port.event, facts, {source: cards[grant.position], str(pos): card})
+            eligible = obs.check(port, holder=source, producer=True)
+            if eligible is None:
+                gaps.add(grant.position)
+            if eligible is not True:
+                continue
+            trigger = Endpoint(event=rule.trigger, subject='self', actor='you', fragment='', token=False)
+            base = Ability(
+                card['name'],
+                pos,
+                grant.line,
+                f'grant@{grant.key}',
+                grant.evidence,
+                card.get('oracle_id'),
+                trigger=trigger,
+                granted_by=grant.key,
+                conditions=(
+                    *grant.conditions,
+                    f'{grant.card} must grant Fabricate {port.grant_amount} as {card["name"]} enters.',
+                ),
+            )
+            token = Endpoint(
+                event='token-created', subject='created', actor='you', fragment='', token_type=rule.type_line
+            )
+            counters = Endpoint(event='counter-placed', subject='self', actor='you', fragment='')
+            result.extend(
+                (
+                    replace(
+                        base,
+                        branch=base.branch + '-tokens',
+                        mode='tokens',
+                        output=token,
+                        rule='fabricate',
+                        quantity=port.grant_amount,
+                    ),
+                    replace(
+                        base,
+                        branch=base.branch + '-counters',
+                        mode='counters',
+                        output=counters,
+                        relation='same',
+                        counter_kind=rule.counter_kind,
+                    ),
+                )
+            )
+    return result
+
+
 def expand_tokens(
     refs: list[Ability], cards: list[dict], observation: Observation | None
 ) -> tuple[list[Ability], list[Token], set[int]]:
@@ -188,7 +253,7 @@ def expand_tokens(
     gaps = set()
     makers: list[tuple[Ability, Token]] = []
     selections: list[tuple[Ability, Definition]] = []
-    for source in refs:
+    for source in [*refs, *_granted_fabricate(refs, cards, gaps)]:
         rule = catalog.get(source.rule) if source.rule else None
         added = catalog.get(source.added_ability) if source.added_ability else None
         if (source.rule and not rule) or (source.added_ability and not added):

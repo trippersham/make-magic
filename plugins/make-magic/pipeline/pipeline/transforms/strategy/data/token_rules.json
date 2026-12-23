@@ -25,8 +25,8 @@
     "mana": {"symbol": "C", "spell_filter": "t:artifact", "cost": {"tap": true}}
   },
   "fabricate": {
-    "verification": "bd9be4a523d1d1917f8ed376515642962ad66ef93e0bf7dc31f05a8f5bd9a8c4",
-    "clauses": ["702.123a"], "type_line": "Artifact Creature — Servo",
+    "verification": "ff599b03bb1098e6f96e17dd5cf9cb223544d73a05b678ad43738e58cb73752d",
+    "clauses": ["702.123a"], "counter_kind": "+1/+1", "type_line": "Artifact Creature — Servo",
     "power": 1, "toughness": 1, "trigger": "creature-enters-battlefield"
   },
   "populate": {

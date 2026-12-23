@@ -280,3 +280,19 @@ test a positive example and a disqualifying neighbor, then compute
 `verification` field. An unreviewed mismatch fails loading. An absent definition
 leaves the source instruction incomplete. A digest detects changed inputs and
 cannot certify the accuracy of a model's interpretation.
+
+### Source verification
+
+Extraction version 5 adds `destination` on graveyard returns and `granted_keyword`
+on ability grants. A continuous Fabricate grant to nontoken creatures you control
+also requires `grant_amount`. Refresh older evidence through explicit extraction.
+Derivation version 3 adds typed return projections and the Fabricate alternatives.
+A derived branch's position identifies its recipient. For a derived grant, follow
+`granted_by` to the source position, line and branch before citing its text.
+
+Use `pipeline.transforms.strategy.semantic_verification.verify(graph, position, obligation)`
+to test an independently supplied expectation on an existing conditional graph.
+An empty result means this expectation passed. A finding distinguishes missing support,
+a contradiction and an unknown observation. The caller supplies evidence and chooses when to check it.
+An unreviewed card never acquires a verification status from the absence of a reported gap.
+See [the executable cases](../pipeline/pipeline/transforms/strategy/tests/fixtures/semantic/README.md).
