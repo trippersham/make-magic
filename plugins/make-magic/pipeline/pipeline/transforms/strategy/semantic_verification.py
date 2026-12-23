@@ -4,6 +4,7 @@ The reviewer supplies explicit examples. No Oracle parser, network access or inf
 runs here. An absent branch or unresolved participant cannot pass a negative example.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Literal, Self
 
@@ -160,3 +161,25 @@ def verify(graph: ConditionalGraph, position: int, claim: Obligation) -> tuple[F
                 )
             )
     return tuple(failures)
+
+
+def verify_inventory(
+    graph: ConditionalGraph, position: int, line: int, expected: list[tuple[str, str, str]]
+) -> tuple[Finding, ...]:
+    """Compare an independently enumerated line against its direct output multiset.
+
+    Only use this for a closed line. Obligations separately test predicates, trigger
+    alternatives and projected Events. Derived grants carry a different source.
+    """
+    actual = Counter(
+        (a.output.event, a.output.subject, a.output.actor)
+        for a in graph.abilities
+        if a.position == position and a.line == line and a.output and not a.holder and not a.granted_by
+    )
+    wanted = Counter(expected)
+    if actual == wanted:
+        if not actual and position in graph.incomplete:
+            return (Finding('unknown', f'Line {line} has no confirmed coverage'),)
+        return ()
+    kind = 'contradiction' if actual - wanted else 'missing'
+    return (Finding(kind, f'Line {line} missing {dict(wanted - actual)}, unexpected {dict(actual - wanted)}'),)

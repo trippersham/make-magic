@@ -14,13 +14,14 @@ from functools import cached_property
 from typing import Any
 
 from pipeline.transforms.strategy.bindings import conjunction
-from pipeline.transforms.strategy.branch_coverage import counter_kind
+from pipeline.transforms.strategy.branch_coverage import counter_kind, entry_status
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS, card_input, fresh
-from pipeline.transforms.strategy.card_rules import CardRecord, Endpoint
+from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.enablement import Enablement, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.selected_face import select_face
 from pipeline.transforms.strategy.token_derivation import Death, Token, expand_tokens
 
@@ -147,6 +148,8 @@ def candidate_events(output: Endpoint) -> tuple[str, ...]:
         return output.event, 'permanent-dies'
     if output.event in ('creature-enters-battlefield', 'land-enters-battlefield', 'artifact-enters'):
         return output.event, 'permanent-enters-battlefield'
+    if output.event == 'permanent-enters-battlefield':
+        return output.event, 'creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield'
     if output.event == 'token-created' or output.destination == 'battlefield':
         return (
             output.event,
@@ -170,17 +173,21 @@ def event_accepts(event: str, subject: dict, projection: str | None = None) -> b
 
 def _occurrence(path: Path, subject: dict) -> dict:
     """Facts explicitly supplied by the instruction, never an assumed board state."""
+    if path.source.tapped is not None and (
+        path.producer.subject == 'created' or path.producer.destination == 'battlefield'
+    ):
+        return {'tapped': path.source.tapped}
     if path.producer.subject == 'created':
-        return {'tapped': path.source.tapped} if path.source.tapped is not None else {}
+        return {}
     text = path.source.evidence.lower()
     if path.event == 'counter-placed':
-        return {'counter_kind': path.source.counter_kind or counter_kind(text)}
+        return {'counter_kind': path.source.counter_kind}
     if path.event == 'draw-a-card' and path.source.trigger and path.source.trigger.event == 'combat-damage-dealt':
         return {'first_in_own_draw_step': False}
     if path.event == 'permanent-enters-battlefield':
-        if 'onto the battlefield untapped' in text:
-            return {'tapped': False}
-        if 'onto the battlefield tapped' in text or 'create a tapped ' in text:
+        if (status := entry_status(text)) is not None:
+            return {'tapped': status}
+        if 'create a tapped ' in text:
             return {'tapped': True}
         if any(
             line.lower() in ('this land enters tapped.', 'this artifact enters tapped.', 'this creature enters tapped.')
@@ -202,10 +209,10 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
     base = event_accepts(out.event, subject, path.event)
     if base is False:
         return False
-    # Paying a tap cost with this permanent and selecting a card in a graveyard
+    # Paying a tap cost with this permanent and selecting a card in hand or in a graveyard
     # as part of the same activation require different objects.
     if (
-        out.origin == 'graveyard'
+        out.origin in ('graveyard', 'hand')
         and out.subject == 'deck'
         and path.position == path.source.position
         and path.source.cost
@@ -309,6 +316,22 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
     return True if True in outcomes else None if None in outcomes else False
 
 
+def _self_entry(trigger: Endpoint | None, card: dict) -> Endpoint | None:
+    """Use the single printed entry kind when a permanent listens for its own entry.
+
+    A multi-type permanent or an external listener must retain the broader predicate.
+    Normalize only after face selection, before matching against native entry sources.
+    """
+    if not trigger or trigger.event != 'permanent-enters-battlefield' or trigger.subject != 'self':
+        return trigger
+    kinds = [
+        event
+        for event in ('land-enters-battlefield', 'creature-enters-battlefield', 'artifact-enters')
+        if compile_fragment(_EVENT_TYPES[event])(card) is True
+    ]
+    return trigger.model_copy(update={'event': kinds[0]}) if len(kinds) == 1 else trigger
+
+
 def conditional_graph(
     cards: list[dict], records: dict[str, CardRecord], events: set[str], *, death: Death | None = None
 ) -> ConditionalGraph:
@@ -343,7 +366,7 @@ def conditional_graph(
             supplies.extend(_native(card, pos))
         if lines.intersection(extraction.unsupported):
             incomplete.append(pos)
-        for branch in extraction.supported_branches(record.lines):
+        for branch in extraction.supported_branches(record.lines, independent_effects=not record.replayed_branches):
             if branch.line not in lines or (branch.ability_line and branch.ability_line not in lines):
                 continue
             ref = Ability(
@@ -353,13 +376,17 @@ def conditional_graph(
                 branch.branch,
                 record.lines[branch.line - 1],
                 record.oracle_id,
-                branch.trigger,
+                _self_entry(branch.trigger, card) if not record.replayed_branches else branch.trigger,
                 branch.output,
                 tuple(branch.conditions),
                 branch.relation,
                 rule=branch.rule,
                 added_ability=branch.added_ability,
+                counter_kind=counter_kind(record.lines[branch.line - 1])
+                if branch.output and branch.output.event == 'counter-placed'
+                else None,
                 cost=branch.cost,
+                payment_id=(pos, branch.payment) if branch.payment else None,
                 mana=branch.mana,
                 quantity=branch.quantity,
                 tapped=branch.tapped,
@@ -388,7 +415,8 @@ def conditional_graph(
         relevant = [
             event
             for event in candidate_events(out)
-            if event in consumers and (source.line or event != 'permanent-enters-battlefield' or event == out.event)
+            if event in consumers
+            and (source.line or event == out.event or ('permanent-enters-battlefield' not in (event, out.event)))
         ]
         if not relevant:
             continue

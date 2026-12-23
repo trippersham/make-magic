@@ -41,6 +41,7 @@ class Ability:
     # A granted instruction belongs to the recipient. Its cited line belongs to the grantor.
     granted_by: AbilityKey | None = None
     counter_kind: str | None = None
+    payment_id: tuple[int, int] | None = None
 
     @property
     def binds_input(self) -> bool:
@@ -63,6 +64,11 @@ class Ability:
         return self.position, self.line, self.branch
 
 
+# CR 700.4, 701.21a and 701.9a define the origin as part of the action.
+# The destination of a replaced sacrifice or discard is a different question.
+_ORIGIN = {'permanent-dies': 'battlefield', 'permanent-sacrificed': 'battlefield', 'discard': 'hand'}
+
+
 @dataclass
 class Observation:
     """One bound Event. The caller chooses the listener for each branch independently.
@@ -81,6 +87,19 @@ class Observation:
         if port.event != self.event:
             return False
         facts = {**self.facts, 'listener': holder}
+        if producer and self.event == 'damage-dealt':
+            # An effect that deals damage never produces the combat damage Event (CR 120.2).
+            if facts.get('combat') is True:
+                return False
+            player = facts.get('victim_type') == 'player'
+            if facts.get('victim_type') and player != (port.subject == 'player'):
+                return False
+            if port.amount is not None and facts.get('amount', port.amount) != port.amount:
+                return False
+        if origin := _ORIGIN.get(self.event):
+            if facts.get('origin') not in (None, origin):
+                return False
+            facts['origin'] = origin
         obj = facts.get('object')
         results: list[bool | None] = []
         if port.subject in ('self', 'other'):

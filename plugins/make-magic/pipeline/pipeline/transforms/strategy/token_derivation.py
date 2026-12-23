@@ -92,6 +92,7 @@ class Token:
         return conjunction(
             (
                 None if self.actor == 'either' else self.actor == 'you',
+                result.cost.sacrifice_token is not False,
                 compile_fragment(result.cost.sacrifice)(self.subject()),
             )
         )
