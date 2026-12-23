@@ -3,13 +3,40 @@
 Run from `plugins/make-magic/pipeline` with Python 3.12 or later.
 
 ```sh
-uv run --extra dev pytest -q pipeline/transforms/strategy/tests/test_semantic*.py
+uv run --extra dev pytest -q pipeline/transforms/strategy/tests/test_{semantic*,instructions}.py
 ```
 
 The ordinary repository check discovers these tests. They use no account, inference service,
 personal deck, local vocabulary, card lake, or files outside the checkout. The only substitute
 is the provider that returns one saved reply per intrinsic source. Admission, persistence,
 selected faces, rule expansion, participant checks and graph traversal are production code.
+
+## Replaying the instruction contract
+
+Each entry in [instructions.json](instructions.json) contains a first JSON reply and the digest
+of the complete production prompt for a card in [cards.json](cards.json). The study used
+isolated GPT-6.3 Astra authors at high reasoning effort. They received a single public card
+and the production prompt. The harness saved the reply before reading the independent key.
+A digest mismatch requires a new evaluation. Editing a reply in place erases the experiment.
+
+Extraction version 6 stores the numbered instructions. The graph expands them deterministically
+at read time. Keep a cost on the result it enables. A discard and the resulting draw share a
+payment identity, while an unconditional gain on the same line has none. An edge describes a
+possible interaction. No choice history, hand size or elapsed turn is required. A printed amount
+does not imply available resources. See [test_instructions.py](../../test_instructions.py)
+for payment, mode, role, omission, hostile input, and removal controls.
+
+Graph reads skip stale records without making provider calls. Use an explicit author to
+refresh older extractions. The Python replay option for archived branch replies requires
+a separate store. Keep that store apart from a live collection.
+
+The instruction panel checks the same 84 obligations and 235 participant examples as the
+older replies. It also checks the Witch's Oven payment through a specific victim to Shelob.
+Intruder Alarm, Glass-Cast Heart and Vibranium Mining Mech retain incomplete lines beyond
+the reviewed obligations. A passing obligation establishes only that interaction.
+Use `verify_inventory` for a closed list of direct results on a line and `verify` for
+their participant restrictions and projected consequences. Both require an independent
+expectation. Neither establishes completeness for a previously unseen card.
 
 ## What to read
 
@@ -76,3 +103,9 @@ to model timing, the likelihood of assembly, arbitrary copied abilities or every
    reordering or equivalent filter. Update the inventory in the test after reviewing the delta.
 4. Keep a new blind evaluation separate from these fitted cases. A green replay says
    nothing about a new author response until it has been evaluated against independent claims.
+
+The deletion test removes each of 58 authored results separately, preserving its
+siblings. A rejection, a newly incomplete source line, or a failed independent check
+is required. Four deletions exposed gaps in the initial key. Three direct inventories
+now cover the finality counter, the Vehicle activation, and Crew. Keep the distinction
+between these fitted regression cases and fresh measurements on other mechanics.

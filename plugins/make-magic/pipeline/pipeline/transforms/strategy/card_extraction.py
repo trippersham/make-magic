@@ -16,9 +16,9 @@ from typing import Any
 
 from pipeline.transforms.strategy import machine_vocab
 from pipeline.transforms.strategy.assets import load_assets
-from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
-from pipeline.transforms.strategy.card_rules import CardRecord, Extraction
+from pipeline.transforms.strategy.card_rules import Extraction
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
+from pipeline.transforms.strategy.instructions import CardRecord, Instructions, qualify
 from pipeline.transforms.strategy.token_rules import definitions
 
 _PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
@@ -28,6 +28,7 @@ _PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
 EXTRA_EVENTS = frozenset(
     {
         'became-tapped',
+        'damage-dealt',
         'ability-granted',
         'ability-activated',
         'permanent-enters-battlefield',
@@ -72,10 +73,12 @@ def fresh(record: CardRecord, data: dict) -> bool:
     )
 
 
-def extraction_prompt(data: dict) -> str:
+def extraction_prompt(data: dict, *, replay_branches: bool = False) -> str:
     """Give the author source lines, the allowed vocabulary and no proposed pairings."""
-    rules = _PROMPT.read_text(encoding='utf-8')
-    events = sorted(set(load_assets().events) | EXTRA_EVENTS)
+    template = _PROMPT if replay_branches else _PROMPT.with_name('extract_instructions.md')
+    rules = template.read_text(encoding='utf-8')
+    extra = EXTRA_EVENTS - {'damage-dealt'} if replay_branches else EXTRA_EVENTS
+    events = sorted(set(load_assets().events) | extra)
     # The rules supply the counter kind during derivation. The author only identifies the grant.
     catalog = {
         key: row.model_dump(exclude_none=True, exclude_defaults=True, exclude={'counter_kind'})
@@ -85,11 +88,11 @@ def extraction_prompt(data: dict) -> str:
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
 
 
-def _admit_response(data: dict, response: str, path: Path) -> Extraction:
+def _admit_response(data: dict, raw: Extraction | Instructions, path: Path) -> Extraction | Instructions:
     """Recover independent evidence only at ingestion. Stored records must already be accountable."""
     lines = data['lines']
     events = set(load_assets().events) | EXTRA_EVENTS
-    result = Extraction.model_validate_json(response)
+    result = raw.compile() if isinstance(raw, Instructions) else raw
     missing = result.unaccounted_lines(lines)
     if missing:
         # An omission cannot erase a current record during an explicit refresh.
@@ -98,28 +101,37 @@ def _admit_response(data: dict, response: str, path: Path) -> Extraction:
         result = result.model_copy(update={'unsupported': [*result.unsupported, *sorted(missing)]})
 
     result.validate_source(lines, events)
-    result = check_coverage(data, result)
+    result = qualify(result, lines)
     if missing and not result.supported_branches(lines):
         raise ValueError(f'Oracle lines unaccounted for: {sorted(missing)}')
-    result = result.model_copy(update={'branches': [qualify_branch(b, lines[b.line - 1]) for b in result.branches]})
     result.validate_source(lines, events)
+    if isinstance(raw, Instructions):
+        return raw.model_copy(update={'unsupported': [*raw.unsupported, *sorted(missing)]})
     return result
 
 
-def _materialize(data: dict, path: Path, backend: SynthBackend, model_id: str, force: bool) -> CardRecord:
-    if path.exists() and not force:
+def _materialize(
+    data: dict, path: Path, backend: SynthBackend, model_id: str, force: bool, replay_branches: bool
+) -> CardRecord:
+    if path.exists() and (not force or replay_branches):
         record = CardRecord.model_validate_json(path.read_bytes())
-        if fresh(record, data):
+        if replay_branches and not record.replayed_branches:
+            raise ValueError('Use an isolated store for archived branches')
+        if not force and fresh(record, data) and record.replayed_branches == replay_branches:
             record.extraction.validate_source(data['lines'], set(load_assets().events) | EXTRA_EVENTS)
             return record
 
     lines = data['lines']
+    result: Extraction | Instructions
     if not lines:
         result = Extraction(branches=[], unsupported=[])
         author = 'native'
     else:
-        response = backend.synthesize(extraction_prompt(data))
-        result = _admit_response(data, response, path)
+        response = backend.synthesize(extraction_prompt(data, replay_branches=replay_branches))
+        extracted = (
+            Extraction.model_validate_json(response) if replay_branches else Instructions.model_validate_json(response)
+        )
+        result = _admit_response(data, extracted, path)
         author = model_id
 
     record = CardRecord(
@@ -129,13 +141,14 @@ def _materialize(data: dict, path: Path, backend: SynthBackend, model_id: str, f
         model_id=author,
         extraction_version=machine_vocab.EXTRACTION_VERSION,
         extraction=result,
+        replayed_branches=replay_branches,
     )
     # Publish all branches together, including removal of obsolete branches. A
     # rejected correction cannot discard the last complete record.
     with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         staged = Path(tmp.name)
         try:
-            tmp.write(record.model_dump_json().encode())
+            tmp.write(record.model_dump_json(by_alias=True).encode())
             tmp.close()
             staged.replace(path)
         finally:
@@ -150,15 +163,19 @@ def materialize_card_edges(
     model_id: str,
     store_dir: Path | str | None = None,
     force: bool = False,
+    replay_branches: bool = False,
 ) -> dict[str, CardRecord]:
     """Extract once per distinct resolved source, including explicit no-op results.
 
     Pass an author implementing the same backend protocol as engine synthesis.
     Validated records are checkpointed independently. Retrying a failed batch
     reuses completed cards. A forced correction still requires valid evidence.
+    replay_branches is exclusively for archived responses in a separate store.
     """
     import fcntl
 
+    if replay_branches and store_dir is None:
+        raise ValueError('Use an isolated store for archived branches')
     pending = {}
     for card in cards:
         key = card.get('oracle_id')
@@ -178,5 +195,5 @@ def materialize_card_edges(
         # each other. Recheck freshness *inside* the lock after a competing run.
         with path.with_suffix('.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            results[key] = _materialize(data, path, backend, model_id, force)
+            results[key] = _materialize(data, path, backend, model_id, force, replay_branches)
     return results

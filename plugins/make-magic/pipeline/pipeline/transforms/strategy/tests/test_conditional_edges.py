@@ -47,7 +47,9 @@ class Recorded:
 
 
 def hydrate(path: Path, cards: list[dict], backend: Recorded, *, force: bool = False):
-    return materialize_card_edges(cards, backend=backend, model_id='recorded', store_dir=path, force=force)
+    return materialize_card_edges(
+        cards, replay_branches=True, backend=backend, model_id='recorded', store_dir=path, force=force
+    )
 
 
 def lands():
@@ -258,7 +260,17 @@ def test_no_inference_without_explicit_author(tmp_path: Path, capsys, monkeypatc
     def provider(command, **kwargs):
         assert command[0:2] == ['claude', '-p']
         assert command[3:] == ['--output-format', 'json', '--model', 'example', '--tools', '']
-        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({'result': backend.synthesize(command[2])}))
+        rows = json.loads(backend.synthesize(command[2]))['branches']
+        result = json.dumps(
+            {
+                'instructions': [
+                    {'line': row['line'], 'trigger': row['trigger'], 'effects': [{'output': row['output']}]}
+                    for row in rows
+                ],
+                'unsupported': [],
+            }
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({'result': result}))
 
     monkeypatch.setattr(subprocess, 'run', provider)
     main(opts)

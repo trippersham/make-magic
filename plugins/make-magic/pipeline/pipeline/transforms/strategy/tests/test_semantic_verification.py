@@ -10,7 +10,8 @@ from pydantic import ValidationError
 
 from pipeline.transforms.strategy.card_extraction import materialize_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
-from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify
+from pipeline.transforms.strategy.machine_vocab import load_store
+from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify, verify_inventory
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'semantic'
 CARDS = json.loads((FIXTURES / 'cards.json').read_bytes())
@@ -31,6 +32,8 @@ GAPS = {
 
 class Captured:
     """The sole test double is the inference provider. It never sees the expected verdict."""
+
+    replay_branches = True
 
     def __init__(self, *, reviewed: bool = False, edit: dict | None = None):
         self.reviewed = reviewed
@@ -69,11 +72,30 @@ def source(k: str) -> dict:
     }
 
 
+# Direct effects outside the original projection obligations. Crew and the
+# power boost remain incomplete even when these visible results are present.
+DIRECT_EFFECTS = {
+    '05-31': {
+        2: [
+            ('became-tapped', 'self', 'you'),
+            ('recursion-from-graveyard', 'deck', 'you'),
+            ('counter-placed', 'deck', 'you'),
+        ],
+    },
+    '05-34': {
+        3: [('ability-activated', 'self', 'you')],
+        4: [('ability-activated', 'self', 'you'), ('type-granted', 'self', 'you')],
+    },
+}
+
+
 def check_card(tmp_path: Path, k: str, replay: Captured):
     claims = [row for row in CLAIMS if row['card'] == k]
     maker = {r['maker'] for r in claims if 'maker' in r}
     deck = [source(k), *(source(m) for m in sorted(maker))]
-    materialize_card_edges(deck, backend=replay, model_id='captured', store_dir=tmp_path)
+    materialize_card_edges(
+        deck, replay_branches=replay.replay_branches, backend=replay, model_id='captured', store_dir=tmp_path
+    )
     assert len(replay.calls) == len(deck)
     faces = deck[0]['name'].split(' // ')
     failures = {}
@@ -92,6 +114,10 @@ def check_card(tmp_path: Path, k: str, replay: Captured):
             issues = verify(graph, 0, obligation)
             if issues:
                 failures[obligation.id] = issues
+        if not replay.replay_branches:
+            for line, expected in DIRECT_EFFECTS.get(k, {}).items():
+                if issues := verify_inventory(graph, 0, line, expected):
+                    failures[f'line-{line}-inventory'] = issues
     assert checked == {r['id'] for r in claims}
     return failures
 
@@ -141,7 +167,9 @@ def test_source_verification_discriminates_changes(tmp_path: Path, edit: dict):
 def test_fresh_colossus_checks_the_second_controller_and_reports_unknown(tmp_path: Path):
     """The second sacrifice belongs to the Event. A bare cost fragment has no controller."""
     deck = [source('05-10')]
-    materialize_card_edges(deck, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path)
+    materialize_card_edges(
+        deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path
+    )
     g = identify_engines({'cards': deck}, store_dir=tmp_path).conditional
     row = next(c for c in CLAIMS if c['id'] == 'colossus-payment')
     check = row['tests'][0]
@@ -168,7 +196,7 @@ def test_replayed_deck_carries_the_same_objects_through_real_paths(tmp_path: Pat
     deck = [source(k) for k in ('05-31', '05-34', '05-0', '02-33', '05-48', '05-10')]
     backend = Captured(reviewed=True)
     for _ in range(2):
-        materialize_card_edges(deck, backend=backend, model_id='fresh', store_dir=tmp_path)
+        materialize_card_edges(deck, replay_branches=True, backend=backend, model_id='fresh', store_dir=tmp_path)
     assert len(backend.calls) == len(deck)
     graph = identify_engines({'cards': deck}, store_dir=tmp_path).conditional
     returned = [p for p in graph.paths if p.producer.destination == 'battlefield']
@@ -241,7 +269,9 @@ def test_sibling_evidence_cannot_hide_an_incorrect_claim(tmp_path: Path, key: st
 
 def test_sacrificing_a_noncreature_does_not_supply_a_death(tmp_path: Path):
     deck = [source('05-10')]
-    materialize_card_edges(deck, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path)
+    materialize_card_edges(
+        deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path
+    )
     graph = identify_engines({'cards': deck}, store_dir=tmp_path).conditional
     sample = next(c for c in CLAIMS if c['id'] == 'colossus-payment')['tests'][0]
     # Both artifacts can pay the cost. Only the artifact creature can die.
@@ -261,7 +291,9 @@ def test_sacrificing_a_noncreature_does_not_supply_a_death(tmp_path: Path):
 
 def test_a_possible_listener_type_alone_does_not_prove_a_projected_output(tmp_path: Path):
     deck = [source('05-31')]
-    materialize_card_edges(deck, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path)
+    materialize_card_edges(
+        deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path
+    )
     graph = identify_engines({'cards': deck}, store_dir=tmp_path).conditional
     claim = Obligation(
         id='untested',
@@ -275,3 +307,88 @@ def test_a_possible_listener_type_alone_does_not_prove_a_projected_output(tmp_pa
 def test_no_empty_expectations():
     with pytest.raises(ValidationError, match='expectation'):
         Obligation(id='empty', why='A line number alone proves nothing.', line=1)
+
+
+class InstructionAuthor(Captured):
+    """One captured first response per source, including any unsupported clauses."""
+
+    replay_branches = False
+    answers = json.loads((FIXTURES / 'instructions.json').read_bytes())
+
+    def synthesize(self, prompt: str) -> str:
+        oid = json.loads(prompt.splitlines()[-1])['oracle_id']
+        key = next(k for k, v in CARDS.items() if v['oracle_id'] == oid)
+        self.calls.append(key)
+        row = self.answers[key]
+        assert sha256(prompt.encode()).hexdigest() == row['prompt_sha256']
+        return json.dumps(row['reply'])
+
+
+@pytest.mark.parametrize('key', CARDS)
+def test_instruction_author_meets_source_obligations(tmp_path: Path, key: str):
+    assert set(InstructionAuthor.answers) == set(CARDS)
+    assert not check_card(tmp_path, key, InstructionAuthor())
+
+
+def test_paid_sacrifice_reaches_only_the_damaged_creature(tmp_path: Path):
+    """The creature the source killed must be the creature the Spider damaged."""
+    cards = [source(k) for k in ('04-57', '04-49', '04-0', '05-0')]
+    author = InstructionAuthor()
+    materialize_card_edges(cards, backend=author, model_id='captured', store_dir=tmp_path)
+
+    def paths(damaged):
+        death = {
+            'victim': 1,
+            'actor': 'you',
+            'dealer': 2,
+            'dealer_controller': 'you',
+            'damaged': damaged,
+            'this_turn': True,
+        }
+        g = identify_engines({'cards': cards, 'death': death}, store_dir=tmp_path).conditional
+        return [
+            p.subject
+            for p in g.paths
+            if p.source.position == 0 and p.target.position == 2 and p.event == 'permanent-dies'
+        ]
+
+    assert paths(1) == [cards[1]['name']]
+    assert not paths(3)
+    assert len(author.calls) == len(cards)
+
+
+def test_each_authored_result_is_verified_or_marked_incomplete(tmp_path: Path):
+    """Delete one result without changing any other available instruction."""
+
+    class Delete(InstructionAuthor):
+        def synthesize(self, prompt: str) -> str:
+            packet = json.loads(super().synthesize(prompt))
+            if self.calls[-1] == key:
+                instructions = packet['instructions']
+                row = instructions[index]
+                row['effects'].pop(effect)
+                if not row['effects']:
+                    instructions.pop(index)
+            return json.dumps(packet)
+
+    missed = []
+    count = 0
+    for key, example in InstructionAuthor.answers.items():
+        reply = example['reply']
+        for index, instruction in enumerate(reply['instructions']):
+            for effect in range(len(instruction['effects'])):
+                count += 1
+                store = tmp_path / str(count)
+                try:
+                    findings = check_card(store, key, Delete())
+                except ValueError as error:
+                    assert 'unaccounted' in str(error) or 'mode' in str(error).lower(), str(error)
+                    continue
+                if findings:
+                    continue
+                line = instruction['line']
+                cached = load_store(store).cards[CARDS[key]['oracle_id']].extraction
+                if line not in cached.unsupported or line in reply['unsupported']:
+                    missed.append((key, line, index, effect))
+    assert not missed
+    assert count == 58

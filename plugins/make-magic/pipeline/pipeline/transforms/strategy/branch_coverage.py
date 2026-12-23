@@ -78,6 +78,7 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
     if not gaps and not conflicts:
         return result
     return Extraction(
+        headers=result.headers,
         branches=[b for b in result.branches if not b.output or b.output.event != conflicts.get(b.line)],
         unsupported=[*result.unsupported, *gaps],
         ignored=[n for n in result.ignored if n not in gaps],
@@ -90,10 +91,30 @@ def counter_kind(text: str) -> str | None:
     return next(iter(kinds)) if len(kinds) == 1 else None
 
 
+def entry_status(text: str) -> bool | None:
+    """Read only the printed status of a single placement. Never identify an action here.
+
+    "To" and "onto" have the same suffix. Multiple instructions or competing
+    destinations cannot safely supply the missing qualifier for a given object.
+    """
+    clause = text.lower().rpartition(' | ')[2].rstrip('.')
+    if '.' in clause or clause.count('the battlefield') != 1:
+        return None
+    if clause.endswith('to the battlefield tapped'):
+        return True
+    if clause.endswith('to the battlefield untapped'):
+        return False
+    return None
+
+
 def qualify_branch(branch: Branch, text: str) -> Branch:
     """Retain explicit occurrence predicates even if an author put them only in prose."""
     text = text.lower()
     output = branch.output
+    if output and output.destination == 'battlefield' and (status := entry_status(text)) is not None:
+        if branch.tapped is not None and branch.tapped != status:
+            raise ValueError('Return status conflicts with the printed destination')
+        branch = branch.model_copy(update={'tapped': status})
     if output and output.event == 'permanent-sacrificed' and 'sacrifices all other creatures' in text:
         # "Other" in a source instruction excludes its holder. A later
         # observer of the resulting sacrifice can itself be sacrificed.

@@ -27,6 +27,7 @@ class Endpoint(_Record):
     origin: Literal['hand', 'library', 'graveyard', 'exile', 'battlefield', 'stack'] | None = None
     destination: Literal['hand', 'battlefield', 'library', 'exile'] | None = None
     granted_keyword: RuleId | None = None
+    amount: int | None = Field(default=None, gt=0)
     grant_amount: int | None = Field(default=None, ge=1)
     ordinal: int | None = Field(default=None, ge=1)
     token: bool | None = None
@@ -70,9 +71,13 @@ class Endpoint(_Record):
             or self.subject not in ('self', 'deck')
         ):
             raise ValueError('A return destination needs a selected object from the graveyard')
+        if self.amount is not None and self.event != 'damage-dealt':
+            raise ValueError('Damage amount belongs to a damage Event')
         if self.granted_keyword and self.event != 'ability-granted':
             raise ValueError('A granted keyword needs an ability grant')
-        if (self.granted_keyword == 'fabricate') != (self.grant_amount is not None):
+        if self.grant_amount is not None and not self.granted_keyword:
+            raise ValueError('A printed keyword parameter requires the granted keyword')
+        if self.granted_keyword == 'fabricate' and self.grant_amount is None:
             raise ValueError('A Fabricate grant needs its printed amount')
         if self.subject == 'created':
             if not self.token_type or self.token is False or '//' in self.token_type:
@@ -86,6 +91,7 @@ class Branch(_Record):
     """One pairing on a numbered Oracle line. Parallel branches can share that line."""
 
     line: int = Field(ge=1)
+    payment: int | None = Field(default=None, ge=1)
     branch: str = Field(pattern=r'^[a-z][a-z0-9-]{0,79}$')
     trigger: Endpoint | None
     output: Endpoint | None
@@ -137,8 +143,12 @@ class Branch(_Record):
             if out or self.added_ability or self.quantity or self.tapped is not None:
                 raise ValueError('A token selection derives the copy from its chosen participant')
             return self
+        # A printed amount is evidence about this one result. Only a maker
+        # uses quantity for token multiplicity. Never unroll other Events.
+        amount = out and out.event in {'counter-placed', 'draw-a-card', 'lifegain', 'life-loss-drain'}
+        entry = out and out.destination == 'battlefield'
         if (
-            (self.rule or self.quantity or self.tapped is not None)
+            (self.rule or (self.quantity and not amount) or (self.tapped is not None and not entry))
             and not created
             and not (self.rule and not definition and not out)
         ):
@@ -217,6 +227,9 @@ class Extraction(_Record):
     """A complete response includes explicit gaps. A failed request is never a negative cache entry."""
 
     branches: list[Branch] = Field(max_length=128)
+    # Only the instruction itself attests to the header. A bullet referencing
+    # a line cannot establish that the author read the cost on that line.
+    headers: list[int] = Field(default_factory=list, max_length=128)
     unsupported: list[int]
     ignored: list[int] = Field(default_factory=list)
 
@@ -229,9 +242,10 @@ class Extraction(_Record):
     def unaccounted_lines(self, lines: list[str]) -> set[int]:
         """Missing numbers are distinguishable from explicit judgments about the source."""
         covered = {*self.unsupported, *self.ignored, *(b.line for b in self.branches)}
+        covered.update(self.headers)
         return set(range(1, len(lines) + 1)) - covered
 
-    def supported_branches(self, lines: list[str]) -> list[Branch]:
+    def supported_branches(self, lines: list[str], *, independent_effects: bool = False) -> list[Branch]:
         """A missing header blocks its whole list even when the author omitted the links."""
         if not self.unsupported:
             return self.branches
@@ -253,12 +267,23 @@ class Extraction(_Record):
             and b.line not in blocked_modes
             and (
                 b.line not in gaps
+                # The instruction contract splits supported outcomes from unrepresented
+                # siblings. Retain a direct keyword receipt. Never expand a partial
+                # activation or a keyword that would synthesize further instructions.
+                or (
+                    independent_effects
+                    and b.output is not None
+                    and b.output.granted_keyword is not None
+                    and b.output.granted_keyword != 'fabricate'
+                    and not b.mana
+                    and not b.rule
+                )
                 or (b.rule is None and b.mana is None and not (b.output and b.output.granted_keyword))
             )
         ]
 
     def validate_source(self, lines: list[str], events: set[str]) -> None:
-        claimed = {*self.unsupported, *(b.line for b in self.branches)}
+        claimed = {*self.headers, *self.unsupported, *(b.line for b in self.branches)}
         if claimed.intersection(self.ignored):
             raise ValueError('An ignored line cannot also be claimed')
         missing = self.unaccounted_lines(lines)
@@ -287,6 +312,10 @@ class Extraction(_Record):
                     raise ValueError('Selection lacks an explicit link to the sacrifice')
             if branch.ability_line:
                 header = branch.ability_line
+                if header in self.headers:
+                    prefix, colon, _ = lines[header - 1].partition(':')
+                    if colon and '{T}' in prefix and not (branch.cost and branch.cost.tap):
+                        raise ValueError('Modal header has an unaccounted tap payment')
                 if labels.setdefault((header, branch.mode), branch.line) != branch.line:
                     raise ValueError('Two different choices cannot share a mode identifier')
                 if '//' in lines[header - 1 : branch.line]:
@@ -304,14 +333,3 @@ class Extraction(_Record):
             for endpoint in (branch.trigger, branch.output):
                 if endpoint and endpoint.event not in events:
                     raise ValueError(f'Unknown Event {endpoint.event!r}')
-
-
-class CardRecord(_Record):
-    """Cache the intrinsic extraction only. Each deck derives participation afresh."""
-
-    oracle_id: str = Field(min_length=1)
-    fingerprint: str
-    extraction_version: int
-    model_id: str = Field(min_length=1)
-    lines: list[str]
-    extraction: Extraction

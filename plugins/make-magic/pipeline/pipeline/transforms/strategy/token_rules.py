@@ -32,12 +32,18 @@ class Cost(_Fact):
     mana: str | None = Field(default=None, pattern=r'^(\{[A-Z0-9/]+\})+$')
     tap: bool = False
     sacrifice_self: bool = False
+    discard: bool | Annotated[int, Field(gt=0)] = False
+    sacrifice_token: bool | None = None
     sacrifice: str | None = None
     life: int | None = Field(default=None, gt=0)
 
     @model_validator(mode='after')
     def known(self) -> Self:
-        if not (self.mana or self.tap or self.sacrifice_self or self.sacrifice is not None or self.life):
+        if self.sacrifice_token is not None and self.sacrifice is None:
+            raise ValueError('Token status requires a selected sacrifice')
+        if not (
+            self.mana or self.tap or self.discard or self.sacrifice_self or self.sacrifice is not None or self.life
+        ):
             raise ValueError('An empty cost is not evidence of a payment')
         return self
 
