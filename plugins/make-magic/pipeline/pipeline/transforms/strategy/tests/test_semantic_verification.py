@@ -10,7 +10,8 @@ from pydantic import ValidationError
 
 from pipeline.transforms.strategy.card_extraction import materialize_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
-from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify
+from pipeline.transforms.strategy.machine_vocab import load_store
+from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify, verify_inventory
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'semantic'
 CARDS = json.loads((FIXTURES / 'cards.json').read_bytes())
@@ -71,6 +72,23 @@ def source(k: str) -> dict:
     }
 
 
+# Direct effects outside the original projection obligations. Crew and the
+# power boost remain incomplete even when these visible results are present.
+DIRECT_EFFECTS = {
+    '05-31': {
+        2: [
+            ('became-tapped', 'self', 'you'),
+            ('recursion-from-graveyard', 'deck', 'you'),
+            ('counter-placed', 'deck', 'you'),
+        ],
+    },
+    '05-34': {
+        3: [('ability-activated', 'self', 'you')],
+        4: [('ability-activated', 'self', 'you'), ('type-granted', 'self', 'you')],
+    },
+}
+
+
 def check_card(tmp_path: Path, k: str, replay: Captured):
     claims = [row for row in CLAIMS if row['card'] == k]
     maker = {r['maker'] for r in claims if 'maker' in r}
@@ -96,6 +114,10 @@ def check_card(tmp_path: Path, k: str, replay: Captured):
             issues = verify(graph, 0, obligation)
             if issues:
                 failures[obligation.id] = issues
+        if not replay.replay_branches:
+            for line, expected in DIRECT_EFFECTS.get(k, {}).items():
+                if issues := verify_inventory(graph, 0, line, expected):
+                    failures[f'line-{line}-inventory'] = issues
     assert checked == {r['id'] for r in claims}
     return failures
 
@@ -333,3 +355,40 @@ def test_paid_sacrifice_reaches_only_the_damaged_creature(tmp_path: Path):
     assert paths(1) == [cards[1]['name']]
     assert not paths(3)
     assert len(author.calls) == len(cards)
+
+
+def test_each_authored_result_is_verified_or_marked_incomplete(tmp_path: Path):
+    """Delete one result without changing any other available instruction."""
+
+    class Delete(InstructionAuthor):
+        def synthesize(self, prompt: str) -> str:
+            packet = json.loads(super().synthesize(prompt))
+            if self.calls[-1] == key:
+                instructions = packet['instructions']
+                row = instructions[index]
+                row['effects'].pop(effect)
+                if not row['effects']:
+                    instructions.pop(index)
+            return json.dumps(packet)
+
+    missed = []
+    count = 0
+    for key, example in InstructionAuthor.answers.items():
+        reply = example['reply']
+        for index, instruction in enumerate(reply['instructions']):
+            for effect in range(len(instruction['effects'])):
+                count += 1
+                store = tmp_path / str(count)
+                try:
+                    findings = check_card(store, key, Delete())
+                except ValueError as error:
+                    assert 'unaccounted' in str(error) or 'mode' in str(error).lower(), str(error)
+                    continue
+                if findings:
+                    continue
+                line = instruction['line']
+                cached = load_store(store).cards[CARDS[key]['oracle_id']].extraction
+                if line not in cached.unsupported or line in reply['unsupported']:
+                    missed.append((key, line, index, effect))
+    assert not missed
+    assert count == 58

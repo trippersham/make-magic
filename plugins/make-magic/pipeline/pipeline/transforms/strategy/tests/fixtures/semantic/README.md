@@ -103,3 +103,9 @@ to model timing, the likelihood of assembly, arbitrary copied abilities or every
    reordering or equivalent filter. Update the inventory in the test after reviewing the delta.
 4. Keep a new blind evaluation separate from these fitted cases. A green replay says
    nothing about a new author response until it has been evaluated against independent claims.
+
+The deletion test removes each of 58 authored results separately, preserving its
+siblings. A rejection, a newly incomplete source line, or a failed independent check
+is required. Four deletions exposed gaps in the initial key. Three direct inventories
+now cover the finality counter, the Vehicle activation, and Crew. Keep the distinction
+between these fitted regression cases and fresh measurements on other mechanics.
