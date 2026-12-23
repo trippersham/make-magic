@@ -54,6 +54,15 @@ class Ability:
     base_mana: str | None = None
 
     @property
+    def object_id(self) -> str:
+        """The object with this ability can be distinct from the printed source."""
+        return f'token:{self.holder}' if self.holder else str(self.position)
+
+    def subject(self, cards: list[dict], tokens: dict[AbilityKey, dict]) -> dict:
+        """Use the same effective characteristics for Event guards and supporting actions."""
+        return tokens[self.holder] if self.holder else cards[self.position]
+
+    @property
     def binds_input(self) -> bool:
         """A selected spell is the implicit original unless the branch selects independently."""
         if self.relation:

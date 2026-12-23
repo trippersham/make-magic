@@ -275,7 +275,11 @@ The attribute reader uses the same catalog as printed cards. It never inherits
 the creator's tags. An unresolved or conditional copy may lack a definition.
 Use `holder` for the route that owns a token ability. Interpret the intrinsic
 ability's line in the token definition and follow the maker key to the printed
-source. Count printed positions for deck size and shared dependencies. See
+source. For a proliferate enablement on a token, the recipient has no deck
+position. Read its name from `subject`, its creation route from `target.holder`
+and the source position from `target.position`. Only uses on that same holder
+qualify. Untap reuse currently requires a printed recipient.
+Count printed positions for deck size and shared dependencies. See
 [ADR 0029](adr/0029-shared-mechanics.md) for the storage and identity rules.
 
 Run `uv run python -m pipeline.transforms.strategy.mechanic_inventory` for the

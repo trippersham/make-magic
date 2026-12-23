@@ -147,3 +147,17 @@ def test_spree_selections(tmp_path, name, totals):
     modes = sorted({a.mode for a in g.abilities if a.mode})
     costs = [g.casting_cost(0, c).total_mana for r in range(1, len(modes) + 1) for c in combinations(modes, r)]
     assert None not in costs and sorted(c for c in costs if c is not None) == totals
+
+
+def test_pridemate_receives_its_own_counters(tmp_path):
+    src = card('Growth', 'Sorcery', 'Proliferate.')
+    grow = action(end('proliferate', 'player'), kind='spell')
+    g = replay(tmp_path, 'Ajani, Strength of the Pride', extra=(src, grow))
+    [row] = g.enablements
+    assert (row.kind, row.subject, row.position, row.counter_type) == (
+        'proliferate',
+        "Ajani's Pridemate",
+        None,
+        '+1/+1',
+    )
+    assert row.target.holder == g.tokens[0].maker and row.target.position == 0

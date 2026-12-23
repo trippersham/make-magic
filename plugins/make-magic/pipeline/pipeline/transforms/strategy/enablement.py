@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Literal
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 if TYPE_CHECKING:
-    from pipeline.transforms.strategy.conditional_edges import Ability, Path
+    from pipeline.transforms.strategy.conditional_edges import Path
+    from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,7 @@ class Enablement:
     source: Ability
     target: Ability
     subject: str
-    position: int
+    position: int | None
     tap_role: Literal['cost', 'effect'] | None = None
     tap_path: Path | None = None
     counter_type: str | None = None
@@ -43,20 +44,27 @@ class Enablement:
         )
 
 
-def _controllers(ability: Ability, position: int, cards: list[dict], tap: Path | None = None) -> set[str]:
+def _controllers(
+    ability: Ability, position: int | None, cards: list[dict], tokens: dict[AbilityKey, dict], tap: Path | None = None
+) -> set[str]:
     """Intersect possible controllers across actions. A guard can narrow an 'either' endpoint."""
     from pipeline.transforms.strategy.conditional_edges import Observation
 
     out = ability.output
     if not out or out.subject not in ('self', 'deck'):
         return set()
-    obj, source = str(position), str(ability.position)
-    objects = {obj: cards[position], source: cards[ability.position]}
+    source = ability.object_id
+    # A self-placement on a token has no printed recipient. The maker
+    # position is still useful for provenance but cannot stand in for it.
+    obj = source if position is None else str(position)
+    objects = {source: ability.subject(cards, tokens)}
+    if position is not None:
+        objects[obj] = cards[position]
     holder = ''
     if tap:
-        holder = str(tap.target.position)
-        objects[holder] = cards[tap.target.position]
-    facts = {'object': obj, 'source': source, 'token': False, 'origin': out.origin, 'ordinal': out.ordinal}
+        holder = tap.target.object_id
+        objects[holder] = tap.target.subject(cards, tokens)
+    facts = {'object': obj, 'source': source, 'token': position is None, 'origin': out.origin, 'ordinal': out.ordinal}
     result = set()
     for actor in ('you', 'opponent'):
         obs = Observation(out.event, {**facts, 'actor': actor}, objects)
@@ -86,7 +94,7 @@ def _tap_role(path: Path) -> Literal['cost', 'effect'] | None:
     if path.producer.subject == 'deck':
         # Resetting the selected creature does not untap an independent
         # source that paid {T}. A granted ability has the creature as payer.
-        if '{t}' in cost and 'creature has "' not in cost and path.source.position != path.position:
+        if '{t}' in cost and 'creature has "' not in cost and path.source.object_id != str(path.position):
             return None
         if re.search(r'\btap an untapped ', cost) or ('{t}' in cost and 'creature has "' in cost):
             return 'cost'
@@ -98,13 +106,13 @@ def _tap_role(path: Path) -> Literal['cost', 'effect'] | None:
 # Only explicit placements on the source qualify. A move, generic counter,
 # reminder about proliferate or a mere threshold gives no evidence of a seed.
 _COUNTER = r'(charge|eon|age|\+1/\+1|-1/-1) counters?'
-_HOLDER = r'this (artifact|creature|land|enchantment|planeswalker|battle)'
+_HOLDER = r'this (artifact|creature|land|enchantment|planeswalker|battle|token)'
 _PUT = re.compile(r'(?:^|[,:.] )(?:you may )?put (?:an?|one|two|x) ' + _COUNTER + ' on ' + _HOLDER + r'\b')
 _ENTER = re.compile(_HOLDER + r' enters with (?:an?|one|two|x) ' + _COUNTER + r' on it\b')
 
 
-def _seed(ability: Ability, cards: list[dict]) -> str | None:
-    """Require both a self output and a matching printed recipient."""
+def _seed(ability: Ability, cards: list[dict], tokens: dict[AbilityKey, dict]) -> str | None:
+    """Require both a self output and a matching recipient."""
     if not ability.output or ability.output.subject != 'self':
         return None
     text = ability.evidence.lower()
@@ -112,7 +120,13 @@ def _seed(ability: Ability, cards: list[dict]) -> str | None:
     if len(placements) != 1:
         return None
     kind, holder = placements[0]
-    if compile_fragment(f't:{holder}')(cards[ability.position]) and _controllers(ability, ability.position, cards):
+    matched = (
+        ability.holder is not None
+        if holder == 'token'
+        else compile_fragment(f't:{holder}')(ability.subject(cards, tokens))
+    )
+    position = None if ability.holder else ability.position
+    if matched and _controllers(ability, position, cards, tokens):
         return kind
     return None
 
@@ -136,14 +150,21 @@ def _uses(ability: Ability, kind: str) -> bool:
     return False
 
 
-def enablements(abilities: tuple[Ability, ...], paths: tuple[Path, ...], cards: list[dict]) -> tuple[Enablement, ...]:
+def enablements(
+    abilities: tuple[Ability, ...],
+    paths: tuple[Path, ...],
+    cards: list[dict],
+    *,
+    tokens: dict[AbilityKey, dict] | None = None,
+) -> tuple[Enablement, ...]:
     """Report a possible second tap and support for an already present counter, never a trigger or loop."""
     outputs: dict[str, list[Ability]] = defaultdict(list)
-    holders: dict[int, list[Ability]] = defaultdict(list)
+    tokens = tokens or {}
+    holders: dict[str, list[Ability]] = defaultdict(list)
     for ability in abilities:
         if ability.output:
             outputs[ability.output.event].append(ability)
-            holders[ability.position].append(ability)
+            holders[ability.object_id].append(ability)
 
     rows = []
     resets = [a for a in outputs['untap'] if _untaps(a)]
@@ -153,9 +174,9 @@ def enablements(abilities: tuple[Ability, ...], paths: tuple[Path, ...], cards: 
                 continue
             if not (role := _tap_role(path)):
                 continue
-            actors = _controllers(path.source, path.position, cards, path)
+            actors = _controllers(path.source, path.position, cards, tokens, path)
             for reset in resets:
-                if actors & _controllers(reset, path.position, cards):
+                if actors & _controllers(reset, path.position, cards, tokens):
                     rows.append(Enablement('untap-reuse', reset, path.source, path.subject, path.position, role, path))
 
     # A player output with guards needs facts outside the printed counter recipient.
@@ -166,10 +187,18 @@ def enablements(abilities: tuple[Ability, ...], paths: tuple[Path, ...], cards: 
     ]
     if sources:
         for seed in outputs['counter-placed']:
-            if kind := _seed(seed, cards):
-                uses = tuple(a for a in holders[seed.position] if _uses(a, kind))
+            if kind := _seed(seed, cards, tokens):
+                uses = tuple(a for a in holders[seed.object_id] if _uses(a, kind))
                 for source in sources:
                     rows.append(
-                        Enablement('proliferate', source, seed, seed.card, seed.position, counter_type=kind, uses=uses)
+                        Enablement(
+                            'proliferate',
+                            source,
+                            seed,
+                            seed.subject(cards, tokens)['name'],
+                            None if seed.holder else seed.position,
+                            counter_type=kind,
+                            uses=uses,
+                        )
                     )
     return tuple(rows)

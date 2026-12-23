@@ -255,12 +255,6 @@ def _qualifies(
     token = participant is not None and participant[0] == 'token'
 
     # Creator, holder and affected object have distinct identities even on the same Oracle line.
-    def identity(ability: Ability) -> str:
-        return f'token:{ability.holder}' if ability.holder else str(ability.position)
-
-    def actual(ability: Ability) -> dict:
-        return holders[ability.holder] if ability.holder else cards[ability.position]
-
     key = (
         f'token:{participant[1]}'
         if participant and token
@@ -268,8 +262,8 @@ def _qualifies(
         if path.position is not None
         else out.subject
     )
-    source, listener = identity(path.source), identity(path.target)
-    objects = {source: actual(path.source), listener: actual(path.target), key: subject}
+    source, listener = path.source.object_id, path.target.object_id
+    objects = {source: path.source.subject(cards, holders), listener: path.target.subject(cards, holders), key: subject}
     if path.support and path.support.output and path.support.output.event == 'token-created':
         owner = path.support.output.actor
         if owner != 'either' and out.actor not in ('either', owner):
@@ -301,11 +295,11 @@ def _qualifies(
             port = ability.output
             if not port:
                 return False
-            participant = identity(ability)
+            participant = ability.object_id
             context = Observation(
                 port.event,
                 {**facts, 'source': participant, 'origin': zone, 'ordinal': port.ordinal},
-                {**objects, participant: actual(ability)},
+                {**objects, participant: ability.subject(cards, holders)},
             )
             return context.check(port, holder=listener, producer=True)
 
@@ -554,7 +548,7 @@ def conditional_graph(
         tuple(unresolved),
         tuple(incomplete),
         refs,
-        enablements(refs, bound, cards),
+        enablements(refs, bound, cards, tokens=subjects),
         tuple(derived),
         definitions_with_attributes,
     )

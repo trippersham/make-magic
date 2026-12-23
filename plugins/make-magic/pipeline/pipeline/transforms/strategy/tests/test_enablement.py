@@ -9,6 +9,7 @@ from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.conditional_edges import Ability, Path
 from pipeline.transforms.strategy.enablement import enablements
+from pipeline.transforms.strategy.event_evidence import AbilityKey
 
 KILO = 'Kilo, Apogee Mind'
 FREED = 'Freed from the Real'
@@ -264,3 +265,24 @@ def test_resetting_one_permanent_does_not_also_reset_a_second_payer(text: str):
     other = replace(TAPPER, evidence=text, position=3)
     hit = replace(HIT, source=other)
     assert not enablements((PROLIFERATE, other, UNTAP), (hit,), CARDS)
+
+
+def test_a_shared_position_cannot_pool_counter_payoffs_across_holders():
+    token = (2, 1, 'maker')
+    second = (2, 1, 'different-maker')
+    seed = replace(CHARGE, holder=token)
+    payoff = replace(WIN, holder=token)
+    sibling = replace(WIN, holder=second)
+    subjects: dict[AbilityKey, dict] = {
+        token: {'type_line': 'Artifact', 'name': 'First'},
+        second: {'type_line': 'Artifact', 'name': 'Second'},
+    }
+    rows = enablements((PROLIFERATE, CHARGE, WIN, seed, payoff, sibling), (), CARDS, tokens=subjects)
+    assert [(r.position, r.subject, r.uses) for r in rows] == [(2, REACTOR, (WIN,)), (None, 'First', (payoff,))]
+
+
+def test_self_untap_on_token_cannot_untap_its_maker():
+    token = (0, 1, 'maker')
+    untap = replace(UNTAP, position=0, holder=token, output=output('untap'), evidence='{U}: Untap this creature.')
+    subjects: dict[AbilityKey, dict] = {token: {'type_line': 'Creature', 'name': 'Stand-in'}}
+    assert enablements((PROLIFERATE, TAPPER, untap), (HIT,), CARDS, tokens=subjects) == ()
