@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, definitions
 
 
 class _Record(BaseModel):
@@ -58,8 +59,8 @@ class Endpoint(_Record):
             raise ValueError('A player has no card characteristics')
         if (self.event == 'type-granted') != bool(self.granted_type):
             raise ValueError('Only a type grant declares an additional subtype')
-        if self.granted_type and self.subject != 'deck':
-            raise ValueError('A type grant needs eligible deck objects')
+        if self.granted_type and self.subject not in ('deck', 'self'):
+            raise ValueError('A type grant needs a holder or eligible deck objects')
         if self.subject == 'created':
             if not self.token_type or self.token is False or '//' in self.token_type:
                 raise ValueError('A created token needs its own effective type line')
@@ -77,6 +78,70 @@ class Branch(_Record):
     output: Endpoint | None
     relation: Literal['same', 'copy', 'independent', 'modify'] | None = None
     conditions: list[str] = Field(default_factory=list, max_length=16)
+
+    rule: RuleId | None = None
+    added_ability: RuleId | None = None
+    quantity: int | None = Field(default=None, ge=1)
+    tapped: bool | None = None
+    cost: Cost | None = None
+    mana: Mana | None = None
+    ability_line: int | None = Field(default=None, ge=1)
+    mode: RuleId | None = None
+
+    @model_validator(mode='after')
+    def check_instruction(self) -> Self:
+        out = self.output
+        created = out is not None and out.event == 'token-created'
+        definition = definitions().get(self.rule) if self.rule else None
+        if self.ability_line and (self.ability_line > self.line or not self.mode):
+            raise ValueError('A mode must identify its common ability header')
+        if self.mana and (
+            self.cost
+            or not out
+            or not (
+                (out.event == 'ability-granted' and out.subject == 'deck')
+                or (out.event == 'mana-produced' and out.subject == 'self')
+            )
+        ):
+            raise ValueError('A mana activation must name the holder and carry its own cost')
+        if definition and definition.selection:
+            if out or self.added_ability or self.quantity or self.tapped is not None:
+                raise ValueError('A token selection derives the copy from its chosen participant')
+            return self
+        if (
+            (self.rule or self.quantity or self.tapped is not None)
+            and not created
+            and not (self.rule and not definition and not out)
+        ):
+            raise ValueError('Token parameters require a token instruction')
+        if definition:
+            if not out or out.subject != 'created':
+                raise ValueError('Expected a created token')
+            if definition.trigger and (not self.trigger or self.trigger.event != definition.trigger):
+                raise ValueError('Wrong trigger for the referenced instruction')
+            if definition.type_line:
+                if definition.trigger and self.trigger and self.trigger.subject != 'self':
+                    raise ValueError('The intrinsic entry ability belongs to this permanent')
+                if (
+                    out.token_type != definition.type_line
+                    or out.token_colors
+                    or out.token_power not in (None, definition.power)
+                    or out.token_toughness not in (None, definition.toughness)
+                ):
+                    raise ValueError('Conflicting predefined token characteristics')
+            elif not self.trigger or self.trigger.subject not in ('other', 'any', 'self'):
+                raise ValueError('Object copy needs a trigger participant')
+        if self.trigger and self.trigger.event == 'permanent-dies':
+            for guard in self.trigger.guards:
+                if guard.slot == 'dealer' and guard.bind.get('damaged') != '$object':
+                    raise ValueError('Damage evidence must bind the victim of this death')
+        if self.added_ability:
+            if not self.rule or (definition and definition.type_line) or not out:
+                raise ValueError('Only a modified copy can acquire an explicit activation')
+            added = definitions().get(self.added_ability)
+            if added and (not added.life or added.type_line != out.token_type):
+                raise ValueError('Unsupported activation on a modified copy')
+        return self
 
     @model_validator(mode='after')
     def check_direction(self) -> Self:
@@ -101,7 +166,7 @@ class Branch(_Record):
                 raise ValueError('A modifier only changes an existing placement')
         if self.output and self.output.event == 'counter-modified' and self.relation != 'modify':
             raise ValueError('An independent output cannot modify an existing placement')
-        if not self.trigger and not self.output:
+        if not self.trigger and not self.output and not self.rule:
             raise ValueError('A branch needs an input or an output')
         if self.trigger and self.trigger.subject in ('deck', 'created'):
             raise ValueError('A trigger filters an existing participant')
@@ -111,7 +176,7 @@ class Branch(_Record):
             self.output
             and self.output.subject in ('deck', 'self')
             and self.output.token
-            and not (self.output.subject == 'deck' and self.output.event == 'permanent-sacrificed')
+            and not (self.output.subject == 'deck' and self.output.event in ('permanent-sacrificed', 'ability-granted'))
         ):
             raise ValueError('A printed card cannot supply a token')
         if self.output and self.output.subject in ('any', 'other'):
@@ -142,7 +207,40 @@ class Extraction(_Record):
         for line in claimed.union(self.ignored):
             if not 1 <= line <= len(lines):
                 raise ValueError(f'Missing source line {line}')
+        modes: dict[int, Cost | None] = {}
+        labels: dict[tuple[int, str | None], int] = {}
+        sacrifices = {b.line for b in self.branches if b.output and b.output.event == 'permanent-sacrificed'}
         for branch in self.branches:
+            row = definitions().get(branch.rule) if branch.rule else None
+            if row and row.selection:
+                # Inline alternatives share their line. Standalone modes must
+                # identify the header carrying their common payment.
+                if (
+                    branch.mode
+                    and not branch.ability_line
+                    and not any(b.line == branch.line and b.mode and b.mode != branch.mode for b in self.branches)
+                ):
+                    raise ValueError('Mode missing its header')
+                if branch.line in sacrifices and (
+                    not branch.cost or (branch.cost.sacrifice is None and not branch.cost.sacrifice_self)
+                ):
+                    raise ValueError('Selection lacks an explicit link to the sacrifice')
+            if branch.ability_line:
+                header = branch.ability_line
+                if labels.setdefault((header, branch.mode), branch.line) != branch.line:
+                    raise ValueError('Two different choices cannot share a mode identifier')
+                if '//' in lines[header - 1 : branch.line]:
+                    raise ValueError('Mode header cannot cross face boundaries')
+                if header in self.ignored or any(
+                    b.cost and b.cost != branch.cost for b in self.branches if b.line == header
+                ):
+                    raise ValueError('Missing or inconsistent modal payment')
+                if modes.setdefault(header, branch.cost) != branch.cost:
+                    raise ValueError('Inconsistent payment across modes')
+                if lines[header - 1].partition(' | ')[0] != lines[branch.line - 1].partition(' | ')[0] and any(
+                    ' | ' in lines[i - 1] for i in (header, branch.line)
+                ):
+                    raise ValueError('Mode header cannot belong to another face')
             for endpoint in (branch.trigger, branch.output):
                 if endpoint and endpoint.event not in events:
                     raise ValueError(f'Unknown Event {endpoint.event!r}')

@@ -19,6 +19,7 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
 from pipeline.transforms.strategy.card_rules import CardRecord, Extraction
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
+from pipeline.transforms.strategy.token_rules import definitions
 
 _PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
 
@@ -75,6 +76,8 @@ def extraction_prompt(data: dict) -> str:
     """Give the author source lines, the allowed vocabulary and no proposed pairings."""
     rules = _PROMPT.read_text(encoding='utf-8')
     events = sorted(set(load_assets().events) | EXTRA_EVENTS)
+    catalog = {key: row.model_dump(exclude_none=True, exclude_defaults=True) for key, row in definitions().items()}
+    rules += '\nAvailable definitions (CR references): ' + json.dumps(catalog, separators=(',', ':'))
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
 
 

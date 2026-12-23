@@ -116,3 +116,19 @@ value ([0008]).
 
 For source-scoped inference, extract the branches and their filters together. The reusable attribute gate remains responsible for claims across cards.
 See [ADR 0028](0028-conditional-event-edges.md) for coverage and replay semantics.
+
+### Cited token instructions
+
+For an intrinsic card branch, extract the instruction, its numbered source, local parameters
+and any exception together. A named definition supplies the shared characteristics and
+activations. This extends native derivation with reviewed rows in
+[`token_rules.json`](../../pipeline/pipeline/transforms/strategy/data/token_rules.json).
+The author cites a key. The author never expands reminder text into an activation on
+the creator. Keep the definition of the activation separate from the existence of
+an artifact subtype. A modified copy needs explicit evidence for an added activation.
+
+[The offline source sync](../../pipeline/pipeline/transforms/strategy/sync_rule_sources.py)
+imports the official artifact subtype list and clause digests. A review digest binds each
+interpretation to its exact inputs. This detects drift. Human or independent source review
+and positive and negative examples establish the interpretation. Never interpret prose
+to bridge a missing definition at graph read time. See [ADR 0028](0028-conditional-event-edges.md).

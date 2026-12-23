@@ -1,0 +1,288 @@
+"""Bind verified token instructions to holders before the ordinary Event join.
+
+A token row stands for the output of one branch, with multiplicity. No copy
+closure is needed for token selection. Copying an eligible template supplies
+the same copiable values, regardless of how many times the action repeats.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from pipeline.transforms.strategy.bindings import conjunction
+from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
+from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.token_rules import Definition, Life, Mana, definitions
+
+
+class Death(BaseModel):
+    """Optional evidence for one death. All references are zero-based deck positions."""
+
+    model_config = ConfigDict(strict=True, extra='forbid', frozen=True)
+    victim: int = Field(ge=0)
+    actor: Literal['you', 'opponent'] | None = None
+    dealer: int | None = Field(default=None, ge=0)
+    damaged: int | None = Field(default=None, ge=0)
+    dealer_controller: Literal['you', 'opponent'] | None = None
+    this_turn: bool | None = None
+
+    def observe(self, cards: list[dict]) -> Observation:
+        facts = self.model_dump(exclude_none=True)
+        facts['object'] = facts.pop('victim')
+        objects = {}
+        for role in ('object', 'dealer', 'damaged'):
+            if role in facts:
+                index = facts[role]
+                if index >= len(cards):
+                    raise ValueError(f'{role} lies outside the deck')
+                facts[role] = str(index)
+                objects[str(index)] = cards[index]
+        return Observation('permanent-dies', facts, objects)
+
+
+@dataclass(frozen=True)
+class ManaRoute:
+    """The maker supplies an intrinsic ability. A continuous grant has a different source."""
+
+    source: AbilityKey
+    ability: Mana
+
+
+@dataclass(frozen=True)
+class Token:
+    """A created holder with provenance. An original can be a deck object or a token maker."""
+
+    maker: AbilityKey
+    type_line: str
+    actor: Literal['you', 'opponent', 'either']
+    quantity: int | None
+    tapped: bool | None
+    rules: tuple[str, ...]
+    power: int | None
+    toughness: int | None
+    keywords: tuple[str, ...] = ()
+    original: int | AbilityKey | None = None
+    mana: tuple[ManaRoute, ...] = ()
+    life: Life | None = None
+
+    colors: tuple[str, ...] | None = None
+    mana_value: float | None = None
+    name: str | None = None
+    unresolved_rule: bool = False
+
+    def subject(self) -> dict:
+        """Only copiable characteristics may qualify filters on the new holder."""
+        return {
+            'name': self.name or self.type_line,
+            'type_line': self.type_line,
+            'power': self.power,
+            'toughness': self.toughness,
+            'cmc': self.mana_value,
+            'colors': list(self.colors) if self.colors is not None else None,
+        }
+
+    def can_pay_sacrifice(self, result: Ability) -> bool | None:
+        """Check the object for a single sacrifice requirement, not the entire payment."""
+        if self.unresolved_rule or not result.cost or result.cost.sacrifice is None:
+            return None
+        return conjunction(
+            (
+                None if self.actor == 'either' else self.actor == 'you',
+                compile_fragment(result.cost.sacrifice)(self.subject()),
+            )
+        )
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One surviving object as seen by a selection at resolution."""
+
+    card: dict
+    actor: Literal['you', 'opponent', 'either'] | None
+    token: bool | None
+    maker: AbilityKey | None = None
+
+
+def selection_result(
+    action: Ability, remaining: list[Candidate] | None, *, paid: bool | None = None, mode: str | None = None
+) -> bool | None:
+    """Can this instruction copy any of the supplied survivors?
+
+    None means missing evidence. An empty list asserts that none survived.
+    A payment premise covers the cost on this branch only.
+    """
+    rule = definitions().get(action.rule or '')
+    if not rule or not rule.selection:
+        return None
+    if paid is False:
+        return False
+    checks = []
+    if action.mode:
+        checks.append(None if mode is None else mode == action.mode)
+    if action.cost or action.ability_line:
+        checks.append(paid)
+    match = None if remaining is None else False
+    for obj in remaining or ():
+        result = conjunction(
+            (
+                obj.token,
+                True if action.template is None else None if obj.maker is None else obj.maker == action.template,
+                None if obj.actor in (None, 'either') else obj.actor == rule.controller,
+                compile_fragment(rule.selection)(obj.card),
+            )
+        )
+        if result is True:
+            match = True
+            break
+        if result is None:
+            match = None
+    return conjunction((*checks, match))
+
+
+def _granted(token: Token, grants: list[Ability]) -> tuple[ManaRoute, ...]:
+    routes = []
+    for grant in grants:
+        if not grant.output or not grant.mana:
+            continue
+        holder = str(grant.position)
+        obs = Observation(
+            grant.output.event,
+            {'source': holder, 'object': 'token', 'actor': token.actor, 'token': True, 'origin': 'battlefield'},
+            {'token': token.subject()},
+        )
+        if obs.check(grant.output, holder=holder, producer=True) is True:
+            routes.append(ManaRoute(grant.key, grant.mana))
+    return tuple(routes)
+
+
+def _inherited(source: Ability, victim: int, refs: list[Ability]) -> list[Ability]:
+    """Rebind supported self-entry effects to the new object, never the dead creature."""
+    result = []
+    for ref in refs:
+        trigger = ref.trigger
+        if ref.position != victim or not trigger or trigger.subject != 'self':
+            continue
+        if trigger.event not in ('creature-enters-battlefield', 'permanent-enters-battlefield', 'artifact-enters'):
+            continue
+        if not ref.output or ref.output.subject != 'player' or ref.binds_input:
+            continue
+        result.append(
+            replace(
+                ref, holder=source.key, trigger=trigger.model_copy(update={'event': 'permanent-enters-battlefield'})
+            )
+        )
+    return result
+
+
+def expand_tokens(
+    refs: list[Ability], cards: list[dict], observation: Observation | None
+) -> tuple[list[Ability], list[Token], set[int]]:
+    """Derive one step of copy selection from original makers, then let the graph project entry."""
+    catalog = definitions()
+    grants = [a for a in refs if a.mana and a.output and a.output.event == 'ability-granted' and not a.trigger]
+    abilities = []
+    tokens = []
+    gaps = set()
+    makers: list[tuple[Ability, Token]] = []
+    selections: list[tuple[Ability, Definition]] = []
+    for source in refs:
+        rule = catalog.get(source.rule) if source.rule else None
+        added = catalog.get(source.added_ability) if source.added_ability else None
+        if (source.rule and not rule) or (source.added_ability and not added):
+            gaps.add(source.position)
+        if rule and rule.selection:
+            selections.append((source, rule))
+            abilities.append(source)
+            continue
+        out = source.output
+        if not out or out.event != 'token-created' or not out.token_type:
+            abilities.append(source)
+            continue
+        original = None
+        if rule and rule.type_line:
+            out = out.model_copy(
+                update={'token_power': rule.power, 'token_toughness': rule.toughness, 'token_colors': []}
+            )
+            source = replace(source, output=out)
+        elif observation and source.trigger and source.trigger.event == observation.event:
+            match = observation.check(source.trigger, holder=str(source.position))
+            if match is False:
+                abilities.append(replace(source, output=None))
+                continue
+            if match is True and rule:
+                original = int(observation.facts['object'])
+                abilities.extend(_inherited(source, original, refs))
+        intrinsic = (ManaRoute(source.key, rule.mana),) if rule and rule.mana else ()
+        copied = cards[original] if original is not None else {}
+        colors = copied.get('colors', out.token_colors)
+        token = Token(
+            maker=source.key,
+            type_line=out.token_type or '',
+            actor=out.actor,
+            quantity=source.quantity,
+            tapped=source.tapped,
+            rules=tuple(rule.clauses if rule else ()) + tuple(added.clauses if added else ()),
+            power=out.token_power,
+            toughness=out.token_toughness,
+            keywords=tuple(rule.keywords if rule else ()),
+            original=original,
+            mana=intrinsic,
+            life=added.life if added else rule.life if rule else None,
+            colors=tuple(colors) if colors is not None else None,
+            mana_value=copied.get('cmc') if not rule or not rule.type_line else 0,
+            name=copied.get('name'),
+            unresolved_rule=source.rule is not None and rule is None,
+        )
+        token = replace(token, mana=intrinsic + _granted(token, grants))
+        tokens.append(token)
+        if token.unresolved_rule:
+            # Preserve the cited payment, type and independent grants for inspection.
+            # The unverified instruction cannot support a join or another selection.
+            abilities.append(replace(source, trigger=None, output=None))
+        else:
+            abilities.append(source)
+            makers.append((source, token))
+
+    for selection, rule in selections:
+        for maker, token in makers:
+            out = maker.output
+            assert out
+            # Enumerate possibilities under the stated mode and payment. Keep
+            # those prerequisites on the resulting branch for every consumer.
+            obj = Candidate(token.subject(), token.actor, True)
+            match = selection_result(selection, [obj], paid=True, mode=selection.mode)
+            if match is None:
+                gaps.add(selection.position)
+            if match is not True:
+                continue
+            produced = replace(
+                selection,
+                branch=f'{selection.branch}@{maker.key}',
+                template=maker.key,
+                output=out.model_copy(
+                    update={'actor': 'you', 'origin': None, 'ordinal': None, 'guards': [], 'fragment': ''}
+                ),
+                quantity=1,
+                conditions=(
+                    *selection.conditions,
+                    *maker.conditions,
+                    f'A token from {maker.card} ({maker.branch}) must remain under your control.',
+                ),
+            )
+            abilities.append(produced)
+            tokens.append(
+                replace(
+                    token,
+                    maker=produced.key,
+                    quantity=1,
+                    tapped=None,
+                    original=maker.key,
+                    rules=(*rule.clauses, *token.rules),
+                    mana=tuple(ManaRoute(produced.key, r.ability) for r in token.mana if r.source == maker.key)
+                    + _granted(token, grants),
+                )
+            )
+    return abilities, tokens, gaps

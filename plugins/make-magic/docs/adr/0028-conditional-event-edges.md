@@ -98,3 +98,31 @@ Spellbook records retain their JSONL format and independent verification lifecyc
 
 See the [consumer contract](../strategy-engine-output-contract.md#conditional-event-paths)
 for opt-in extraction, deterministic replay and correction.
+
+## Token holders and conditional copies
+
+A creator and the object it creates can pay different costs. A token row describes
+a holder template per producing branch, with multiplicity. Trace an intrinsic mana
+route to the maker and rule. Trace a continuous grant to its own branch. A spell
+filter belongs to that mana route. Two routes requiring the same tap are alternatives.
+
+An activated choice references its header and mode. Require consistent known payments.
+A selection copies one eligible surviving template at a time. This finite expansion
+preserves alternative sources without taking a transitive closure of copies of copies.
+Use the normal Event join for entry. Do not pool modes, assume that a cost was paid,
+or interpret a return path as proof of a repeatable combo.
+
+A death observation binds the victim and damage participants on both sides of the join.
+Use the trigger's guards, including identity, control and the supplied turn relation.
+Derive supported inherited self-entry branches only on a positive match. Their printed
+source is still the original card. Their holder is the newly created token. Check
+external listeners against the resulting types. Keep spell copying separate. Contradicted
+inputs suppress the result even if a definition is unavailable. Missing evidence can
+leave an explicit replacement type visible as a conditional template without certifying
+the inherited ability. Withhold expansion of a partial instruction on a disputed line.
+
+These are deck-local derivations on the unified Event graph. CardAttributes, Event
+identity, parity fixtures and Engine election use the existing contracts. The
+[consumer guide](../strategy-engine-output-contract.md#token-evidence) describes the
+supported slice and its limits. Run `pytest -k 'rule_derivation or rule_sources or selected_face'`
+from the pipeline package to exercise the controls.

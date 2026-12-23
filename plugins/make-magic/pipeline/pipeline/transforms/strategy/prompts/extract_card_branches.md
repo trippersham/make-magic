@@ -101,3 +101,42 @@ For a line reading "Whenever you cast a blue spell, draw a card." the complete r
 ```
 
 Keep the separate CardAttribute membership query out of the Event participant fragment.
+
+## Typed payments, token definitions and copies
+
+The following additional branch fields are supported. Only cite the definition keys supplied below.
+Do not expand reminder text as an ability of the creator. Use a separate branch for each distinct
+outcome, including alternatives on one line, with these additional fields when applicable.
+
+- On creation use output token-created, subject created, fragment "", actor the token controller.
+  Set branch fields `quantity` (positive integer per resolution if fixed), `tapped` (boolean if specified),
+  and `rule` for a matching predefined token. Copy its EXACT token_type from the definition's type_line.
+  Never put quantity, tapped or rule inside output. No rule for an ordinary custom token.
+- Own Fabricate N has two branches with self creature-enters-battlefield trigger. Give its token branch
+  rule "fabricate", mode "tokens" and quantity N. Give its counter placement mode "counters".
+  A grant of fabricate is an ability-granted output only.
+- For populate emit a branch with rule "populate" and output null. Do not guess a token or supply
+  the selection yourself. For Choose one, put the mode's own number in line, put the header line
+  number in ability_line, and use a short mode slug. Repeat the identical cost on each mode.
+  The header may have its own payment branches. Account for every line.
+- Record known activation or required sacrifice payments in branch `cost`. Its only keys are mana
+  (literal symbols like "{2}{B}"), tap (true if this holder taps), sacrifice_self (true if the holder
+  is sacrificed), sacrifice (pasteable filter on another object to sacrifice, e.g. "t:creature -t:demon"),
+  life (positive integer). Include cost on the result it pays for, including "if you do". Still emit
+  separate became-tapped and permanent-sacrificed payment branches when applicable.
+- For a simple tap mana activation attach `mana` to its mana-produced self output branch OR, if this
+  card grants the activation, to its ability-granted deck output branch. Set token:true on the latter
+  output if restricted to tokens. Example branch field: "mana":{"symbol":"U","cost":{"tap":true}}.
+  The cost here belongs ONLY inside mana, never also in branch cost. Valid symbol is W U B R G C or
+  any-color. Optional spell_filter is a Scryfall fragment restricting spells. Never emit any of this
+  for abilities supplied by a predefined token definition. Never turn a grant into a tap by the grantor.
+- For a modified token copy of the creature that dies, use rule "copy", relation "independent", trigger
+  permanent-dies with the appropriate creature fragment and actor, output token-created with the
+  replacement type line. If the exception explicitly adds a matching life activation, cite its
+  definition key in branch field added_ability. A type alone grants no activation. When a damage
+  prerequisite applies, put this guard on the death trigger, using the actual damage source type:
+  {"slot":"dealer","fragment":"t:warrior","bind":{"damaged":"$object","this_turn":true,"dealer_controller":"you"}}.
+  Do not apply the source type to the victim. Mark any unrepresentable exception unsupported.
+- Self-entry triggers have fragment "" (including "this creature"). Separate each opponent's loss
+  (life-loss-drain) from your gain (lifegain). For return from graveyard specify origin graveyard on
+  the returning output. Keep the activation payment attached to that output.

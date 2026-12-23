@@ -5,12 +5,14 @@ caller selects an object and a face, and missing characteristics stay unknown.
 Event participants and conditions belong outside this language.
 """
 
+import json
 import math
 import operator
 import re
 from collections import deque
 from collections.abc import Callable, Mapping
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from pipeline.transforms.strategy.tribes import _CREATURE_TYPES_BY_LOWER
@@ -34,7 +36,8 @@ _CARD_TYPES = {
 }
 _SUPERTYPES = {'basic', 'legendary', 'snow', 'world'}
 _LAND_TYPES = {'desert', 'forest', 'island', 'mountain', 'plains', 'swamp'}
-_OTHER_SUBTYPES = {'aura', 'clue', 'equipment', 'food', 'treasure', 'vehicle'}
+_SOURCES = json.loads((Path(__file__).parent / 'data' / 'rule_sources.json').read_bytes())
+_OTHER_SUBTYPES = {'aura'} | {s.lower() for s in _SOURCES['artifact_types']}
 _HEAD_TERMS = _CARD_TYPES | _SUPERTYPES | {'token'}
 _TYPES = _CARD_TYPES | _SUPERTYPES | _LAND_TYPES | _OTHER_SUBTYPES | _CREATURE_TYPES_BY_LOWER.keys()
 _FIELDS = {'mv': 'cmc', 'pow': 'power', 'tou': 'toughness'}

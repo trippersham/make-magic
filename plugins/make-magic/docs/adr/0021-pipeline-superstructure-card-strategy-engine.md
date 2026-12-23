@@ -168,3 +168,16 @@ strategy quotient.
 
 Phase A records a complete source response under its input fingerprint and extraction version. Phase B qualifies the interactions against each deck without calling a model.
 See [ADR 0028](0028-conditional-event-edges.md) for coverage and replay semantics.
+
+### Reusing extracted instructions
+
+Version 4 of card extraction adds named token references, local counts and tap status,
+costs, mana activations, modal headers and explicit copy exceptions. A v3 record cannot
+supply these facts. Preserve historical snapshots separately and hydrate explicitly in
+a new store for comparison. The shared CardAttribute JSONL format is unchanged.
+
+Derivation version 2 binds definitions and participants locally. Re-evaluate compatible
+records after a definition change. A new identification task or a different prompt
+requires an extraction version change. Neither the selected face nor a supplied
+occurrence belongs in the cached card fingerprint. Those facts vary between queries.
+See the [input and output examples](../strategy-engine-output-contract.md#token-evidence).
