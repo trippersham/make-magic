@@ -13,13 +13,13 @@ selected faces, rule expansion, participant checks and graph traversal are produ
 
 ## Replaying the instruction contract
 
-Each entry in [instructions.json](instructions.json) contains a first JSON reply and the digest
+Each entry in [instructions-v7.json](instructions-v7.json) contains a first JSON reply and the digest
 of the complete production prompt for a card in [cards.json](cards.json). The study used
 isolated GPT-6.3 Astra authors at high reasoning effort. They received a single public card
 and the production prompt. The harness saved the reply before reading the independent key.
 A digest mismatch requires a new evaluation. Editing a reply in place erases the experiment.
 
-Extraction version 6 stores the numbered instructions. The graph expands them deterministically
+Extraction version 7 stores the numbered instructions. The graph expands them deterministically
 at read time. Keep a cost on the result it enables. A discard and the resulting draw share a
 payment identity, while an unconditional gain on the same line has none. An edge describes a
 possible interaction. No choice history, hand size or elapsed turn is required. A printed amount
@@ -104,8 +104,28 @@ to model timing, the likelihood of assembly, arbitrary copied abilities or every
 4. Keep a new blind evaluation separate from these fitted cases. A green replay says
    nothing about a new author response until it has been evaluated against independent claims.
 
-The deletion test removes each of 58 authored results separately, preserving its
-siblings. A rejection, a newly incomplete source line, or a failed independent check
+The deletion test exercises the [58 archived outcomes](instructions.json) and
+56 current inputs (54 effects and two keyword receipts). Remove each input
+separately while preserving its siblings. A rejection, a newly incomplete source line, or a failed independent check
 is required. Four deletions exposed gaps in the initial key. Three direct inventories
 now cover the finality counter, the Vehicle activation, and Crew. Keep the distinction
 between these fitted regression cases and fresh measurements on other mechanics.
+
+
+## Admission and keyword panel
+
+[admission-v7.json](admission-v7.json) holds 38 public card inputs, the prompt
+digests and the first provider answers at the pinned prompt. The same isolated
+author configuration supplied both v7 panels. Several cards overlap. The
+[test](../../test_admission_panel.py) checks the 30 mana cases, two triggered
+mana abilities and related paths after replay. It verifies the amount and holder
+of six Firebending results. The expectations do not certify every clause.
+For example, the Gitrog response identifies the optional land sacrifice as an
+effect. The reader marks the payment gap. The [recovery checks](../../test_instruction_recovery.py)
+also cover answers with an explicit land payment.
+
+The archived v6 inputs remain separate. The test verifies the current prompt on
+each source and exercises both generations of answers through the current reader.
+Keep the original answers when adding another prompt generation. Compare direct
+claims under identical exclusions on both sides. Test the full mechanics of each
+supported keyword even when its reminder is absent from one printing.

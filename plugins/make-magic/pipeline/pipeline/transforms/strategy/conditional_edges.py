@@ -16,14 +16,15 @@ from typing import Any
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.branch_coverage import counter_kind, entry_status
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS, card_input, fresh
-from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, TYPED_ENTRY_EVENTS, Endpoint
 from pipeline.transforms.strategy.enablement import Enablement, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.selected_face import select_face
-from pipeline.transforms.strategy.token_derivation import Death, Token, expand_tokens
+from pipeline.transforms.strategy.token_derivation import Death, Token, expand_tokens, token_mana_abilities
+from pipeline.transforms.strategy.token_rules import definitions
 
 # These restrictions belong to the Event regardless of which ability supplies it.
 _NATIVE_EVENTS = {
@@ -146,18 +147,12 @@ def candidate_events(output: Endpoint) -> tuple[str, ...]:
         return output.event, 'spell-on-stack'
     if output.event == 'permanent-sacrificed':
         return output.event, 'permanent-dies'
-    if output.event in ('creature-enters-battlefield', 'land-enters-battlefield', 'artifact-enters'):
+    if output.event in TYPED_ENTRY_EVENTS:
         return output.event, 'permanent-enters-battlefield'
     if output.event == 'permanent-enters-battlefield':
-        return output.event, 'creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield'
-    if output.event == 'token-created' or output.destination == 'battlefield':
-        return (
-            output.event,
-            'permanent-enters-battlefield',
-            'creature-enters-battlefield',
-            'artifact-enters',
-            'land-enters-battlefield',
-        )
+        return BATTLEFIELD_ENTRY_EVENTS
+    if output.event == 'token-created' or output.is_battlefield_entry:
+        return (output.event, *BATTLEFIELD_ENTRY_EVENTS)
     return (output.event,)
 
 
@@ -173,22 +168,25 @@ def event_accepts(event: str, subject: dict, projection: str | None = None) -> b
 
 def _occurrence(path: Path, subject: dict) -> dict:
     """Facts explicitly supplied by the instruction, never an assumed board state."""
-    if path.source.tapped is not None and (
-        path.producer.subject == 'created' or path.producer.destination == 'battlefield'
-    ):
+    if path.source.tapped is not None and (path.producer.subject == 'created' or path.producer.is_battlefield_entry):
         return {'tapped': path.source.tapped}
     if path.producer.subject == 'created':
         return {}
-    text = path.source.evidence.lower()
+    if path.event in ('mana-produced', 'ability-activated'):
+        source = path.source
+        return {
+            'mana_ability': source.is_mana_ability,
+            'tapped_for_mana': source.is_mana_ability
+            if source.kind == 'activated' and source.cost and source.cost.tap
+            else False,
+        }
     if path.event == 'counter-placed':
         return {'counter_kind': path.source.counter_kind}
     if path.event == 'draw-a-card' and path.source.trigger and path.source.trigger.event == 'combat-damage-dealt':
         return {'first_in_own_draw_step': False}
-    if path.event == 'permanent-enters-battlefield':
-        if (status := entry_status(text)) is not None:
+    if path.producer.is_battlefield_entry:
+        if (status := entry_status(path.source.evidence)) is not None:
             return {'tapped': status}
-        if 'create a tapped ' in text:
-            return {'tapped': True}
         if any(
             line.lower() in ('this land enters tapped.', 'this artifact enters tapped.', 'this creature enters tapped.')
             for line in (subject.get('oracle_text') or '').splitlines()
@@ -225,16 +223,18 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
         and path.position == path.source.position
         and trigger
         and trigger.subject == 'self'
-        and trigger.event
-        in ('permanent-enters-battlefield', 'creature-enters-battlefield', 'land-enters-battlefield', 'artifact-enters')
+        and trigger.is_battlefield_entry
     ):
         # Having entered does not put this object back into the graveyard.
         # Reuse needs evidence of another move, even when types match.
         base = None
-    token = out.subject == 'created' or (out.subject == 'deck' and path.position is None)
+    participant = path.participant
+    token = participant is not None and participant[0] == 'token'
     key = str(path.position) if path.position is not None else out.subject
     source, listener = str(path.source.position), str(path.target.position)
     objects = {source: cards[path.source.position], listener: cards[path.target.position], key: subject}
+    if path.source.holder and out.subject == 'self':
+        source = key
     if path.target.holder:
         listener = key
     if path.support and path.support.output and path.support.output.event == 'token-created':
@@ -247,6 +247,7 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
         if key != death.facts['object']:
             return False
         objects.update(death.objects)
+    occurrence = _occurrence(path, subject)
 
     def witness(actor: str) -> bool | None:
         if death and death.facts.get('actor', actor) != actor:
@@ -260,6 +261,8 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
             'object': key,
             'source': source,
         }
+        if 'tapped' in occurrence:
+            facts['tapped'] = occurrence['tapped']
 
         def apply_support(ability: Ability, zone: str | None) -> bool | None:
             port = ability.output
@@ -276,7 +279,8 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
         effective = objects
         if path.support and path.support.output:
             grant = path.support.output
-            if grant.granted_type:
+            # Crew already supplies the card type at declaration, before the base Event check.
+            if grant.granted_type and path.support.keyword_rule != 'crew':
                 line = subject['type_line']
                 line += (' ' if '—' in line else ' — ') + grant.granted_type
                 effective = {**objects, key: {**subject, 'type_line': line}}
@@ -284,14 +288,9 @@ def _qualifies(path: Path, subject: dict[str, Any], cards: list[dict], death: Ob
         # separate evidence that the same grant applies there as well.
         producer = Observation(out.event, facts, effective if path.origin_support else objects)
         if out.event != path.event:
-            origin = (
-                out.origin
-                if out.destination == 'battlefield'
-                or (path.event == 'permanent-enters-battlefield' and out.event != 'token-created')
-                else None
-            )
+            origin = out.origin if out.is_battlefield_entry else None
             facts = {**facts, 'ordinal': None, 'origin': origin}
-        facts = {**facts, **_occurrence(path, subject)}
+        facts = {**facts, **occurrence}
         support = True
         if path.support:
             zone = 'battlefield' if path.support.output and path.support.output.granted_type else None
@@ -382,12 +381,20 @@ def conditional_graph(
                 branch.relation,
                 rule=branch.rule,
                 added_ability=branch.added_ability,
-                counter_kind=counter_kind(record.lines[branch.line - 1])
+                counter_kind=(
+                    definitions()['fabricate'].counter_kind
+                    if branch.keyword_rule == 'fabricate'
+                    else counter_kind(record.lines[branch.line - 1])
+                )
                 if branch.output and branch.output.event == 'counter-placed'
                 else None,
                 cost=branch.cost,
                 payment_id=(pos, branch.payment) if branch.payment else None,
                 mana=branch.mana,
+                production=branch.production,
+                kind=branch.kind,
+                is_mana_ability=branch.is_mana_ability,
+                keyword_rule=branch.keyword_rule,
                 quantity=branch.quantity,
                 tapped=branch.tapped,
                 ability_line=branch.ability_line,
@@ -398,16 +405,43 @@ def conditional_graph(
     observed = death.observe(cards) if death else None
     abilities, derived, gaps = expand_tokens(abilities, cards, observed)
     incomplete = sorted(set(incomplete).union(gaps))
+    activations = {ref.payment_id for ref in abilities if ref.output and ref.output.event == 'ability-activated'}
     for ref in abilities:
         if ref.trigger:
             consumers[ref.trigger.event].append((ref, ref.trigger))
         if ref.output:
             supplies.append((ref, ref.output))
+        # One activation can have several payments and results. Only its holder
+        # activates it, even if it taps another permanent to pay.
+        if ref.kind in ('activated', 'loyalty') and ref.payment_id and ref.payment_id not in activations:
+            activations.add(ref.payment_id)
+            supplies.append((ref, Endpoint(event='ability-activated', subject='self', actor='you', fragment='')))
 
     paths = []
     unresolved = []
     holders = {token.maker: token for token in derived if not token.unresolved_rule}
     makers = {ref.key: ref for ref in abilities if ref.key in holders}
+    if holders and consumers.keys() & {
+        'mana-produced',
+        'ability-activated',
+        'became-tapped',
+        'permanent-sacrificed',
+        'permanent-dies',
+    }:
+        sources = {ref.key: ref for ref in abilities}
+        for ref in token_mana_abilities(holders.values(), sources):
+            assert ref.output and ref.cost
+            # These payments act on the same token that produces the mana.
+            token_events = [ref.output.event, 'ability-activated']
+            if ref.cost.tap:
+                token_events.append('became-tapped')
+            if ref.cost.sacrifice_self:
+                token_events.append('permanent-sacrificed')
+            ports = (ref.output.model_copy(update={'event': event}) for event in token_events)
+            relevant_ports = [port for port in ports if any(event in consumers for event in candidate_events(port))]
+            if relevant_ports:
+                abilities.append(ref)
+                supplies.extend((ref, port) for port in relevant_ports)
     grants = [
         ref for ref, port in supplies if port.event == 'type-granted' and port.subject == 'deck' and not ref.trigger
     ]
@@ -432,11 +466,45 @@ def conditional_graph(
                         unresolved.append(path)
                     if grants and event == 'land-enters-battlefield' and pos is not None:
                         paths.extend(_granted_entries(path, subject, cards, grants))
+    if attacks := consumers.get('creature-attacks'):
+        for path, attacker in _crew_attacks(abilities, cards, attacks):
+            result = _qualifies(path, attacker, cards)
+            if result is True:
+                paths.append(path)
+            elif result is None:
+                unresolved.append(path)
     bound = tuple(paths)
     refs = tuple(abilities)
     return ConditionalGraph(
         bound, tuple(unresolved), tuple(incomplete), refs, enablements(refs, bound, cards), tuple(derived)
     )
+
+
+def _crew_attacks(
+    abilities: list[Ability], cards: list[dict], listeners: list[tuple[Ability, Endpoint]]
+) -> Iterator[tuple[Path, dict]]:
+    """Crew can enable a normal attack by its own Vehicle. Keep entry and payment separate."""
+    for grant in abilities:
+        port = grant.output
+        if grant.keyword_rule != 'crew' or grant.holder or not port:
+            continue
+        if port.event != 'type-granted' or port.subject != 'self' or port.granted_type != 'Creature':
+            continue
+        pos = grant.position
+        card = cards[pos]
+        if not compile_fragment('t:artifact t:vehicle -t:creature')(card):
+            continue
+        if not grant.cost or grant.cost.crew_power is None:
+            continue
+        types, _, subtypes = card['type_line'].partition('—')
+        attacker = {**card, 'type_line': f'{types.rstrip()} Creature — {subtypes.strip()}'}
+        condition = f'Resolve Crew {grant.cost.crew_power} before declaring this Vehicle as an attacker this turn.'
+        source = Ability(
+            grant.card, pos, 0, 'creature-attacks', card['type_line'], grant.oracle_id, conditions=(condition,)
+        )
+        out = Endpoint(event='creature-attacks', subject='self', actor='you', fragment='')
+        for target, need in listeners:
+            yield Path(source, target, out.event, grant.card, pos, out, need, support=grant), attacker
 
 
 def _granted_entries(path: Path, subject: dict, cards: list[dict], grants: list[Ability]) -> Iterator[Path]:
@@ -477,7 +545,10 @@ def _participants(
 ) -> Iterator[tuple[int | None, dict, Ability | None]]:
     """Use the same derived characteristics at entry and on subsequent use."""
     if out.subject == 'self':
-        yield source.position, cards[source.position], None
+        if source.holder:
+            yield None, holders[source.holder].subject(), makers[source.holder]
+        else:
+            yield source.position, cards[source.position], None
     elif out.subject == 'player':
         yield None, {'name': out.actor}, None
     elif out.subject == 'created':

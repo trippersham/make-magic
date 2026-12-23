@@ -89,6 +89,8 @@ def _has_facts(graph: ConditionalGraph, branch: Ability, claim: Obligation) -> b
                 return False
             if value is branch and field == 'mana' and token:
                 value = next((r.ability for r in token.mana if r.source == branch.key), None)
+            elif value is branch and field == 'mana' and branch.production:
+                value = branch.production
             elif value is branch and field == 'cost' and branch.mana and out and out.event == 'mana-produced':
                 value = branch.mana.cost
             else:

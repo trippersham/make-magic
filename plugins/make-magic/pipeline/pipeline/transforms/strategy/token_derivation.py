@@ -7,6 +7,7 @@ the same copiable values, regardless of how many times the action repeats.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -16,6 +17,7 @@ from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.mana_rules import ManaProduction
 from pipeline.transforms.strategy.token_rules import Definition, Life, Mana, definitions
 
 
@@ -149,6 +151,10 @@ def _granted(token: Token, grants: list[Ability]) -> tuple[ManaRoute, ...]:
     for grant in grants:
         if not grant.output or not grant.mana:
             continue
+        # A battlefield token cannot exile itself from hand. CR 605.1a excludes loyalty abilities.
+        cost = grant.mana.cost
+        if cost.exile_self_from_hand or cost.loyalty is not None:
+            continue
         holder = str(grant.position)
         obs = Observation(
             grant.output.event,
@@ -158,6 +164,32 @@ def _granted(token: Token, grants: list[Ability]) -> tuple[ManaRoute, ...]:
         if obs.check(grant.output, holder=holder, producer=True) is True:
             routes.append(ManaRoute(grant.key, grant.mana))
     return tuple(routes)
+
+
+def token_mana_abilities(tokens: Iterable[Token], sources: dict[AbilityKey, Ability]) -> Iterator[Ability]:
+    """One activation per verified route on each holder, independent of creation and multiplicity."""
+    for token in tokens:
+        for route in token.mana:
+            source = sources[route.source]
+            mana = route.ability
+            granted = route.source != token.maker
+            yield Ability(
+                source.card,
+                source.position,
+                source.line,
+                f'token-mana@{source.branch}',
+                source.evidence,
+                source.oracle_id,
+                output=Endpoint(event='mana-produced', subject='self', actor=token.actor, fragment='', token=True),
+                holder=token.maker,
+                granted_by=route.source if granted else None,
+                conditions=source.conditions if granted else (),
+                rule=source.rule,
+                kind='activated',
+                cost=mana.cost,
+                is_mana_ability=True,
+                production=ManaProduction(symbol=mana.symbol, spell_filter=mana.spell_filter),
+            )
 
 
 def _inherited(source: Ability, victim: int, refs: list[Ability]) -> list[Ability]:
@@ -248,7 +280,10 @@ def expand_tokens(
 ) -> tuple[list[Ability], list[Token], set[int]]:
     """Derive one step of copy selection from original makers, then let the graph project entry."""
     catalog = definitions()
-    grants = [a for a in refs if a.mana and a.output and a.output.event == 'ability-granted' and not a.trigger]
+    # Only continuous grants qualify. Phase triggers can have a kind without an Event.
+    grants = [
+        a for a in refs if a.mana and a.output and a.output.event == 'ability-granted' and not a.trigger and not a.kind
+    ]
     abilities = []
     tokens = []
     gaps = set()

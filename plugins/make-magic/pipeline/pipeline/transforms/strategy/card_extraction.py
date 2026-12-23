@@ -18,7 +18,8 @@ from pipeline.transforms.strategy import machine_vocab
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Extraction
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
-from pipeline.transforms.strategy.instructions import CardRecord, Instructions, qualify
+from pipeline.transforms.strategy.instruction_recovery import Envelope, recover, review
+from pipeline.transforms.strategy.instructions import CardRecord, Instructions
 from pipeline.transforms.strategy.token_rules import definitions
 
 _PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
@@ -88,25 +89,37 @@ def extraction_prompt(data: dict, *, replay_branches: bool = False) -> str:
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
 
 
-def _admit_response(data: dict, raw: Extraction | Instructions, path: Path) -> Extraction | Instructions:
+def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Extraction | Instructions:
     """Recover independent evidence only at ingestion. Stored records must already be accountable."""
     lines = data['lines']
     events = set(load_assets().events) | EXTRA_EVENTS
-    result = raw.compile() if isinstance(raw, Instructions) else raw
-    missing = result.unaccounted_lines(lines)
-    if missing:
-        # An omission cannot erase a current record during an explicit refresh.
-        if path.exists() and fresh(CardRecord.model_validate_json(path.read_bytes()), data):
-            raise ValueError(f'Oracle lines unaccounted for: {sorted(missing)}')
-        result = result.model_copy(update={'unsupported': [*result.unsupported, *sorted(missing)]})
+    if isinstance(answer, Extraction):
+        raw = answer
+        result, missing = review(raw, lines, events)
+    else:
+        try:
+            raw = Instructions.model_validate(answer.model_dump())
+            result, missing = review(raw.compile(lines), lines, events)
+        except ValueError:
+            repaired = recover(answer, lines, events)
+            if repaired is None:
+                raise
+            raw = repaired
+            result, missing = review(raw.compile(lines), lines, events)
 
-    result.validate_source(lines, events)
-    result = qualify(result, lines)
-    if missing and not result.supported_branches(lines):
-        raise ValueError(f'Oracle lines unaccounted for: {sorted(missing)}')
-    result.validate_source(lines, events)
+    # Neither omissions nor quarantined claims may displace current evidence.
+    current = path.exists() and fresh(CardRecord.model_validate_json(path.read_bytes()), data)
+    if current and isinstance(raw, Instructions) and set(raw.ignored).intersection(result.unsupported):
+        raise ValueError('An ignored mechanical instruction cannot replace current evidence')
+    rejected = raw.rejected if isinstance(raw, Instructions) else []
+    if (missing or rejected) and (
+        not result.supported_branches(lines, independent_effects=isinstance(raw, Instructions)) or current
+    ):
+        if rejected:
+            raise ValueError(f'Rejected instructions: {rejected[0].reason}')
+        raise ValueError(f'Oracle lines unaccounted for: {missing}')
     if isinstance(raw, Instructions):
-        return raw.model_copy(update={'unsupported': [*raw.unsupported, *sorted(missing)]})
+        return raw.model_copy(update={'unsupported': [*raw.unsupported, *missing]})
     return result
 
 
@@ -129,7 +142,7 @@ def _materialize(
     else:
         response = backend.synthesize(extraction_prompt(data, replay_branches=replay_branches))
         extracted = (
-            Extraction.model_validate_json(response) if replay_branches else Instructions.model_validate_json(response)
+            Extraction.model_validate_json(response) if replay_branches else Envelope.model_validate_json(response)
         )
         result = _admit_response(data, extracted, path)
         author = model_id

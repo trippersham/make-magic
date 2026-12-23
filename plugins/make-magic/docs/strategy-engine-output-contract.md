@@ -219,6 +219,29 @@ and an optional resolution map. Use `observation.check(endpoint, holder=instance
 on the specific branch. The three outcomes are `True`, `False` and `None` for a missing
 required fact. See [ADR 0028](adr/0028-conditional-event-edges.md) for what these checks prove.
 
+### Admission and rule evidence
+
+Extraction version 7 and derivation version 5 change the evidence contract. Refresh
+older cards explicitly. A normal graph read remains offline. A stored instruction
+can carry an intrinsic keyword receipt. The reader checks its printed value and
+derives the results of supported Firebending, Crew, Fabricate and Populate
+instructions. Embedded Populate actions retain their payment and mode. A variable
+keyword or a grant needs separate evidence. The catalog covers a subset of Magic.
+
+| Question | Inspect |
+|---|---|
+| Did the author cover this card? | Use the graph position in `incomplete`. Check `record.extraction.unsupported` for numbered lines. A validated record can still contain semantic mistakes. |
+| Did the reader quarantine a group? | For a modern record, `record.raw.rejected` contains positions, lines and the reason. The surviving instructions retain their original IDs. |
+| Which rule supplied the result? | Follow `keyword_rule`, `rule`, `granted_by` and `holder` from the ability to its source. The original card and printed line remain available. |
+| What supplied mana? | `kind` identifies the instruction. `production` carries the symbol and spending filter. `quantity` is a fixed printed amount when known. A dependent type points back to the triggering production. |
+| Which listeners can use it? | Check `is_mana_ability` and the path. A null classification cannot prove either side. The guard `tapped_for_mana` distinguishes a qualifying tap from a separate effect. |
+| Did the player pay? | `cost` and `payment_id` describe a shared requirement. No graph path proves payment in a game. |
+
+A single activation can supply several results and payment Events. Count the activation
+once. A token's mana activation names its own holder. A Crew-enabled attack carries
+the supporting type grant and conditions. It does not imply creature entry. Test
+these distinctions with the [admission panel](../pipeline/pipeline/transforms/strategy/tests/test_admission_panel.py).
+
 ### Token evidence
 
 Supply a resolved `cards` array. For a multiface card the optional `selected_face` on

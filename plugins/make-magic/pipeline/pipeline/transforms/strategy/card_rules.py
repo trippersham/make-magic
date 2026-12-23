@@ -8,7 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, definitions
+
+TYPED_ENTRY_EVENTS = ('creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield')
+BATTLEFIELD_ENTRY_EVENTS = ('permanent-enters-battlefield', *TYPED_ENTRY_EVENTS)
 
 
 class _Record(BaseModel):
@@ -37,6 +41,11 @@ class Endpoint(_Record):
     token_toughness: int | None = None
     token_colors: list[Literal['W', 'U', 'B', 'R', 'G']] | None = None
 
+    @property
+    def is_battlefield_entry(self) -> bool:
+        """Recognize an entry Event or a return to the battlefield."""
+        return self.event in BATTLEFIELD_ENTRY_EVENTS or self.destination == 'battlefield'
+
     @field_validator('fragment')
     @classmethod
     def supported(cls, text: str) -> str:
@@ -47,15 +56,12 @@ class Endpoint(_Record):
     def check_subject(self) -> Self:
         players = {'draw-a-card', 'lifegain', 'life-loss-drain', 'proliferate', 'extra-turn', 'scry', 'extra-combat'}
         objects = {
-            'creature-enters-battlefield',
+            *BATTLEFIELD_ENTRY_EVENTS,
             'creature-attacks',
-            'land-enters-battlefield',
             'spell-cast',
             'spell-copied',
             'token-created',
-            'artifact-enters',
             'became-tapped',
-            'permanent-enters-battlefield',
         }
         if (self.event in players and self.subject != 'player') or (self.event in objects and self.subject == 'player'):
             raise ValueError('Event and participant kind disagree')
@@ -104,6 +110,10 @@ class Branch(_Record):
     tapped: bool | None = None
     cost: Cost | None = None
     mana: Mana | None = None
+    production: ManaProduction | None = None
+    kind: SourceKind | None = None
+    is_mana_ability: bool | None = None
+    keyword_rule: str | None = None
     ability_line: int | None = Field(default=None, ge=1)
     mode: RuleId | None = None
 
@@ -130,6 +140,8 @@ class Branch(_Record):
         definition = definitions().get(self.rule) if self.rule else None
         if self.ability_line and (self.ability_line > self.line or not self.mode):
             raise ValueError('A mode must identify its common ability header')
+        if self.production and (not out or out.event != 'mana-produced' or self.mana):
+            raise ValueError('Production must belong to a single mana result')
         if self.mana and (
             self.cost
             or not out
@@ -145,8 +157,8 @@ class Branch(_Record):
             return self
         # A printed amount is evidence about this one result. Only a maker
         # uses quantity for token multiplicity. Never unroll other Events.
-        amount = out and out.event in {'counter-placed', 'draw-a-card', 'lifegain', 'life-loss-drain'}
-        entry = out and out.destination == 'battlefield'
+        amount = out and out.event in {'counter-placed', 'draw-a-card', 'lifegain', 'life-loss-drain', 'mana-produced'}
+        entry = out and out.is_battlefield_entry
         if (
             (self.rule or (self.quantity and not amount) or (self.tapped is not None and not entry))
             and not created
@@ -265,6 +277,10 @@ class Extraction(_Record):
             for b in self.branches
             if b.ability_line not in gaps
             and b.line not in blocked_modes
+            and not (
+                b.line in gaps
+                and (b.keyword_rule or (b.production and b.kind not in ('triggered', 'delayed', 'spell')))
+            )
             and (
                 b.line not in gaps
                 # The instruction contract splits supported outcomes from unrepresented
