@@ -5,6 +5,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pipeline.transforms.strategy.card_rules import Extraction
+from pipeline.transforms.strategy.casting_costs import casting_scope
 from pipeline.transforms.strategy.instructions import Instructions, RejectedGroup, qualify
 
 
@@ -32,6 +33,7 @@ def _groups(packet: Envelope, lines: list[str]) -> list[tuple[set[int], set[int]
         elif header:
             headers[number] = header
 
+    casts = casting_scope(lines)
     groups: list[tuple[set[int], set[int]]] = []
     for position, row in enumerate(packet.instructions, 1):
         effects = row.get('effects', [])
@@ -49,6 +51,10 @@ def _groups(packet: Envelope, lines: list[str]) -> list[tuple[set[int], set[int]
         if claimed.intersection(packet.ignored):
             raise ValueError('An ignored line cannot also be claimed')
         claimed.update(headers[n] for n in refs if n in headers)
+        # Even a missing link must not let a failed spell result leave its
+        # payment behind. Independent activations and triggers can survive.
+        if not row.get('trigger') and not row.get('keyword') and row.get('kind') in (None, 'spell'):
+            claimed.update(casts[n] for n in refs if n in casts)
         positions = {position}
         # An instruction can link several otherwise separate components.
         for other, sources in groups.copy():

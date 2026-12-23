@@ -18,7 +18,8 @@ from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction
-from pipeline.transforms.strategy.token_rules import Definition, Life, Mana, definitions
+from pipeline.transforms.strategy.token_card import TokenCard
+from pipeline.transforms.strategy.token_rules import Definition, Life, Mana, TokenSpec, definitions
 
 
 class Death(BaseModel):
@@ -75,6 +76,7 @@ class Token:
     mana_value: float | None = None
     name: str | None = None
     unresolved_rule: bool = False
+    card_id: str | None = None
 
     def subject(self) -> dict:
         """Only copiable characteristics may qualify filters on the new holder."""
@@ -166,10 +168,14 @@ def _granted(token: Token, grants: list[Ability]) -> tuple[ManaRoute, ...]:
     return tuple(routes)
 
 
-def token_mana_abilities(tokens: Iterable[Token], sources: dict[AbilityKey, Ability]) -> Iterator[Ability]:
+def token_mana_abilities(
+    tokens: Iterable[Token], sources: dict[AbilityKey, Ability], *, grants_only: bool = False
+) -> Iterator[Ability]:
     """One activation per verified route on each holder, independent of creation and multiplicity."""
     for token in tokens:
         for route in token.mana:
+            if grants_only and route.source == token.maker:
+                continue
             source = sources[route.source]
             mana = route.ability
             granted = route.source != token.maker
@@ -276,7 +282,11 @@ def _granted_fabricate(refs: list[Ability], cards: list[dict], gaps: set[int]) -
 
 
 def expand_tokens(
-    refs: list[Ability], cards: list[dict], observation: Observation | None
+    refs: list[Ability],
+    cards: list[dict],
+    observation: Observation | None,
+    *,
+    token_cards: dict[str, TokenCard] | None = None,
 ) -> tuple[list[Ability], list[Token], set[int]]:
     """Derive one step of copy selection from original makers, then let the graph project entry."""
     catalog = definitions()
@@ -305,7 +315,7 @@ def expand_tokens(
         original = None
         if rule and rule.type_line:
             out = out.model_copy(
-                update={'token_power': rule.power, 'token_toughness': rule.toughness, 'token_colors': []}
+                update={'token_power': rule.power, 'token_toughness': rule.toughness, 'token_colors': rule.colors}
             )
             source = replace(source, output=out)
         elif observation and source.trigger and source.trigger.event == observation.event:
@@ -319,6 +329,22 @@ def expand_tokens(
         intrinsic = (ManaRoute(source.key, rule.mana),) if rule and rule.mana else ()
         copied = cards[original] if original is not None else {}
         colors = copied.get('colors', out.token_colors)
+        card = None
+        if not source.rule or (rule and rule.type_line):
+            # A death copy derives from its victim. An unverified rule has
+            # no definition, even if its supplied type matches a known one.
+            spec = rule.token_card if rule else source.token_card or TokenSpec()
+            card = TokenCard.from_effect(
+                out, spec, tuple(rule.clauses) if rule else (), partial=bool(rule and rule.partial)
+            )
+            if card.unsupported:
+                gaps.add(source.position)
+            if token_cards is not None:
+                # A plain Servo and a Fabricate Servo can share copiable
+                # facts. Keep each citation, independent of maker order.
+                known = token_cards.setdefault(card.card_id, card)
+                if card.rules and card.rules != known.rules:
+                    token_cards[card.card_id] = replace(known, rules=tuple(sorted(set(known.rules) | set(card.rules))))
         token = Token(
             maker=source.key,
             type_line=out.token_type or '',
@@ -328,13 +354,14 @@ def expand_tokens(
             rules=tuple(rule.clauses if rule else ()) + tuple(added.clauses if added else ()),
             power=out.token_power,
             toughness=out.token_toughness,
-            keywords=tuple(rule.keywords if rule else ()),
+            keywords=card.keywords if card else (),
             original=original,
             mana=intrinsic,
             life=added.life if added else rule.life if rule else None,
-            colors=tuple(colors) if colors is not None else None,
-            mana_value=copied.get('cmc') if not rule or not rule.type_line else 0,
-            name=copied.get('name'),
+            colors=card.colors if card else tuple(colors) if colors is not None else None,
+            mana_value=card.mana_value if card else copied.get('cmc'),
+            name=card.name if card else copied.get('name'),
+            card_id=card.card_id if card else None,
             unresolved_rule=source.rule is not None and rule is None,
         )
         token = replace(token, mana=intrinsic + _granted(token, grants))

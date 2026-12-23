@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from functools import cache
+from functools import cache, cached_property
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -98,16 +98,57 @@ class Life(_Fact):
     cost: Cost
 
 
+class TokenSpec(_Fact):
+    """Intrinsic text of one created token. Its maker supplies the other characteristics."""
+
+    name: str | None = Field(default=None, min_length=1)
+    keywords: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list, max_length=64)
+    lines: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list, max_length=128)
+    # Stop the recursive wire schema here. Compile these rows as ordinary
+    # Instructions only after excluding a second level of token definitions.
+    instructions: list[dict] = Field(default_factory=list, max_length=128)
+
+    @cached_property
+    def compiled(self):
+        from pipeline.transforms.strategy.token_card import compile_token
+
+        return compile_token(self)
+
+    @model_validator(mode='after')
+    def complete(self) -> Self:
+        for row in self.instructions:
+            effects = row.get('effects', [])
+            if not isinstance(effects, list) or any(
+                isinstance(e, dict) and e.get('token_card') is not None for e in effects
+            ):
+                raise ValueError('Nested token_card definitions are unsupported')
+        if self.instructions:
+            _ = self.compiled
+        return self
+
+    def validate_source(self, line: str, *, unsupported: bool) -> None:
+        """A maker can cite text without an interpretation only on an explicit gap."""
+        if any(not text.strip() or text not in line for text in self.lines):
+            raise ValueError('Token text must appear on the cited maker line')
+        if self.lines and not self.instructions and not unsupported:
+            raise ValueError('Unresolved token text requires an unsupported maker line')
+
+
 class Definition(_Fact):
     """One fixed token, a token selection or a modified copy of a trigger participant."""
 
     clauses: list[str] = Field(min_length=1)
     type_line: str | None = None
+    name: str | None = Field(default=None, min_length=1)
+    colors: list[Literal['W', 'U', 'B', 'R', 'G']] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     power: int | None = None
     toughness: int | None = None
     mana: Mana | None = None
     life: Life | None = None
+    text: str | None = Field(default=None, min_length=1)
+    instruction: dict | None = None
+    partial: bool = False
     selection: str | None = None
     counter_kind: str | None = None
     controller: Literal['you'] | None = None
@@ -123,9 +164,56 @@ class Definition(_Fact):
                 raise ValueError('A chosen token supplies its own characteristics')
         elif not self.type_line and not self.trigger:
             raise ValueError('Missing copy source')
-        if not self.type_line and (self.keywords or self.mana or self.life or self.power or self.toughness):
+        abilities = sum(value is not None for value in (self.mana, self.life, self.instruction))
+        if abilities > 1 or (abilities and not self.text) or (self.text and not abilities and not self.partial):
+            raise ValueError('A predefined activation needs one instruction and its text')
+        if self.partial and not self.text:
+            raise ValueError('Partial token definitions must describe the unresolved effect')
+        if self.instruction is not None and self.instruction.get('kind') != 'activated':
+            raise ValueError('A predefined activation must identify its kind')
+        if not self.type_line and (
+            self.name
+            or self.colors
+            or self.keywords
+            or self.text
+            or self.power is not None
+            or self.toughness is not None
+        ):
             raise ValueError('A copy instruction cannot assert intrinsic characteristics')
         return self
+
+    @cached_property
+    def token_card(self) -> TokenSpec:
+        """Give the route and holder one source for a mana or life payment."""
+        return TokenSpec(
+            name=self.name,
+            keywords=self.keywords,
+            lines=[self.text] if self.text else [],
+            instructions=self._instructions(),
+        )
+
+    def _instructions(self) -> list[dict]:
+        """Use the same cost and spell filter on each legacy route and its compiled branches."""
+        if not (self.mana or self.life):
+            return [self.instruction] if self.instruction is not None else []
+        if self.mana:
+            cost = self.mana.cost
+            output = {'event': 'mana-produced', 'subject': 'self', 'actor': 'you', 'fragment': ''}
+            effect = {'output': output, 'symbol': self.mana.symbol, 'spell_filter': self.mana.spell_filter}
+        else:
+            assert self.life
+            cost = self.life.cost
+            output = {'event': 'lifegain', 'subject': 'player', 'actor': 'you', 'fragment': ''}
+            effect = {'output': output, 'quantity': self.life.gain}
+        row = {
+            'line': 1,
+            'kind': 'activated',
+            'targets': False,
+            'moves_library': False,
+            'cost': cost.model_dump(exclude_defaults=True),
+            'effects': [effect],
+        }
+        return [row]
 
 
 @cache
@@ -140,6 +228,8 @@ def definitions() -> Mapping[str, Definition]:
             raise ValueError(f'Unpinned rule sources for {name}: {sorted(missing)}')
         if approved[name] != verification(name, rows[name], sources):
             raise ValueError(f'Rule verification required for {name}')
+        if definition.type_line:
+            _ = definition.token_card
     return MappingProxyType(rules)
 
 

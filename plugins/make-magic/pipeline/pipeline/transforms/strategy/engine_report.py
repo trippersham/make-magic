@@ -455,7 +455,7 @@ def identify_engines(
     if store is None:
         store = load_store(store_dir, card_ids=(c['oracle_id'] for c in ctx.cards if c.get('oracle_id')))
     death = Death.model_validate(deck['death']) if deck.get('death') is not None else None
-    conditional = conditional_graph(ctx.cards, store.cards, set(ctx.assets.events), death=death)
+    conditional = conditional_graph(ctx.cards, store.cards, set(ctx.assets.events), death=death, assets=ctx.assets)
 
     # 2a. Phase-B assembly (ADR 0021 B1): keep only the cached combo-implied
     # edges (source='spellbook', provenance.combo_variant_id set) whose combo

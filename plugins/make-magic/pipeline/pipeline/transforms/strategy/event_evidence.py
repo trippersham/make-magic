@@ -7,9 +7,10 @@ from typing import Any
 
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.casting_costs import CastingCost
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
-from pipeline.transforms.strategy.token_rules import Cost, Mana
+from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
 
 type AbilityKey = tuple[int, int, str]
 
@@ -46,7 +47,11 @@ class Ability:
     # A granted instruction belongs to the recipient. Its cited line belongs to the grantor.
     granted_by: AbilityKey | None = None
     counter_kind: str | None = None
-    payment_id: tuple[int, int] | None = None
+    # A token's local action numbers have a separate scope from those of its maker.
+    payment_id: tuple[int | AbilityKey, int] | None = None
+    token_card: TokenSpec | None = None
+    casting: CastingCost | None = None
+    base_mana: str | None = None
 
     @property
     def binds_input(self) -> bool:

@@ -7,9 +7,10 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
-from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, definitions
+from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec, definitions
 
 TYPED_ENTRY_EVENTS = ('creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield')
 BATTLEFIELD_ENTRY_EVENTS = ('permanent-enters-battlefield', *TYPED_ENTRY_EVENTS)
@@ -105,10 +106,12 @@ class Branch(_Record):
     conditions: list[str] = Field(default_factory=list, max_length=16)
 
     rule: RuleId | None = None
+    token_card: TokenSpec | None = None
     added_ability: RuleId | None = None
     quantity: int | None = Field(default=None, ge=1)
     tapped: bool | None = None
     cost: Cost | None = None
+    casting: CastingCost | None = None
     mana: Mana | None = None
     production: ManaProduction | None = None
     kind: SourceKind | None = None
@@ -137,8 +140,10 @@ class Branch(_Record):
         ):
             raise ValueError('Only continuous Fabricate grants to nontoken creatures you control are supported')
         created = out is not None and out.event == 'token-created'
+        if self.token_card and (not created or self.rule or self.added_ability):
+            raise ValueError('token_card requires a custom, non-copy token creation')
         definition = definitions().get(self.rule) if self.rule else None
-        if self.ability_line and (self.ability_line > self.line or not self.mode):
+        if self.ability_line and (self.ability_line > self.line or not (self.mode or self.casting)):
             raise ValueError('A mode must identify its common ability header')
         if self.production and (not out or out.event != 'mana-produced' or self.mana):
             raise ValueError('Production must belong to a single mana result')
@@ -175,7 +180,7 @@ class Branch(_Record):
                     raise ValueError('The intrinsic entry ability belongs to this permanent')
                 if (
                     out.token_type != definition.type_line
-                    or out.token_colors
+                    or (out.token_colors is not None and set(out.token_colors) != set(definition.colors))
                     or out.token_power not in (None, definition.power)
                     or out.token_toughness not in (None, definition.toughness)
                 ):
@@ -262,6 +267,7 @@ class Extraction(_Record):
         if not self.unsupported:
             return self.branches
         gaps = set(self.unsupported)
+        casts = casting_scope(lines)
         blocked_modes = set()
         missing_header = False
         for number, line in enumerate(lines, 1):
@@ -276,6 +282,7 @@ class Extraction(_Record):
             b
             for b in self.branches
             if b.ability_line not in gaps
+            and not (casts.get(b.line) in gaps and not b.trigger and b.kind in (None, 'spell') and not b.keyword_rule)
             and b.line not in blocked_modes
             and not (
                 b.line in gaps
@@ -312,6 +319,8 @@ class Extraction(_Record):
         labels: dict[tuple[int, str | None], int] = {}
         sacrifices = {b.line for b in self.branches if b.output and b.output.event == 'permanent-sacrificed'}
         for branch in self.branches:
+            if branch.token_card:
+                branch.token_card.validate_source(lines[branch.line - 1], unsupported=branch.line in self.unsupported)
             row = definitions().get(branch.rule) if branch.rule else None
             if row and row.selection:
                 # Inline alternatives share their line. Standalone modes must
@@ -326,7 +335,7 @@ class Extraction(_Record):
                     not branch.cost or (branch.cost.sacrifice is None and not branch.cost.sacrifice_self)
                 ):
                     raise ValueError('Selection lacks an explicit link to the sacrifice')
-            if branch.ability_line:
+            if branch.ability_line and not branch.casting:
                 header = branch.ability_line
                 if header in self.headers:
                     prefix, colon, _ = lines[header - 1].partition(':')

@@ -52,7 +52,7 @@ line, lowercase keyword and printed integer. Use this form for Crew even without
 Do not duplicate them, expand reminder text, or use this form for mentions or grants.
 
 Each other instruction has line (positive integer), effects (nonempty array), and OPTIONAL trigger (Event),
-cost, sacrifice_token (boolean restriction on the selected sacrifice), sacrifice_guards (array of guards
+cost, casting (see Additional costs), sacrifice_token (boolean restriction on the selected sacrifice), sacrifice_guards (array of guards
 on that sacrifice), conditions (array of short prerequisites). No id, name or branch. One instruction
 per ability or distinct trigger alternative. Keep the trigger and payment once, with all their results.
 Set instruction kind for every mana source and activation. Allowed values are activated, loyalty,
@@ -65,7 +65,7 @@ or effect moves cards to or from a library, else false. The reader determines ma
 A trigger is an incoming Event. Omit it on activations, standalone effects and static grants.
 
 Each effect contains output (Event, or null for a listener with no representable outcome or for populate).
-Optional effect fields only: relation, conditions, mode, line (bullet only), rule, quantity, tapped,
+Optional effect fields only: relation, conditions, mode, mode_cost, line (bullet or spell effect), rule, token_card, quantity, tapped,
 added_ability, sacrifice_filter, mana (granted activation only), symbol, spell_filter.
 Use relation "same" for exactly the triggering object, "copy" for a selected spell copy, "independent"
 for a separate participant or new token, "modify" for counter replacement. Otherwise omit it.
@@ -153,6 +153,23 @@ For "{T}, Pay 1 life: Draw a card." the complete response is
 {"instructions":[{"line":1,"cost":{"tap":true,"life":1},"effects":[{"output":{"event":"draw-a-card","subject":"player","actor":"you","fragment":""}}]}],"unsupported":[],"ignored":[]}
 ```
 
+## Additional costs
+
+- For a spell with a mandatory additional casting cost, use ONE instruction with kind "spell" and
+  casting "additional". Its line cites the cost and its cost field holds that payment exactly once.
+  Each effect cites its own line, including when on a later line. Omit mode for ordinary spells.
+  Example for a discard to cast a spell that draws cards on line 2:
+  {"line":1,"kind":"spell","casting":"additional","cost":{"discard":true},"effects":[{"line":2,"output":{"event":"draw-a-card","subject":"player","actor":"you","fragment":""}}]}
+  Keep every other result of the same spell in that effects array. Never split a payment into a separate
+  instruction, attach it to an independent trigger or repeat a payment as an effect. Never include the
+  printed mana cost. For a fixed optional additional cost use casting "optional" on its paid route.
+  Mark unrepresentable choices, variable payments and costs imposed on other spells unsupported.
+- For Spree use ONE spell instruction with casting "spree", the header line and NO common cost.
+  Each result must cite its own + line, mode slug and mode_cost with the exact printed mana symbols.
+  Use the same slug and price for all outcomes of a single mode. Give equal-priced modes distinct slugs.
+  {"line":1,"kind":"spell","casting":"spree","effects":[{"line":2,"mode":"draw","mode_cost":{"mana":"{1}"},"output":{"event":"draw-a-card","subject":"player","actor":"you","fragment":""}},{"line":3,"mode":"gain","mode_cost":{"mana":"{3}"},"output":{"event":"lifegain","subject":"player","actor":"you","fragment":""}}]}
+  Actual choices remain open. Include all modes. Retain ordinary shared activation costs for Choose one.
+
 ## Payments, token definitions and copies
 
 Use only the supplied definition keys. Keep CardAttribute membership queries out of participant fragments.
@@ -163,7 +180,19 @@ Do not expand reminder text as an ability of the creator.
   and `rule` for a matching predefined token. Copy its EXACT token_type from the definition's type_line.
   Use quantity for token creation or a fixed amount of mana produced. For direct land or permanent
   placement also use tapped on the effect if specified. Do not emit a tap Event for entering tapped.
-  Never put quantity, tapped or rule inside output. No rule for an ordinary custom token.
+  Never put quantity, tapped or rule inside output.
+- Investigate creates a predefined Clue, even without reminder text. Use the effect
+  {"rule":"clue","quantity":1,"output":{"event":"token-created","subject":"created","actor":"you","fragment":"","token_type":"Artifact — Clue"}}.
+  Adjust quantity or omit it for X. Preserve the specified controller and trigger. Do not attribute the
+  token's own draw or payment to the creator. A printed Clue or a custom token with the subtype alone
+  gets no automatic ability. Sacrifice listeners still match any qualifying Clue.
+- On custom non-copy tokens, omit rule. Keep power, toughness, colors and token_type on output.
+  Use the sibling token_card for an explicit name, lowercase keywords, or other abilities of that token.
+  For an ability, give one quoted text string per ability in lines and ordinary instructions with
+  token-local line numbers. The token is self. Example of a flying token with its own activation:
+  "token_card":{"keywords":["flying"],"lines":["{1}, Sacrifice this token: Draw a card."],"instructions":[{"line":1,"kind":"activated","targets":false,"moves_library":true,"cost":{"mana":"{1}","sacrifice_self":true},"effects":[{"output":{"event":"draw-a-card","subject":"player","actor":"you","fragment":""}}]}]}
+  Keep unsupported abilities visible on their source line. Do not recursively expand token creation.
+  Do not infer an ability for a copy without its original.
 - Name each granted keyword on its own ability-granted output using granted_keyword (a lowercase slug).
   A continuous grant of fabricate N to nontoken creatures you control uses granted_keyword "fabricate",
   grant_amount N, subject "deck", actor "you", token false and the printed creature filter. For "other",
@@ -200,7 +229,7 @@ Do not expand reminder text as an ability of the creator.
   derives these. Still record a tap, life loss or forced sacrifice caused by an effect.
 - For each intrinsic mana result, including spells and triggered abilities, use mana-produced,
   self, actor you, fragment "" and symbol on the effect. Include the cost on the instruction only
-  for an activation or explicit payment. Never add a cost for casting the spell or for an attack.
+  for an activation or explicit payment. Omit base casting mana and routine attack requirements. Record any additional casting cost above.
   Preserve explicit spending and duration restrictions. Only for a granted mana activation use
   ability-granted on deck with the recipient fragment, token:true if restricted to tokens and
   "mana":{"symbol":"U","cost":{"tap":true}} on the effect. Never tap the grantor.

@@ -12,12 +12,15 @@ from pipeline.transforms.strategy.card_extraction import materialize_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.machine_vocab import load_store
 from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify, verify_inventory
+from pipeline.transforms.strategy.tests.instruction_replay import verify_instruction_prompt
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'semantic'
 CARDS = json.loads((FIXTURES / 'cards.json').read_bytes())
 EDITS = json.loads((FIXTURES / 'edits.json').read_bytes())
 REVIEWED = json.loads((FIXTURES / 'reviewed.json').read_bytes())
 CLAIMS = json.loads((FIXTURES / 'obligations.json').read_bytes())
+INSTRUCTIONS_V6 = json.loads((FIXTURES / 'instructions.json').read_bytes())
+INSTRUCTIONS_V7 = json.loads((FIXTURES / 'instructions-v7.json').read_bytes())
 
 # Exact known failures of the original uncorrected replies, kept independent of the challenge key.
 GAPS = {
@@ -313,20 +316,44 @@ class InstructionAuthor(Captured):
     """One captured first response per source, including any unsupported clauses."""
 
     replay_branches = False
-    answers = json.loads((FIXTURES / 'instructions-v7.json').read_bytes())
+    answers = INSTRUCTIONS_V7
 
     def synthesize(self, prompt: str) -> str:
         oid = json.loads(prompt.splitlines()[-1])['oracle_id']
         key = next(k for k, v in CARDS.items() if v['oracle_id'] == oid)
         self.calls.append(key)
-        # Every invocation checks the current production prompt. The archive
-        # exercises the same reader on replies captured with the earlier schema.
-        assert sha256(prompt.encode()).hexdigest() == InstructionAuthor.answers[key]['prompt_sha256']
+        verify_instruction_prompt(
+            prompt,
+            source(key),
+            v7=INSTRUCTIONS_V7[key]['prompt_sha256'],
+            v6=INSTRUCTIONS_V6[key]['prompt_sha256'],
+        )
         return json.dumps(self.answers[key]['reply'])
 
 
 class ArchivedInstructionAuthor(InstructionAuthor):
-    answers = json.loads((FIXTURES / 'instructions.json').read_bytes())
+    answers = INSTRUCTIONS_V6
+
+
+def test_branch_prompt_cannot_request_an_instruction_reply(tmp_path: Path):
+    """Both prompts end in identical card data. Only one asks for instructions."""
+    with pytest.raises(AssertionError, match='instruction prompt'):
+        materialize_card_edges(
+            [source(next(iter(CARDS)))],
+            replay_branches=True,
+            backend=InstructionAuthor(),
+            model_id='captured',
+            store_dir=tmp_path,
+        )
+
+
+@pytest.mark.parametrize('author,version', [(ArchivedInstructionAuthor, 'v6'), (InstructionAuthor, 'v7')])
+def test_replay_rejects_a_digest_from_a_different_card(tmp_path: Path, monkeypatch, author, version: str):
+    """Even with the right card, a reply must have the prompt receipt for its own source."""
+    first, other, *_ = CARDS
+    monkeypatch.setitem(author.answers[first], 'prompt_sha256', author.answers[other]['prompt_sha256'])
+    with pytest.raises(AssertionError, match=version):
+        materialize_card_edges([source(first)], backend=author(), model_id='captured', store_dir=tmp_path)
 
 
 @pytest.mark.parametrize('key', CARDS)
