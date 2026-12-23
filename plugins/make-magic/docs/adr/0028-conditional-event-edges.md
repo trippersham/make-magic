@@ -153,6 +153,10 @@ for opt-in extraction, deterministic replay and correction.
 
 ## Token holders and conditional copies
 
+[ADR 0029](0029-shared-mechanics.md) extends this binding to intrinsic token
+instructions and additional cast payments. It separates the shared card definition
+from the individual creation routes and deck positions.
+
 A creator and the object it creates can pay different costs. A token row describes
 a holder template per producing branch, with multiplicity. Trace an intrinsic mana
 route to the maker and rule. Trace a continuous grant to its own branch. A spell

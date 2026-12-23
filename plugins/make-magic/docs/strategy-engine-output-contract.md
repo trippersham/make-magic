@@ -221,7 +221,7 @@ required fact. See [ADR 0028](adr/0028-conditional-event-edges.md) for what thes
 
 ### Admission and rule evidence
 
-Extraction version 7 and derivation version 5 change the evidence contract. Refresh
+Extraction version 8 and derivation version 6 change the evidence contract. Refresh
 older cards explicitly. A normal graph read remains offline. A stored instruction
 can carry an intrinsic keyword receipt. The reader checks its printed value and
 derives the results of supported Firebending, Crew, Fabricate and Populate
@@ -242,6 +242,21 @@ once. A token's mana activation names its own holder. A Crew-enabled attack carr
 the supporting type grant and conditions. It does not imply creature entry. Test
 these distinctions with the [admission panel](../pipeline/pipeline/transforms/strategy/tests/test_admission_panel.py).
 
+### Additional casting costs
+
+Use `graph.casting_cost(position, modes, pay_optional=...)` on the conditional graph.
+Omit `modes` for a common payment. Specify `pay_optional` only for an optional payment.
+For Spree pass one or more distinct IDs from `ability.casting.modes`. The returned
+`base_mana`, `additional` and `total_mana` describe a proposed cast before modifiers.
+A null total means the numeric value is unresolved. A missing receipt or invalid
+selection raises `ValueError`. Neither implies a free spell.
+
+For Harrow in slot 0, `graph.casting_cost(0).total_mana` is 3 and the additional
+payment requires a land. Join the payment and search by `payment_id`. Inspect
+`ability_line`, `line` and `mode` for their citations. A stack copy carries no
+new payment. For Dance of the Tumbleweeds the two modes individually total 3
+and 5 mana. Together they total 6.
+
 ### Token evidence
 
 Supply a resolved `cards` array. For a multiface card the optional `selected_face` on
@@ -252,6 +267,25 @@ or run the same reader from the pipeline directory.
 ```sh
 uv run python -m pipeline.transforms.strategy.card_edges deck.json --store-dir ./card-store
 ```
+
+Read `token_cards` for distinct definitions and `tokens` for the creation routes
+that reference them by `card_id`. A definition exposes `attributes`, `keywords`,
+`lines`, `instructions`, rule citations and locally numbered `unsupported` lines.
+The attribute reader uses the same catalog as printed cards. It never inherits
+the creator's tags. An unresolved or conditional copy may lack a definition.
+Use `holder` for the route that owns a token ability. Interpret the intrinsic
+ability's line in the token definition and follow the maker key to the printed
+source. For a proliferate enablement on a token, the recipient has no deck
+position. Read its name from `subject`, its creation route from `target.holder`
+and the source position from `target.position`. Only uses on that same holder
+qualify. Untap reuse currently requires a printed recipient.
+Count printed positions for deck size and shared dependencies. See
+[ADR 0029](adr/0029-shared-mechanics.md) for the storage and identity rules.
+
+Run `uv run python -m pipeline.transforms.strategy.mechanic_inventory` for the
+checked inventory. Append a rule number or a quoted heading to inspect one entry.
+An unsupported entry has no reviewed mechanical route. A partial entry explains
+its limit. A characteristic entry supplies a predicate only.
 
 The graph's `tokens` rows refer to `abilities` by `(position, line, branch)`. Deck
 positions start at zero. A row represents a possible creation under the maker's

@@ -22,6 +22,7 @@ from pipeline.transforms.strategy.instruction_recovery import Envelope, recover,
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
 from pipeline.transforms.strategy.token_rules import definitions
 
+_ARCHIVE_RULES = {'treasure', 'food', 'gold', 'powerstone', 'vibranium', 'fabricate', 'populate', 'copy'}
 _PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
 
 # Bounded actions missing from the curated adjacency. These are local to the
@@ -82,8 +83,10 @@ def extraction_prompt(data: dict, *, replay_branches: bool = False) -> str:
     events = sorted(set(load_assets().events) | extra)
     # The rules supply the counter kind during derivation. The author only identifies the grant.
     catalog = {
-        key: row.model_dump(exclude_none=True, exclude_defaults=True, exclude={'counter_kind'})
+        key: row.model_dump(exclude_none=True, exclude_defaults=True, exclude={'counter_kind', 'text', 'instruction'})
         for key, row in definitions().items()
+        # The archived branch author saw a fixed set of definitions.
+        if not replay_branches or key in _ARCHIVE_RULES
     }
     rules += '\nAvailable definitions (CR references): ' + json.dumps(catalog, separators=(',', ':'))
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'

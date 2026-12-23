@@ -1,28 +1,209 @@
 {
   "treasure": {
-    "verification": "b32926750509bf977536041ceccde6aa9ba95892493492ed6256a6c592a62397",
+    "verification": "115d9c609ac9bb42b8cc88ef8c9cde06d3aa1d60ffea306167a42a9dd142b1ee",
     "clauses": ["111.10a"], "type_line": "Artifact — Treasure",
+    "text": "{T}, sacrifice self. Add one mana of any color.",
     "mana": {"symbol": "any-color", "cost": {"tap": true, "sacrifice_self": true}}
   },
   "food": {
-    "verification": "f437b748c1411dfdb21b841d0f16c150d6c6a9d31b55ed8967b52b550e1f046c",
-    "clauses": ["111.10b"], "type_line": "Artifact — Food",
+    "verification": "dc7f08a0fd6bf5511c7761a42933739d736ecb840e8c9b483d55c9cd4b0b2d1a",
+    "clauses": ["111.10b"], "type_line": "Artifact — Food", "text": "{2}, {T}, sacrifice self. Gain 3 life.",
     "life": {"gain": 3, "cost": {"mana": "{2}", "tap": true, "sacrifice_self": true}}
   },
   "gold": {
-    "verification": "a26e8370bc4137f6d7cce3ed536f41f83d37b134a918b263fc5e6e5fddf3324e",
-    "clauses": ["111.10c"], "type_line": "Artifact — Gold",
+    "verification": "4bda6b504178eeba853ebda8bd405ee7aadc0b57448869cfe971126963a4563c",
+    "clauses": ["111.10c"], "type_line": "Artifact — Gold", "text": "Sacrifice self. Add one mana of any color.",
     "mana": {"symbol": "any-color", "cost": {"sacrifice_self": true}}
   },
+  "walker": {
+    "verification": "c5ae0db6aee02a7b2f12299a536611f42c45dd2e618e5e731b99d487ad110778",
+    "clauses": ["111.10d"], "type_line": "Creature — Zombie", "name": "Walker", "colors": ["B"], "power": 2,
+    "toughness": 2
+  },
+  "shard": {
+    "verification": "11c1e565f53f7b2a83d360bf478405683e06bd160c02b83f5e7aae70bc04bab1",
+    "clauses": ["111.10e"], "type_line": "Enchantment — Shard",
+    "text": "{2}, sacrifice self. Scry 1 before drawing a card.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": false, "moves_library": true,
+      "cost": {"mana": "{2}", "sacrifice_self": true},
+      "effects": [
+        {
+          "output": {"event": "scry", "subject": "player", "actor": "you", "fragment": ""},
+          "conditions": ["Scry 1."]
+        },
+        {
+          "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}, "quantity": 1,
+          "conditions": ["After scrying."]
+        }
+      ]
+    }
+  },
+  "clue": {
+    "verification": "49564c7243ea04b68b7bb3e223adcd9a5e172a0856f00198681366f808f69102",
+    "clauses": ["111.10f"], "type_line": "Artifact — Clue", "text": "{2}, sacrifice self. Draw a card.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": false, "moves_library": true,
+      "cost": {"mana": "{2}", "sacrifice_self": true},
+      "effects": [
+        {
+          "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}, "quantity": 1
+        }
+      ]
+    }
+  },
+  "blood": {
+    "verification": "b3342095394784c023b19b4022bf18acf81cab76e0be263de84526d1cd608a7d",
+    "clauses": ["111.10g"], "type_line": "Artifact — Blood",
+    "text": "{1}, {T}, discard a card and sacrifice self. Draw a card.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": false, "moves_library": true,
+      "cost": {"mana": "{1}", "tap": true, "sacrifice_self": true, "discard": true},
+      "effects": [
+        {
+          "output": {"event": "draw-a-card", "subject": "player", "actor": "you", "fragment": ""}, "quantity": 1
+        }
+      ]
+    }
+  },
   "powerstone": {
-    "verification": "1fbf15a81ada8a29abec2e1d0d95398a28f3ad9797c21cb7aefa96154fdf1705",
+    "verification": "ddc9d5f5f9c5ad91e0620b6149b471b25171259a9d350dfc59fd1c5ed7fce7cd",
     "clauses": ["111.10h"], "type_line": "Artifact — Powerstone",
+    "text": "{T} adds {C}. Spell payments require an artifact spell.",
     "mana": {"symbol": "C", "spell_filter": "t:artifact", "cost": {"tap": true}}
   },
+  "incubator": {
+    "verification": "df3e1a2cde8b1aa83c4e77b9af5aedc68b086656437464d1b2cf7bda0ebb4093",
+    "clauses": ["111.10i"], "type_line": "Artifact — Incubator",
+    "text": "{2} transforms this front face. Back face unsupported.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": false, "moves_library": false, "cost": {"mana": "{2}"},
+      "effects": [{"output": {"event": "ability-activated", "subject": "self", "actor": "you", "fragment": ""}}]
+    },
+    "partial": true
+  },
+  "cursed-role": {
+    "verification": "46419b8b7065903f7357014151ce0110a50b2c7c8e51bcf1424d5ae655c80707",
+    "clauses": ["111.10j"], "type_line": "Enchantment — Aura Role", "name": "Cursed", "keywords": ["enchant"],
+    "text": "Enchant creature. Base 1/1.", "partial": true
+  },
+  "monster-role": {
+    "verification": "19f784447ff6610873b02fdd6a33a96c9323262d3f9ee73ea546e621d9d411e0",
+    "clauses": ["111.10k"], "type_line": "Enchantment — Aura Role", "name": "Monster", "keywords": ["enchant"],
+    "text": "Enchant creature. +1/+1 and trample.", "partial": true
+  },
+  "royal-role": {
+    "verification": "c5454c2725f48f6296ee6a8a25e852b4718eb283da5cf485fefaa75dae52609f",
+    "clauses": ["111.10m"], "type_line": "Enchantment — Aura Role", "name": "Royal", "keywords": ["enchant"],
+    "text": "Enchant creature. +1/+1 and ward {1}.", "partial": true
+  },
+  "sorcerer-role": {
+    "verification": "0344b6992dc4586165491ed8e1372a09d1eacb4cd355c469d140947e3a8fc5ff",
+    "clauses": ["111.10n"], "type_line": "Enchantment — Aura Role", "name": "Sorcerer", "keywords": ["enchant"],
+    "text": "Enchant creature. +1/+1 and attack trigger for scry 1.", "partial": true
+  },
+  "virtuous-role": {
+    "verification": "53b279bda071cab49d551f497648367e2125b17ecd925ffa27192b33809eebbc",
+    "clauses": ["111.10p"], "type_line": "Enchantment — Aura Role", "name": "Virtuous", "keywords": ["enchant"],
+    "text": "Enchant creature. +1/+1 per enchantment you control.", "partial": true
+  },
+  "wicked-role": {
+    "verification": "404ad970fc74034f3e3fd434f9e91c43d64f2491e048e8c01e6bda0b9f1beff0",
+    "clauses": ["111.10q"], "type_line": "Enchantment — Aura Role", "name": "Wicked", "keywords": ["enchant"],
+    "text": "Enchant creature. +1/+1. Battlefield to graveyard triggers 1 life loss per opponent.",
+    "partial": true
+  },
+  "young-hero-role": {
+    "verification": "07987e92c1abb02977c5687cac1db5a702b946b3aaaca5c849b7565a4862086a",
+    "clauses": ["111.10r"], "type_line": "Enchantment — Aura Role", "name": "Young Hero",
+    "keywords": ["enchant"],
+    "text": "Enchant creature. An attack at toughness 3 or less can add a +1/+1 counter.", "partial": true
+  },
+  "map": {
+    "verification": "b187e651c8f0021d386aefb80d63b19e7a787483a0874f7a146fda806f04dfa5",
+    "clauses": ["111.10s"], "type_line": "Artifact — Map",
+    "text": "{1}, {T}, sacrifice self. Explore with a creature you control at sorcery speed.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": true, "moves_library": true,
+      "cost": {"mana": "{1}", "tap": true, "sacrifice_self": true},
+      "conditions": ["Use sorcery timing.", "Target a creature you control."],
+      "effects": [{"output": {"event": "ability-activated", "subject": "self", "actor": "you", "fragment": ""}}]
+    },
+    "partial": true
+  },
+  "junk": {
+    "verification": "e49124f0940b76e87cc552b6da3c01e0a678b6d9a5781bdc28a15fd41b1a3e2a",
+    "clauses": ["111.10t"], "type_line": "Artifact — Junk",
+    "text": "{T}, sacrifice self. Exile the top card at sorcery speed. Play permitted this turn.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": false, "moves_library": true,
+      "cost": {"tap": true, "sacrifice_self": true}, "conditions": ["Use sorcery timing."],
+      "effects": [
+        {
+          "output": {"event": "card-exiled", "subject": "deck", "actor": "you", "fragment": "", "origin": "library"},
+          "conditions": ["Only the top card qualifies."]
+        }
+      ]
+    },
+    "partial": true
+  },
+  "lander": {
+    "verification": "691a49db2554f5b53f182f34aafefb24f4b4498109f3ee7eb9d31b5f7bd07d79",
+    "clauses": ["111.10u"], "type_line": "Artifact — Lander",
+    "text": "{2}, {T}, sacrifice self. Fetch a tapped basic land and shuffle.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": false, "moves_library": true,
+      "cost": {"mana": "{2}", "tap": true, "sacrifice_self": true},
+      "effects": [
+        {
+          "output": {
+            "event": "land-enters-battlefield", "subject": "deck", "actor": "you", "fragment": "t:basic t:land",
+            "origin": "library"
+          },
+          "tapped": true, "conditions": ["Entry requires finding the land. Shuffle after the search."]
+        }
+      ]
+    }
+  },
+  "mutagen": {
+    "verification": "a3a3767c497cbd8a6d9495a6aefacc735177ce06f8fd93368bbceeeeb7d33f99",
+    "clauses": ["111.10v"], "type_line": "Artifact — Mutagen",
+    "text": "{1}, {T}, sacrifice self. Give a creature a +1/+1 counter at sorcery speed.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": true, "moves_library": false,
+      "cost": {"mana": "{1}", "tap": true, "sacrifice_self": true},
+      "conditions": ["Use sorcery timing.", "Target a creature."],
+      "effects": [
+        {
+          "output": {"event": "counter-placed", "subject": "deck", "actor": "either", "fragment": "t:creature"},
+          "quantity": 1
+        }
+      ]
+    }
+  },
   "vibranium": {
-    "verification": "2bfca1f850547420e4c44f462ecddae51e8f3173afd4c9dcc527554d7347a079",
+    "verification": "66485b6ceff20ffaedb1093381fee90f434d6b11d88129ed04d26f25341ac0f2",
     "clauses": ["111.10w"], "type_line": "Artifact — Vibranium", "keywords": ["indestructible"],
+    "text": "{T} adds {C}. Spell payments require an artifact spell.",
     "mana": {"symbol": "C", "spell_filter": "t:artifact", "cost": {"tap": true}}
+  },
+  "heartwood": {
+    "verification": "945d7cb0851c0c50e019b76190333c3ad8b0c506d13bd502d61d559b00f9a0df",
+    "clauses": ["111.10x"], "type_line": "Artifact — Heartwood", "colors": ["R", "G"],
+    "text": "{T} adds one mana, either {R} or {G}.",
+    "instruction": {
+      "line": 1, "kind": "activated", "targets": false, "moves_library": false, "cost": {"tap": true},
+      "effects": [
+        {
+          "output": {"event": "mana-produced", "subject": "self", "actor": "you", "fragment": ""}, "symbol": "R",
+          "mode": "red", "quantity": 1, "conditions": ["Choose red."]
+        },
+        {
+          "output": {"event": "mana-produced", "subject": "self", "actor": "you", "fragment": ""}, "symbol": "G",
+          "mode": "green", "quantity": 1, "conditions": ["Choose green."]
+        }
+      ]
+    }
   },
   "fabricate": {
     "verification": "ff599b03bb1098e6f96e17dd5cf9cb223544d73a05b678ad43738e58cb73752d",

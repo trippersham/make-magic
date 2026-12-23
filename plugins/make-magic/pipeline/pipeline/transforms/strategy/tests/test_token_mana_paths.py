@@ -84,7 +84,12 @@ def test_only_the_token_activation_supplies_tapped_for_mana(tmp_path, subject):
     alone = read(tmp_path, [cards[1], cards[-1]], author)
     [gold_activation] = alone.paths
     assert gold_activation.source.cost and not gold_activation.source.cost.tap
-    assert not any(a.holder for a in read(tmp_path, cards[:-2], author).abilities)
+    # Intrinsic instructions remain inspectable without a listener. No path
+    # implies that anyone paid to use them or that they supplied mana on entry.
+    isolated = read(tmp_path, cards[:-2], author)
+    assert not isolated.paths
+    assert {a.card for a in isolated.abilities if a.holder and a.production} == {'Cache', 'Coins'}
+    assert {a.card for a in isolated.abilities if a.holder and a.output and a.output.event == 'lifegain'} == {'Meal'}
 
 
 def test_grant_binds_only_eligible_tokens_and_keeps_each_route_once(tmp_path):
@@ -140,8 +145,18 @@ def test_grant_binds_only_eligible_tokens_and_keeps_each_route_once(tmp_path):
 @pytest.mark.parametrize(
     'event,trigger_text,self_trigger,expected',
     [
-        ('became-tapped', 'an artifact token becomes tapped', 'this artifact becomes tapped', ['Cache', 'Stone']),
-        ('permanent-sacrificed', 'you sacrifice an artifact token', 'you sacrifice this artifact', ['Cache', 'Coins']),
+        (
+            'became-tapped',
+            'an artifact token becomes tapped',
+            'this artifact becomes tapped',
+            ['Cache', 'Stone', 'Meal'],
+        ),
+        (
+            'permanent-sacrificed',
+            'you sacrifice an artifact token',
+            'you sacrifice this artifact',
+            ['Cache', 'Coins', 'Meal'],
+        ),
         ('permanent-dies', 'an artifact token dies', 'this artifact dies', []),
     ],
 )
@@ -171,7 +186,21 @@ def test_token_mana_payments_supply_independent_listeners(tmp_path, event, trigg
         assert path.participant == ('token', path.support.key) and path.position is None
         assert path.event == path.producer.event == event and path.producer.subject == 'self'
         assert path.target.card == 'Listener'
-        assert path.source.kind == 'activated' and path.source.is_mana_ability is True
+        assert path.source.kind == 'activated'
+        assert path.source.is_mana_ability is (path.source.card != 'Meal')
+        if path.source.card == 'Meal':
+            assert (
+                path.source.cost
+                and path.source.cost.mana == '{2}'
+                and path.source.cost.sacrifice_self
+                and path.source.cost.tap
+            )
+            [gain] = [
+                a
+                for a in g.abilities
+                if a.payment_id == path.source.payment_id and a.output and a.output.event == 'lifegain'
+            ]
+            assert gain.quantity == 3 and gain.holder == path.source.holder
 
 
 @pytest.mark.parametrize('extra_cost', [{'loyalty': 1}, {'exile_self_from_hand': True}])

@@ -1,11 +1,13 @@
 """Replay frozen public card replies against independent checks for affected lines."""
 
 import json
-from hashlib import sha256
 from pathlib import Path
+
+import pytest
 
 from pipeline.transforms.strategy.card_extraction import materialize_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
+from pipeline.transforms.strategy.tests.instruction_replay import verify_instruction_prompt
 
 PANEL = json.loads((Path(__file__).parent / 'fixtures/semantic/admission-v7.json').read_bytes())
 
@@ -52,17 +54,28 @@ class Provider:
 
     def synthesize(self, prompt):
         self.calls += 1
-        row = PANEL[json.loads(prompt.splitlines()[-1])['name']]
-        assert sha256(prompt.encode()).hexdigest() == row['prompt_sha256']
+        name = json.loads(prompt.splitlines()[-1])['name']
+        row = PANEL[name]
+        verify_instruction_prompt(prompt, panel_card(name), v7=row['prompt_sha256'])
         return json.dumps(row['reply'])
 
 
+def panel_card(name: str) -> dict:
+    card = dict(PANEL[name]['source'], name=name, selected_face=name.split(' // ')[0])
+    card['oracle_text'] = '\n'.join(card.pop('lines'))
+    return card
+
+
+def test_replay_rejects_changed_text_for_the_same_card(tmp_path: Path):
+    """A name and Oracle ID alone cannot authorize reuse of an old response."""
+    card = panel_card(next(iter(PANEL)))
+    card['oracle_text'] += '\nDraw a card.'
+    with pytest.raises(AssertionError, match='v7'):
+        materialize_card_edges([card], backend=Provider(), model_id='panel', store_dir=tmp_path)
+
+
 def test_admission_through_graph_and_cache(tmp_path):
-    cards = []
-    for name, row in PANEL.items():
-        c = dict(row['source'], name=name, selected_face=name.split(' // ')[0])
-        c['oracle_text'] = '\n'.join(c.pop('lines'))
-        cards.append(c)
+    cards = [panel_card(name) for name in PANEL]
     backend = Provider()
     for _ in range(2):
         materialize_card_edges(cards, backend=backend, model_id='panel', store_dir=tmp_path)

@@ -129,3 +129,21 @@ each source and exercises both generations of answers through the current reader
 Keep the original answers when adding another prompt generation. Compare direct
 claims under identical exclusions on both sides. Test the full mechanics of each
 supported keyword even when its reminder is absent from one printing.
+
+## Shared mechanics panel
+
+[shared-v8.json](shared-v8.json) holds the first isolated replies to 30 public
+card inputs with the 22-definition catalog. The inputs include 16 candidates
+selected by additional-cost wording or Spree and 14 token and listener probes.
+Each answer came from one source-only request to GPT-6.3 Astra at high effort,
+with tools disabled. The fixture stores the source fields, prompt SHA-256 and
+parsed reply. The printed mana field travels with the deck input to price a cast.
+There is no player, deck, session or provider credential in the fixture.
+
+[Replay](../../test_shared_replay.py) checks prompt digests, cold admission,
+offline rereads, the full partial roster, four Clue makers by three listeners,
+the separate printed Clue, holder controls, shared payments and all ten Spree
+selections. The roster includes twelve partial cards. A gap-free record means
+the checks found no gap. This targeted panel cannot estimate unseen-card accuracy.
+[Archived prefixes](prompt-prefixes-v6-v7.json) keep earlier prompt hashes
+verifiable against their own input generations.

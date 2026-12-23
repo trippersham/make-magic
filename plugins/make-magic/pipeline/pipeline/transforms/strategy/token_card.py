@@ -1,0 +1,121 @@
+"""One static card definition can belong to many token makers (CR 111.3).
+
+The definition has no position, controller, creation count or granted abilities.
+Those depend on the maker. A copied printed object keeps its separate evidence.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from functools import cached_property
+from hashlib import sha256
+
+from pipeline.transforms.strategy.assets import load_assets
+from pipeline.transforms.strategy.card_rules import Branch, Endpoint
+from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.instruction_recovery import review
+from pipeline.transforms.strategy.instructions import Instruction, Instructions, project
+from pipeline.transforms.strategy.query import CardView, compile_query
+from pipeline.transforms.strategy.token_rules import TokenSpec
+
+
+def compile_token(spec: TokenSpec) -> tuple[Instruction, ...]:
+    """Admit only complete holder instructions, with source lines local to this token."""
+    from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS
+
+    raw = Instructions.model_validate({'instructions': spec.instructions, 'unsupported': []})
+    for ins in raw.instructions:
+        if ins.kind == 'spell' or (ins.cost and ins.cost.exile_self_from_hand):
+            raise ValueError('A created token cannot supply a spell or pay from hand')
+        # Creating a token cannot resolve an unbound command on that token.
+        # Only continuous grants stand alone without a trigger or activation.
+        if not (ins.kind or ins.keyword or ins.trigger) and (
+            ins.cost
+            or any(not e.output or e.output.event not in ('ability-granted', 'type-granted') for e in ins.effects)
+        ):
+            raise ValueError('Token effects require a trigger or an activation with payment')
+        if any(e.rule or (e.output and e.output.event == 'token-created') for e in ins.effects):
+            raise ValueError('Nested token creation is unsupported')
+    result, missing = review(raw.compile(spec.lines), spec.lines, set(load_assets().events) | EXTRA_EVENTS)
+    if missing or result.unsupported or any(branch.rule for branch in result.branches):
+        raise ValueError('Incomplete or recursive token instructions')
+    return tuple(raw.instructions)
+
+
+@dataclass(frozen=True)
+class TokenCard:
+    """Copiable facts and ordinary numbered instructions, independent of deck membership."""
+
+    type_line: str
+    colors: tuple[str, ...] | None
+    power: int | None
+    toughness: int | None
+    name: str | None
+    keywords: tuple[str, ...]
+    lines: tuple[str, ...]
+    instructions: tuple[Instruction, ...]
+    rules: tuple[str, ...]
+    unsupported: tuple[int, ...] = ()
+    mana_value: int = 0
+    # Catalog membership depends on the deck reader configuration, outside the identity hash.
+    attributes: tuple[str, ...] = ()
+    card_id: str = field(init=False)
+
+    @classmethod
+    def from_effect(cls, out: Endpoint, spec: TokenSpec, rules: tuple[str, ...], *, partial: bool = False) -> TokenCard:
+        """Color and keyword order do not distinguish two otherwise equal tokens."""
+        assert out.token_type
+        instructions = spec.compiled if spec.instructions else ()
+        keywords = {kw.lower() for kw in spec.keywords}
+        keywords.update(ins.keyword.name for ins in instructions if ins.keyword)
+        return cls(
+            type_line=out.token_type,
+            colors=tuple(c for c in 'WUBRG' if c in out.token_colors) if out.token_colors is not None else None,
+            power=out.token_power,
+            toughness=out.token_toughness,
+            name=spec.name,
+            keywords=tuple(sorted(keywords)),
+            lines=tuple(spec.lines),
+            instructions=instructions,
+            rules=rules,
+            unsupported=tuple(range(1, len(spec.lines) + 1)) if partial or not instructions else (),
+        )
+
+    def __post_init__(self) -> None:
+        # Compact references must survive reordering the deck and replay in a new process.
+        payload = [
+            self.subject(),
+            self.unsupported,
+            [ins.model_dump(exclude_defaults=True) for ins in self.instructions],
+        ]
+        key = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
+        object.__setattr__(self, 'card_id', 'token-' + sha256(key).hexdigest())
+
+    def subject(self) -> dict:
+        """Expose the same card fields to both local evaluators."""
+        return {
+            'name': self.name or self.type_line,
+            'type_line': self.type_line,
+            'colors': list(self.colors) if self.colors is not None else None,
+            'power': self.power,
+            'toughness': self.toughness,
+            'cmc': self.mana_value,
+            'keywords': list(self.keywords),
+            'oracle_text': '\n'.join(self.lines),
+        }
+
+    def matches(self, fragment: str) -> bool | None:
+        return compile_fragment(fragment)(self.subject())
+
+    def carries(self, query: str) -> bool:
+        return compile_query(query)(CardView.from_card(self.subject()))
+
+    @cached_property
+    def _branches(self) -> tuple[Branch, ...]:
+        raw = Instructions(instructions=list(self.instructions), unsupported=list(self.unsupported))
+        return tuple(project(raw, list(self.lines)).branches)
+
+    def branches(self) -> tuple[Branch, ...]:
+        """A payment number belongs to the instruction on one holder."""
+        return self._branches

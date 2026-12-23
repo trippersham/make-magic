@@ -5,7 +5,6 @@ an Event independently of the number of results. No card text or deck is interpr
 during expansion. The static path assumes normal payment, subject to replacement.
 """
 
-import re
 from collections import Counter
 from functools import cached_property
 from typing import Literal, Self
@@ -15,9 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
 from pipeline.transforms.strategy.card_rules import Branch, Endpoint, Extraction
+from pipeline.transforms.strategy.casting_costs import CastingCost, CastingKind, ModeCost, casting_scope, mana_symbols
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind, Symbol, classify
-from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId
+from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec
 
 
 class _Input(BaseModel):
@@ -30,7 +30,9 @@ class Effect(_Input):
     output: Endpoint | None
     line: int | None = Field(default=None, ge=1)
     mode: RuleId | None = None
+    mode_cost: Cost | None = None
     rule: RuleId | None = None
+    token_card: TokenSpec | None = None
     quantity: int | None = Field(default=None, gt=0)
     tapped: bool | None = None
     added_ability: RuleId | None = None
@@ -58,8 +60,6 @@ class Effect(_Input):
             raise ValueError('Identify the mana-producing outcome')
         if self.spell_filter and not self.symbol:
             raise ValueError('A spending restriction needs a mana result')
-        if self.line and not self.mode:
-            raise ValueError('A separate line needs a named mode')
         return self
 
 
@@ -72,6 +72,7 @@ class Instruction(_Input):
     targets: bool | None = None
     moves_library: bool | None = None
     cost: Cost | None = None
+    casting: CastingKind | None = None
     sacrifice_token: bool | None = None
     sacrifice_guards: list[Guard] = Field(default_factory=list, max_length=8)
     conditions: list[str] = Field(default_factory=list, max_length=16)
@@ -96,11 +97,21 @@ class Instruction(_Input):
         if self.kind in ('triggered', 'delayed', 'upkeep-payment') and not (self.trigger or self.conditions):
             raise ValueError('Identify the trigger or its phase')
         if self.cost and self.cost.mana:
-            for component in self.cost.mana.strip('{}').split('}{'):
-                if not re.fullmatch(r'(?:[0-9]+|[WUBRGCSXYZ]|(?:2|[WUBRGC])/[WUBRG](?:/P)?|[WUBRG]/P)', component):
-                    raise ValueError('Expected a mana symbol, with tap and other costs recorded separately')
+            mana_symbols(self.cost.mana)
         if self.cost and self.cost.sacrifice_token is not None:
             raise ValueError('Put sacrifice_token on the instruction, alongside cost')
+        if self.casting and (self.kind != 'spell' or self.trigger):
+            raise ValueError('An additional casting cost requires a spell without a trigger')
+        for effect in self.effects:
+            if self.casting:
+                if (effect.line or 0) <= self.line and (effect.output or effect.rule or effect.line):
+                    raise ValueError('Cite the effect line after the casting cost')
+                if bool(effect.mode) != (self.casting == 'spree'):
+                    raise ValueError('Only Spree takes a mode on a priced cast')
+            elif effect.line and effect.line != self.line and not effect.mode:
+                raise ValueError('A separate line needs a named mode or an additional casting cost')
+            if bool(effect.mode_cost) != (self.casting == 'spree'):
+                raise ValueError('Supply a mode cost for every Spree result and only for Spree')
         return self
 
     def payments(self) -> list[Endpoint]:
@@ -139,14 +150,46 @@ class Instruction(_Input):
             )
         return ports
 
-    def expand(self, index: int, lines: list[str] | None = None) -> list[Branch]:
+    def _placeholders(self, lines: list[str], unsupported: list[int]) -> set[int]:
+        """Only an explicitly unsupported outcome may leave a paid action without that Event."""
+        skipped = set()
+        if not self.cost or self.trigger:
+            return skipped
+        for i, effect in enumerate(self.effects, 1):
+            n = effect.line
+            if not n or n not in unsupported or effect.output or effect.rule:
+                continue
+            if effect != Effect(line=n, mode=effect.mode, output=None, conditions=effect.conditions):
+                raise ValueError('An unsupported placeholder cannot supply effect details')
+            if not self.casting:
+                # Even an omitted mode must belong to this list. It cannot
+                # lend its name, line or price to a supported sibling.
+                if self.kind != 'activated' or not self.line < n <= len(lines):
+                    raise ValueError('A missing mode requires its activation header')
+                face = lines[self.line - 1].rpartition(' | ')[0]
+                for line in lines[self.line : n]:
+                    label, _, body = line.rpartition(' | ')
+                    if label != face or not body.startswith('•'):
+                        raise ValueError('Unsupported mode must be in the same list')
+                if any((e.mode == effect.mode) != (e.line == n) for e in self.effects):
+                    raise ValueError('Unsupported mode conflicts with another choice')
+            skipped.add(i)
+        return skipped
+
+    def expand(
+        self, index: int, lines: list[str] | None = None, *, unsupported: list[int] | None = None
+    ) -> list[Branch]:
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
         if self.keyword:
             resolved = Instruction.model_validate(self.keyword.resolve(self.line, lines))
             return resolved._branches(index, self.keyword.name)
-        return self._branches(index, None)
+        skipped = self._placeholders(lines or [], unsupported) if unsupported else set()
+        branches = self._branches(index, None, skipped)
+        if not branches:
+            raise ValueError('An unsupported outcome alone supplies no action')
+        return branches
 
-    def _branches(self, index: int, keyword_rule: str | None) -> list[Branch]:
+    def _branches(self, index: int, keyword_rule: str | None, skipped: set[int] | None = None) -> list[Branch]:
         """Attach the same ability and payment to every outcome, preserving alternatives."""
         prefix = f'instruction-{index}'
         payments = self.payments()
@@ -179,9 +222,20 @@ class Instruction(_Input):
                 and any(g.bind.get('mana_ability') is True for g in self.trigger.guards)
             ),
         )
+        if skipped and kind == 'activated':
+            mana_ability = None
         payment = self.cost
         if payment and self.sacrifice_token is not None:
             payment = payment.model_copy(update={'sacrifice_token': self.sacrifice_token})
+        casting = None
+        if self.casting:
+            # Identical citations can support multiple results of one mode.
+            prices = (
+                ModeCost(mode=e.mode, line=e.line, cost=e.mode_cost)
+                for e in self.effects
+                if e.mode and e.line and e.mode_cost
+            )
+            casting = CastingCost(kind=self.casting, line=self.line, cost=payment, modes=tuple(dict.fromkeys(prices)))
         # An optional payment may be the only visible action. Keep the
         # qualifier on that payment if the author put it on a null result.
         detail = self.effects[0].conditions
@@ -194,6 +248,7 @@ class Instruction(_Input):
                 trigger=self.trigger,
                 output=port,
                 cost=payment,
+                casting=casting,
                 kind=kind,
                 is_mana_ability=mana_ability,
                 conditions=[*self.conditions, *detail] if payment_only else self.conditions,
@@ -203,7 +258,9 @@ class Instruction(_Input):
         if payment_only:
             return branches
         for i, e in enumerate(self.effects, 1):
-            cost = payment
+            if skipped and i in skipped:
+                continue
+            cost = e.mode_cost or payment
             if e.sacrifice_filter:
                 if cost is None or cost.sacrifice is None:
                     raise ValueError('A conditional result needs a sacrifice')
@@ -214,14 +271,16 @@ class Instruction(_Input):
             branches.append(
                 Branch(
                     line=e.line or self.line,
-                    ability_line=self.line if e.line else None,
+                    ability_line=self.line if e.line and e.line != self.line else None,
                     branch=f'{prefix}-effect-{i}',
-                    payment=index if self.cost else None,
+                    payment=index if cost else None,
+                    casting=casting,
                     trigger=self.trigger,
                     output=e.output,
                     mode=e.mode,
                     relation=e.relation,
                     rule=e.rule,
+                    token_card=e.token_card,
                     keyword_rule=keyword_rule,
                     added_ability=e.added_ability,
                     conditions=[*self.conditions, *e.conditions],
@@ -280,9 +339,34 @@ class Instructions(_Input):
         omissions = {n for n in self.ignored if lines and 1 <= n <= len(lines) and missed_keyword(lines[n - 1])}
         if omissions.intersection(self.unsupported) or any(ins.line in omissions for ins in self.instructions):
             raise ValueError('An ignored line cannot also be claimed')
+        scope = casting_scope(lines or [])
+        casts = set()
+        branches = []
+        for index, ins in self.numbered():
+            expanded = ins.expand(index, lines, unsupported=self.unsupported)
+            refs = {ins.line, *(e.line for e in ins.effects if e.line)}
+            if ins.casting:
+                if not lines or scope.get(ins.line) != ins.line or ins.line in casts:
+                    raise ValueError('Cite a single printed header for each cast')
+                casts.add(ins.line)
+                if any(scope.get(n) != ins.line for n in refs):
+                    raise ValueError('A casting cost cannot cross a face or another casting header')
+                casting = expanded[0].casting
+                assert casting
+                casting.validate_source(lines, scope)
+            elif scope:
+                headers = {scope[n] for n in refs if n in scope}
+                # Preserve independently authored results as evidence behind
+                # an explicit gap. They cannot independently supply a payment.
+                direct = not ins.trigger and ins.kind in (None, 'spell') and not ins.keyword
+                if headers.intersection(refs) or (
+                    direct and headers and (ins.cost or not headers.issubset(self.unsupported))
+                ):
+                    raise ValueError('Keep the additional casting cost and spell effects in a single instruction')
+            branches.extend(expanded)
         return Extraction(
-            branches=[b for i, ins in self.numbered() for b in ins.expand(i, lines)],
-            headers=[ins.line for ins in self.instructions if any(e.line for e in ins.effects)],
+            branches=branches,
+            headers=[ins.line for ins in self.instructions if any(e.line and e.line != ins.line for e in ins.effects)],
             unsupported=[*self.unsupported, *sorted(omissions)],
             ignored=[n for n in self.ignored if n not in omissions],
         )
@@ -331,9 +415,10 @@ class CardRecord(_Input):
     def check_keyword_provenance(self) -> Self:
         """Only compilation of the original keyword can attest to a rule-derived branch."""
         if isinstance(self.raw, Extraction) and any(
-            b.keyword_rule or b.kind or b.production or b.is_mana_ability is not None for b in self.raw.branches
+            b.keyword_rule or b.kind or b.casting or b.production or b.is_mana_ability is not None
+            for b in self.raw.branches
         ):
-            raise ValueError('Archived branches cannot supply keyword or mana classifications')
+            raise ValueError('Archived branches cannot supply keyword, casting or mana classifications')
         return self
 
     @cached_property

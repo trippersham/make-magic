@@ -140,3 +140,8 @@ def test_merged_faces_need_one_selected_subject_before_any_characteristic_is_kno
 def test_invalid_syntax_fails_at_compile_time_even_in_an_alternative(text: str) -> None:
     with pytest.raises(ValueError):
         compile_fragment(text)
+
+
+def test_enchantment_token_subtypes_from_official_list() -> None:
+    assert compile_fragment('t:role -t:shard')({'type_line': 'Enchantment — Aura Role'}) is True
+    assert compile_fragment('t:shard -t:aura')({'type_line': 'Enchantment — Shard'}) is True

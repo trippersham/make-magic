@@ -69,7 +69,17 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
             continue
         outputs = {b.output.event for b in by_line[number] if b.output}
         body = re.sub(r'\([^()]*\)', '', text.lower()).strip()
+        # A quoted token ability has its own coverage check. Do not demand
+        # another copy of its effects on the creator's instruction.
+        for branch in by_line[number]:
+            if branch.token_card:
+                for line in branch.token_card.lines:
+                    body = body.replace(f'"{line.lower()}"', '')
         partial, conflict = _review(body, outputs)
+        # A type alone never supplies a Clue's activation. Require a receipt
+        # for an Investigate command, even when there is no reminder text.
+        if re.search(r'(?:^|[,.:] |— |[|] )investigate(?:[. ]|$)', body):
+            partial |= not any(b.rule == 'clue' for b in by_line[number])
         # CR 118.12a treats the alternative as a cost. If a sacrifice
         # is present without a payment, preserve its Event and flag the gap.
         if ' unless ' in body and 'permanent-sacrificed' in outputs:
