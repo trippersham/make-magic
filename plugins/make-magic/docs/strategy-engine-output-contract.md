@@ -164,3 +164,50 @@ Key flags: `--fixtures` (17 golden fixtures, lake-free), `--gauntlet` (170 lake-
 | `pipeline.transforms.strategy.roleb_prompt.md` | Vendored synthesis rules (v2) | 2 |
 | `scripts/materialize_engines.py` | Batch materialization driver | 2 |
 | `scripts/extract_roleb_inputs.py` | Role-B input extraction tool (delegates to `build_synthesis_input`) | 2 |
+
+## Conditional Event paths
+
+Use the same resolved deck input as `identify_engines`. Each entry in `cards` needs
+`oracle_id`, `name`, `type_line`, `oracle_text`, `otags` and the available Scryfall fields
+such as `keywords`, `cmc`, `mana_cost`, `colors`, `power` and `toughness`. Supply effective
+characteristics when a particular face or token matters. Color identity cannot substitute
+for colors. From the pipeline package directory, read existing local evidence with
+
+```sh
+uv run python -m pipeline.transforms.strategy.card_edges deck.json --store-dir ./vocab
+```
+
+To opt into extraction append `--model <explicit-model-id>`. The Claude CLI backend
+receives individual card prompts with tools disabled. This requires ambient Claude CLI
+access and a POSIX host. Use `--force` with a model on a one-card input for a targeted
+correction. Omitting `--store-dir` selects the local machine vocabulary. Reads have no
+provider dependency. An empty store produces no qualified paths and reports the missing
+card positions.
+
+In a service, inject the author once via `materialize_card_edges` and reuse the report API.
+
+```python
+from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.engine_report import identify_engines
+
+# Explicit hydration. backend.synthesize(prompt) returns the author's raw JSON string.
+materialize_card_edges(deck['cards'], backend=backend, model_id=model_id, store_dir=directory)
+
+# Offline on every subsequent deck, including decks using the same cards in other roles.
+graph = identify_engines(deck, store_dir=directory).conditional
+for path in graph.paths:
+    print(path.source.card, path.event, path.subject, path.target.card, path.target.evidence)
+```
+
+The CLI prints this graph as JSON. `abilities` includes isolated branches, `paths` contains
+witnesses and `unresolved` contains candidate joins missing a fact. `incomplete` names
+zero-based card positions with missing, stale, unsupported or ambiguous source data.
+Line zero denotes a native action. Positive line numbers refer to the supplied nonempty
+Oracle lines. Follow only the matching ability when continuing a path. Endpoint fragments
+are pasteable card tests. Player and identity bindings remain separate.
+
+For additional evidence construct an `Observation` with an Event name, participant facts
+(including the object ID and actor), a map of object IDs to effective characteristics
+and an optional resolution map. Use `observation.check(endpoint, holder=instance_id)`
+on the specific branch. The three outcomes are `True`, `False` and `None` for a missing
+required fact. See [ADR 0028](adr/0028-conditional-event-edges.md) for what these checks prove.

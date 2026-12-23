@@ -39,7 +39,7 @@ from pipeline.transforms.strategy.combo_win import (
 )
 from pipeline.transforms.strategy.config import FACTS_ONLY_WHEN_DISABLED, StrategyConfig
 from pipeline.transforms.strategy.degree import compute_degree_axes, power_profile
-from pipeline.transforms.strategy.derive_card_attributes import derive_card_attributes
+from pipeline.transforms.strategy.derive_card_attributes import derive_card_attributes, derive_full_card_attributes
 from pipeline.transforms.strategy.derive_card_events import RelayEntry
 from pipeline.transforms.strategy.determine_strategy_substantiveness import determine_event
 from pipeline.transforms.strategy.distill_strategies import synth_attrs_for
@@ -320,6 +320,9 @@ def elect_engine_units(
     earned_archetypes: set[str] | None = None,
     combo_event_edges: list[tuple[str, str]] | None = None,
     gate_carriers: frozenset[str] | None = None,
+    *,
+    _legacy_facts: bool = False,
+    _commander_return: bool | None = None,
 ) -> EngineIsolation:
     """STRUCTURE-ONLY a-priori engine isolation over the DIRECTED event graph.
 
@@ -336,10 +339,11 @@ def elect_engine_units(
     * bounded forward chains — the ONLY legal fusion: engine Y feeds engine X when
       X's relay hub consumes Y's event. DAG-bounded (the catalog is a strict
       forward DAG: 0 SCCs), so this never grows into the weak-component blob.
-    * commander-anchored loop probe — a value LOOP cannot appear as an SCC in a
-      forward DAG, but the commander recurs every turn; seed forward reachability
-      at what the commander produces and test whether it reaches back to what the
-      commander consumes. Non-empty => a commander-anchored cycle the DAG can't hold.
+    * commander probe — report structural reachability from producer to consumer
+      over one or more edges. A catalog path alone cannot establish recurrence.
+      The relay report can supply a conditional return through a commander ability
+      for ``closes``. The pinned ``compute_facts`` serialization retains its raw-tag,
+      reflexive reachability convention for compatibility.
 
     The ranked ``ranked_units`` set (0..n strategies) is chosen by node-weighted
     event-neighborhood **mass** -- ``m(U) = Σ attr_weight`` over a unit's producers U
@@ -548,9 +552,7 @@ def elect_engine_units(
                 chains.append([e2['event'], e['event']])
     chains.sort()
 
-    # commander attrs (used by the event-/archetype-substantiveness gates AND the loop
-    # probe). Kept as the raw-otag-derived intersection those consumers already use, so
-    # their behaviour — and the parity baselines — are unchanged.
+    # The admission gates and pinned facts use raw commander tags.
     cmd_idx = [i for i, c in enumerate(cards) if c.get('role') == 'commander']
     cmd_attrs: set[str] = set()
     # Catalog RELAY gates (generic, DATA-keyed): the synthesized edge CardAttributes
@@ -681,10 +683,16 @@ def elect_engine_units(
     # commander-anchored loop probe
     cmd_loop: CommanderLoop | None = None
     if cmd_idx:
-        cmd_prod = {a for a in cmd_attrs if a in producers}
-        cmd_cons = {a for a in cmd_attrs if a in consumers}
-        seen = set(cmd_prod)
-        stack = list(cmd_prod)
+        # Use the same derived carriers as the graph, without widening the admission gates.
+        probe_attrs = cmd_attrs.copy()
+        if not _legacy_facts:
+            for i in cmd_idx:
+                probe_attrs |= derive_full_card_attributes(cards[i], assets) & nodes
+        cmd_prod = probe_attrs & producers
+        cmd_cons = probe_attrs & consumers
+        # A seed counts only when some edge enters it, including a genuine self-edge.
+        seen = set(cmd_prod) if _legacy_facts else {v for u in cmd_prod for v in out_adj[u]}
+        stack = list(seen)
         while stack:
             u = stack.pop()
             for v in out_adj.get(u, ()):
@@ -697,7 +705,7 @@ def elect_engine_units(
             'produces': by_w(cmd_prod),
             'consumes': by_w(cmd_cons),
             'reaches_back_to': by_w(back),
-            'closes': bool(back),
+            'closes': bool(back) if _commander_return is None else _commander_return,
         }
 
     if elected:
@@ -1150,7 +1158,7 @@ def compute_facts(
     # injection seam (``elect_engine_units``' optional arg) is retained for the #90 re-add. Only
     # the Phase-1 framework and the Phase-2 lifetrade catalog relays close loops in this view.
     engines_facts['engine_units'] = elect_engine_units(
-        nodes, event_edges, attr_weight, assets, cards, earned_archetypes, None
+        nodes, event_edges, attr_weight, assets, cards, earned_archetypes, None, _legacy_facts=True
     )
 
     # demoted_archetypes (ADR 0002, GENERIC -- no archetype-name branch): an archetype

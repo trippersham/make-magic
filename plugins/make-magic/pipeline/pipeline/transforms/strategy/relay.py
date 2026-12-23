@@ -58,14 +58,19 @@ read straight from ``assets.events`` inside the walk (Phase 1 authors none).
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
+from dataclasses import replace
 
-from pipeline.transforms.strategy.assets import StrategyAssets
+from pipeline.transforms.strategy import _graph
+from pipeline.transforms.strategy.assets import StrategyAssets, is_land
+from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, candidate_events
+from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 from pipeline.transforms.strategy.derive_card_events import RelayEntry
 from pipeline.transforms.strategy.edge_roles import EventEffect, get_role
 from pipeline.transforms.strategy.engine_types import EngineIsolation
 from pipeline.transforms.strategy.machine_vocab import ProvisionalAttributeStore
-from pipeline.transforms.strategy.strategy_graph import elect_engine_units
+from pipeline.transforms.strategy.strategy_graph import determine_node_admitted, elect_engine_units
 
 
 def catalog_relay_directions(events: dict[str, dict]) -> dict[str, set[tuple[str, str]]]:
@@ -242,6 +247,163 @@ def build_relay_augmented_event_edges(
     return event_edges
 
 
+def _cyclic_paths(graph: ConditionalGraph) -> set[int]:
+    """Find returns through compatible occurrences of abilities.
+
+    Each vertex is a particular join, including its participant. Collapsing
+    vertices to ability keys before checking downstream can splice together
+    incompatible participants. Native actions and terminal effects cannot recur.
+    """
+    # downstream returns members of graph.paths. Index those occurrences rather
+    # than hashing their predicates or merging duplicate cards by name.
+    # An activation target or a prerequisite for the next combat is not
+    # a trigger. The player may still inspect those conditional paths.
+    indices = {
+        id(p): i
+        for i, p in enumerate(graph.paths)
+        if p.source.trigger
+        and p.target.output
+        and re.match(r'^(?:[^.:]+ — )?when(?:ever)? ', p.source.evidence, re.IGNORECASE)
+    }
+    links = {
+        (i, indices[id(step)])
+        for i in indices.values()
+        for step in graph.downstream(graph.paths[i])
+        if id(step) in indices
+    }
+    components = _graph.strongly_connected_components(indices.values(), links)
+    return {i for group in components for i in group if len(group) > 1 or (i, i) in links}
+
+
+def _project_branches(
+    graph: ConditionalGraph,
+    cyclic: set[int],
+    cards: list[dict],
+    carriers: dict[str, set[int]],
+    events: dict[str, dict],
+    nodes: set[str],
+    weights: defaultdict[str, float],
+    cmd_weight: float,
+    gates: set[str],
+) -> dict[str, dict]:
+    """Require a return path through the actual abilities before closing a catalog relay.
+
+    Two separate abilities on a single holder are distinct vertices. An
+    ordinary witnessed conversion can contribute an output producer without
+    creating an unconditional Event-to-Event shortcut in the SCC walk.
+    """
+    active: dict[tuple[str, str], set[int]] = defaultdict(set)
+    loops: dict[tuple[str, str], set[int]] = defaultdict(set)
+    for i, path in enumerate(graph.paths):
+        ref = path.target
+        if not ref.output:
+            continue
+        role = (path.event, ref.output.event)
+        active[role].add(ref.position)
+        if i in cyclic:
+            loops[role].add(ref.position)
+    result = events.copy()
+    incomplete = set(graph.incomplete)
+    represented = set()
+    for output, spec in events.items():
+        kept = []
+        for entry in spec['produced_by']:
+            if isinstance(entry, RelayEntry) and entry.gate in gates:
+                owners = carriers.get(entry.gate)
+                role = (entry.from_event, output)
+                if owners and not owners & incomplete and not owners & loops[role]:
+                    continue
+                if owners and owners & loops[role]:
+                    represented.add(role)
+            kept.append(entry)
+        if kept != spec['produced_by']:
+            result[output] = {**spec, 'produced_by': kept}
+
+    for (trigger, output), positions in sorted(active.items()):
+        if output not in result or (trigger, output) in represented:
+            continue
+        # Group only identical directions. One card counts once even if
+        # twenty-eight spells can supply the same cast trigger.
+        name = f'{trigger}-to-{output}'
+        if name in carriers or name in nodes or name in gates:
+            continue
+        closing = loops[trigger, output]
+        cmd = any(cards[i].get('role') == 'commander' for i in positions)
+        admitted = determine_node_admitted(sum(not is_land(cards[i]) for i in positions), cmd)
+        if not admitted and not closing:
+            continue
+        carriers[name] = positions
+        weights[name] = sum(cmd_weight if cards[i].get('role') == 'commander' else 1.0 for i in sorted(positions))
+        entries = list(result[output]['produced_by'])
+        if admitted:
+            nodes.add(name)
+            entries.append(name)
+        if closing:
+            gates.add(name)
+            entries.append(RelayEntry(from_event=trigger, gate=name))
+        result[output] = {**result[output], 'produced_by': entries}
+    return result
+
+
+def _qualified_pairs(
+    edges: list[tuple[str, str, str]],
+    carriers: dict[str, set[int]],
+    assets: StrategyAssets,
+    graph: ConditionalGraph,
+    store_names: frozenset[str],
+) -> tuple[list[tuple[str, str, str]], StrategyAssets]:
+    """Project supported card pairs onto covered catalog legs for engine isolation.
+
+    A catalog producer describes an ability. Normal use of the same printed
+    card (e.g. casting a free-cast enabler) cannot stand in for that ability.
+    Keep the broad candidate when a carrier lacks an extraction or the store
+    owns the slug. Only graph.paths supplies individual positive witnesses.
+    """
+    sources: dict[str, set[int]] = defaultdict(set)
+    listeners: dict[str, set[int]] = defaultdict(set)
+    incomplete = set(graph.incomplete)
+    for ref in graph.abilities:
+        if ref.position in incomplete:
+            continue
+        if ref.trigger:
+            listeners[ref.trigger.event].add(ref.position)
+        if ref.output:
+            for event in candidate_events(ref.output):
+                sources[event].add(ref.position)
+    witnesses: dict[str, set[tuple[int, int]]] = defaultdict(set)
+    for path in graph.paths:
+        if path.source.line:
+            witnesses[path.event].add((path.source.position, path.target.position))
+
+    def supported(producer: str, consumer: str, event: str) -> bool:
+        if producer in store_names or consumer in store_names:
+            return True
+        left, right = carriers[producer], carriers[consumer]
+        if (left | right) & incomplete:
+            return True
+        # A broad attribute can include both producers and listeners (land
+        # ramp itself carries landfall). Bind only the claimed direction.
+        left = left & sources[event]
+        right = right & listeners[event]
+        if not left or not right:
+            return True
+        return any(i in left and j in right for i, j in witnesses[event])
+
+    kept = [edge for edge in edges if supported(*edge)]
+    if len(kept) == len(edges):
+        return edges, assets
+
+    # The SCC walk also reads catalog legs directly. Withhold an unsupported
+    # leg only if it has lost every partner. Preserve standalone relay entries.
+    events = assets.events.copy()
+    for index, key in enumerate(('produced_by', 'triggers')):
+        removed = {(e[2], e[index]) for e in edges} - {(e[2], e[index]) for e in kept}
+        for event, slug in sorted(removed):
+            spec = events[event]
+            events[event] = {**spec, key: [ref for ref in spec[key] if ref != slug]}
+    return kept, replace(assets, events=events)
+
+
 def elect_engine_units_with_relay(
     nodes: set[str],
     events: dict[str, dict],
@@ -254,6 +416,7 @@ def elect_engine_units_with_relay(
     combo_event_edges: list[tuple[str, str]] | None = None,
     matched_store_attrs: frozenset[str] | None = None,
     gate_carriers: frozenset[str] | None = None,
+    conditional: ConditionalGraph | None = None,
 ) -> EngineIsolation:
     """Run ``elect_engine_units`` over the relay-augmented event graph.
 
@@ -322,10 +485,34 @@ def elect_engine_units_with_relay(
     dict
         The engine-isolation dict, same shape as ``elect_engine_units`` output.
     """
+    carriers: dict[str, set[int]] = defaultdict(set)
+    commander_return = None
+    if conditional and conditional.abilities:
+        cyclic = _cyclic_paths(conditional)
+        commander_return = any(cards[conditional.paths[i].target.position].get('role') == 'commander' for i in cyclic)
+
+        for pos, card in enumerate(cards):
+            for attr in derive_full_card_attributes(card, assets):
+                carriers[attr].add(pos)
+        # The shared catalog and the caller's mass table stay immutable.
+        nodes, attr_weight = nodes.copy(), attr_weight.copy()
+        gates = set(attr_weight if gate_carriers is None else gate_carriers)
+        events = _project_branches(
+            conditional, cyclic, cards, carriers, events, nodes, attr_weight, assets.cfg.cmd_weight, gates
+        )
+        assets = replace(assets, events=events)
+        gate_carriers = frozenset(gates)
+    elif conditional and len(conditional.incomplete) < len(cards):
+        # A complete extraction can explicitly omit every branch.
+        commander_return = False
     augmented_edges = build_relay_augmented_event_edges(
         nodes, events, store=store, matched_store_attrs=matched_store_attrs, gate_carriers=gate_carriers
     )
-    return elect_engine_units(
+    if conditional and conditional.abilities:
+        augmented_edges, assets = _qualified_pairs(
+            augmented_edges, carriers, assets, conditional, matched_store_attrs or frozenset()
+        )
+    isolation = elect_engine_units(
         nodes,
         augmented_edges,
         attr_weight,
@@ -334,4 +521,9 @@ def elect_engine_units_with_relay(
         earned_archetypes,
         combo_event_edges,
         gate_carriers,
+        _commander_return=commander_return,
     )
+    if isolation['commander_loop'] is not None:
+        basis = 'a catalog path' if commander_return is None else 'a conditional cycle through a commander ability'
+        isolation['note'] += f'. Commander reaches_back_to lists structural paths. The closes flag requires {basis}.'
+    return isolation

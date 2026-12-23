@@ -1,0 +1,100 @@
+# 0028 Conditional edges on the unified Event graph
+
+| Field | Value |
+|---|---|
+| Status | Implemented. Pending review. |
+| Decisions | Extends [0008](0008-canonical-normalization.md), [0011](0011-eventeffect-guards.md), [0017](0017-edge-derivation-native-then-haiku.md), [0021](0021-pipeline-superstructure-card-strategy-engine.md) and [0026](0026-unified-event-graph.md). |
+| Code | [Extraction](../../pipeline/pipeline/transforms/strategy/card_extraction.py), [schema](../../pipeline/pipeline/transforms/strategy/card_rules.py), [fragments](../../pipeline/pipeline/transforms/strategy/fragments.py), [bindings](../../pipeline/pipeline/transforms/strategy/bindings.py), [walk](../../pipeline/pipeline/transforms/strategy/conditional_edges.py), [projection](../../pipeline/pipeline/transforms/strategy/relay.py) |
+| Tests | From `plugins/make-magic/pipeline` run `uv run --extra dev pytest pipeline/transforms/strategy/tests/{test_conditional_edges,test_bindings,test_fragments}.py`. |
+
+## The question
+
+A land search and a landfall trigger share an Event. Can the **same land** satisfy both?
+For Farseek the producer asks for a Plains, Island, Swamp or Mountain. Hazezon asks
+for a Desert you control. A deck with an ordinary Plains and an unrelated Desert has
+no qualifying fetch from Farseek. A single land with both types would qualify. Testing
+the sorcery or joining the names of the two attributes loses this distinction.
+
+## Decision
+
+Keep a detail when it changes which static interactions are possible. Keep other details
+in the source evidence. Leave payment, availability and the actual game state conditional.
+No agent chooses the outcome of an edge during traversal.
+
+1. Native actions come from card characteristics. Phase A supplies missing ability information
+   in **one extraction per Oracle identity**. The [prompt](../../pipeline/pipeline/transforms/strategy/prompts/extract_card_branches.md)
+   sees one intrinsic source with numbered lines. Each branch pairs at most one trigger with
+   one output. Multiple branches can cite the same line. There is no global join of every
+   trigger on the card with every result. A line must be represented, explicitly ignored as
+   irrelevant, or marked unsupported. A line with partial support can have branches and a gap.
+2. A fragment constrains the participating object. It is a bounded, local subset of Scryfall
+   syntax. Use type terms, single-color inclusion, numeric mana value or power/toughness,
+   negation, grouping and conjunction or disjunction. Empty means no extra card restriction.
+   Compiler errors reject the extraction. The compiler matches effective characteristics
+   on a single object. A combined face, absent color, variable power or unspecified X cannot
+   establish a comparison. This language is separate from the carrier query in ADR 0009.
+3. Identity, controller or player, origin, ordinal, token status and other bindings belong to
+   the Event. An additional guard can compare named participants, inspect another object
+   or ask for characteristics at resolution. Never fall back from a missing object to the
+   ability's source. A contradiction blocks the branch. A missing required fact leaves it
+   unresolved. Only an affirmative match admits a path. Setup prose has no executable role.
+4. Phase B binds positions in the supplied deck. A source can affect itself, select a card,
+   create a token with its own characteristics or act on a player. A created creature token
+   can supply creature entry. A Treasure cannot. Normal actions and activated abilities have
+   separate identities. Follow a path with `graph.downstream(path)` to continue through its
+   exact receiving branch, including when two abilities share a holder.
+5. A spell cast or copied can reach the shared spell-on-stack Event. A copy cannot supply
+   a cast. Each projection keeps object identity and checks its own ordinal. An unspecified
+   controller can match either side only if one concrete actor satisfies both endpoints.
+6. `identify_engines` exposes the qualified graph and narrows covered catalog pairs in the
+   relay walk. A match needs one witnessed supplier and listener in the claimed direction.
+   Missing coverage and standalone reusable attributes retain structural candidates.
+   Only `report.conditional.paths` proves an individual link under its listed conditions.
+   The aggregated engine view and its SCCs describe topology. They cannot prove an
+   executable combo. The frozen `compute_facts` and `resolve` path remains independent.
+
+### How a branch reaches the engine report
+
+A demonstrated input can add a producer under its trigger-to-output direction.
+Group the witnesses by card position. Count T'Challa once for cast-to-counter even if
+28 different spells can supply the input. Reuse the stack's node admission rule and
+commander weight. One-way support gives the deck a producer without creating an
+unconditional reverse connection.
+
+Check return paths on vertices keyed by deck position, line and branch. Where the
+complete set of catalog gate carriers has an extraction, only a witnessed cycle can
+keep that relay shortcut. A witnessed cycle can also supply a relay when the
+catalog lacks the gate. These additions live in a deck-local copy of the catalog.
+They never change the shared data. The coarser structural fallback remains available
+where evidence is incomplete. A role derived from a specific source supersedes the
+older inferred role for that source, including after an explicit negative correction.
+
+## Evidence and limits
+
+| Case | Required distinction |
+|---|---|
+| Kilo | Paying a tap cost with Kilo or tapping Kilo with an effect can supply the trigger. A land tapping itself cannot. Tapping a creature does not activate an ability it was granted. |
+| T'Challa | Entry or attack produces Vibranium. Your `t:artifact mv>=4` cast places counters. The cast has no route to the token branch. |
+| Chani | Ordinary entry and the conditional Desert bonus are siblings. To check the second use the same object's characteristics at resolution. Never assume that a type grant persisted. |
+| Gimli | Test `t:legendary` on the new creature and compare its identity with the listener. A legendary source cannot make an ordinary token legendary by association. |
+
+A validated response establishes the source, allowed structure and executable tests.
+The author can still misunderstand an ability, omit a clause on a covered line or label it
+irrelevant. Keep these records provisional. The local evaluator has no access to a board,
+a remote query service or an inference backend. An unresolved branch is a request for
+specific additional evidence. A positive path claims compatibility under its prerequisites.
+Neither path counts nor cycles certify assembly, frequency or an infinite result.
+
+## Storage and refresh
+
+`ProvisionalAttributeStore.cards` stores a whole record per Oracle ID under
+`cards/<sha256 of oracle_id>.json`. Record the lines, input fingerprint, model ID and
+extraction version. Reuse also includes empty and explicitly partial results. Input or
+extraction-version changes invalidate reuse. A deck role, a new neighbor or a derivation
+change only requires a fresh walk. Phase A takes a per-identity lock on POSIX, rechecks
+the cache and publishes by atomic rename after validation. Failed replacements preserve
+the prior record. A stale record never supplies a branch. Shared CardAttribute and
+Spellbook records retain their JSONL format and independent verification lifecycle.
+
+See the [consumer contract](../strategy-engine-output-contract.md#conditional-event-paths)
+for opt-in extraction, deterministic replay and correction.

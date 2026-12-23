@@ -99,3 +99,8 @@ attribute the `monarch` event seeds ([0012] / [0017]).
 - 0023 -- the naming doctrine gathers this record's "name by concept + lifecycle, not
   authoring mechanism; no aliases" into the full naming discipline (authoring-mechanism
   naming is recorded there as a smell, since the mechanism is a legitimate `provenance` field).
+
+## Source-specific Event branches
+
+The provisional store also holds atomic per-Oracle records. Reusable attributes retain the flat JSONL format.
+See [ADR 0028](0028-conditional-event-edges.md) for coverage and replay semantics.
