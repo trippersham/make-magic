@@ -197,11 +197,39 @@ class Extraction(_Record):
             raise ValueError('Duplicate branch on the same ability')
         return self
 
+    def unaccounted_lines(self, lines: list[str]) -> set[int]:
+        """Missing numbers are distinguishable from explicit judgments about the source."""
+        covered = {*self.unsupported, *self.ignored, *(b.line for b in self.branches)}
+        return set(range(1, len(lines) + 1)) - covered
+
+    def supported_branches(self, lines: list[str]) -> list[Branch]:
+        """A missing header blocks its whole list even when the author omitted the links."""
+        if not self.unsupported:
+            return self.branches
+        gaps = set(self.unsupported)
+        blocked_modes = set()
+        missing_header = False
+        for number, line in enumerate(lines, 1):
+            # The face label and bullet are source delimiters. Their structure
+            # can veto a branch but can never supply a cost, trigger or output.
+            if line.rpartition(' | ')[2].startswith('•'):
+                if missing_header:
+                    blocked_modes.add(number)
+            else:
+                missing_header = number in gaps
+        return [
+            b
+            for b in self.branches
+            if b.ability_line not in gaps
+            and b.line not in blocked_modes
+            and (b.line not in gaps or (b.rule is None and b.mana is None))
+        ]
+
     def validate_source(self, lines: list[str], events: set[str]) -> None:
         claimed = {*self.unsupported, *(b.line for b in self.branches)}
         if claimed.intersection(self.ignored):
             raise ValueError('An ignored line cannot also be claimed')
-        missing = set(range(1, len(lines) + 1)) - claimed - set(self.ignored)
+        missing = self.unaccounted_lines(lines)
         if missing:
             raise ValueError(f'Oracle lines unaccounted for: {sorted(missing)}')
         for line in claimed.union(self.ignored):

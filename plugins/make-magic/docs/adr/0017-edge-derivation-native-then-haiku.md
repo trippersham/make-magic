@@ -115,7 +115,9 @@ value ([0008]).
 ## Source-specific Event branches
 
 For source-scoped inference, extract the branches and their filters together. The reusable attribute gate remains responsible for claims across cards.
-See [ADR 0028](0028-conditional-event-edges.md) for coverage and replay semantics.
+Missing line numbers can only add gaps. The source outline can block dependent modes
+without creating any new edges or requiring another author call.
+See [ADR 0028](0028-conditional-event-edges.md#source-coverage-and-mechanical-meaning) for coverage and replay semantics.
 
 ### Cited token instructions
 

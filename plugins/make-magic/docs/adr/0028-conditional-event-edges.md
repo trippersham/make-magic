@@ -85,6 +85,25 @@ a remote query service or an inference backend. An unresolved branch is a reques
 specific additional evidence. A positive path claims compatibility under its prerequisites.
 Neither path counts nor cycles certify assembly, frequency or an infinite result.
 
+### Source coverage and mechanical meaning
+
+Coverage asks whether the author accounted for each numbered line. Semantic completeness
+asks whether the evidence preserves the distinctions that can change an answer within
+the supported scope. A record can cover every line and still omit a condition such as
+“if it isn't a token.” A faithful record can also face an unknown participant fact.
+These failures belong to extraction and Event binding respectively.
+
+On the initial response, record unaccounted line numbers as unsupported. Never infer
+that a missing line was irrelevant. Admit a partial answer only when independent
+evidence survives the normal checks. A shared header gates its modes, including
+consecutive bullets whose author left out the header reference. The outline can
+withhold a proposed interaction. It cannot supply a missing trigger or cost.
+
+Vaultborn Tyrant illustrates the boundary. An omitted first line leaves a visible
+coverage gap while the entry branches and conditional copy remain usable. The
+nontoken restriction on the death trigger still requires evidence at the Event.
+See [the captured regression and controls](../../pipeline/pipeline/transforms/strategy/tests/test_extraction_omissions.py).
+
 ## Storage and refresh
 
 `ProvisionalAttributeStore.cards` stores a whole record per Oracle ID under
@@ -93,7 +112,9 @@ extraction version. Reuse also includes empty and explicitly partial results. In
 extraction-version changes invalidate reuse. A deck role, a new neighbor or a derivation
 change only requires a fresh walk. Phase A takes a per-identity lock on POSIX, rechecks
 the cache and publishes by atomic rename after validation. Failed replacements preserve
-the prior record. A stale record never supplies a branch. Shared CardAttribute and
+the prior record. Recovery applies only to a fresh answer. A forced refresh with
+omissions cannot replace a current record, and cache reads still require full line
+accounting. A stale record never supplies a branch. Shared CardAttribute and
 Spellbook records retain their JSONL format and independent verification lifecycle.
 
 See the [consumer contract](../strategy-engine-output-contract.md#conditional-event-paths)

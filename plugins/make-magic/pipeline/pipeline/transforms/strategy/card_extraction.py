@@ -81,6 +81,27 @@ def extraction_prompt(data: dict) -> str:
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
 
 
+def _admit_response(data: dict, response: str, path: Path) -> Extraction:
+    """Recover independent evidence only at ingestion. Stored records must already be accountable."""
+    lines = data['lines']
+    events = set(load_assets().events) | EXTRA_EVENTS
+    result = Extraction.model_validate_json(response)
+    missing = result.unaccounted_lines(lines)
+    if missing:
+        # An omission cannot erase a current record during an explicit refresh.
+        if path.exists() and fresh(CardRecord.model_validate_json(path.read_bytes()), data):
+            raise ValueError(f'Oracle lines unaccounted for: {sorted(missing)}')
+        result = result.model_copy(update={'unsupported': [*result.unsupported, *sorted(missing)]})
+
+    result.validate_source(lines, events)
+    result = check_coverage(data, result)
+    if missing and not result.supported_branches(lines):
+        raise ValueError(f'Oracle lines unaccounted for: {sorted(missing)}')
+    result = result.model_copy(update={'branches': [qualify_branch(b, lines[b.line - 1]) for b in result.branches]})
+    result.validate_source(lines, events)
+    return result
+
+
 def _materialize(data: dict, path: Path, backend: SynthBackend, model_id: str, force: bool) -> CardRecord:
     if path.exists() and not force:
         record = CardRecord.model_validate_json(path.read_bytes())
@@ -94,11 +115,7 @@ def _materialize(data: dict, path: Path, backend: SynthBackend, model_id: str, f
         author = 'native'
     else:
         response = backend.synthesize(extraction_prompt(data))
-        result = Extraction.model_validate_json(response)
-        result.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
-        result = check_coverage(data, result)
-        result = result.model_copy(update={'branches': [qualify_branch(b, lines[b.line - 1]) for b in result.branches]})
-        result.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
+        result = _admit_response(data, response, path)
         author = model_id
 
     record = CardRecord(

@@ -206,6 +206,13 @@ Line zero denotes a native action. Positive line numbers refer to the supplied n
 Oracle lines. Follow only the matching ability when continuing a path. Endpoint fragments
 are pasteable card tests. Player and identity bindings remain separate.
 
+When an author skips a numbered line, look in `record.extraction.unsupported` for
+the one-based line number and `record.lines[number - 1]` for the source. The card
+stays in `incomplete` while the graph can use independent branches. A missing
+header blocks its modes. A response with omissions and no independent evidence
+fails validation. To replace a partial record, use an explicit correction that
+accounts for every line. Cache reads never request a correction.
+
 For additional evidence construct an `Observation` with an Event name, participant facts
 (including the object ID and actor), a map of object IDs to effective characteristics
 and an optional resolution map. Use `observation.check(endpoint, holder=instance_id)`

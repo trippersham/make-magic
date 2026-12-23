@@ -327,14 +327,8 @@ def conditional_graph(
             supplies.extend(_native(card, pos))
         if lines.intersection(extraction.unsupported):
             incomplete.append(pos)
-        for branch in extraction.branches:
+        for branch in extraction.supported_branches(record.lines):
             if branch.line not in lines or (branch.ability_line and branch.ability_line not in lines):
-                continue
-            # Never expand a high-impact reference whose own line the author
-            # marked partial. Other supported lines on the card remain usable.
-            if (branch.rule or branch.mana) and (
-                branch.line in extraction.unsupported or branch.ability_line in extraction.unsupported
-            ):
                 continue
             ref = Ability(
                 card['name'],
