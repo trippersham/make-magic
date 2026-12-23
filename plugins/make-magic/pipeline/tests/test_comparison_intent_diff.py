@@ -9,6 +9,8 @@ divergence threshold.
 
 from __future__ import annotations
 
+import pytest
+
 from pipeline.transforms.comparison import IntentDiff, diff_intent, event_investment
 from pipeline.transforms.comparison.intent_diff import (
     _DIVERGENCE_THRESHOLD,
@@ -137,17 +139,32 @@ def test_empty_surfaces_are_safe() -> None:
     assert 'invest alike' in d.reading
 
 
-def test_missing_or_none_surface_keys_are_tolerated() -> None:
-    """diff_intent is publicly reachable with partial surfaces; a missing or None
-    ``engine``/``card_attributes`` yields an empty diff, not a crash (review #2)."""
-    assert diff_intent({}, {}).events == []
-    assert diff_intent({'engine': None, 'card_attributes': None}, {}).events == []
+def test_missing_or_none_surface_keys_raise() -> None:
+    """ENFORCE: diff_intent requires complete surfaces (the DeckDump shape). The sole caller
+    feeds a total ``Surface`` (``DeckDump.intent_surface()``), so a missing or None
+    ``engine``/``card_attributes`` is a programming error, not a degraded empty diff."""
+    # A missing key fails loud at the direct read.
+    with pytest.raises(KeyError):
+        diff_intent({}, {})
+    # A present-but-None engine fails loud once the (total) surface is consumed.
+    with pytest.raises(AttributeError):
+        diff_intent({'engine': None, 'card_attributes': None}, {'engine': {}, 'card_attributes': []})
 
 
-def test_partial_event_membership_is_tolerated() -> None:
-    """An event entry missing its ``consumers`` list does not crash signature discovery
-    (review #2) — the producer side still participates."""
+def test_partial_event_membership_raises() -> None:
+    """ENFORCE: an event entry is a total ``NormalizedEventEntry``; one missing its
+    ``consumers`` key is malformed and raises (no real producer emits a partial entry —
+    ``engine_surface_from_facts`` always sets producers/consumers/mass/kind)."""
     engine = {'events': {'draw': {'producers': ['ramp']}}}  # no 'consumers' key
+    cards = [_card('o1', 'Sol Ring', ['ramp'], 1.0)]
+    with pytest.raises(KeyError):
+        diff_intent({'engine': engine, 'card_attributes': cards}, {'engine': {}, 'card_attributes': []})
+
+
+def test_complete_surfaces_still_diff() -> None:
+    """The real/complete shape (every key present, total event entries) still works — the
+    enforce changes behavior ONLY for malformed input."""
+    engine = {'events': {'draw': {'producers': ['ramp'], 'consumers': []}}}
     cards = [_card('o1', 'Sol Ring', ['ramp'], 1.0)]
     d = diff_intent({'engine': engine, 'card_attributes': cards}, {'engine': {}, 'card_attributes': []})
     assert isinstance(d, IntentDiff)

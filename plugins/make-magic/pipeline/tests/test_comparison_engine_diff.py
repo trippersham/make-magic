@@ -8,6 +8,8 @@ deltas, and the honest ``recursive:false`` grind read are all locked here.
 
 from __future__ import annotations
 
+import pytest
+
 from pipeline.transforms.comparison import EngineDiff, classify_regime, diff_engine
 from pipeline.transforms.comparison.engine_diff import (
     REGIME_LOOP,
@@ -220,11 +222,20 @@ def test_empty_surfaces_are_safe() -> None:
     assert d.a_cycle_events == [] and d.b_cycle_events == []
 
 
-def test_partial_commander_loop_is_tolerated() -> None:
-    """diff_engine with a commander_loop missing keys (or a None reach-back) renders a
-    reading instead of crashing (review #3)."""
-    d = diff_engine({'commander_loop': {'closes': True}}, {})
-    assert isinstance(d, EngineDiff)
-    assert d.a_loop_closes is True
-    assert d.a_reaches_back == []
-    assert isinstance(diff_engine({'commander_loop': {'closes': True, 'reaches_back_to': None}}, {}), EngineDiff)
+def test_partial_commander_loop_raises_but_none_is_kept() -> None:
+    """ENFORCE the fields, KEEP the None-guard: a *present* commander_loop is always a full
+    ``CommanderLoop`` (total TypedDict; ``strategy_graph`` sets ``closes`` +
+    ``reaches_back_to`` together), so a present-but-partial loop is malformed and raises —
+    but ``None`` is a real value (a deck with no commander anchor) and still renders."""
+    # Present but missing reaches_back_to -> KeyError (no field-softening).
+    with pytest.raises(KeyError):
+        diff_engine({'commander_loop': {'closes': True}}, {})
+    # Present but reaches_back_to=None -> TypeError on list(None) (no `or []` laundering).
+    with pytest.raises(TypeError):
+        diff_engine({'commander_loop': {'closes': True, 'reaches_back_to': None}}, {})
+    # None loop (the real no-commander value) and a complete loop both still render.
+    assert isinstance(diff_engine({'commander_loop': None}, {}), EngineDiff)
+    full = diff_engine(_loop_engine(), _mass_engine())
+    assert isinstance(full, EngineDiff)
+    assert full.a_loop_closes is True
+    assert full.a_reaches_back == ['recursion-land', 'reanimate-land']
