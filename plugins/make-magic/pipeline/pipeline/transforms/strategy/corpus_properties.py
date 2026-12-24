@@ -30,6 +30,7 @@ _FIXED = (
     'Daybound',
     'Devoid',
     'Fear',
+    'Hexproof',
     'Infect',
     'Intimidate',
     'Nightbound',
@@ -43,6 +44,10 @@ _FIXED = (
 KEYWORDS: dict[str, str] = {
     **dict.fromkeys(_FIXED, 'Standalone holder only. Use ability-granted for grants.'),
     'Enchant': 'Include the entire object or player restriction. This alone never attaches an Aura.',
+    'Hexproof': (
+        'Cite the exact standalone Hexproof keyword only. Hexproof from a quality is unsupported. '
+        'Use ability-granted for grants.'
+    ),
     'Landwalk': 'Cite the actual land subtype plus walk, such as Swampwalk.',
     'Morph': 'Include the full face-up mana cost. The face-down spell costs {3}.',
     'Partner with': 'Include the exact counterpart name. The receipt also supplies its optional entry search.',
@@ -72,7 +77,7 @@ TERMS.update(
         'Solved': ('case-solved', 'permanent-sacrificed', 'ability-granted'),
     }
 )
-for _term in ('Banding', 'Fear', 'Intimidate', 'Landwalk', 'Protection', 'Shadow', 'Shroud', 'Umbra Armor'):
+for _term in ('Banding', 'Fear', 'Hexproof', 'Intimidate', 'Landwalk', 'Protection', 'Shadow', 'Shroud', 'Umbra Armor'):
     TERMS[_term] += ('ability-granted',)
 
 

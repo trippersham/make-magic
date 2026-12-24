@@ -11,6 +11,7 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy.bindings import conjunction
+from pipeline.transforms.strategy.card_rules import RequiredEvent
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, candidate_events, event_accepts
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, ActionId, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
@@ -48,10 +49,12 @@ class Obligation(BaseModel):
     )
     expect: dict[str, str | bool | int | list[str]] = Field(default_factory=dict)
     tests: list[Probe] = Field(default_factory=list)
+    # None leaves the inputs open. An empty list asserts no prior Event.
+    requires: list[RequiredEvent] | None = None
 
     @model_validator(mode='after')
     def require_expectation(self) -> Self:
-        if not (self.match or self.expect or self.tests):
+        if not (self.match or self.expect or self.tests or self.requires is not None):
             raise ValueError('Supply a branch selector, fact or participant expectation')
         return self
 
@@ -137,6 +140,10 @@ def verify(graph: ConditionalGraph, position: int, claim: Obligation) -> tuple[F
     supported = [b for b in branches if _has_facts(graph, b, claim)]
     if not supported:
         return (Finding('missing', f'Line {claim.line} lacks a branch matching {claim.match} with {claim.expect}'),)
+    if claim.requires is not None:
+        supported = [a for a in supported if a.requires == tuple(claim.requires)]
+        if not supported:
+            return (Finding('missing', f'Line {claim.line} lacks the required prior Events on {claim.match}'),)
     projection = claim.match.get('output')
     # candidate_events enumerates possible listeners before filtering the subject.
     # A printed token, a qualified path or a positive probe must supply that subject.

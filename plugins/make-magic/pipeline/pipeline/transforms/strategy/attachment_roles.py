@@ -122,7 +122,10 @@ def check_port(
                 recipient,
                 recipient_id=key,
                 actor=rules.relative_to_holder(
-                    ability, facts.get('actor' if role == 'object' else 'dealer_controller')
+                    ability,
+                    facts.get('object_controller', facts.get('actor'))
+                    if role == 'object'
+                    else facts.get('dealer_controller'),
                 ),
                 token=key.startswith('token:'),
             )

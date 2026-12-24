@@ -36,6 +36,8 @@ there is no dedicated rule expansion. Keep representable operations and flag any
 - Return a permanent to hand with permanent-returned, origin battlefield and its object filter.
   A return from a graveyard uses recursion-from-graveyard. Distinguish a payment from a result.
 - For Channel use one activated instruction with the full printed mana and `"discard":1` in cost when it requires discarding this card. Do not repeat payment Events as effects. Preserve printed restrictions and reductions in conditions.
+- An entry trigger with "if you cast it" needs `{"bind":{"cast":true}}` on that entry trigger,
+  preserving the actual casting player. Direct placement onto the battlefield cannot supply the cast.
 - A trigger that requires a tapped entrant needs `{"bind":{"tapped":true}}` on the trigger. Use `"relation":"same"` for an effect on that entrant. A new target needs its own selection. An effect sacrificing other objects excludes the source with `{"bind":{"object":{"ne":"$source"}}}` on the sacrifice output. Put that check in sacrifice_guards for an activation cost.
 - When the scoped rule lists standalone, use its keyword receipt even for static properties.
   Ignore an unlisted evergreen keyword without an Event. Record grants on the recipient.
@@ -77,7 +79,7 @@ Channel or another discard cost cannot use this form.
 
 Each other instruction has line (positive integer), effects (nonempty array), and OPTIONAL trigger (Event),
 cost, casting (see Additional costs), sacrifice_token (boolean restriction on the selected sacrifice), sacrifice_guards (array of guards
-on that sacrifice), conditions (array of short prerequisites). No id, name or branch. One instruction
+on that sacrifice), requires (prior Event), conditions (array of short prerequisites). No id, name or branch. One instruction
 per ability or distinct trigger alternative. Keep the trigger and payment once, with all their results.
 Set instruction kind for every mana source and activation. Allowed values are activated, loyalty,
 triggered, delayed (delayed trigger), spell (direct spell effect), upkeep-payment (adding mana itself
@@ -89,12 +91,30 @@ or effect moves cards to or from a library, else false. The reader determines ma
 A trigger is an incoming Event. Omit it on activations, standalone effects and static grants.
 
 Each effect contains output (Event, or null for a listener with no representable outcome or for populate).
-Optional effect fields only: investigate, property, relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
+Optional effect fields only: requires, investigate, property, relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
 added_ability, sacrifice_filter, mana (granted activation only), symbol, spell_filter.
 Use relation "same" for exactly the triggering object or the same player with matching actors,
 "copy" for a selected spell copy, "independent"
 for a separate participant or new token, "modify" for counter replacement. Otherwise omit it.
 Conditions never filter the subject. Where a necessary restriction is inexpressible, mark unsupported.
+
+A prerequisite can be an earlier Event. Use `requires` for a positive, explicit "this turn" occurrence
+in the printed text. This is separate from the trigger, payment and effect. Use it on the instruction
+for a shared prerequisite, or on the individual effect for a local condition. One per scope. Preserve
+the exact supporting clause in conditions at the same scope. Keep the schedule in conditions or the
+actual trigger in trigger. Never make a prior action trigger the payoff directly.
+For "At the beginning of each end step, if you gained life this turn, ..." include
+`"conditions":["At the beginning of each end step","if you gained life this turn"],"requires":{"window":"this-turn","clause":"if you gained life this turn","endpoint":{"event":"lifegain","subject":"player","actor":"you","fragment":""}}`.
+An earlier token creation takes token-created, subject any, actor the creator. An earlier creature
+entry takes creature-enters-battlefield, subject any or other and the printed type and actor restrictions.
+The earlier endpoint accepts event, subject, actor, fragment, token and origin only. It identifies
+a possible supplier. Leave thresholds in the cited clause, never in ordinal or quantity. Preserve
+the words through "this turn" exactly, with the same clause in conditions. If a result can apply
+only to that particular earlier object (e.g. "target creature that entered this turn"), put the
+printed participant restriction in a guard on the selection instead of an unbound earlier Event.
+Do not infer the prerequisite from a future effect. Do not turn negative
+conditions, current totals, player choices, or a generic state into earlier Events. Preserve quantities
+and other remaining conditions in prose. Mark an unsupported mechanical restriction as unsupported.
 
 Every Event object requires `event` (an exact supplied slug), `subject`, `actor` and `fragment` (a string, even if empty).
 
@@ -357,8 +377,29 @@ For embedded actions, author one ordinary instruction per printed action or trig
   Keep the whole discount sentence on a Flashback keyword line. For To solve cite the entire
   printed heading and condition. Solved gates the following ability, including any payment.
 - Use creature-evolved or creature-exploited on self for those results. A generic counter or sacrifice
-  cannot prove either. Use would-draw for a proposed draw. Dredge replaces it. For became-target
-  identify the targeted permanent with actor the targeting controller.
+  cannot prove either. Use would-draw for a proposed draw. Dredge replaces it. For permanent targeting use the following rules.
+
+Targeting is a separate Event before the result (CR 115). For each ordinary targeted spell or ability
+that selects a battlefield permanent, set targets true, give the actual kind, and include a separate
+became-target output alongside the effects on the same instruction. Include it even if the final
+result is outside the vocabulary. Use the printed target selector, including exclusions. For example
+"destroy target creature an opponent controls" has this targeting output as well as the destruction:
+`{"output":{"event":"became-target","subject":"deck","fragment":"t:creature","actor":"you","origin":"battlefield","guards":[{"bind":{"object_controller":"opponent"}}]}}`.
+On became-target only, actor is the controller of the targeting spell or ability. Use object_controller
+for who controls the target. Leave object_controller unconstrained for an unrestricted target. A trigger
+that watches spells only or abilities only needs {"bind":{"targeting_kind":"spell"}} or "ability".
+For "whenever you cast a spell that targets" the trigger is became-target with actor you,
+subject self for this holder, and {"bind":{"targeting_kind":"spell","targeting_cast":true}}.
+Casting differs from copying, activating and changing a target. Use {"bind":{"targeting_cast":false}}
+on a copy's targeting output. If the targeting spell itself cannot be countered include
+{"bind":{"counterable":false}} on its targeting output and cite that restriction. Ward may still trigger.
+If a spell or ability redirects a target without specifying a new permanent, do not invent a target.
+On a redirection to this permanent use became-target with subject self, actor either for an unrestricted
+original spell or ability, and {"bind":{"redirected":true}}. Preserve the original targeting restrictions
+and the condition that the new target must be legal. Never describe the redirector as the original spell.
+Do not assert a permanent target for a player, card in another zone, spell on the stack, a mere choice,
+a mass effect, a listener, a static grant, a mention or an ability that only changes its own source.
+Use only the keyword instruction for Aura Enchant, Equip, Hexproof and Ward. Their shared rules handle targeting.
 
 Before answering, check each result has the right recipient and controller, each payment belongs
 to its own ability, and no payment is repeated in effects. Use quantity only for a supported fixed amount.

@@ -233,7 +233,6 @@ CHARACTERISTICS = (
     'Flash',
     'Flying',
     'Haste',
-    'Hexproof',
     'Indestructible',
     'Lifelink',
     'Menace',
@@ -290,7 +289,7 @@ def test_only_exercised_routes_claim_support(inventory):
     facts = json.loads((DATA / 'mechanic_grounding.json').read_bytes())['rules']
     source = json.loads((DATA / 'rule_sources.json').read_bytes())
     additions = {}
-    assert len(routes()) == 120
+    assert len(routes()) == 121
     for term, ports in routes().items():
         clauses = facts[term]['cr'].split()
         assert set(clauses) <= source['clauses'].keys()

@@ -9,6 +9,9 @@ from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy.attachment_roles import check_port
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
+from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.branch_coverage import counter_kind
+from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 if TYPE_CHECKING:
@@ -155,6 +158,30 @@ def _uses(ability: Ability, kind: str) -> bool:
             remove or f'for each {kind} counter on this ' in effect or f'number of {kind} counters on this ' in effect
         )
     return False
+
+
+def counter_goal(ability: Ability) -> RequiredEvent | None:
+    """Reuse the existing win-condition and counter-kind checks, even without a proliferator.
+
+    A compatible placement can contribute to the goal. No placement proves
+    the counters remain on the holder or the stated threshold has been met.
+    """
+    if not ability.output or ability.output.event != 'game-end':
+        return None
+    kind = counter_kind(ability.evidence)
+    if not kind or not _uses(ability, kind):
+        return None
+    return RequiredEvent(
+        window='on-holder',
+        clause=ability.evidence,
+        endpoint=Endpoint(
+            event='counter-placed',
+            subject='self',
+            actor='either',
+            fragment='',
+            guards=[Guard(bind={'counter_kind': kind})],
+        ),
+    )
 
 
 def enablements(

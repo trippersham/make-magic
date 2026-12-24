@@ -772,6 +772,7 @@ CASES = (
         ),
         'Creature',
         incoming=end('became-target', 'self', actor='opponent'),
+        suppliers=(SOURCE,),
         result=GENERAL,
     ),
     Case(

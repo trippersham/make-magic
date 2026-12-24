@@ -104,7 +104,7 @@
     {"rule": "702.8", "name": "Flash", "disposition": "characteristic", "via": ["keyword:'flash'"], "limit": "Printed keyword membership only. No casting window or priority check."},
     {"rule": "702.9", "name": "Flying", "disposition": "characteristic", "via": ["keyword:'flying'"], "limit": "Printed keyword membership only. No assignment of legal blockers."},
     {"rule": "702.10", "name": "Haste", "disposition": "characteristic", "via": ["keyword:'haste'"], "limit": "Printed keyword membership only. No check of how long a player has controlled a creature."},
-    {"rule": "702.11", "name": "Hexproof", "disposition": "characteristic", "via": ["keyword:'hexproof'"], "limit": "Printed keyword membership only. No opponent targeting restriction."},
+    {"rule": "702.11", "name": "Hexproof", "disposition": "partial", "via": ["property:hexproof", "ability-granted"], "limit": "Cited standalone Hexproof excludes targeting by opposing sources. Qualified forms are unsupported. Grants identify their recipient separately."},
     {"rule": "702.12", "name": "Indestructible", "disposition": "characteristic", "via": ["keyword:'indestructible'"], "limit": "Keyword membership only. No adjudication of destruction or lethal damage."},
     {"rule": "702.13", "name": "Intimidate", "disposition": "partial", "limit": "Intimidate. Only cited standalone forms expand. Grants need their own recipient.", "via": ["property:intimidate", "ability-granted"]},
     {"rule": "702.14", "name": "Landwalk", "disposition": "partial", "limit": "Landwalk. Only cited standalone forms expand. Grants need their own recipient.", "via": ["property:landwalk", "ability-granted"]},

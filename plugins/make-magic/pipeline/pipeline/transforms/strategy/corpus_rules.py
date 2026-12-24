@@ -92,7 +92,10 @@ def printed_members(source: str) -> set[str]:
     items = [body] if _list_item(body) else body.split(', ')
     if not all(_list_item(item) for item in items):
         return set()
-    return {item.casefold() for item in items} - _NEIGHBORS
+    # A reviewed standalone keyword needs its own receipt even when another
+    # keyword's reader also accepts it as a list neighbor.
+    neighbors_only = _NEIGHBORS - {term.casefold() for term in keywords()}
+    return {item.casefold() for item in items} - neighbors_only
 
 
 def resolve(name: str, clause: str, line: int, source: str) -> list[tuple[int, dict]]:
