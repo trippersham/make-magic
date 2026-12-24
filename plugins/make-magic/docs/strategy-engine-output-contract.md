@@ -219,10 +219,30 @@ and an optional resolution map. Use `observation.check(endpoint, holder=instance
 on the specific branch. The three outcomes are `True`, `False` and `None` for a missing
 required fact. See [ADR 0028](adr/0028-conditional-event-edges.md) for what these checks prove.
 
+### Verifying a consequence
+
+One source can supply several routes. Verify the printed line, the action on the
+correct holder and its qualified paths together. A token's sacrifice and draw
+must share its creation route and payment. A Treasure cannot witness a Clue
+sacrifice. A payment cannot serve as its own result. The
+[offline controls](../pipeline/pipeline/transforms/strategy/tests/test_route_replay.py)
+exercise these distinctions and change a toughness boundary without changing
+topology. The controls have a fixed scope. They do not certify the whole card.
+
+On a partial activation the reader checks the printed payment categories against
+the supplied costs. An unrepresented requirement, including an exile payment
+given only in prose, can block the dependent outcomes. Inspect the retained
+instructions to distinguish this from a missing extraction. The check can
+withhold a valid but unfamiliar payment. It does not reconstruct costs, check
+affordability or prove all filters and quantities. An independently cited
+scheduled Investigate command can survive an unsupported sibling when its
+phase and complete variable restriction are present. A phase alone is insufficient.
+
 ### Admission and rule evidence
 
-Extraction version 8 and derivation version 6 change the evidence contract. Refresh
-older cards explicitly. A normal graph read remains offline. A stored instruction
+Extraction version 8 supplies the intrinsic instructions. Derivation version 7
+tightens how partial lines reach the graph. Reuse existing v8 answers and refresh
+older extractions explicitly. A normal graph read remains offline. A stored instruction
 can carry an intrinsic keyword receipt. The reader checks its printed value and
 derives the results of supported Firebending, Crew, Fabricate and Populate
 instructions. Embedded Populate actions retain their payment and mode. A variable

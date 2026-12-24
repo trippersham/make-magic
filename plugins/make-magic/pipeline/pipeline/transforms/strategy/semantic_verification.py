@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, can
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.token_derivation import Candidate, selection_result
+from pipeline.transforms.strategy.token_rules import Cost
 
 
 @dataclass(frozen=True)
@@ -185,3 +186,67 @@ def verify_inventory(
         return ()
     kind = 'contradiction' if actual - wanted else 'missing'
     return (Finding(kind, f'Line {line} missing {dict(wanted - actual)}, unexpected {dict(actual - wanted)}'),)
+
+
+def verify_token_action(
+    graph: ConditionalGraph,
+    position: int,
+    maker: Obligation,
+    *,
+    output: str,
+    trigger: str | None = None,
+    payments: tuple[str, ...] = (),
+    mana: str | None = None,
+) -> tuple[Finding, ...]:
+    """Check one intrinsic token action with self payments or a self trigger.
+
+    Negative probes apply to all equivalent routes. Each positive probe must
+    have its own complete witness including the result on the same holder.
+    """
+    problems = verify(graph, position, maker)
+    if problems:
+        return problems
+    if set(payments) - {'became-tapped', 'permanent-sacrificed'}:
+        raise ValueError('Specify only tap and sacrifice of the token itself')
+    price = (
+        Cost(mana=mana, tap='became-tapped' in payments, sacrifice_self='permanent-sacrificed' in payments)
+        if payments or mana
+        else None
+    )
+    complete = set()
+    for result in graph.abilities:
+        out = result.output
+        if result.position != position or not result.holder or result.granted_by or '-pay-' in result.branch:
+            continue
+        if not out or out.event != output or out.actor != 'you' or result.cost != price:
+            continue
+        if out.subject != ('self' if output == 'mana-produced' else 'player'):
+            continue
+        if (result.trigger and result.trigger.event) != trigger:
+            continue
+        if result.trigger and (result.trigger.subject != 'self' or result.trigger.actor != 'you'):
+            continue
+        if price is not None:
+            if not result.payment_id:
+                continue
+            paid = Counter(
+                (a.output.event, a.output.subject, a.output.actor)
+                for a in graph.abilities
+                if a.holder == result.holder
+                and a.payment_id == result.payment_id
+                and a.cost == price
+                and a.output
+                and '-pay-' in a.branch
+            )
+            if paid != Counter((event, 'self', 'you') for event in payments):
+                continue
+        complete.add(result.holder)
+
+    witnesses = [
+        a for a in graph.abilities if a.key in complete and _matches(graph, a, maker) and _has_facts(graph, a, maker)
+    ]
+    if witnesses and all(
+        any(_observe(a, probe, 'token-created') is True for a in witnesses) for probe in maker.tests if probe.want
+    ):
+        return ()
+    return (Finding('missing', f'Line {maker.line} lacks a token action with {payments} leading to {output}'),)
