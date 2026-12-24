@@ -148,7 +148,7 @@ def _infect(line: int) -> list[dict]:
     keep the player side or the creature identity on the corresponding result.
     Combat damage uses the attacking or blocking creature as its subject.
     """
-    dealer = [{'bind': {'source': '$listener'}}]
+    dealer = [{'bind': {'dealer': '$listener'}}]
     results = [_property(line, 'Infect')]
     for actor in ('you', 'opponent'):
         player = {'subject': 'player', 'actor': actor, 'fragment': ''}

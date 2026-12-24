@@ -2,6 +2,7 @@
 
 import pytest
 
+from pipeline.transforms.strategy.tests.test_corpus_properties import keyword
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end, read
 
 GAIN = end('lifegain', 'player')
@@ -119,8 +120,15 @@ def test_target_is_neither_its_neighbor_nor_a_predicted_combat_result(tmp_path, 
     types = 'Artifact — Equipment' if gear else 'Creature'
     fragment = 't:equipment' if gear else 't:creature'
     output = end(event, 'deck', fragment, actor='either', origin='battlefield')
+    # The recipient alone cannot prove an attachment. Give these synthetic
+    # actions their actual holder and, for the Aura, its Enchant restriction.
+    aura = 'Aura' in text
+    holder = 'Artifact'
+    if event == 'permanent-attached':
+        holder = 'Enchantment — Aura' if aura else 'Artifact — Equipment'
+        output['guards'] = [{'bind': {'attachment': '$source'}}]
     cards = [
-        card('Source', 'Enchantment — Aura' if 'Aura' in text else 'Artifact', text),
+        card('Source', holder, text + ('\nEnchant creature' if aura else '')),
         card('Target', types, 'Whenever this permanent is affected, you gain 1 life.'),
         card('Wrong', 'Land', 'Whenever this land is affected, you gain 1 life.'),
     ]
@@ -128,8 +136,14 @@ def test_target_is_neither_its_neighbor_nor_a_predicted_combat_result(tmp_path, 
     effects = [{'output': output}]
     if event == 'creature-fought':
         effects.append({'output': end(event, 'deck', 't:creature', actor='opponent', origin='battlefield')})
-    g = read(tmp_path, cards, Author(Source=[action(output, effects=effects)], Target=[listener], Wrong=[listener]))
-    assert [(p.subject, p.target.card) for p in g.paths] == [('Target', 'Target')]
+    instructions = [action(output, effects=effects)]
+    if aura:
+        instructions.append(keyword('enchant', 'Enchant creature', 2))
+    g = read(tmp_path, cards, Author(Source=instructions, Target=[listener], Wrong=[listener]))
+    # Casting the Aura and returning it are separate routes to the same attachment.
+    assert sorted((p.source.line, p.subject, p.target.card) for p in g.paths) == [
+        (line, 'Target', 'Target') for line in ([1, 2] if aura else [1])
+    ]
     assert set(outputs(g)) == {event, *extra}
 
 
@@ -553,7 +567,7 @@ def test_unknown_explorer_restriction_cannot_be_lost_on_a_new_subject(tmp_path):
     assert not g.paths
 
 
-def test_equipment_cannot_target_itself_even_if_also_a_creature(tmp_path):
+def test_creature_equipment_cannot_equip_itself_or_a_neighbor_without_reconfigure(tmp_path):
     cards = [
         card('Gear', 'Artifact Creature — Equipment', 'Equip {1}'),
         card('Other', 'Creature'),
@@ -567,7 +581,12 @@ def test_equipment_cannot_target_itself_even_if_also_a_creature(tmp_path):
             Reader=[action(GAIN, trigger=end('permanent-attached', 'any'))],
         ),
     )
-    assert [p.subject for p in graph.paths] == ['Other']
+    # CR 301.5c rules out the other creature too. Keep the independent
+    # check for the explicit source exclusion on the activated ability.
+    assert not graph.paths and not graph.unresolved
+    equip_port = participant(outputs(graph)['permanent-attached'])
+    assert equip_port.guards[0].check({'object': '0', 'source': '0'}, {}) is False
+    assert equip_port.guards[0].check({'object': '1', 'source': '0'}, {}) is True
 
 
 def test_attack_only_plays_permitted_lands_and_never_casts_a_land(tmp_path):

@@ -53,6 +53,55 @@ No agent chooses the outcome of an edge during traversal.
    The aggregated engine view and its SCCs describe topology. They cannot prove an
    executable combo. The frozen `compute_facts` and `resolve` path remains independent.
 
+### Attachment roles and evidence
+
+Keep CardAttributes and Events as the two kinds of node in the engine graph.
+Use the [role bindings](../../pipeline/pipeline/transforms/strategy/attachment_roles.py)
+and [shared rules](../../pipeline/pipeline/transforms/strategy/attachment_rules.py)
+to check a concrete path. Only a producer can supply a new choice of object.
+A listener can restrict the choice. Use one object for every reference to the
+same role. The source of an instruction can differ from the object it moves.
+
+| Interaction | Main participant | Other evidence |
+|---|---|---|
+| An Equipment attaches | Recipient | `Path.linked` identifies the Equipment. Its controller can differ from the recipient's controller. |
+| An Aura enters attached | The entry concerns the Aura | An explicit recipient selector on the entry identifies the proposed recipient. The attachment Event uses the reverse orientation. |
+| The enchanted creature taps | Tapped creature | `attached_to=$object` on this holder requires a legal attachment route. Two Auras need separate evidence. |
+| The enchanted creature deals damage | Victim | `attached_to=$dealer` checks the actual dealer. A different spell can cause the damage. |
+| The result names the attaching object or dealer | That same object | `Path.inherited` keeps the participant of the incoming branch. Use `downstream` to follow it. |
+
+An Aura spell supplies a possible attachment through Enchant. All Enchant
+restrictions apply together. An omitted restriction leaves a gap. A separate
+Equip activation can supply a different price or a different target restriction.
+A third party can move an Equipment independently of its Equip restriction.
+Check protection on the pair and Shroud on targeted routes. Keep the activation,
+its price and the recipient together. A derived token uses its own holder identity.
+
+A current attachment is a prerequisite. It never emits a fresh attachment Event.
+`Path.attachment_routes` cites possible enabling actions. These are alternative
+ways to meet each holder's requirement. They do not add deck slots or imply
+payment. The tap and untap checks use the same recipient. A repeated paid use
+does not establish an infinite loop.
+
+An instruction's `conditions` can explain an encoded restriction or cite a
+remaining prerequisite. Admission can require a literal citation. Traversal
+cannot use the text as proof. If an action both returns an Aura and attaches
+something, require recipient evidence on the entry before admitting that path.
+Co-occurrence alone cannot identify who attaches to whom. A missing selector
+leaves that return unresolved even if another ordinary entry is legal.
+A recipient filter can establish static eligibility. It does not establish
+identity across an arbitrary sequence of earlier zone changes.
+
+These checks cover supported object bindings. They do not infer a missing
+target, resolve arbitrary changes of control, or determine a player's choice.
+The deck walk retains the existing player roles. It cannot distinguish two
+specific opposing seats. Unsupported Fortification and Reconfigure cases
+remain unresolved. The author uses extraction version 12 and derivation
+version 11. Refresh stale records explicitly. Replaying earlier answers tests
+the reader independently of changes to the author prompt.
+
+Run the offline cases in `tests/test_attachment_{rules,paths,participants}.py`.
+
 ### How a branch reaches the engine report
 
 A demonstrated input can add a producer under its trigger-to-output direction.

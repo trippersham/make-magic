@@ -14,6 +14,15 @@ from functools import cached_property
 from typing import Any
 
 from pipeline.transforms.strategy.assets import StrategyAssets, load_assets
+from pipeline.transforms.strategy.attachment_roles import (
+    Participant,
+    attached_role,
+    aura_entries,
+    binding,
+    check_port,
+    participants,
+)
+from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.branch_coverage import counter_kind, entry_status
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS, card_input, fresh
@@ -75,6 +84,9 @@ class Path:
     support: Ability | None = None
     origin_support: Ability | None = None
     player_role: str | None = None
+    linked: Participant | None = None
+    attachment_routes: tuple[Ability, ...] = ()
+    inherited: Participant | None = None
 
     @property
     def participant(self) -> tuple | None:
@@ -105,6 +117,14 @@ class Path:
             extra += ('The power being doubled must be nonzero.',)
         if self.source.output and self.source.output.event == 'mana-doubled' and self.event == 'mana-produced':
             extra += ('The player must already have mana of the specified type.',)
+        for ability, port in ((self.source, self.producer), (self.target, self.listener)):
+            if role := attached_role(port):
+                if role == 'object':
+                    extra += (f'{ability.card} must be attached to {self.subject}.',)
+                elif self.linked and self.linked.role == role:
+                    extra += (f'{ability.card} must be attached to {self.linked.card}.',)
+        if self.source.property_name == 'enchant':
+            extra += (f'{self.source.card} enters attached to {self.subject}.',)
         return (*self.source.conditions, *extra, *self.target.conditions)
 
 
@@ -155,7 +175,8 @@ class ConditionalGraph:
         return tuple(
             step
             for step in self._outgoing.get(path.target.key, ())
-            if not path.target.binds_input or (path.participant is not None and step.participant == path.participant)
+            if (not path.target.binds_input or (path.participant is not None and step.participant == path.participant))
+            and (step.inherited is None or step.inherited == path.linked)
         )
 
 
@@ -266,12 +287,22 @@ def _qualifies(
     cards: list[dict],
     holders: dict[AbilityKey, dict],
     death: Observation | None = None,
+    rules: AttachmentRules | None = None,
+    evidence: list[Ability] | None = None,
 ) -> bool | None:
     """Use one witness for both ends. Either denotes a domain of possible actors."""
     out, need = path.producer, path.listener
     if path.target.holder and need.subject == 'self' and path.participant != ('token', path.target.holder):
         return False
-    if (out.subject == 'player') != (need.subject == 'player'):
+    # An unrestricted dealer trigger observes damage even when the victim is a player.
+    any_victim = (
+        out.event == 'damage-dealt'
+        and out.subject == 'player'
+        and need.subject == 'any'
+        and not need.fragment
+        and attached_role(need) == 'dealer'
+    )
+    if (out.subject == 'player') != (need.subject == 'player') and not any_victim:
         return False
     if path.event in ('spell-cast', 'spell-copied', 'spell-on-stack') and '{X}' in (subject.get('mana_cost') or ''):
         subject = {**subject, 'cmc': None}
@@ -324,10 +355,9 @@ def _qualifies(
     )
     source, listener = path.source.object_id, path.target.object_id
     objects = {source: path.source.subject(cards, holders), listener: path.target.subject(cards, holders), key: subject}
+    owner = 'either'
     if path.support and path.support.output and path.support.output.event == 'token-created':
         owner = path.support.output.actor
-        if owner != 'either' and out.actor not in ('either', owner):
-            return False
     if path.event != 'permanent-dies':
         death = None
     if death:
@@ -335,9 +365,12 @@ def _qualifies(
             return False
         objects.update(death.objects)
     occurrence = _occurrence(path, subject)
+    linked = path.linked
+    if linked and linked.object_id not in objects:
+        objects[linked.object_id] = cards[int(linked.object_id)]
 
     def witness(actor: str) -> bool | None:
-        if death and death.facts.get('actor', actor) != actor:
+        if owner not in ('either', actor) or (death and death.facts.get('actor', actor) != actor):
             return False
         facts = {
             **(death.facts if death else {}),
@@ -351,6 +384,67 @@ def _qualifies(
         }
         if 'tapped' in occurrence:
             facts['tapped'] = occurrence['tapped']
+        if linked:
+            # One permanent can deal damage to itself, but cannot have two
+            # different controllers at that instant (CR 110.2).
+            same = linked.object_id == key
+            if same and linked.controller and linked.controller != actor:
+                return False
+            facts[linked.role] = linked.object_id
+            facts[linked.role + '_controller'] = actor if same else linked.controller
+        if inherited := path.inherited:
+            if inherited.object_id != key or (inherited.controller and inherited.controller != actor):
+                return False
+            facts[inherited.role] = key
+            facts[inherited.role + '_controller'] = actor
+        # One Aura cannot be on two different permanents in the same occurrence.
+        if (
+            source == listener
+            and (left := attached_role(out))
+            and (right := attached_role(need))
+            and facts.get(left)
+            and facts.get(right)
+            and facts[left] != facts[right]
+        ):
+            return False
+        legal = True
+        if out.event == 'permanent-attached':
+            if (
+                rules
+                and (path.source.keyword_rule == 'equip' or path.source.property_name == 'enchant')
+                and not rules.targeted_allowed(key)
+            ):
+                return False
+            facts.update(recipient=key, recipient_controller=actor)
+            # The action can have a third-party source. Its holder need not be the attachment.
+            legal = (
+                rules.legal(
+                    linked.object_id,
+                    objects[linked.object_id],
+                    None if out.subject == 'player' else subject,
+                    recipient_id=key,
+                    actor=('you' if actor == linked.controller else 'opponent') if linked.controller else None,
+                    token=token,
+                )
+                if rules and linked
+                else None
+            )
+
+        elif out.is_battlefield_entry and rules:
+            if linked and linked.role == 'recipient':
+                # Here the Aura enters. It is the main object and its recipient
+                # is the second participant (CR 303.4i).
+                legal = rules.legal(
+                    key,
+                    subject,
+                    objects[linked.object_id],
+                    recipient_id=linked.object_id,
+                    actor=('you' if linked.controller == actor else 'opponent') if linked.controller else None,
+                    token=False,
+                )
+            elif rules.attachment_entry(path.source, subject):
+                # Separate results in one action do not establish a common object.
+                legal = None
 
         def apply_support(ability: Ability, zone: str | None) -> bool | None:
             port = ability.output
@@ -390,15 +484,21 @@ def _qualifies(
             support = apply_support(path.support, zone)
         before = apply_support(path.origin_support, out.origin) if path.origin_support else True
         observed = Observation(path.event, facts, effective)
-        return conjunction(
+        routes: list[Ability] = []
+        result = conjunction(
             (
                 base,
                 support,
                 before,
-                producer.check(out, holder=listener, producer=True),
-                observed.check(need, holder=listener),
+                legal,
+                check_port(producer, out, path.source, rules, listener=listener, producer=True, evidence=routes),
+                check_port(observed, need, path.target, rules, listener=listener, evidence=routes),
             )
         )
+
+        if result and evidence is not None:
+            evidence.extend(routes)
+        return result
 
     if path.player_role:
         return witness(path.player_role)
@@ -540,6 +640,7 @@ def conditional_graph(
     consumers: dict[str, list[tuple[Ability, Endpoint]]] = defaultdict(list)
     abilities = []
     incomplete = []
+    missing_enchant = set()
     for pos, card in enumerate(cards):
         if not card.get('name'):
             incomplete.append(pos)
@@ -560,8 +661,14 @@ def conditional_graph(
             card, lines = selection
             cards[pos] = card
             supplies.extend(_native(card, pos))
-        if lines.intersection(extraction.unsupported):
+        if gaps := lines.intersection(extraction.unsupported):
+            from pipeline.transforms.strategy.corpus_rules import printed_members
+
             incomplete.append(pos)
+            # An uncited Enchant restriction can only veto evidence. It
+            # cannot supply a property or remove an unrelated ability.
+            if any(item.startswith('enchant ') for line in gaps for item in printed_members(record.lines[line - 1])):
+                missing_enchant.add(str(pos))
         for branch in extraction.supported_branches(record.lines, independent_effects=not record.replayed_branches):
             if branch.line not in lines or (branch.ability_line and branch.ability_line not in lines):
                 continue
@@ -686,6 +793,11 @@ def conditional_graph(
         abilities.append(ref)
         supplies.extend((ref, port) for port in ports)
 
+    rules = AttachmentRules(
+        abilities, missing_enchant=missing_enchant, holders={k: t.actor for k, t in holders.items()}
+    )
+    if 'permanent-attached' in consumers:
+        supplies.extend(aura_entries(abilities))
     paths = []
     unresolved = []
     grants = [
@@ -700,36 +812,25 @@ def conditional_graph(
         ]
         if not relevant:
             continue
-        for pos, subject, support in _participants(source, out, cards, subjects, makers):
-            for event in relevant:
-                for target, need in consumers[event]:
-                    path = Path(source, target, event, subject.get('name', ''), pos, out, need, support)
-                    if out.subject == need.subject == 'player' and (source.binds_input or target.binds_input):
-                        # Preserve one possible role per path. Joining two 'either' witnesses
-                        # into a single path can change sides across successive relays.
-                        for role in ('you', 'opponent'):
-                            bound = replace(path, player_role=role)
-                            accepted = _qualifies(bound, subject, cards, subjects, observed)
-                            if accepted is True:
-                                paths.append(bound)
-                            elif accepted is None:
-                                unresolved.append(bound)
-                        continue
-                    result = _qualifies(path, subject, cards, subjects, observed)
-                    if result is True:
-                        paths.append(path)
-                        continue
-                    if result is None:
-                        unresolved.append(path)
-                    if grants and event == 'land-enters-battlefield' and pos is not None:
-                        paths.extend(_granted_entries(path, subject, cards, grants, subjects))
+        controller = holders[source.holder].actor if source.holder else 'you'
+        for bound, subject in _candidates(source, out, controller, relevant, consumers, cards, subjects, makers):
+            evidence: list[Ability] = []
+            result = _qualifies(bound, subject, cards, subjects, observed, rules, evidence)
+            if result is True:
+                paths.append(_with_routes(bound, evidence))
+                continue
+            if result is None:
+                unresolved.append(bound)
+            if grants and bound.event == 'land-enters-battlefield' and bound.position is not None:
+                paths.extend(_granted_entries(bound, subject, cards, grants, subjects))
     if attacks := consumers.get('creature-attacks'):
         for path, attacker in _crew_attacks(abilities, cards, attacks):
-            result = _qualifies(path, attacker, cards, subjects)
+            result = _qualifies(path, attacker, cards, subjects, rules=rules)
             if result is True:
                 paths.append(path)
             elif result is None:
                 unresolved.append(path)
+    unresolved = _follow_participants(paths, unresolved, cards, subjects, observed, rules)
     # Derive once per distinct definition, with no otags inherited from the maker.
     catalog = assets or load_assets()
     definitions_with_attributes = tuple(
@@ -743,10 +844,85 @@ def conditional_graph(
         tuple(unresolved),
         tuple(incomplete),
         refs,
-        enablements(refs, bound, cards, tokens=subjects),
+        enablements(refs, bound, cards, tokens=subjects, rules=rules),
         tuple(derived),
         definitions_with_attributes,
     )
+
+
+def _candidates(
+    source: Ability,
+    out: Endpoint,
+    controller: str,
+    relevant: list[str],
+    consumers: dict[str, list[tuple[Ability, Endpoint]]],
+    cards: list[dict],
+    subjects: dict[AbilityKey, dict],
+    makers: dict[AbilityKey, Ability],
+) -> Iterator[tuple[Path, dict]]:
+    """Expand a second role only for producers with a matching listener and an explicit selector."""
+    for linked in participants(source, out, cards, controller if controller != 'either' else None):
+        for pos, subject, support in _participants(source, out, cards, subjects, makers):
+            for event in relevant:
+                for target, need in consumers[event]:
+                    path = Path(source, target, event, subject.get('name', ''), pos, out, need, support, linked=linked)
+                    for bound in _player_bindings(path):
+                        yield bound, subject
+
+
+def _follow_participants(
+    paths: list[Path],
+    unresolved: list[Path],
+    cards: list[dict],
+    subjects: dict[AbilityKey, dict],
+    observed: Observation | None,
+    rules: AttachmentRules,
+) -> list[Path]:
+    """Admit follow-ups that require the particular dealer or attachment of their trigger."""
+    if not any(p.linked for p in paths):
+        return unresolved
+    incoming: dict[AbilityKey, set[Participant]] = defaultdict(set)
+    for path in paths:
+        if path.linked:
+            incoming[path.target.key].add(path.linked)
+    pending = []
+    for path in unresolved:
+        role = binding(path.producer, 'object')
+        if role not in ('$attachment', '$dealer') or path.position is None or not path.source.trigger:
+            pending.append(path)
+            continue
+        matches = [
+            r for r in incoming.get(path.source.key, ()) if '$' + r.role == role and r.object_id == str(path.position)
+        ]
+        if not matches:
+            pending.append(path)
+            continue
+        for item in sorted(matches, key=lambda r: r.controller or ''):
+            step = replace(path, inherited=item)
+            evidence = []
+            result = _qualifies(step, cards[path.position], cards, subjects, observed, rules, evidence)
+            if result is True:
+                paths.append(_with_routes(step, evidence))
+            elif result is None:
+                pending.append(step)
+    return pending
+
+
+def _with_routes(path: Path, routes: list[Ability]) -> Path:
+    if not routes:
+        return path
+    return replace(path, attachment_routes=tuple({a.key: a for a in routes}.values()))
+
+
+def _player_bindings(path: Path) -> Iterator[Path]:
+    """A continuing player must keep the same role across successive relays."""
+    if path.producer.subject == path.listener.subject == 'player' and (
+        path.source.binds_input or path.target.binds_input
+    ):
+        for role in ('you', 'opponent'):
+            yield replace(path, player_role=role)
+    else:
+        yield path
 
 
 def _crew_attacks(
@@ -843,6 +1019,7 @@ def _participants(
         for position, card in enumerate(cards):
             yield position, card, None
         token_use = out.event in (
+            'permanent-attached',
             'permanent-sacrificed',
             'permanent-returned',
             'card-exiled',
