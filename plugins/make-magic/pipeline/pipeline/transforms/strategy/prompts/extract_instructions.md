@@ -13,6 +13,10 @@ prerequisites in conditions. Mark a line unsupported when an actual relevant ope
 participant restriction has no representation. A cost reduction with no Event is ignored.
 Do not invent removal, entry, damage or other consequences already projected by the reader.
 
+Scoped rule facts are references for the cited lines. Verify the actual operation and participant.
+A tag, heading, mention or rule alone supplies no instruction. An unsupported disposition means
+there is no dedicated rule expansion. Keep representable operations and flag any actual gaps.
+
 ## Scope checks
 
 - A printed restriction on the status of the participant is mechanical. For "tapped creatures"
@@ -29,6 +33,8 @@ Do not invent removal, entry, damage or other consequences already projected by 
 - On destroy, record possible permanent-dies with origin battlefield, affected permanent filter,
   actor either unless restricted. This is conditional on destruction actually sending it to
   the graveyard. Do not omit other results if destruction might be prevented.
+- For Channel use one activated instruction with the full printed mana and `"discard":1` in cost when it requires discarding this card. Do not repeat payment Events as effects. Preserve printed restrictions and reductions in conditions.
+- A trigger that requires a tapped entrant needs `{"bind":{"tapped":true}}` on the trigger. Use `"relation":"same"` for an effect on that entrant. A new target needs its own selection. An effect sacrificing other objects excludes the source with `{"bind":{"object":{"ne":"$source"}}}` on the sacrifice output. Put that check in sacrifice_guards for an activation cost.
 - For equip record ability-activated on self with the equip cost. State attachment as a
   prerequisite of a continuous grant. A standalone evergreen keyword (including lifelink)
   does not itself supply an independent Event. Ignore such a line. Do record explicit grants.
@@ -51,6 +57,16 @@ line, lowercase keyword and printed integer. Use this form for Crew even without
 {"line":1,"keyword":{"name":"populate"}}. The reader supplies the trigger and effects from the rules.
 Do not duplicate them, expand reminder text, or use this form for mentions or grants.
 
+For standalone Cycling with a mana cost, supply only
+`{"line":1,"keyword":{"name":"cycling","mana":"{1}{G}"}}`.
+Copy each printed mana symbol in order, including {X}. For supported typecycling,
+also set land_type to "land", "basic land", "desert", "forest", "island",
+"mountain", "plains" or "swamp". Use
+`{"line":1,"keyword":{"name":"cycling","mana":"{2}","land_type":"swamp"}}`
+for Swampcycling {2}. The reader supplies the discard of this card from hand
+and the draw or search. Keep separate triggers on their own lines. A grant,
+Channel or another discard cost cannot use this form.
+
 Each other instruction has line (positive integer), effects (nonempty array), and OPTIONAL trigger (Event),
 cost, casting (see Additional costs), sacrifice_token (boolean restriction on the selected sacrifice), sacrifice_guards (array of guards
 on that sacrifice), conditions (array of short prerequisites). No id, name or branch. One instruction
@@ -65,7 +81,7 @@ or effect moves cards to or from a library, else false. The reader determines ma
 A trigger is an incoming Event. Omit it on activations, standalone effects and static grants.
 
 Each effect contains output (Event, or null for a listener with no representable outcome or for populate).
-Optional effect fields only: relation, conditions, mode, mode_cost, line (bullet or spell effect), rule, token_card, quantity, tapped,
+Optional effect fields only: relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
 added_ability, sacrifice_filter, mana (granted activation only), symbol, spell_filter.
 Use relation "same" for exactly the triggering object, "copy" for a selected spell copy, "independent"
 for a separate participant or new token, "modify" for counter replacement. Otherwise omit it.
@@ -112,7 +128,18 @@ For outputs, token-created always uses created. Grounds for a trigger restrictio
 
 ## Extract independently
 
-Resolve trigger_event and produced_event together within each ability. Never pair two different lines.
+Keep each trigger and its results together. Cross lines only for printed modes, die results and
+additional casting costs. Never split an activation across instructions. For a separate granted
+activation in quotation marks give its exact quoted text without the quotation marks as source_clause
+and retain the grant prerequisite in conditions. Omit source_clause on the enclosing ability.
+If the final trigger alternative in a printed "Whenever ... or ..., choose ..." header cannot be
+represented, mark the header unsupported and cite just the missing phrase after "or" as missing_trigger
+on the supported alternative. Never use this field for a missing requirement or payment.
+
+For "Roll a dN" followed by a printed results table use one instruction on the header, including
+its trigger and cost. Each result cites its own row in effects[].line. Omit mode. Keep unsupported
+row details on that row. Flag the header only for a gap in the shared action. The reader attaches
+the printed ranges. Never choose a result, simulate a roll or estimate a likelihood.
 Emit one effect for each distinct output. Reuse the line number for separate trigger alternatives.
 A narrower effect may require its own fragment even when a broader effect always happens.
 A cast is distinct from a spell copied directly onto the stack. A created creature token also enters automatically.
@@ -163,7 +190,11 @@ For "{T}, Pay 1 life: Draw a card." the complete response is
   Keep every other result of the same spell in that effects array. Never split a payment into a separate
   instruction, attach it to an independent trigger or repeat a payment as an effect. Never include the
   printed mana cost. For a fixed optional additional cost use casting "optional" on its paid route.
-  Mark unrepresentable choices, variable payments and costs imposed on other spells unsupported.
+- Use cost.additional alone for the payments below. Keep printed variables symbolic. If additional.effect is present, cite the same result line in effects. For a stat change or retargeting without an Event, use {"line":2,"output":null} and list that result line in unsupported. Preserve the payment.
+- For mandatory X life or X sacrifices use casting "additional". Tie X to the printed stat change or number of targets to destroy. Example costs are {"additional":{"life":"X","effect":{"line":2,"fragment":"t:creature","modifier":"-X/-X"}}} and {"additional":{"sacrifice":"t:creature","count":"X","effect":{"line":2,"targets":"X"}}}. Use permanent-dies for the possible destruction result. Never substitute a fixed quantity.
+- For a required choice of life or mana use casting "additional" and {"additional":{"one_of":{"life":5,"mana":"{2}"}}}. Give both printed options. Do not choose one.
+- For optional exile of any number of cards of one color from hand use casting "optional". An example cost is {"additional":{"exile_from_hand":"c:w","count":"N","reduce_generic_each":2,"effect":{"line":2,"max_mana_value":"X"}}}. N may be zero. The generic reduction applies per card. X in the mana cost sets the target limit independently. Use card-exiled for the targeted exile result.
+- For both targeted results use subject deck, origin battlefield and the target type filter. Preserve a variable limit only in additional.effect. Substitute the printed prices, lines, fragments and signs. Never emit payment Events. Mark other unsupported payment forms and costs imposed on other spells unsupported.
 - For Spree use ONE spell instruction with casting "spree", the header line and NO common cost.
   Each result must cite its own + line, mode slug and mode_cost with the exact printed mana symbols.
   Use the same slug and price for all outcomes of a single mode. Give equal-priced modes distinct slugs.
@@ -182,8 +213,12 @@ Do not expand reminder text as an ability of the creator.
   placement also use tapped on the effect if specified. Do not emit a tap Event for entering tapped.
   Never put quantity, tapped or rule inside output.
 - Investigate creates a predefined Clue, even without reminder text. Use the effect
-  {"rule":"clue","quantity":1,"output":{"event":"token-created","subject":"created","actor":"you","fragment":"","token_type":"Artifact — Clue"}}.
-  Adjust quantity or omit it for X. Preserve the specified controller and trigger. Do not attribute the
+  {"rule":"clue","relation":"independent","quantity":1,"output":{"event":"token-created","subject":"created","actor":"you","fragment":"","token_type":"Artifact — Clue"}}.
+  Omit quantity for a variable count. Put the exact "for each ..." phrase alone in one effect
+  conditions entry, ending at its comma or period. Do not paraphrase or extend this quotation.
+  For "For each land you control, investigate." use "conditions":["For each land you control"].
+  Put separate prerequisites in other entries. Preserve the specified controller and trigger. Cite timing in instruction conditions
+  when there is no matching Event. Keep later results separate. Do not attribute the
   token's own draw or payment to the creator. A printed Clue or a custom token with the subtype alone
   gets no automatic ability. Sacrifice listeners still match any qualifying Clue.
 - On custom non-copy tokens, omit rule. Keep power, toughness, colors and token_type on output.
@@ -202,7 +237,7 @@ Do not expand reminder text as an ability of the creator.
   the selection yourself. For Choose one, set instruction line to the header number and put
   each bullet in effects with its own line number and short mode slug. Account for every line.
 - Record payments for activations and required payments including "if you do" in instruction cost.
-  Its only keys are mana (literal symbols like "{2}{B}"), tap (true for {T}), sacrifice_self (true
+  Apart from additional (above), its only keys are mana (literal symbols like "{2}{B}"), tap (true for {T}), sacrifice_self (true
   for the holder), sacrifice (pasteable filter on the chosen permanent, e.g. "t:creature -t:demon"),
   life (positive integer), discard (true for one unrestricted card, or a positive integer
   for a fixed number of cards), remove_counter (name of the one counter removed from self),
@@ -210,6 +245,7 @@ Do not expand reminder text as an ability of the creator.
   e.g. "t:legendary t:creature", distinct from {T}), loyalty (signed integer, e.g. 1 for +1).
   Use kind loyalty for a loyalty activation. Always identify the activation payment. When an
   activation only changes stats, keep ability-activated on self and flag the unrepresented effect.
+  The reader uses this as an activation marker for listeners. It supplies no additional result.
   If an action consumes several tokens, represent the selected sacrifice once with its type and
   sacrifice_token true. State the count in conditions. Keep other effects and flag missing details.
   Record any printed number of discards. A payment of several

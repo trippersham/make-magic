@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, candidate_events, event_accepts
-from pipeline.transforms.strategy.event_evidence import Ability, Observation
+from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, ActionId, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.token_derivation import Candidate, selection_result
 from pipeline.transforms.strategy.token_rules import Cost
@@ -166,18 +166,68 @@ def verify(graph: ConditionalGraph, position: int, claim: Obligation) -> tuple[F
     return tuple(failures)
 
 
+def verify_payments(
+    graph: ConditionalGraph,
+    position: int,
+    expected: list[list[tuple[int, str]]],
+    *,
+    holder: AbilityKey | None = None,
+) -> tuple[Finding, ...]:
+    """Check a closed set of lines, including multiplicity and which outputs share a price.
+
+    Each inner list describes one payment and every result expected on the
+    selected lines. Include payment Events such as tapping. Ignore numeric IDs
+    so independently authored instruction orders can be compared.
+    """
+    if not expected or not all(expected):
+        raise ValueError('Supply nonempty payment groups')
+    lines = {line for group in expected for line, _ in group}
+    groups: dict[ActionId, list[tuple[int, str]]] = {}
+    prices: dict[ActionId, Cost] = {}
+    for row in graph.abilities:
+        if row.position != position or row.holder != holder or row.line not in lines or row.granted_by:
+            continue
+        port = row.output or row.activation
+        if not port or not (row.cost or row.payment_id):
+            continue
+        if not row.payment_id or not row.cost or row.payment_id != row.action_id:
+            return (Finding('contradiction', 'A paid branch lost its action or price'),)
+        # Spree has a distinct price per mode. The casting receipt checks
+        # each selection. A narrower sacrifice filter may refine a result.
+        if not row.casting or row.casting.kind != 'spree':
+            first = prices.setdefault(row.payment_id, row.cost)
+            if first != row.cost and not (
+                first.sacrifice is not None
+                and row.cost.sacrifice is not None
+                and first.model_copy(update={'sacrifice': row.cost.sacrifice}) == row.cost
+                and row.cost.sacrifice.startswith(f'({first.sacrifice}) (')
+            ):
+                return (Finding('contradiction', 'One payment has inconsistent prices'),)
+        groups.setdefault(row.payment_id, []).append((row.line, port.event))
+    want = Counter(tuple(sorted(group)) for group in expected)
+    actual = Counter(tuple(sorted(group)) for group in groups.values())
+    if actual == want:
+        return ()
+    kind = 'contradiction' if actual - want else 'missing'
+    return (Finding(kind, f'Payment groups missing {dict(want - actual)}, unexpected {dict(actual - want)}'),)
+
+
 def verify_inventory(
     graph: ConditionalGraph, position: int, line: int, expected: list[tuple[str, str, str]]
 ) -> tuple[Finding, ...]:
-    """Compare an independently enumerated line against its direct output multiset.
+    """Compare an independently enumerated line against its explicit Event receipts, including activation witnesses.
 
     Only use this for a closed line. Obligations separately test predicates, trigger
     alternatives and projected Events. Derived grants carry a different source.
     """
     actual = Counter(
-        (a.output.event, a.output.subject, a.output.actor)
+        (port.event, port.subject, port.actor)
         for a in graph.abilities
-        if a.position == position and a.line == line and a.output and not a.holder and not a.granted_by
+        if a.position == position
+        and a.line == line
+        and not a.holder
+        and not a.granted_by
+        and (port := a.output or a.activation)
     )
     wanted = Counter(expected)
     if actual == wanted:

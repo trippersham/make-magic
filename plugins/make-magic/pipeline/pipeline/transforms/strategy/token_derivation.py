@@ -211,7 +211,12 @@ def _inherited(source: Ability, victim: int, refs: list[Ability]) -> list[Abilit
             continue
         result.append(
             replace(
-                ref, holder=source.key, trigger=trigger.model_copy(update={'event': 'permanent-enters-battlefield'})
+                ref,
+                holder=source.key,
+                # The copy inherits the printed instruction, never the original object's payment.
+                action_id=(source.key, ref.action_id[1]) if ref.action_id else None,
+                payment_id=(source.key, ref.payment_id[1]) if ref.payment_id else None,
+                trigger=trigger.model_copy(update={'event': 'permanent-enters-battlefield'}),
             )
         )
     return result

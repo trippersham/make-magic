@@ -38,6 +38,8 @@ def compile_token(spec: TokenSpec) -> tuple[Instruction, ...]:
         if any(e.rule or (e.output and e.output.event == 'token-created') for e in ins.effects):
             raise ValueError('Nested token creation is unsupported')
     result, missing = review(raw.compile(spec.lines), spec.lines, set(load_assets().events) | EXTRA_EVENTS)
+    if any(b.output and b.output.subject == 'self' and b.output.origin == 'hand' for b in result.branches):
+        raise ValueError('A created token cannot pay from hand')
     if missing or result.unsupported or any(branch.rule for branch in result.branches):
         raise ValueError('Incomplete or recursive token instructions')
     return tuple(raw.instructions)

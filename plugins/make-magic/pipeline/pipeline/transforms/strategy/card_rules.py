@@ -72,7 +72,10 @@ class Endpoint(_Record):
             raise ValueError('Only a type grant declares an additional subtype')
         if self.granted_type and self.subject not in ('deck', 'self'):
             raise ValueError('A type grant needs a holder or eligible deck objects')
-        if self.destination and (
+        if self.destination and self.event == 'search-library':
+            if self.origin != 'library' or self.destination != 'hand' or self.subject != 'deck':
+                raise ValueError('A library search must select a card to put into hand')
+        elif self.destination and (
             self.event != 'recursion-from-graveyard'
             or self.origin != 'graveyard'
             or self.subject not in ('self', 'deck')
@@ -99,6 +102,11 @@ class Branch(_Record):
 
     line: int = Field(ge=1)
     payment: int | None = Field(default=None, ge=1)
+    action: int | None = Field(default=None, ge=1)
+    source_clause: str | None = None
+    roll_range: tuple[int, int | None] | None = None
+    incomplete_alternatives: bool = False
+    activation: Endpoint | None = None
     branch: str = Field(pattern=r'^[a-z][a-z0-9-]{0,79}$')
     trigger: Endpoint | None
     output: Endpoint | None
@@ -123,6 +131,8 @@ class Branch(_Record):
     @model_validator(mode='after')
     def check_instruction(self) -> Self:
         out = self.output
+        if (self.cost and self.cost.additional and not self.casting) or (self.mana and self.mana.cost.additional):
+            raise ValueError('A symbolic additional payment requires a cast')
         if self.trigger and (self.trigger.destination or self.trigger.granted_keyword):
             raise ValueError('Return destinations and keyword grants describe outputs')
         if (
@@ -143,7 +153,7 @@ class Branch(_Record):
         if self.token_card and (not created or self.rule or self.added_ability):
             raise ValueError('token_card requires a custom, non-copy token creation')
         definition = definitions().get(self.rule) if self.rule else None
-        if self.ability_line and (self.ability_line > self.line or not (self.mode or self.casting)):
+        if self.ability_line and (self.ability_line > self.line or not (self.mode or self.casting or self.roll_range)):
             raise ValueError('A mode must identify its common ability header')
         if self.production and (not out or out.event != 'mana-produced' or self.mana):
             raise ValueError('Production must belong to a single mana result')
@@ -222,7 +232,16 @@ class Branch(_Record):
                 raise ValueError('A modifier only changes an existing placement')
         if self.output and self.output.event == 'counter-modified' and self.relation != 'modify':
             raise ValueError('An independent output cannot modify an existing placement')
-        if not self.trigger and not self.output and not self.rule:
+        if self.activation and (
+            self.trigger
+            or self.output
+            or not self.payment
+            or self.kind not in ('activated', 'loyalty')
+            or self.activation.event != 'ability-activated'
+            or self.activation.subject != 'self'
+        ):
+            raise ValueError('An activation requires its own paid action')
+        if not self.trigger and not self.output and not self.rule and not self.activation:
             raise ValueError('A branch needs an input or an output')
         if self.trigger and self.trigger.subject in ('deck', 'created'):
             raise ValueError('A trigger filters an existing participant')
@@ -243,38 +262,61 @@ class Branch(_Record):
 def _price_corroborated(price: str, cost: Cost | None) -> bool:
     """Veto missing activation costs on partial lines. Never derive a cost here.
 
-    Check only the categories of the printed requirements (CR 602.1a). For
-    instance a quoted exile from hand cannot cover an exile from a graveyard.
-    The author still supplies object fragments, amounts and restrictions.
+    Check each printed requirement once (CR 602.1a). An extra payment
+    could belong to the enclosing ability rather than a quoted one. The
+    author still supplies object fragments and restrictions.
     """
+    from pipeline.transforms.strategy.branch_coverage import self_discard_price
+
     if not cost:
         return False
+    if price.startswith('Channel — ') or 'Discard this card' in price:
+        return self_discard_price(price, cost)
+    remaining = set(cost.model_dump(exclude_defaults=True)) - {'sacrifice_token'}
     for part in price.split(', '):
-        if part == cost.mana or (part == '{T}' and cost.tap):
-            continue
-        if part.startswith('Sacrifice '):
-            if part.startswith('Sacrifice this '):
-                if cost.sacrifice_self and (' and ' not in part or cost.sacrifice is not None):
-                    continue
-            elif cost.sacrifice is not None:
-                continue
-        if part.startswith('Discard ') and cost.discard:
-            continue
-        if cost.life and part == f'Pay {cost.life} life':
-            continue
-        if part.startswith('Exile this ') and part.endswith(' from your hand') and cost.exile_self_from_hand:
-            continue
-        if part.startswith('Tap ') and cost.tap_permanent is not None:
-            continue
-        if part.startswith('Remove ') and cost.remove_counter and cost.remove_counter in part:
-            continue
-        return False
-    return True
+        if part == cost.mana:
+            field = 'mana'
+        elif part == '{T}':
+            field = 'tap'
+        elif part.startswith('Sacrifice this '):
+            field = 'sacrifice_self'
+            if ' and ' in part:
+                if 'sacrifice' not in remaining:
+                    return False
+                remaining.remove('sacrifice')
+        elif part.startswith('Sacrifice '):
+            field = 'sacrifice'
+        elif part.startswith('Discard '):
+            if part.startswith(('Discard a ', 'Discard an ')) and cost.discard != 1:
+                return False
+            if part.startswith('Discard two ') and cost.discard != 2:
+                return False
+            field = 'discard'
+        elif part == f'Pay {cost.life} life':
+            field = 'life'
+        elif part.startswith('Exile this ') and part.endswith(' from your hand'):
+            field = 'exile_self_from_hand'
+        elif part.startswith('Tap '):
+            field = 'tap_permanent'
+        elif part.startswith('Remove ') and cost.remove_counter and cost.remove_counter in part:
+            field = 'remove_counter'
+        else:
+            return False
+        if field not in remaining:
+            return False
+        remaining.remove(field)
+    return not remaining
 
 
 def _independent_result(b: Branch, source: str, modern: bool) -> bool:
     """Decide whether a branch can survive a gap on its own line."""
-    if b.keyword_rule or (b.production and b.kind not in ('triggered', 'delayed', 'spell')):
+    from pipeline.transforms.strategy.branch_coverage import conditional_investigate
+
+    if b.keyword_rule:
+        # Only the compiler can produce this receipt, after verifying the
+        # entire standalone keyword, its mana and the holder's discard.
+        return modern and b.keyword_rule == 'cycling'
+    if b.production and b.kind not in ('triggered', 'delayed', 'spell'):
         return False
     if b.mana:
         return False
@@ -282,9 +324,34 @@ def _independent_result(b: Branch, source: str, modern: bool) -> bool:
     if not modern:
         return not (b.rule or grant)
 
-    body = source.rpartition(' | ')[2]
-    # A quoted token ability belongs to the holder, not the creator.
+    body = b.source_clause or source.rpartition(' | ')[2]
+    if b.kind == 'activated' and body.startswith('Unearth '):
+        # CR 702.84a. Corroborate the printed price and holder independently
+        # of reminder text. This does not supply any missing results.
+        printed, _, reminder = body.partition(' (')
+        return bool(
+            b.cost
+            and b.cost.mana
+            and b.cost == Cost(mana=b.cost.mana)
+            and printed == f'Unearth {b.cost.mana}'
+            and (not reminder or (reminder.endswith(')') and ')' not in reminder[:-1]))
+            and b.output
+            and b.output.subject == 'self'
+            and b.output.actor == 'you'
+            and (
+                (b.output.event == 'recursion-from-graveyard' and b.output.destination == 'battlefield')
+                or grant == 'haste'
+            )
+        )
+    # Never borrow the price of an embedded ability, or its grantor's.
     price, colon, _ = body.partition('"')[0].partition(':')
+    if (
+        colon
+        and (price.startswith('Channel — ') or 'Discard this card' in price)
+        and not b.trigger
+        and b.kind not in ('activated', 'delayed')
+    ):
+        return False
     # Mode effects inherit their already-checked header. A bullet is not
     # another activation and does not repeat the price.
     activation = not b.ability_line and (b.kind == 'activated' or (colon and price.startswith('{') and not b.trigger))
@@ -292,31 +359,11 @@ def _independent_result(b: Branch, source: str, modern: bool) -> bool:
         return False
     if grant:
         return grant != 'fabricate' and not b.rule
-    if not b.output or b.output.event != 'token-created' or b.trigger:
+    if not b.output or b.output.event != 'token-created':
         return not b.rule
-    if body.startswith(('When ', 'Whenever ')):
-        return False
-    if not b.rule and not body.startswith('At the beginning of '):
-        return True
-
-    # A phase cannot stand in for a listener or an intervening payment.
-    # For an independent Investigate command require both the phase and the
-    # entire variable restriction, not a claim about an unconditional Clue.
-    header, _, rest = body.partition(', ')
-    command = rest.partition('.')[0].casefold()
-    if not b.rule and not command.startswith('investigate'):
-        return True
-    return bool(
-        b.kind == 'triggered'
-        and b.rule == 'clue'
-        and not b.cost
-        and b.relation == 'independent'
-        and header.startswith('At the beginning of ')
-        and header in b.conditions
-        and command.startswith('investigate for each ')
-        and b.quantity is None
-        and any(c.casefold().rstrip('.').replace(' once for each ', ' for each ') == command for c in b.conditions)
-    )
+    if 'investigate' in body.casefold():
+        return conditional_investigate(b, body)
+    return not b.rule and (b.trigger is not None or not body.startswith(('When ', 'Whenever ')))
 
 
 class Extraction(_Record):
@@ -342,29 +389,37 @@ class Extraction(_Record):
         return set(range(1, len(lines) + 1)) - covered
 
     def supported_branches(self, lines: list[str], *, independent_effects: bool = False) -> list[Branch]:
-        """A missing header blocks its whole list even when the author omitted the links."""
+        """A shared gap blocks every mode unless only another trigger is missing."""
         if not self.unsupported:
             return self.branches
         gaps = set(self.unsupported)
         casts = casting_scope(lines)
-        blocked_modes = set()
-        missing_header = False
+        blocked_modes: dict[int, int] = {}
+        missing_header = None
         for number, line in enumerate(lines, 1):
             # The face label and bullet are source delimiters. Their structure
             # can veto a branch but can never supply a cost, trigger or output.
             if line.rpartition(' | ')[2].startswith('•'):
                 if missing_header:
-                    blocked_modes.add(number)
+                    blocked_modes[number] = missing_header
             else:
-                missing_header = number in gaps
-        return [
-            b
-            for b in self.branches
-            if b.ability_line not in gaps
-            and not (casts.get(b.line) in gaps and not b.trigger and b.kind in (None, 'spell') and not b.keyword_rule)
-            and b.line not in blocked_modes
-            and (b.line not in gaps or _independent_result(b, lines[b.line - 1], independent_effects))
-        ]
+                missing_header = number if number in gaps else None
+
+        def supported(b: Branch) -> bool:
+            # The compiler verifies the scope for this particular trigger.
+            # Its evidence cannot cover a sibling, unlinked bullet or row gap.
+            scoped = independent_effects and b.incomplete_alternatives and b.trigger is not None
+            if b.line in blocked_modes and not (scoped and b.ability_line == blocked_modes[b.line]):
+                return False
+            if b.ability_line in gaps and not scoped:
+                return False
+            if casts.get(b.line) in gaps and not b.trigger and b.kind in (None, 'spell') and not b.keyword_rule:
+                return False
+            if b.line not in gaps or (scoped and not b.ability_line):
+                return True
+            return _independent_result(b, lines[b.line - 1], independent_effects)
+
+        return [b for b in self.branches if supported(b)]
 
     def validate_source(self, lines: list[str], events: set[str]) -> None:
         claimed = {*self.headers, *self.unsupported, *(b.line for b in self.branches)}
@@ -398,10 +453,15 @@ class Extraction(_Record):
                     raise ValueError('Selection lacks an explicit link to the sacrifice')
             if branch.ability_line and not branch.casting:
                 header = branch.ability_line
-                if header in self.headers:
-                    prefix, colon, _ = lines[header - 1].partition(':')
+                if header in self.headers or branch.roll_range:
+                    body = branch.source_clause or lines[header - 1].rpartition(' | ')[2]
+                    prefix, colon, _ = body.partition('"')[0].partition(':')
                     if colon and '{T}' in prefix and not (branch.cost and branch.cost.tap):
-                        raise ValueError('Modal header has an unaccounted tap payment')
+                        raise ValueError('Ability header has an unaccounted tap payment')
+                    if branch.roll_range and colon and not _price_corroborated(prefix, branch.cost):
+                        raise ValueError('The results table requires the full printed activation price')
+            if branch.ability_line and not branch.casting and not branch.roll_range:
+                header = branch.ability_line
                 if labels.setdefault((header, branch.mode), branch.line) != branch.line:
                     raise ValueError('Two different choices cannot share a mode identifier')
                 if '//' in lines[header - 1 : branch.line]:

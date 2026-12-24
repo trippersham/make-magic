@@ -61,5 +61,60 @@
         }
       ]
     }
+  },
+  "cycling": {
+    "verification": "d7c48d101c654edb44da2947bae9bfafe119a6b4bbfa9d2ba47f374969651ee5",
+    "clauses": [
+      "205.3i",
+      "701.9a",
+      "701.23a",
+      "702.29a",
+      "702.29e",
+      "702.29f"
+    ],
+    "partial": true,
+    "instruction": {
+      "kind": "activated",
+      "targets": false,
+      "moves_library": true
+    },
+    "cost": {
+      "discard": 1
+    },
+    "draw": {
+      "output": {
+        "event": "draw-a-card",
+        "subject": "player",
+        "actor": "you",
+        "fragment": ""
+      },
+      "quantity": 1
+    },
+    "search": {
+      "event": "search-library",
+      "subject": "deck",
+      "actor": "you",
+      "origin": "library",
+      "destination": "hand",
+      "guards": [
+        {
+          "bind": {
+            "object": {
+              "ne": "$source"
+            }
+          }
+        }
+      ]
+    },
+    "land_types": {
+      "basic land": "t:basic t:land",
+      "land": "t:land",
+      "desert": "t:desert",
+      "forest": "t:forest",
+      "island": "t:island",
+      "mountain": "t:mountain",
+      "plains": "t:plains",
+      "swamp": "t:swamp"
+    }
   }
 }

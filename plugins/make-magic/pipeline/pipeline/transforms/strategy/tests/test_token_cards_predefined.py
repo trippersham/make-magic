@@ -72,7 +72,8 @@ def test_static_definition_through_public_reader(tmp_path, letter, name, events)
     assert graph.incomplete == ((0,) if partial else ())
     assert bool(definition.unsupported) == partial
     held = [a for a in graph.abilities if a.holder == token.maker]
-    assert [a.output.event for a in held if a.output] == events
+    assert [p.event for a in held if (p := a.output or a.activation)] == events
+    assert [a.activation.event for a in held if a.activation] == [e for e in events if e == ACTIVATE]
     if events:
         assert {a.payment_id for a in held} == {(token.maker, 1)}
         assert all(a.kind == 'activated' and a.cost for a in held)

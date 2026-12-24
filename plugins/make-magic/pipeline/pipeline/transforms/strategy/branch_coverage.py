@@ -9,6 +9,7 @@ from collections import defaultdict
 
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch, Extraction
+from pipeline.transforms.strategy.token_rules import Cost
 
 # Match instructions, excluding event names in reminder text, trigger prefixes
 # and conditions. In particular a draw step or a card drawn as a trigger does
@@ -64,6 +65,7 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
 
     gaps = []
     conflicts = {}
+    unbound = set()
     for number, text in enumerate(data['lines'], 1):
         if number not in by_line and number not in ignored:
             continue
@@ -76,10 +78,33 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
                 for line in branch.token_card.lines:
                     body = body.replace(f'"{line.lower()}"', '')
         partial, conflict = _review(body, outputs)
+        price, colon, _ = text.rpartition(' | ')[2].partition(' (')[0].partition('"')[0].partition(':')
+        if colon and 'Discard this card' in price:
+            partial |= any(
+                b.kind != 'activated' or not self_discard_price(price, b.cost)
+                for b in by_line[number]
+                if b.action and not b.source_clause and not b.trigger and b.kind != 'delayed'
+            )
         # A type alone never supplies a Clue's activation. Require a receipt
         # for an Investigate command, even when there is no reminder text.
-        if re.search(r'(?:^|[,.:] |— |[|] )investigate(?:[. ]|$)', body):
+        if re.search(r'(?:^|[,.:] |— |[|] )(?:you )?investigate(?:[. ]|$)', body):
             partial |= not any(b.rule == 'clue' for b in by_line[number])
+        # An instruction referring to the entrant cannot untap a fresh
+        # selection. Keep the input, with a gap, if the link is missing.
+        command = body.partition(', ')[2].partition('.')[0].removeprefix('you may ')
+        verb, _, subject = command.partition(' ')
+        if subject == 'it' and verb in outputs:
+            for b in by_line[number]:
+                if (
+                    b.trigger
+                    and b.trigger.is_battlefield_entry
+                    and b.output
+                    and b.output.event == verb
+                    and not (b.trigger.subject == b.output.subject == 'self')
+                    and b.relation != 'same'
+                ):
+                    unbound.add((number, b.branch))
+                    partial = True
         # CR 118.12a treats the alternative as a cost. If a sacrifice
         # is present without a payment, preserve its Event and flag the gap.
         if ' unless ' in body and 'permanent-sacrificed' in outputs:
@@ -89,11 +114,15 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
         if conflict in outputs:
             conflicts[number] = conflict
 
-    if not gaps and not conflicts:
+    if not gaps and not conflicts and not unbound:
         return result
     return Extraction(
         headers=result.headers,
-        branches=[b for b in result.branches if not b.output or b.output.event != conflicts.get(b.line)],
+        branches=[
+            b.model_copy(update={'output': None, 'relation': None}) if (b.line, b.branch) in unbound else b
+            for b in result.branches
+            if not b.output or b.output.event != conflicts.get(b.line)
+        ],
         unsupported=[*result.unsupported, *gaps],
         ignored=[n for n in result.ignored if n not in gaps],
     )
@@ -121,39 +150,114 @@ def entry_status(text: str) -> bool | None:
     return None
 
 
+def self_discard_price(price: str, cost: Cost | None) -> bool:
+    """CR 207.2c and 701.9a. Channel is a label. The price identifies the card."""
+    if not cost or cost.discard != 1 or cost != Cost(mana=cost.mana, discard=1):
+        return False
+    mana = f'{cost.mana}, ' if cost.mana else ''
+    return price.removeprefix('Channel — ') == f'{mana}Discard this card'
+
+
+def _counted_action(text: str) -> tuple[str, str]:
+    """Compare an action and its entire count restriction in either order."""
+    if text.startswith('for each '):
+        count, _, action = text.partition(', ')
+    else:
+        action, _, count = text.partition(' for each ')
+    return action.removeprefix('you ').removesuffix(' once'), count.removeprefix('for each ')
+
+
+def conditional_investigate(branch: Branch, body: str) -> bool:
+    """Check the cited timing and variable restriction without computing a quantity.
+
+    CR 701.16a specifies a new object. A created Clue with the rule receipt
+    already identifies it. Neither that receipt nor a count supplies a trigger.
+    """
+    if (
+        branch.kind != 'triggered'
+        or branch.rule != 'clue'
+        or not branch.output
+        or branch.output.actor != 'you'
+        or branch.cost
+        or branch.quantity is not None
+    ):
+        return False
+    header, _, effects = body.casefold().partition(', ')
+    citations = {c.casefold().rstrip('.') for c in branch.conditions}
+    header = header.rpartition(' — ')[2]
+    if trigger := branch.trigger:
+        word, _, event = header.partition(' ')
+        if word not in ('when', 'whenever') or (event.startswith('this ') and trigger.subject != 'self'):
+            return False
+        if event.endswith(' attacks') and trigger.event != 'creature-attacks':
+            return False
+    elif not header.startswith('at ') or header not in citations:
+        return False
+
+    # A count can precede or follow the action. Do not cross a payment,
+    # intervening condition, or another ability to reach the cited command.
+    before, command, after = effects.partition('investigate')
+    scope = before + command + after.partition('.')[0]
+    if not command or re.search(r'\b(if|unless|may|pay|when|whenever|instead)\b|[{:"]', scope):
+        return False
+    action, count = _counted_action(scope.rpartition('. ')[2])
+    return (
+        action == 'investigate'
+        and bool(count)
+        and any(_counted_action(c) in ((action, count), ('', count)) for c in citations)
+    )
+
+
 def qualify_branch(branch: Branch, text: str) -> Branch:
     """Retain explicit occurrence predicates even if an author put them only in prose."""
-    text = text.lower()
     output = branch.output
+    if output and output.event == 'discard' and branch.kind == 'activated' and '-pay-' in branch.branch:
+        price, colon, _ = (branch.source_clause or text.rpartition(' | ')[2]).partition(':')
+        if colon and self_discard_price(price, branch.cost):
+            branch = branch.model_copy(update={'output': output.model_copy(update={'subject': 'self'})})
+    text = text.lower()
     if output and output.is_battlefield_entry and (status := entry_status(text)) is not None:
         if branch.tapped is not None and branch.tapped != status:
             raise ValueError('Entry status conflicts with the printed destination')
         branch = branch.model_copy(update={'tapped': status})
-    if output and output.event == 'permanent-sacrificed' and 'sacrifices all other creatures' in text:
-        # "Other" in a source instruction excludes its holder. A later
-        # observer of the resulting sacrifice can itself be sacrificed.
-        exclude = Guard(bind={'object': {'ne': '$source'}})
-        guards = [g for g in output.guards if g.bind != {'object': {'ne': '$listener'}} or g.fragment]
-        if exclude not in guards:
-            guards.append(exclude)
-        output = output.model_copy(update={'guards': guards})
-        branch = Branch.model_validate({**branch.model_dump(), 'output': output.model_dump()})
     trigger = branch.trigger
     if not trigger:
         return branch
+    header, _, effects = text.partition(', ')
+    if (
+        trigger.subject == 'self'
+        and output
+        and output.event == 'permanent-sacrificed'
+        and re.search(r'\bsacrifices? (?:another|(?:\w+ )?other)\b', effects)
+    ):
+        # Archived branches expressed the holder of a self trigger as the
+        # listener. On an output that role belongs to a downstream observer.
+        exclude = {'ne': '$source'}
+        if branch.action is None:
+            guards = [
+                g.model_copy(update={'bind': {**g.bind, 'object': exclude}})
+                if g.bind.get('object') == {'ne': '$listener'}
+                else g
+                for g in output.guards
+            ]
+            output = output.model_copy(update={'guards': guards})
+            branch = branch.model_copy(update={'output': output})
+        if output.subject != 'deck' or not any(g.bind.get('object') == exclude for g in output.guards):
+            raise ValueError('A sacrifice of another object must exclude the source')
     required = {}
-    relation = branch.relation
-    if trigger.event == 'draw-a-card' and 'except the first one they draw in each of their draw steps' in text:
+    if trigger.event == 'draw-a-card' and re.search(
+        r'\bexcept the first\b.*\beach of (?:their|your) draw steps\b', header
+    ):
         required['first_in_own_draw_step'] = False
-    if trigger.event == 'permanent-enters-battlefield' and 'enters tapped,' in text:
-        required['tapped'] = True
-        if branch.output and branch.output.event == 'untap' and 'enters tapped, untap it.' in text:
-            relation = 'same'
-    if relation == 'modify' and (kind := counter_kind(text)):
+    if trigger.is_battlefield_entry and (entry := re.search(r'\benters? (un)?tapped$', header)):
+        if branch.action and not any('tapped' in g.bind for g in trigger.guards):
+            raise ValueError('Specify the tapped status on the entering object')
+        required['tapped'] = not entry[1]
+    if branch.relation == 'modify' and (kind := counter_kind(text)):
         required['counter_kind'] = kind
     if not required:
         return branch
     guard = Guard(bind=required)
     if guard not in trigger.guards:
         trigger = trigger.model_copy(update={'guards': [*trigger.guards, guard]})
-    return Branch.model_validate({**branch.model_dump(), 'trigger': trigger.model_dump(), 'relation': relation})
+    return Branch.model_validate({**branch.model_dump(), 'trigger': trigger.model_dump()})

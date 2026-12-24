@@ -240,12 +240,14 @@ phase and complete variable restriction are present. A phase alone is insufficie
 
 ### Admission and rule evidence
 
-Extraction version 8 supplies the intrinsic instructions. Derivation version 7
-tightens how partial lines reach the graph. Reuse existing v8 answers and refresh
-older extractions explicitly. A normal graph read remains offline. A stored instruction
+Extraction version 9 includes scoped rules, quoted activations and conditional
+results. Derivation version 8 binds their source and action identities. Refresh
+older extractions explicitly. Archived v8 responses can be exercised in isolated
+replay stores. A normal graph read remains offline. A stored instruction
 can carry an intrinsic keyword receipt. The reader checks its printed value and
-derives the results of supported Firebending, Crew, Fabricate and Populate
-instructions. Embedded Populate actions retain their payment and mode. A variable
+derives supported Firebending, Crew, Fabricate, Populate and Cycling instructions.
+Cycling discards this holder from hand. Supported land typecycling uses a filtered
+library search in place of the draw. Embedded Populate actions retain their payment and mode. A variable
 keyword or a grant needs separate evidence. The catalog covers a subset of Magic.
 
 | Question | Inspect |
@@ -262,6 +264,29 @@ once. A token's mana activation names its own holder. A Crew-enabled attack carr
 the supporting type grant and conditions. It does not imply creature entry. Test
 these distinctions with the [admission panel](../pipeline/pipeline/transforms/strategy/tests/test_admission_panel.py).
 
+### Following an action from a path
+
+Use `path.source` and `path.target` for the contributing branches. To show
+all ways to trigger the same ability, group by `source_id`. To inspect the cost
+and the results of one route use `graph.action_branches(path.source)`. Compare
+`payment_id` only when present. See [ADR 0030](adr/0030-source-ability-identity.md)
+for holder identity, alternate triggers and cross-line payments.
+
+For example, an independent review of a mana-only activation on line 3 that
+draws and discards can check its grouping without knowing the instruction order.
+
+```python
+from pipeline.transforms.strategy.semantic_verification import verify_payments
+
+findings = verify_payments(graph, position, [[(3, 'draw-a-card'), (3, 'discard')]])
+```
+
+Include payment Events such as tapping when present. Each inner list represents
+one payment on the inspected lines. A missing group, an extra group or a split
+returns findings. Verify the price and the participants separately. An explicit
+`activation` is available to activation listeners even when the effect has no
+representable `output`. Inspect `roll_range` before combining results.
+
 ### Additional casting costs
 
 Use `graph.casting_cost(position, modes, pay_optional=...)` on the conditional graph.
@@ -270,6 +295,11 @@ For Spree pass one or more distinct IDs from `ability.casting.modes`. The return
 `base_mana`, `additional` and `total_mana` describe a proposed cast before modifiers.
 A null total means the numeric value is unresolved. A missing receipt or invalid
 selection raises `ValueError`. Neither implies a free spell.
+
+For a life-or-mana additional cost, pass `choice='life'` or `choice='mana'`.
+A variable cost keeps the printed X linked to its result. A repeated optional
+exile uses a separate N. A positive payment Event carries its own condition.
+Traversal leaves an unresolved X comparison open. No current game is assumed.
 
 For Harrow in slot 0, `graph.casting_cost(0).total_mana` is 3 and the additional
 payment requires a land. Join the payment and search by `payment_id`. Inspect
