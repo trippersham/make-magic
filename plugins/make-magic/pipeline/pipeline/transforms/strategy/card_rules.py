@@ -240,6 +240,85 @@ class Branch(_Record):
         return self
 
 
+def _price_corroborated(price: str, cost: Cost | None) -> bool:
+    """Veto missing activation costs on partial lines. Never derive a cost here.
+
+    Check only the categories of the printed requirements (CR 602.1a). For
+    instance a quoted exile from hand cannot cover an exile from a graveyard.
+    The author still supplies object fragments, amounts and restrictions.
+    """
+    if not cost:
+        return False
+    for part in price.split(', '):
+        if part == cost.mana or (part == '{T}' and cost.tap):
+            continue
+        if part.startswith('Sacrifice '):
+            if part.startswith('Sacrifice this '):
+                if cost.sacrifice_self and (' and ' not in part or cost.sacrifice is not None):
+                    continue
+            elif cost.sacrifice is not None:
+                continue
+        if part.startswith('Discard ') and cost.discard:
+            continue
+        if cost.life and part == f'Pay {cost.life} life':
+            continue
+        if part.startswith('Exile this ') and part.endswith(' from your hand') and cost.exile_self_from_hand:
+            continue
+        if part.startswith('Tap ') and cost.tap_permanent is not None:
+            continue
+        if part.startswith('Remove ') and cost.remove_counter and cost.remove_counter in part:
+            continue
+        return False
+    return True
+
+
+def _independent_result(b: Branch, source: str, modern: bool) -> bool:
+    """Decide whether a branch can survive a gap on its own line."""
+    if b.keyword_rule or (b.production and b.kind not in ('triggered', 'delayed', 'spell')):
+        return False
+    if b.mana:
+        return False
+    grant = b.output and b.output.granted_keyword
+    if not modern:
+        return not (b.rule or grant)
+
+    body = source.rpartition(' | ')[2]
+    # A quoted token ability belongs to the holder, not the creator.
+    price, colon, _ = body.partition('"')[0].partition(':')
+    # Mode effects inherit their already-checked header. A bullet is not
+    # another activation and does not repeat the price.
+    activation = not b.ability_line and (b.kind == 'activated' or (colon and price.startswith('{') and not b.trigger))
+    if activation and (not colon or not _price_corroborated(price, b.cost)):
+        return False
+    if grant:
+        return grant != 'fabricate' and not b.rule
+    if not b.output or b.output.event != 'token-created' or b.trigger:
+        return not b.rule
+    if body.startswith(('When ', 'Whenever ')):
+        return False
+    if not b.rule and not body.startswith('At the beginning of '):
+        return True
+
+    # A phase cannot stand in for a listener or an intervening payment.
+    # For an independent Investigate command require both the phase and the
+    # entire variable restriction, not a claim about an unconditional Clue.
+    header, _, rest = body.partition(', ')
+    command = rest.partition('.')[0].casefold()
+    if not b.rule and not command.startswith('investigate'):
+        return True
+    return bool(
+        b.kind == 'triggered'
+        and b.rule == 'clue'
+        and not b.cost
+        and b.relation == 'independent'
+        and header.startswith('At the beginning of ')
+        and header in b.conditions
+        and command.startswith('investigate for each ')
+        and b.quantity is None
+        and any(c.casefold().rstrip('.').replace(' once for each ', ' for each ') == command for c in b.conditions)
+    )
+
+
 class Extraction(_Record):
     """A complete response includes explicit gaps. A failed request is never a negative cache entry."""
 
@@ -284,25 +363,7 @@ class Extraction(_Record):
             if b.ability_line not in gaps
             and not (casts.get(b.line) in gaps and not b.trigger and b.kind in (None, 'spell') and not b.keyword_rule)
             and b.line not in blocked_modes
-            and not (
-                b.line in gaps
-                and (b.keyword_rule or (b.production and b.kind not in ('triggered', 'delayed', 'spell')))
-            )
-            and (
-                b.line not in gaps
-                # The instruction contract splits supported outcomes from unrepresented
-                # siblings. Retain a direct keyword receipt. Never expand a partial
-                # activation or a keyword that would synthesize further instructions.
-                or (
-                    independent_effects
-                    and b.output is not None
-                    and b.output.granted_keyword is not None
-                    and b.output.granted_keyword != 'fabricate'
-                    and not b.mana
-                    and not b.rule
-                )
-                or (b.rule is None and b.mana is None and not (b.output and b.output.granted_keyword))
-            )
+            and (b.line not in gaps or _independent_result(b, lines[b.line - 1], independent_effects))
         ]
 
     def validate_source(self, lines: list[str], events: set[str]) -> None:

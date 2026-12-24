@@ -75,8 +75,8 @@ uses a rule key. The checked-in rule catalogs and the reader supply the expansio
 A deck read binds positions, deduplicates token definitions and builds conditional
 paths in memory. No database migration or persisted graph is required.
 
-Extraction version 8 and derivation version 6 require an explicit refresh of stale
-evidence. A normal read spends no inference. Store only intrinsic evidence. Keep
+Derivation version 7 checks the prerequisites of partial instructions on read.
+Reuse extraction version 8 answers. Refresh earlier extractions explicitly. A normal read spends no inference. Store only intrinsic evidence. Keep
 claims about a particular deck reproducible from the same records and catalog.
 The price is rebuilding bindings on read. A future relational store can index the
 same definition and route keys separately from deck membership.
