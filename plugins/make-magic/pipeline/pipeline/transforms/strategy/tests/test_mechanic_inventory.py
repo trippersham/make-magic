@@ -33,7 +33,7 @@ def test_cli_reports_exact_source_names_and_limits():
     for term in ('702.29', 'cyCLing'):
         proc = subprocess.run([sys.executable, '-m', MODULE, term], check=True, capture_output=True, text=True)
         [row] = json.loads(proc.stdout)['entries']
-        assert row['name'] == 'Cycling' and row['disposition'] == 'unsupported'
+        assert row['name'] == 'Cycling' and row['disposition'] == 'partial'
         assert 'discard' in row['limit'].lower()
     assert subprocess.run([sys.executable, '-m', MODULE, '702.1'], capture_output=True).returncode != 0
 
@@ -89,7 +89,7 @@ def test_invalid_inventory_cannot_report_coverage(tmp_path, fault):
     elif fault == 'borrowed-rule':
         rows['Gold']['via'] = ['token_rules.treasure']
     elif fault == 'unsupported-with-route':
-        rows['Cycling']['via'] = ['discard']
+        rows['Transmute']['via'] = ['discard']
     elif fault == 'downgrade':
         rows['Crew'].update(disposition='unsupported', via=[])
     elif fault == 'overstate-partial':
@@ -196,6 +196,14 @@ PARTIAL = [
         't:land',
     ),
     (
+        'Search',
+        'search-library',
+        'Creature',
+        'Basic landcycling {1}',
+        {'line': 1, 'keyword': {'name': 'cycling', 'mana': '{1}', 'land_type': 'basic land'}},
+        't:land',
+    ),
+    (
         'Equip',
         'ability-activated',
         'Artifact — Equipment',
@@ -272,6 +280,7 @@ def test_only_exercised_routes_claim_support(inventory):
         expected[name] = 'partial', ('token_rules.' + name.lower().replace(' ', '-'),)
     for name, (via, _, _) in KEYWORDS.items():
         expected[name] = 'expansion', (via,)
+    expected['Cycling'] = 'partial', ('keyword_rules.cycling',)
     expected['Investigate'] = 'partial', ('token_rules.clue',)
     expected['Spree'] = 'partial', ('casting.spree',)
     assert claims == expected
@@ -455,7 +464,10 @@ def test_static_holders_and_partial_effects(tmp_path, name, line):
         assert {a.production.symbol for a in effects if a.production} == {'G', 'R'}
         assert events.count('became-tapped') == 1
     elif name in ('Incubator', 'Map'):
-        assert 'ability-activated' in events and 'draw-a-card' not in events
+        [source] = [a for a in graph.abilities if a.holder == token.maker and a.activation]
+        assert source.activation and source.activation.event == 'ability-activated'
+        assert source.payment_id and source.cost and source.cost.mana == ('{2}' if name == 'Incubator' else '{1}')
+        assert 'ability-activated' not in events and 'draw-a-card' not in events
         assert holder.matches('t:artifact -t:creature')
     elif name == 'Shard':
         assert events == ['permanent-sacrificed', 'scry', 'draw-a-card']

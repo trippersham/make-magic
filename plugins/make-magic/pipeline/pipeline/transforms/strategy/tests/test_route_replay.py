@@ -2,12 +2,12 @@
 
 import json
 from copy import deepcopy
-from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify_token_action
+from pipeline.transforms.strategy.tests.instruction_replay import verify_v8_prompt
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end, read
 from pipeline.transforms.strategy.tests.test_shared_replay import PANEL
 
@@ -57,7 +57,7 @@ def capture(tmp_path, names, edit=None):
             assert name not in calls
             calls.add(name)
             row = REPLIES[name]
-            assert sha256(prompt.encode()).hexdigest() == row['prompt_sha256']
+            verify_v8_prompt(prompt, row)
             reply = deepcopy(row['reply'])
             if edit and name == names[0]:
                 edit(reply['instructions'])

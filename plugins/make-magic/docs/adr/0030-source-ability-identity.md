@@ -1,0 +1,63 @@
+# 0030 Keep ability citations, actions and payments distinct
+
+| Field | Value |
+|---|---|
+| Status | Implemented. Pending review. |
+| Builds on | [0028 Conditional Event edges](0028-conditional-event-edges.md) and [0029 Shared mechanics](0029-shared-mechanics.md) |
+| Evidence | [Identity controls](../../pipeline/pipeline/transforms/strategy/tests/test_ability_identity.py), [die results](../../pipeline/pipeline/transforms/strategy/tests/test_result_table.py) and [symbolic payments](../../pipeline/pipeline/transforms/strategy/tests/test_payment_expressions.py) |
+
+## Decision
+
+Keep the unified Event graph. Put evidence on each end of the path. The extractor
+describes actions in instructions. The deterministic reader checks their source
+and expands the instructions into branches. Each bound branch is an `Ability`.
+Its name describes a graph record, so counting these records counts branches.
+
+An Oracle paragraph normally identifies an ability. A quotation can introduce a
+separate activation. An ability can have several routes, and a spell can combine
+several abilities in one action. See CR 113.2, 118.8, 602.1, 603.2, 700.2 and
+706.3 in the [2026-11-06 rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt).
+
+| What to group | Identity within one saved deck graph |
+|---|---|
+| Printed source | `source_id` contains deck position, holder, grant, numbered source line and optional quoted clause. Lines run across all faces. Modes and die rows point to the header. A separate additional casting cost retains its own citation. |
+| One possible action | `action_id` pairs the holder or position with the original instruction index. A token's local line 1 and its creator's line 1 have separate owners. |
+| Shared payment | `payment_id` links the payment Events and the results that require them. It can be absent. `cost` describes what is required. A Spree receipt prices the selected modes individually. |
+| One result | `key`, `line`, `evidence`, `mode` and `roll_range` preserve the particular branch and any alternative. |
+
+These are local joins. Re-extraction may reorder instructions. A changed deck may
+move a card. Use Oracle identity and source evidence to compare snapshots. Count
+independent printed sources by position after accounting for shared dependencies.
+Do not treat a token, trigger alternative, roll result or second payment Event as
+another deck slot.
+
+## Why the distinctions matter
+
+| Example | Graph reading |
+|---|---|
+| Roxanne | Entry and attack are two action routes from one printed trigger. Each creation route supplies its own Meteorite holder. |
+| The Locust God | The draw and discard share one activation price. Splitting them produces the same two Event names and misstates the cost. |
+| Harrow | Paying a land and resolving the spell cite different lines. One cast links the two. |
+| Treasure Chest | One sacrifice and mana price cover the whole table. The 10–19 result supplies both life and cards. The 20 result belongs to a different possible roll. |
+| A granted activation | The quoted price belongs to the inner action. Check the exact quotation. With no explicit quote, bind only a unique matching quoted price that the outer activation cannot supply. |
+
+## Verification and limits
+
+Supply an independently reviewed grouping to `verify_payments`. Compare multisets
+of cited Events inside a multiset of payment groups. A single payment can have
+zero Event costs, as with mana alone. A bare activation marker is evidence for
+listeners. A marker supplies no additional effect. Check triggers, participants,
+costs and qualified paths separately. A matched Event list cannot prove grouping.
+
+A missing shared requirement blocks its dependent results. A cited missing trailing
+alternative on a modal trigger can leave another supported route available. A die
+row inherits its header and carries inclusive endpoints. An open upper endpoint
+is represented by `None`. The graph makes no roll, choice or affordability claim.
+Missing or ambiguous evidence stays visible. An incomplete header can still hide a
+real result. This representation covers the supported source layouts, with no
+guarantee that arbitrary prose or all keywords have been interpreted correctly.
+
+The scoped rule catalog gives the extractor line references, rule numbers and
+known limits. A reference is never enough to manufacture a branch. Adding a
+mechanic to the executable catalog requires a source, a consumer and negative
+controls. Keep model output out of the deterministic traversal.

@@ -6,11 +6,23 @@ choose modes during traversal or pay for a copy put on the stack (CR 707.10).
 
 import re
 from collections.abc import Sequence
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.payment_expressions import (
+    PaymentChoice,
+    RepeatedExile,
+    StatChange,
+    VariableSacrifice,
+    validate_expression,
+)
 from pipeline.transforms.strategy.token_rules import Cost, RuleId
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.card_rules import Endpoint
+    from pipeline.transforms.strategy.instructions import Instruction
 
 type CastingKind = Literal['additional', 'optional', 'spree']
 _ADDITIONAL = 'As an additional cost to cast this spell, '
@@ -24,6 +36,49 @@ def mana_symbols(mana: str) -> list[str]:
     if not mana.startswith('{') or not mana.endswith('}') or not all(_SYMBOL.fullmatch(p) for p in parts):
         raise ValueError('Expected a mana symbol, with tap and other costs recorded separately')
     return parts
+
+
+def additional_payment(instruction: 'Instruction') -> 'Endpoint':
+    """Check the link on the whole instruction before projecting one conditional payment Event."""
+    from pipeline.transforms.strategy.card_rules import Endpoint
+
+    cost = instruction.cost
+    if not instruction.casting or not cost or not cost.additional:
+        raise ValueError('An additional payment belongs to a cast')
+    payment = cost.additional
+    if not isinstance(payment, PaymentChoice):
+        use = payment.effect
+        linked = [e for e in instruction.effects if e.line == use.line]
+        if len(linked) != 1 or linked[0].quantity is not None:
+            raise ValueError('Cite one symbolic result on this cast without a fixed quantity')
+        out = linked[0].output
+        if isinstance(use, StatChange):
+            if out:
+                raise ValueError('A stat change cannot establish a separate Event')
+        elif (
+            instruction.targets is False
+            or not out
+            or out.subject != 'deck'
+            or not out.fragment.strip()
+            or out.origin != 'battlefield'
+            or out.event != use.event
+        ):
+            raise ValueError('Identify the targeted permanent and its removal Event')
+        elif isinstance(payment, RepeatedExile) and re.search(r'\bmv[<>=!]', out.fragment, re.I):
+            raise ValueError('A fixed mana value cannot replace the X limit')
+    if isinstance(payment, VariableSacrifice):
+        return Endpoint(event='permanent-sacrificed', subject='deck', actor='you', fragment=payment.sacrifice)
+    if isinstance(payment, RepeatedExile):
+        # The spell has already moved to the stack (CR 601.2a).
+        return Endpoint(
+            event='card-exiled',
+            subject='deck',
+            actor='you',
+            origin='hand',
+            fragment=payment.exile_from_hand,
+            guards=[Guard(bind={'object': {'ne': '$source'}})],
+        )
+    return Endpoint(event='life-loss-drain', subject='player', actor='you', fragment='')
 
 
 class _Receipt(BaseModel):
@@ -87,6 +142,11 @@ class CastingCost(_Receipt):
                 raise ValueError('Each Spree choice needs a unique line and mode')
         elif not self.cost or self.modes:
             raise ValueError('A nonmodal additional cost needs one common payment')
+        elif payment := self.cost.additional:
+            if isinstance(payment, RepeatedExile) != (self.kind == 'optional'):
+                raise ValueError('Only the repeated exile expression is optional')
+            if isinstance(payment, PaymentChoice) and {'X', 'Y', 'Z'}.intersection(mana_symbols(payment.one_of.mana)):
+                raise ValueError('The mana alternative requires a fixed price')
         return self
 
     def validate_source(self, lines: list[str], scope: dict[int, int]) -> None:
@@ -104,9 +164,15 @@ class CastingCost(_Receipt):
         cost = self.cost
         if not cost or not header.startswith(_ADDITIONAL):
             raise ValueError('Missing additional casting cost on the cited line')
-        clause = header.removeprefix(_ADDITIONAL).partition('.')[0]
+        text = header.removeprefix(_ADDITIONAL)
+        clause = text.partition('.')[0]
         if clause.startswith('you may ') != (self.kind == 'optional'):
             raise ValueError('Optional and required additional payments are distinct')
+        if cost.additional:
+            if not isinstance(cost.additional, PaymentChoice) and scope.get(cost.additional.effect.line) != self.line:
+                raise ValueError('The linked result must belong to this cast')
+            validate_expression(cost.additional, text, lines)
+            return
         if re.search(r'\b(or|X|any number)\b', clause):
             raise ValueError('Unsupported choice or variable additional payment')
         # Check fixed payment citations. These vetoes cannot establish a
@@ -130,9 +196,14 @@ class CastingCost(_Receipt):
             raise ValueError('Sacrifice filter conflicts with the named permanent type')
 
     def select(
-        self, base_mana: str | None, modes: Sequence[str] = (), *, pay_optional: bool | None = None
+        self,
+        base_mana: str | None,
+        modes: Sequence[str] = (),
+        *,
+        pay_optional: bool | None = None,
+        choice: str | None = None,
     ) -> SelectedCost:
-        """Price a proposed cast. A caller must explicitly choose any optional cost."""
+        """Require an explicit decision for optional payments and for mandatory alternatives."""
         prices = {p.mode: p.cost for p in self.modes}
         if isinstance(modes, str) or len(set(modes)) != len(modes) or set(modes).difference(prices):
             raise ValueError('Choose distinct, listed modes')
@@ -141,7 +212,17 @@ class CastingCost(_Receipt):
         if (self.kind == 'optional') != (pay_optional is not None):
             raise ValueError('Specify a decision only for an optional additional payment')
         extra = tuple(prices[m] for m in modes)
-        if self.cost and pay_optional is not False:
+        payment = self.cost.additional if self.cost else None
+        if isinstance(payment, RepeatedExile) and base_mana and '{X}' not in base_mana:
+            raise ValueError('The mana-value limit must use X from the base cost')
+        if isinstance(payment, PaymentChoice):
+            if choice not in ('life', 'mana'):
+                raise ValueError('Choose exactly one payment, life or mana')
+            price = payment.one_of
+            extra = (Cost(life=price.life) if choice == 'life' else Cost(mana=price.mana),)
+        elif choice is not None:
+            raise ValueError('Only a choice of payments accepts an alternative')
+        elif self.cost and pay_optional is not False:
             extra = (self.cost,)
         return SelectedCost(base_mana=base_mana, modes=tuple(modes), additional=extra)
 

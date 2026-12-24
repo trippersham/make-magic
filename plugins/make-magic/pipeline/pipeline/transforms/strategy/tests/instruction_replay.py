@@ -22,3 +22,15 @@ def verify_instruction_prompt(prompt: str, source: dict, *, v7: str, v6: str | N
     if v6 is not None:
         assert sha256(_V6 + card).hexdigest() == v6, 'v6 prompt mismatch'
     assert prompt == extraction_prompt(card_input(source)), 'Expected the current instruction prompt'
+
+
+_V8 = ''.join(
+    restore(json.loads((Path(__file__).parent / 'fixtures/semantic/prompt-prefixes-v7-v8.json').read_bytes()), 2)
+).encode()
+
+
+def verify_v8_prompt(prompt: str, row: dict) -> None:
+    """Authenticate the old author's input independently of the live vocabulary."""
+    card = prompt.rsplit('\n', 1)[-1].encode()
+    assert sha256(_V8 + card).hexdigest() == row['prompt_sha256']
+    assert prompt == extraction_prompt(card_input(row['card']))

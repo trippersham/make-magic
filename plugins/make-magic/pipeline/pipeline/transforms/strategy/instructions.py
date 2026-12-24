@@ -1,8 +1,8 @@
 """Compile intrinsic Oracle instructions into the existing source-bound graph contract.
 
 Each cost belongs to one instruction. A tap, sacrifice or payment of life can supply
-an Event independently of the number of results. No card text or deck is interpreted
-during expansion. The static path assumes normal payment, subject to replacement.
+an Event independently of the number of results. Expansion checks printed
+citations independently of deck membership.
 """
 
 from collections import Counter
@@ -13,10 +13,18 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
-from pipeline.transforms.strategy.card_rules import Branch, Endpoint, Extraction
-from pipeline.transforms.strategy.casting_costs import CastingCost, CastingKind, ModeCost, casting_scope, mana_symbols
-from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword
+from pipeline.transforms.strategy.card_rules import Branch, Endpoint, Extraction, _price_corroborated
+from pipeline.transforms.strategy.casting_costs import (
+    CastingCost,
+    CastingKind,
+    ModeCost,
+    additional_payment,
+    casting_scope,
+    mana_symbols,
+)
+from pipeline.transforms.strategy.keyword_rules import KeywordUse, cycling_receipt, missed_keyword
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind, Symbol, classify
+from pipeline.transforms.strategy.result_table import roll_ranges
 from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec
 
 
@@ -77,6 +85,9 @@ class Instruction(_Input):
     sacrifice_guards: list[Guard] = Field(default_factory=list, max_length=8)
     conditions: list[str] = Field(default_factory=list, max_length=16)
     keyword: KeywordUse | None = None
+    # Only an actual quoted ability can have its own source within this paragraph.
+    source_clause: str | None = Field(default=None, min_length=1)
+    missing_trigger: str | None = Field(default=None, min_length=1)
     effects: list[Effect] = Field(default_factory=list, max_length=64)
 
     @model_validator(mode='after')
@@ -108,19 +119,77 @@ class Instruction(_Input):
                     raise ValueError('Cite the effect line after the casting cost')
                 if bool(effect.mode) != (self.casting == 'spree'):
                     raise ValueError('Only Spree takes a mode on a priced cast')
-            elif effect.line and effect.line != self.line and not effect.mode:
-                raise ValueError('A separate line needs a named mode or an additional casting cost')
             if bool(effect.mode_cost) != (self.casting == 'spree'):
                 raise ValueError('Supply a mode cost for every Spree result and only for Spree')
         return self
 
-    def payments(self) -> list[Endpoint]:
+    def activation_source(self, lines: list[str]) -> str | None:
+        """Bind a granted activation only with evidence of its distinct printed price.
+
+        Historical receipts can omit the quotation. Recover it only when a
+        single quoted price fits and the enclosing activation cannot match.
+        """
+        if self.line > len(lines):
+            return None
+        text = lines[self.line - 1].rpartition(' | ')[2]
+        outer, *parts = text.split('"')
+
+        def priced(body: str) -> bool:
+            price, colon, _ = body.partition(':')
+            return bool(colon) and _price_corroborated(price, self.cost)
+
+        candidates = [clause for clause in parts[::2] if priced(clause)]
+        if self.source_clause:
+            if self.source_clause not in candidates:
+                raise ValueError('The quoted activation must support its own price')
+            return self.source_clause
+        if len(candidates) == 1 and not priced(outer):
+            return candidates[0]
+        return None
+
+    def check_scope(self, lines: list[str], unsupported: list[int]) -> None:
+        """A cited alternative may be missing while a separate trigger remains usable."""
+        if not (self.missing_trigger or self.source_clause):
+            return
+        if self.line > len(lines):
+            raise ValueError('Missing source for the ability')
+        body = lines[self.line - 1].rpartition(' | ')[2]
+        if self.source_clause and (self.kind != 'activated' or f'"{self.source_clause}"' not in body):
+            raise ValueError('Cite the complete quoted ability')
+        if self.missing_trigger:
+            header, comma, command = body.partition(', ')
+            # Only isolate an alternative in a modal trigger with no intervening
+            # requirement. An unresolved payment or condition still blocks the list.
+            if not (
+                self.kind == 'triggered'
+                and self.trigger
+                and not self.cost
+                and not self.source_clause
+                and self.line in unsupported
+                and comma
+                and command.casefold().startswith('choose ')
+                and header.startswith(('When ', 'Whenever '))
+                and header.endswith(' or ' + self.missing_trigger)
+                and all(
+                    e.mode
+                    and e.line
+                    and e.line > self.line
+                    and e.line <= len(lines)
+                    and lines[e.line - 1].rpartition(' | ')[2].startswith('•')
+                    for e in self.effects
+                )
+            ):
+                raise ValueError('A missing trigger must cite a separate alternative on a partial modal header')
+
+    def payments(self, keyword_rule: str | None = None) -> list[Endpoint]:
         """CR 107.5, 118.3b, 701.9a and 701.21a. A cost can act on several objects."""
         cost = self.cost
         if (not cost or cost.sacrifice is None) and (self.sacrifice_token is not None or self.sacrifice_guards):
             raise ValueError('A payment restriction requires a selected sacrifice')
         if not cost:
             return []
+        if cost.additional:
+            return [additional_payment(self)]
         ports = []
         if cost.tap:
             ports.append(Endpoint(event='became-tapped', subject='self', actor='you', fragment=''))
@@ -129,7 +198,8 @@ class Instruction(_Input):
         if cost.exile_self_from_hand:
             ports.append(Endpoint(event='card-exiled', subject='self', actor='you', fragment='', origin='hand'))
         if cost.discard:
-            ports.append(Endpoint(event='discard', subject='deck', actor='you', fragment='', origin='hand'))
+            subject = 'self' if keyword_rule == 'cycling' else 'deck'
+            ports.append(Endpoint(event='discard', subject=subject, actor='you', fragment='', origin='hand'))
         if cost.life:
             ports.append(Endpoint(event='life-loss-drain', subject='player', actor='you', fragment=''))
         if cost.sacrifice_self:
@@ -180,19 +250,42 @@ class Instruction(_Input):
         self, index: int, lines: list[str] | None = None, *, unsupported: list[int] | None = None
     ) -> list[Branch]:
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
-        if self.keyword:
-            resolved = Instruction.model_validate(self.keyword.resolve(self.line, lines))
-            return resolved._branches(index, self.keyword.name)
+        keyword = self.keyword or cycling_receipt(self, lines)
+        if keyword:
+            resolved = Instruction.model_validate(keyword.resolve(self.line, lines))
+            if self.conditions:
+                resolved = resolved.model_copy(update={'conditions': [*self.conditions, *resolved.conditions]})
+            return resolved._branches(index, keyword.name)
         skipped = self._placeholders(lines or [], unsupported) if unsupported else set()
-        branches = self._branches(index, None, skipped)
+        rows = roll_ranges(lines or [], self.line)
+        for effect in self.effects:
+            if not effect.line or effect.line == self.line:
+                continue
+            if effect.line in rows:
+                if effect.mode or self.casting:
+                    raise ValueError('A die result cannot be a mode or a separate cast')
+            elif effect.mode and not self.casting and lines:
+                if not self.line < effect.line <= len(lines) or any(
+                    not body.rpartition(' | ')[2].startswith('•') for body in lines[self.line : effect.line]
+                ):
+                    raise ValueError('A mode must cite a bullet belonging to this header')
+            elif not (effect.mode or self.casting):
+                raise ValueError('A separate line needs a named mode or an additional casting cost or a die result')
+        branches = self._branches(index, None, skipped, rows)
         if not branches:
             raise ValueError('An unsupported outcome alone supplies no action')
         return branches
 
-    def _branches(self, index: int, keyword_rule: str | None, skipped: set[int] | None = None) -> list[Branch]:
+    def _branches(
+        self,
+        index: int,
+        keyword_rule: str | None,
+        skipped: set[int] | None = None,
+        rows: dict[int, tuple[int, int | None]] | None = None,
+    ) -> list[Branch]:
         """Attach the same ability and payment to every outcome, preserving alternatives."""
         prefix = f'instruction-{index}'
-        payments = self.payments()
+        payments = self.payments(keyword_rule)
         event = self.trigger.event if self.trigger else None
         kind = self.kind
         produces = any(e.output and e.output.event == 'mana-produced' for e in self.effects)
@@ -240,18 +333,24 @@ class Instruction(_Input):
         # qualifier on that payment if the author put it on a null result.
         detail = self.effects[0].conditions
         payment_only = payments and not self.trigger and self.effects == [Effect(output=None, conditions=detail)]
+        payment_conditions = [*self.conditions, *detail] if payment_only else self.conditions
+        if payment and payment.additional:
+            payment_conditions = [*payment_conditions, payment.additional.condition]
         branches = [
             Branch(
                 line=self.line,
                 branch=f'{prefix}-pay-{i}',
+                action=index,
+                source_clause=self.source_clause,
                 payment=index,
                 trigger=self.trigger,
                 output=port,
+                keyword_rule=keyword_rule,
                 cost=payment,
                 casting=casting,
                 kind=kind,
                 is_mana_ability=mana_ability,
-                conditions=[*self.conditions, *detail] if payment_only else self.conditions,
+                conditions=payment_conditions,
             )
             for i, port in enumerate(payments, 1)
         ]
@@ -268,15 +367,33 @@ class Instruction(_Input):
                 cost = Cost.model_validate({**cost.model_dump(), 'sacrifice': combined})
             if e.symbol == 'produced-type' and event != 'mana-produced':
                 raise ValueError('A dependent mana type needs the original mana Event')
+            # Activation is observed when the action is paid. A placeholder
+            # for an unrepresented effect must never become a second outcome.
+            marker = (
+                e.output
+                if (
+                    not keyword_rule
+                    and kind in ('activated', 'loyalty')
+                    and e.output
+                    and e.output.event == 'ability-activated'
+                    and e.output.subject == 'self'
+                )
+                else None
+            )
             branches.append(
                 Branch(
                     line=e.line or self.line,
                     ability_line=self.line if e.line and e.line != self.line else None,
                     branch=f'{prefix}-effect-{i}',
+                    action=index,
+                    source_clause=self.source_clause,
+                    incomplete_alternatives=bool(self.missing_trigger),
+                    roll_range=rows.get(e.line) if rows and e.line else None,
+                    activation=marker,
                     payment=index if cost else None,
                     casting=casting,
                     trigger=self.trigger,
-                    output=e.output,
+                    output=None if marker else e.output,
                     mode=e.mode,
                     relation=e.relation,
                     rule=e.rule,
@@ -330,7 +447,7 @@ class Instructions(_Input):
 
     def compile(self, lines: list[str] | None = None) -> Extraction:
         # A keyword line cannot double as a handwritten effect or a mode on another header.
-        keywords = {ins.line for ins in self.instructions if ins.keyword}
+        keywords = {ins.line for ins in self.instructions if ins.keyword or cycling_receipt(ins, lines)}
         if keywords:
             claims = Counter(ins.line for ins in self.instructions)
             claims.update(e.line for ins in self.instructions for e in ins.effects if e.line is not None)
@@ -341,8 +458,24 @@ class Instructions(_Input):
             raise ValueError('An ignored line cannot also be claimed')
         scope = casting_scope(lines or [])
         casts = set()
+        # Shared row references must not license an action divorced from its roll.
+        row_headers = {row: h for h in range(1, len(lines or []) + 1) for row in roll_ranges(lines or [], h)}
+        activations = set()
         branches = []
         for index, ins in self.numbered():
+            ins.check_scope(lines or [], self.unsupported)
+            if ins.line in row_headers or any(
+                e.line and row_headers.get(e.line, ins.line) != ins.line for e in ins.effects
+            ):
+                raise ValueError('A result row must cite its roll header')
+            if ins.kind in ('activated', 'loyalty') or (ins.kind is None and ins.cost and not ins.trigger):
+                clause = ins.activation_source(lines or [])
+                if clause != ins.source_clause:
+                    ins = ins.model_copy(update={'source_clause': clause})
+                source = (ins.line, clause)
+                if source in activations:
+                    raise ValueError('Keep every result of a single activation under one payment')
+                activations.add(source)
             expanded = ins.expand(index, lines, unsupported=self.unsupported)
             refs = {ins.line, *(e.line for e in ins.effects if e.line)}
             if ins.casting:
@@ -415,7 +548,16 @@ class CardRecord(_Input):
     def check_keyword_provenance(self) -> Self:
         """Only compilation of the original keyword can attest to a rule-derived branch."""
         if isinstance(self.raw, Extraction) and any(
-            b.keyword_rule or b.kind or b.casting or b.production or b.is_mana_ability is not None
+            b.keyword_rule
+            or b.kind
+            or b.casting
+            or b.production
+            or b.is_mana_ability is not None
+            or b.action
+            or b.source_clause
+            or b.roll_range
+            or b.incomplete_alternatives
+            or b.activation
             for b in self.raw.branches
         ):
             raise ValueError('Archived branches cannot supply keyword, casting or mana classifications')

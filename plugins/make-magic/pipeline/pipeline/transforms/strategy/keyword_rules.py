@@ -1,12 +1,19 @@
 """Resolve a cited keyword to ordinary instruction fields, before payment and Event validation."""
 
+from __future__ import annotations
+
 import json
 from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from pipeline.transforms.strategy.token_rules import RuleId, definitions, verification
+from pipeline.transforms.strategy.casting_costs import mana_symbols
+from pipeline.transforms.strategy.token_rules import Cost, RuleId, definitions, verification
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.instructions import Instruction
 
 _DATA = Path(__file__).parent / 'data'
 
@@ -32,7 +39,7 @@ _NEIGHBORS = {
 
 @cache
 def _numbered_rules() -> dict[str, dict]:
-    """Bind the printed number to a reviewed cost or effect template."""
+    """Bind a printed parameter to a reviewed cost or effect template."""
     sources = json.loads((_DATA / 'rule_sources.json').read_bytes())
     rules = json.loads((_DATA / 'keyword_rules.json').read_bytes())
     for name, row in rules.items():
@@ -44,11 +51,17 @@ def _numbered_rules() -> dict[str, dict]:
     return rules
 
 
-def _printed(text: str, claim: str) -> bool:
-    """Check an exact receipt. A reminder or a sentence mentioning a keyword proves nothing."""
+def _ability(text: str) -> str:
+    """Remove a face label and one complete trailing reminder from a numbered line."""
     line, sep, reminder = text.rpartition(' | ')[2].lower().partition(' (')
     if sep and (not reminder.endswith(')') or ')' in reminder[:-1] or '(' in reminder):
-        return False
+        return ''
+    return line
+
+
+def _printed(text: str, claim: str) -> bool:
+    """Check an exact receipt. A reminder or a sentence mentioning a keyword proves nothing."""
+    line = _ability(text)
     if claim == 'populate':
         return line == 'populate.'
     abilities = line.split(', ')
@@ -57,11 +70,13 @@ def _printed(text: str, claim: str) -> bool:
 
 def missed_keyword(text: str) -> bool:
     """Veto an ignored, supported keyword line. Only a source receipt can produce branches."""
-    if _printed(text, 'populate'):
+    if _printed(text, 'populate') or printed_cycling(text):
         return True
-    for item in text.rpartition(' | ')[2].lower().partition(' (')[0].split(', '):
+    for item in _ability(text).split(', '):
         name, _, value = item.partition(' ')
-        if value.isdecimal() and (name == 'fabricate' or name in _numbered_rules()) and _printed(text, item):
+        if not value.isdecimal() or name == 'cycling':
+            continue
+        if (name == 'fabricate' or name in _numbered_rules()) and _printed(text, item):
             return True
     return False
 
@@ -107,11 +122,29 @@ class KeywordUse(BaseModel):
 
     name: RuleId
     value: int | None = Field(default=None, gt=0)
+    mana: str | None = None
+    land_type: str | None = None
 
     def resolve(self, line: int, lines: list[str] | None) -> dict:
         """Use a verified effect template or the existing token mechanism for a keyword action."""
         if not lines or not 1 <= line <= len(lines):
             raise ValueError('A keyword needs a numbered source line')
+        if self.name == 'cycling':
+            if self != printed_cycling(lines[line - 1]):
+                raise ValueError('The cycling keyword must match the printed cost and type')
+            rule = _numbered_rules()['cycling']
+            effect = rule['draw']
+            if self.land_type:
+                fragment = rule['land_types'][self.land_type]
+                effect = {'output': {**rule['search'], 'fragment': fragment}}
+            return {
+                'line': line,
+                **rule['instruction'],
+                'cost': {**rule['cost'], 'mana': self.mana},
+                'effects': [effect],
+            }
+        if self.mana is not None or self.land_type is not None:
+            raise ValueError('Only cycling accepts a mana or land type parameter')
         claim = self.name if self.value is None else f'{self.name} {self.value}'
         if not _printed(lines[line - 1], claim):
             raise ValueError('The keyword does not match the printed ability')
@@ -138,3 +171,55 @@ class KeywordUse(BaseModel):
             'trigger': rule['trigger'],
             'effects': [{**rule['effect'], 'quantity': self.value}],
         }
+
+
+def printed_cycling(text: str) -> KeywordUse | None:
+    """Recognize only standalone CR 702.29a/e receipts with a supported mana price."""
+    name, _, mana = _ability(text).rpartition(' ')
+    if not name.endswith('cycling'):
+        return None
+    land_type = name.removesuffix('cycling')
+    if land_type and land_type not in _numbered_rules()['cycling']['land_types']:
+        return None
+    try:
+        mana_symbols(mana.upper())
+    except ValueError:
+        return None
+    return KeywordUse(name='cycling', mana=mana.upper(), land_type=land_type or None)
+
+
+def cycling_cost(text: str, cost: Cost | None) -> bool:
+    """The complete price must match. A generic discard on its own proves nothing."""
+    receipt = printed_cycling(text)
+    return receipt is not None and cost == Cost(mana=receipt.mana, **_numbered_rules()['cycling']['cost'])
+
+
+def cycling_receipt(ins: Instruction, lines: list[str] | None) -> KeywordUse | None:
+    """Replay an exact typed activation. Never infer a keyword from a payment or setup prose."""
+    if not lines or not 1 <= ins.line <= len(lines):
+        return None
+    text = lines[ins.line - 1]
+    receipt = printed_cycling(text)
+    if not receipt:
+        return None
+    rule = _numbered_rules()['cycling']
+    # Older typecycling evidence describes the activation alone. Only the
+    # cited keyword can establish the search. It cannot support a draw.
+    effect = rule['draw']
+    if receipt.land_type:
+        effect = {
+            'output': {
+                'event': 'ability-activated',
+                'subject': 'self',
+                'origin': 'hand',
+                'actor': 'you',
+                'fragment': '',
+            }
+        }
+    elif ins.effects and ins.effects[0].quantity is None:
+        effect = {'output': effect['output']}
+    expected = {**rule['instruction'], 'effects': [effect]}
+    facts = ins.model_dump(exclude={'line', 'cost', 'conditions'}, exclude_defaults=True)
+    if facts != expected or not cycling_cost(text, ins.cost):
+        raise ValueError('The activation conflicts with the printed cycling ability')
+    return receipt

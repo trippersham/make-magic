@@ -142,13 +142,16 @@ def test_author_input_carries_the_actual_contract_and_no_deck(tmp_path):
 
     data = card_input(card('Case', 'Sorcery', 'Investigate.'))
     prompt = extraction_prompt(data)
-    assert EXTRACTION_VERSION == 8 and DERIVATION_VERSION == 7
+    assert EXTRACTION_VERSION == 9 and DERIVATION_VERSION == 8
     assert json.loads(prompt.splitlines()[-1]) == data
     assert all(
         term in prompt
         for term in ['"rule":"clue"', 'token_card', '"casting":"spree"', 'mode_cost', '"casting":"additional"']
     )
     assert 'Artifact — Clue' in prompt
+    scoped = json.loads(prompt.split('Scoped rule facts: ')[1].splitlines()[0])
+    assert any(row['term'] == 'Investigate' and row['lines'] == [1] and row['cr'] for row in scoped)
+    assert '"rule":"clue","relation":"independent"' in prompt
 
 
 def test_custom_holder_can_sacrifice_maker_but_not_itself(tmp_path):

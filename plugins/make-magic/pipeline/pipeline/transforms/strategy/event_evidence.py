@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
@@ -13,6 +13,17 @@ from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
 
 type AbilityKey = tuple[int, int, str]
+type ActionId = tuple[int | AbilityKey, int]
+
+
+class SourceAbilityId(NamedTuple):
+    """A citation in one deck snapshot. Face lines are numbered across the entire card."""
+
+    position: int
+    holder: AbilityKey | None
+    grant: AbilityKey | None
+    line: int
+    clause: str | None
 
 
 @dataclass(frozen=True)
@@ -52,6 +63,16 @@ class Ability:
     token_card: TokenSpec | None = None
     casting: CastingCost | None = None
     base_mana: str | None = None
+    action_id: ActionId | None = None
+    source_clause: str | None = None
+    roll_range: tuple[int, int | None] | None = None
+    activation: Endpoint | None = None
+
+    @property
+    def source_id(self) -> SourceAbilityId:
+        """Alternatives share a source. A separate casting cost retains its own citation."""
+        header = self.ability_line if self.mode or self.roll_range else None
+        return SourceAbilityId(self.position, self.holder, self.granted_by, header or self.line, self.source_clause)
 
     @property
     def object_id(self) -> str:

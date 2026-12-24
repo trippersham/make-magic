@@ -17,6 +17,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.payment_expressions import AdditionalPayment
 
 _DATA = Path(__file__).parent / 'data'
 RuleId = Annotated[str, Field(pattern=r'^[a-z][a-z0-9-]{0,60}$')]
@@ -41,9 +42,14 @@ class Cost(_Fact):
     sacrifice_token: bool | None = None
     sacrifice: str | None = None
     life: int | None = Field(default=None, gt=0)
+    additional: AdditionalPayment | None = None
 
     @model_validator(mode='after')
     def known(self) -> Self:
+        if self.additional:
+            if self.model_dump(exclude={'additional'}, exclude_defaults=True):
+                raise ValueError('An additional expression must describe the whole payment')
+            return self
         if self.sacrifice_token is not None and self.sacrifice is None:
             raise ValueError('Token status requires a selected sacrifice')
         if not (

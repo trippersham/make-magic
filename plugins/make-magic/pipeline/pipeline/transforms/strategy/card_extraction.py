@@ -20,6 +20,7 @@ from pipeline.transforms.strategy.card_rules import Extraction
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
 from pipeline.transforms.strategy.instruction_recovery import Envelope, recover, review
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
+from pipeline.transforms.strategy.mechanic_grounding import grounding
 from pipeline.transforms.strategy.token_rules import definitions
 
 _ARCHIVE_RULES = {'treasure', 'food', 'gold', 'powerstone', 'vibranium', 'fabricate', 'populate', 'copy'}
@@ -39,6 +40,7 @@ EXTRA_EVENTS = frozenset(
         'type-granted',
         'card-exiled',
         'counter-modified',
+        'search-library',
     }
 )
 
@@ -79,7 +81,7 @@ def extraction_prompt(data: dict, *, replay_branches: bool = False) -> str:
     """Give the author source lines, the allowed vocabulary and no proposed pairings."""
     template = _PROMPT if replay_branches else _PROMPT.with_name('extract_instructions.md')
     rules = template.read_text(encoding='utf-8')
-    extra = EXTRA_EVENTS - {'damage-dealt'} if replay_branches else EXTRA_EVENTS
+    extra = EXTRA_EVENTS - {'damage-dealt', 'search-library'} if replay_branches else EXTRA_EVENTS
     events = sorted(set(load_assets().events) | extra)
     # The rules supply the counter kind during derivation. The author only identifies the grant.
     catalog = {
@@ -89,6 +91,8 @@ def extraction_prompt(data: dict, *, replay_branches: bool = False) -> str:
         if not replay_branches or key in _ARCHIVE_RULES
     }
     rules += '\nAvailable definitions (CR references): ' + json.dumps(catalog, separators=(',', ':'))
+    if not replay_branches:
+        rules += '\nScoped rule facts: ' + json.dumps(grounding(data), ensure_ascii=False, separators=(',', ':'))
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
 
 

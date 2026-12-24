@@ -1,12 +1,12 @@
 """Unedited first answers to the v8 prompt. Exercise the cache and deck reader offline."""
 
 import json
-from hashlib import sha256
 from itertools import combinations
 from pathlib import Path
 
 import pytest
 
+from pipeline.transforms.strategy.tests.instruction_replay import verify_v8_prompt
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end, read
 
 PANEL = {
@@ -39,7 +39,7 @@ def replay(tmp_path, *names, extra=None):
             if extra and name == extra[0]['name']:
                 return json.dumps({'instructions': [extra[1]], 'unsupported': []})
             row = PANEL[name]
-            assert sha256(prompt.encode()).hexdigest() == row['prompt_sha256']
+            verify_v8_prompt(prompt, row)
             return json.dumps(row['reply'])
 
     author = Captured()

@@ -110,13 +110,19 @@ class ConditionalGraph:
     tokens: tuple[Token, ...] = ()
     token_cards: tuple[TokenCard, ...] = ()
 
+    def action_branches(self, branch: Ability) -> tuple[Ability, ...]:
+        """Return all payment and effect branches of one instruction on this holder."""
+        if branch.action_id is None:
+            return (branch,)
+        return tuple(a for a in self.abilities if a.action_id == branch.action_id)
+
     def casting_cost(
-        self, position: int, modes: Sequence[str] = (), *, pay_optional: bool | None = None
+        self, position: int, modes: Sequence[str] = (), *, pay_optional: bool | None = None, choice: str | None = None
     ) -> SelectedCost:
         """Price one proposed cast with a documented additional cost, before external modifiers."""
         for ref in self.abilities:
             if ref.position == position and ref.casting and not ref.holder:
-                return ref.casting.select(ref.base_mana, modes, pay_optional=pay_optional)
+                return ref.casting.select(ref.base_mana, modes, pay_optional=pay_optional, choice=choice)
         raise ValueError('No additional casting cost established for this position')
 
     @cached_property
@@ -228,6 +234,12 @@ def _qualifies(
     base = event_accepts(out.event, subject, path.event)
     if base is False:
         return False
+    if (
+        path.source.cost
+        and path.source.cost.additional
+        and path.source.cost.additional.requires_x_limit(path.source.line)
+    ):
+        base = None
     # Paying a tap cost with this permanent and selecting a card in hand or in a graveyard
     # as part of the same activation require different objects.
     if (
@@ -384,6 +396,10 @@ def _bind(
         counter_kind=counter,
         cost=branch.cost,
         payment_id=(holder or pos, branch.payment) if branch.payment else None,
+        action_id=(holder or pos, branch.action) if branch.action else None,
+        source_clause=branch.source_clause,
+        roll_range=branch.roll_range,
+        activation=branch.activation,
         mana=branch.mana,
         production=branch.production,
         kind=branch.kind,
@@ -411,7 +427,7 @@ def _token_abilities(token: Token, definition: TokenCard, maker: Ability, card: 
 
     for branch in definition.branches():
         action = _bind(branch, maker.position, card, definition.lines[branch.line - 1], relative(branch.trigger), maker)
-        yield replace(action, output=relative(action.output))
+        yield replace(action, output=relative(action.output), activation=relative(action.activation))
 
 
 def conditional_graph(
@@ -482,6 +498,9 @@ def conditional_graph(
             consumers[ref.trigger.event].append((ref, ref.trigger))
         if ref.output:
             supplies.append((ref, ref.output))
+        if ref.activation and ref.payment_id not in activations:
+            activations.add(ref.payment_id)
+            supplies.append((ref, ref.activation))
     for ref in abilities:
         if ref.kind not in ('activated', 'loyalty') or not ref.payment_id or ref.payment_id in activations:
             continue
@@ -489,7 +508,9 @@ def conditional_graph(
             continue
         activations.add(ref.payment_id)
         actor = holders[ref.holder].actor if ref.holder else 'you'
-        supplies.append((ref, Endpoint(event='ability-activated', subject='self', actor=actor, fragment='')))
+        zone = 'hand' if ref.keyword_rule == 'cycling' else None
+        activation = Endpoint(event='ability-activated', subject='self', actor=actor, fragment='', origin=zone)
+        supplies.append((ref, activation))
 
     # Grants belong to an external ability, independent of the token's intrinsic instructions.
     for ref in token_mana_abilities(holders.values(), sources, grants_only=True):
