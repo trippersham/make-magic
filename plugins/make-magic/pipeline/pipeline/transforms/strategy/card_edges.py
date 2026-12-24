@@ -40,7 +40,9 @@ def main(argv: list[str] | None = None) -> None:
             force=args.force,
         )
     graph = identify_engines(deck, store_dir=args.store_dir).conditional
-    print(json.dumps(asdict(graph), default=_encode, ensure_ascii=False))
+    # Keep the selected-face inputs and response query context local.
+    evidence = {k: v for k, v in asdict(graph).items() if not k.startswith('_')}
+    print(json.dumps(evidence, default=_encode, ensure_ascii=False))
 
 
 if __name__ == '__main__':

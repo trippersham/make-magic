@@ -1,0 +1,147 @@
+"""Qualify one response against the original action. No stack or resolution simulation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from pipeline.transforms.strategy.attachment_rules import AttachmentRules
+from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path, _qualifies
+from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.targeting import Targeting, assignments, relative
+
+
+@dataclass(frozen=True)
+class ResponseResult:
+    """Selection and a useful outcome can disagree. None means evidence is missing."""
+
+    selected: bool | None
+    possible: bool | None
+    reason: str
+    paths: tuple[Path, ...] = ()
+
+
+_ANY = Endpoint(event='became-target', subject='any', actor='either', fragment='')
+
+
+def _selection(
+    graph: ConditionalGraph, source: Ability, response: Ability, position: int, rules: AttachmentRules
+) -> tuple[bool | None, Targeting | None]:
+    """Use the original selector for both objects, independently of who changes the target."""
+    out = source.output
+    if not out or out.event != 'became-target' or out.subject != 'deck' or source.holder:
+        return None, None
+    if source.kind == 'spell' and position == source.position:
+        return False, None
+    opposing = source.position in graph._opposing
+    owner = relative('you', position in graph._opposing)
+    card = graph._cards[position]
+    if not card.get('name'):
+        return None, None
+    result = False
+    for assignment in assignments(source, out, response, _ANY, owner=owner, opposing=opposing):
+        if assignment.external:
+            return None, None
+        if assignment.controller != relative('you', opposing):
+            continue
+        path = Path(source, response, out.event, card['name'], position, out, _ANY, targeting=assignment)
+        accepted = _qualifies(path, card, list(graph._cards), {}, rules=rules)
+        if accepted:
+            return True, assignment
+        if accepted is None:
+            result = None
+    return result, None
+
+
+def _listeners(
+    graph: ConditionalGraph,
+    source: Ability,
+    position: int,
+    roles: Targeting,
+    rules: AttachmentRules,
+) -> tuple[Path, ...]:
+    """A changed target can trigger Ward on the *original* action. There is no new cast."""
+    out = source.output
+    assert out
+    cards = list(graph._cards)
+    card = cards[position]
+    triggered = []
+    for listener in graph.abilities:
+        need = listener.trigger
+        if not need or need.event != 'became-target' or listener.holder or listener.position in graph._opposing:
+            continue
+        if source.kind == 'spell' and listener.object_id == source.object_id:
+            continue
+        for assignment in assignments(
+            source, out, listener, need, owner=roles.object_controller, opposing=roles.opposing_source
+        ):
+            if assignment != roles:
+                continue
+            redirected = replace(assignment, cast=False, redirected=True)
+            path = Path(source, listener, out.event, card['name'], position, out, need, targeting=redirected)
+            if _qualifies(path, card, cards, {}, rules=rules):
+                triggered.append(path)
+    return tuple(triggered)
+
+
+def evaluate(
+    graph: ConditionalGraph,
+    response: Ability,
+    action: Ability,
+    target: int | Literal['you', 'opponent'] | None,
+    replacement: int | None,
+) -> ResponseResult:
+    """A multi-target spell needs one specified slot. Never join different slots by type."""
+    if response not in graph.abilities or action not in graph.abilities:
+        raise ValueError('Both branches must belong to this graph')
+    rule = response.response
+    if not rule or response.holder or action.holder:
+        return ResponseResult(None, None, 'missing-response')
+    for pos in (target, replacement):
+        if isinstance(pos, int) and not 0 <= pos < len(graph._cards):
+            raise IndexError('Target outside this graph')
+    if action.action_id == response.action_id and action.action_id is not None:
+        return ResponseResult(False, False, 'itself')
+    if action.kind not in ('spell', 'triggered', 'delayed', 'activated', 'loyalty'):
+        return ResponseResult(None, None, 'missing-action')
+    kind = 'spell' if action.kind == 'spell' else 'ability'
+    if rule.kind not in ('either', kind):
+        return ResponseResult(False, False, 'kind')
+    if action.is_mana_ability:
+        return ResponseResult(False, False, 'mana-ability')
+    change = rule.operation == 'change'
+    if action.targets is False:
+        return ResponseResult(change and not rule.single_only, False, 'no-target')
+    if rule.single_only and action.single_target is not True:
+        return ResponseResult(action.single_target, action.single_target, 'count')
+    selected = True if change else None
+    if target is None:
+        return ResponseResult(selected, None, 'missing-target')
+    controller = relative('you', response.position in graph._opposing)
+    if isinstance(target, str):
+        if change or action.target_player is None:
+            return ResponseResult(selected, None, 'missing-selector')
+        player = relative(action.target_player, action.position in graph._opposing)
+        matches = rule.protects_you and target == controller and player in ('either', target)
+        return ResponseResult(matches, matches, 'player')
+    rules = AttachmentRules(graph.abilities)
+    accepted, roles = _selection(graph, action, response, target, rules)
+    if not roles:
+        return ResponseResult(selected if change else accepted, accepted, 'original-target')
+    if not change:
+        if rule.controlled is None or roles.object_controller != controller:
+            return ResponseResult(False, False, 'controller')
+        qualifies = compile_fragment(rule.controlled)(graph._cards[target])
+        if not qualifies:
+            return ResponseResult(qualifies, qualifies, 'protected-type')
+        return ResponseResult(True, roles.counterable, 'counterable')
+    if replacement is None:
+        return ResponseResult(True, None, 'missing-replacement')
+    if replacement == target:
+        return ResponseResult(True, False, 'unchanged')
+    accepted, new_roles = _selection(graph, action, response, replacement, rules)
+    if not new_roles:
+        return ResponseResult(True, accepted, 'replacement')
+    return ResponseResult(True, True, 'changed', _listeners(graph, action, replacement, new_roles, rules))

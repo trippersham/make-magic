@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, replace
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pipeline.transforms.strategy.assets import StrategyAssets, load_assets
 from pipeline.transforms.strategy.attachment_roles import (
@@ -53,6 +54,9 @@ from pipeline.transforms.strategy.targeting import (
 from pipeline.transforms.strategy.token_card import TokenCard
 from pipeline.transforms.strategy.token_derivation import Death, Token, expand_tokens, token_mana_abilities
 from pipeline.transforms.strategy.token_rules import definitions
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.target_responses import ResponseResult
 
 # These restrictions belong to the Event regardless of which ability supplies it.
 _NATIVE_EVENTS = {
@@ -184,6 +188,24 @@ class ConditionalGraph:
     tokens: tuple[Token, ...] = ()
     token_cards: tuple[TokenCard, ...] = ()
     requirements: tuple[RequirementSupport, ...] = ()
+
+    # Keep the selected faces only when there is a response to evaluate.
+    # An on-demand check avoids enumerating every pair of possible targets.
+    _cards: tuple[dict, ...] = field(default=(), repr=False)
+    _opposing: frozenset[int] = field(default_factory=frozenset, repr=False)
+
+    def response(
+        self,
+        response: Ability,
+        action: Ability,
+        *,
+        target: int | Literal['you', 'opponent'] | None = None,
+        replacement: int | None = None,
+    ) -> ResponseResult:
+        """Check one selected target on an original spell or ability under the supplied roles."""
+        from pipeline.transforms.strategy.target_responses import evaluate
+
+        return evaluate(self, response, action, target, replacement)
 
     def with_property(self, slug: str, position: int | None = None) -> tuple[Ability, ...]:
         """Return exact, source-bound properties without synthesizing an Event."""
@@ -650,6 +672,10 @@ def _bind(
         occurrence=branch.occurrence,
         requires=branch.requires,
         unqualified_target=branch.unqualified_target,
+        targets=branch.targets,
+        single_target=branch.single_target,
+        target_player=branch.target_player,
+        response=branch.response,
         property_name=branch.property_name,
         investigate=branch.investigate,
         quantity=branch.quantity,
@@ -825,7 +851,8 @@ def conditional_graph(
             consumers[ref.trigger.event].append((ref, ref.trigger))
         # Ward's subject is the actual targeting action. Generate its
         # consequences only after binding the trigger (CR 702.21a).
-        if ref.output and ref.keyword_rule != 'ward':
+        # A restricted counter also needs its particular targeting action.
+        if ref.output and ref.keyword_rule != 'ward' and not ref.response:
             supplies.append((ref, ref.output))
             # Secondary ports describe the same action and retain its object and price.
             if ref.output.event == 'search-library' and ref.output.subject == 'deck' and ref.output.origin == 'library':
@@ -958,6 +985,8 @@ def conditional_graph(
         tuple(derived),
         definitions_with_attributes,
         _requirements(refs, supplies, cards, subjects, makers, rules, opposing_targeters),
+        tuple(deepcopy(cards)) if any(ref.response for ref in refs) else (),
+        opposing_targeters,
     )
 
 

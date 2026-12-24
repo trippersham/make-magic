@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 from pipeline.transforms.strategy.bindings import conjunction
-from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent
+from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent, StackResponse, TargetPlayer
 from pipeline.transforms.strategy.casting_costs import CastingCost
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
@@ -74,6 +74,10 @@ class Ability:
     created_by: AbilityKey | None = None
     requires: tuple[RequiredEvent, ...] = ()
     unqualified_target: bool = False
+    targets: bool | None = None
+    single_target: bool | None = None
+    target_player: TargetPlayer | None = None
+    response: StackResponse | None = None
 
     @property
     def source_id(self) -> SourceAbilityId:
