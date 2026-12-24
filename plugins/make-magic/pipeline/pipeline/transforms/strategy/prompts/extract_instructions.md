@@ -49,6 +49,10 @@ there is no dedicated rule expansion. Keep representable operations and flag any
 
 ## Wire contract
 
+Follow the complete Response JSON Schema below for every field and nested value. Omit optional
+fields that do not apply. Do not include cache metadata. Line numbers are one-based. Write mode
+slugs in lowercase with hyphens, such as "first-choice".
+
 Return {"instructions":[...],"unsupported":[],"ignored":[]}. Account for every one-based index into
 lines. ignored and unsupported contain integers. For cited keywords follow the standalone contract below. Mark an unrepresentable clause unsupported and preserve any supported siblings on that line.
 An extra land play is a potential land entry with a t:land subject and the permission as a condition.
@@ -95,7 +99,7 @@ or effect moves cards to or from a library, else false. The reader determines ma
 A trigger is an incoming Event. Omit it on activations, standalone effects and static grants.
 
 Each effect contains output (Event, or null for a listener with no representable outcome, for populate or for changing targets).
-Optional effect fields only: response, requires, investigate, property, relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
+Optional effect fields only: result_id, earthbend, response, requires, investigate, property, relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
 added_ability, sacrifice_filter, mana (granted activation only), symbol, spell_filter.
 Use relation "same" for exactly the triggering object or the same player with matching actors,
 "copy" for a selected spell copy, "independent"
@@ -149,6 +153,7 @@ For outputs, token-created always uses created. Grounds for a trigger restrictio
   `snapshot`, and/or a `bind` object comparing Event facts. A guard may specify `mv_above` with the name of
   a counter quantity. An absent fact leaves that check unresolved. Do not manufacture turn or board facts.
 - Static facts include object, source, listener, actor, origin, token and ordinal.
+  For "you own" use {"bind":{"object_owner":"you"}}. Keep ownership distinct from control.
   For "whenever you activate an ability, if it isn't a mana ability" use ability-activated with
   {"bind":{"mana_ability":false}}. For "whenever you tap a ... for mana" use mana-produced
   with {"bind":{"tapped_for_mana":true}} on that object. A mere tap is insufficient. A dollar sign references another
@@ -159,6 +164,39 @@ For outputs, token-created always uses created. Grounds for a trigger restrictio
   tapped status or a board state to record a possible interaction. For a selection such as "enchanted creature",
   use deck with the type fragment and guard {"bind":{"attached_to":"$object"}}. Include the attachment
   prerequisite in conditions too. The same guard on a trigger refers to that listener's attachment.
+
+## Linked results
+
+A later effect may act on the card or group supplied by an earlier effect on THIS card. Give that
+earlier effect a short unique result_id (lowercase snake_case starting with a letter, at most 48
+characters). Put {"from":["name"]} in the later effect's relation. Order declarations before uses,
+even if printed later. Keep each instruction's own numbered line, trigger, payment, mode and filters.
+Use a list for the eligible alternatives when several sources feed a single result. Keep independent
+source groups distinct. Cite the operation that actually supplied the object. Use a targeting
+selection only when no intervening operation supplies it. Name only results used elsewhere.
+
+For example, name a search-library effect "found" and put "relation":{"from":["found"]} on the
+card-revealed effect that uses the found card. If an intermediate effect acts on the triggering
+object, give it "relation":"same" and its own result_id. Cite that result in downstream effects.
+This works within one instruction, across abilities and for delayed effects. An unrelated choice,
+even with exactly the same filter, stays independent. Never use a card reference for a player,
+a quantity, a copy or a missing operation. Preserve the normal trigger and payment rules.
+
+A move from exile to hand or library uses card-moved-from-exile with origin "exile" and explicit
+destination "hand" or "library". Reference the supplying exile when linked. For a battlefield
+return from exile emit an entry with origin "exile". Casting from exile uses spell-cast.
+An exile followed by permission to play that card uses card-played. Keep each condition separate.
+
+## Earthbend (CR 701.66a)
+
+For EACH printed command to earthbend a number or X, supply {"output":null,"earthbend":true}
+on the original action or mode. Set targets true, including when there is no reminder. The reader
+supplies the selected land, counter placement and both conditional tapped returns. Never repeat
+those operations. This marker may carry result_id when another printed effect uses that land.
+Keep the enclosing trigger, cost and targets. An activation needs its printed cost including tap
+and moves_library. An Exhaust activation also supplies exhaust-activated on self and a once-only
+condition. Preserve unrelated results and extra commands separately. A mention, grant or
+listener alone supplies no Earthbend action. Omit handwritten tracking of the future board.
 
 ## Extract independently
 
@@ -383,7 +421,7 @@ For embedded actions, author one ordinary instruction per printed action or trig
 - Use creature-evolved or creature-exploited on self for those results. A generic counter or sacrifice
   cannot prove either. Use would-draw for a proposed draw. Dredge replaces it. For permanent targeting use the following rules.
 
-Targeting is a separate Event before the result (CR 115). For each ordinary targeted spell or ability
+Targeting is a separate Event before the result (CR 115). Except for an Earthbend marker, for each ordinary targeted spell or ability
 that selects a battlefield permanent, set targets true, give the actual kind, and include a separate
 became-target output alongside the effects on the same instruction. Include it even if the final
 result is outside the vocabulary. Use the printed target selector, including exclusions. For example

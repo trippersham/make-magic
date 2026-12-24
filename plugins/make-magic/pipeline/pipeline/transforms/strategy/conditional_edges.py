@@ -109,6 +109,7 @@ class Path:
     targeting: Targeting | None = None
     targeting_action: AbilityKey | None = None
     prerequisite: RequiredEvent | None = None
+    result_binds_input: bool = False
 
     @property
     def participant(self) -> tuple | None:
@@ -130,7 +131,7 @@ class Path:
             return False
         if step.inherited is not None and step.inherited != self.linked:
             return False
-        if not self.target.binds_input:
+        if not self.target.binds_input and not step.result_binds_input:
             return True
         if self.targeting and step.player_role:
             return self.targeting.controller == step.player_role
@@ -351,6 +352,8 @@ def _qualifies(
     death: Observation | None = None,
     rules: AttachmentRules | None = None,
     evidence: list[Ability] | None = None,
+    receipts: _Receipts | None = None,
+    matches: list[_Match] | None = None,
 ) -> bool | None:
     """Use one witness for both ends. Either denotes a domain of possible actors."""
     out, need = path.producer, path.listener
@@ -383,30 +386,6 @@ def _qualifies(
         and path.source.cost.additional.requires_x_limit(path.source.line)
     ):
         base = None
-    # Paying a tap cost with this permanent and selecting a card in hand or in a graveyard
-    # as part of the same activation require different objects.
-    if (
-        out.origin in ('graveyard', 'hand')
-        and out.subject == 'deck'
-        and not path.source.holder
-        and path.position == path.source.position
-        and path.source.cost
-        and path.source.cost.tap
-    ):
-        return False
-    trigger = path.source.trigger
-    if (
-        out.origin == 'graveyard'
-        and not path.source.holder
-        and path.position == path.source.position
-        and trigger
-        and trigger.subject == 'self'
-        and trigger.is_battlefield_entry
-    ):
-        # Having entered does not put this object back into the graveyard.
-        # Reuse needs evidence of another move, even when types match.
-        base = None
-
     # Creator, holder and affected object have distinct identities even on the same Oracle line.
     key = (
         f'token:{participant[1]}'
@@ -415,8 +394,12 @@ def _qualifies(
         if path.position is not None
         else out.subject
     )
-    source, listener = path.source.object_id, path.target.object_id
-    objects = {source: path.source.subject(cards, holders), listener: path.target.subject(cards, holders), key: subject}
+    source = path.source.object_id
+    listener = '' if path.target is _RECEIPT else path.target.object_id
+    objects = {source: path.source.subject(cards, holders)}
+    if listener:
+        objects[listener] = path.target.subject(cards, holders)
+    objects[key] = subject
     owner = 'either'
     if path.support and path.support.output and path.support.output.event == 'token-created':
         owner = path.support.output.actor
@@ -441,12 +424,17 @@ def _qualifies(
             **(death.facts if death else {}),
             'actor': actor,
             'origin': out.origin,
+            'destination': out.destination,
             'token': token,
             'ordinal': out.ordinal,
             'object': key,
             'object_name': subject.get('name'),
             'source': source,
         }
+        # A printed card keeps its deck owner through control changes (CR 108.3, 110.2).
+        # A spell copy uses the original position only for provenance (CR 112.2).
+        if participant and participant[0] == 'printed' and out.event != 'spell-copied':
+            facts.setdefault('object_owner', facts.get('owner', 'you'))
         if path.event in BATTLEFIELD_ENTRY_EVENTS:
             # Under the native cast route a nonland can enter by resolving
             # as its own spell. Putting it onto the battlefield directly is
@@ -542,7 +530,12 @@ def _qualifies(
                 },
                 {**objects, participant: ability.subject(cards, holders)},
             )
-            return context.check(port, holder=listener, producer=True)
+            eligible = context.check(port, holder=listener, producer=True)
+            if not ability.from_results:
+                return eligible
+            support_path = replace(path, source=ability, producer=port, event=port.event, targeting=None)
+            selected, _ = _selection(support_path, receipts, rules, context.facts, context.objects)
+            return conjunction((eligible, selected))
 
         effective = objects
         if path.support and path.support.output:
@@ -560,6 +553,8 @@ def _qualifies(
                 **facts,
                 **{k: relative(facts[k], True) for k in ('actor', 'targeting_controller', 'object_controller')},
             }
+            if 'object_owner' in facts:
+                producer_facts['object_owner'] = relative(facts['object_owner'], True)
         producer = Observation(out.event, producer_facts, effective if path.origin_support else objects)
         if out.event != path.event:
             origin = out.origin if out.is_battlefield_entry or face_down else None
@@ -569,6 +564,17 @@ def _qualifies(
         if face_down:
             effective = {**objects, key: _face_down_card(out.event)}
             facts['object_name'] = ''
+        # CR 701.66a adds Creature after targeting. Only the listener for
+        # this placement sees the new type. The card and its returns keep theirs.
+        if (
+            path.event == 'counter-placed'
+            and path.source.from_results
+            and path.source.branch.endswith('-earthbend-counter-placed')
+            and compile_fragment('t:land -t:creature')(effective[key])
+        ):
+            types, dash, subtypes = effective[key]['type_line'].partition('—')
+            line = f'{types.rstrip()} Creature {dash}{subtypes}'.rstrip()
+            effective = {**effective, key: {**effective[key], 'type_line': line}}
         facts = {**facts, **occurrence}
         support = True
         if path.support:
@@ -578,13 +584,35 @@ def _qualifies(
         if path.targeting and path.target.keyword_rule == 'ward' and controlling == 'opponent':
             # A token the opponent creates reads "opponent" from its own side.
             facts = {**facts, 'actor': relative(actor, True)}
+        # A delayed trigger may refer to the earlier target while its own
+        # result selects a different object. Only bind the trigger's object
+        # after rechecking the original selection, including protection.
+        trigger_target = True
+        if (
+            rules
+            and path.target.kind == 'delayed'
+            and any(g.bind.get('object') in ('$target', {'eq': '$target'}) for g in need.guards)
+        ):
+            prior = rules.prior_target(path.target)
+            if prior and prior.output and prior.output.origin in (None, 'battlefield'):
+                original = {
+                    k: facts[k] for k in ('object', 'object_owner', 'object_name', 'actor', 'token') if k in facts
+                }
+                original['source'] = prior.object_id
+                trigger_target = selected_result(rules, prior, prior.output, original, objects)
+                if trigger_target:
+                    facts = {**facts, 'target': key}
+            else:
+                trigger_target = None
         observed = Observation(path.event, facts, effective)
         routes: list[Ability] = []
+        selected, binds_input = _selection(path, receipts, rules, facts, objects)
         result = conjunction(
             (
                 base,
                 None if path.targeting and path.target.unqualified_target else True,
-                selected_result(rules, path.source, out, facts, objects) if rules and not path.targeting else True,
+                selected,
+                trigger_target,
                 support,
                 before,
                 legal,
@@ -595,6 +623,12 @@ def _qualifies(
 
         if result and evidence is not None:
             evidence.extend(routes)
+        if matches is not None and result is not False:
+            # Keep an assignment only through operations on the same permanent.
+            # An entry or a zone change does not preserve its controller.
+            in_place = out.origin in (None, 'battlefield') and out.event in _IN_PLACE
+            controller = controlling if path.targeting or in_place else None
+            matches.append(_Match(result, binds_input, controller))
         return result
 
     if path.targeting:
@@ -655,6 +689,7 @@ def _bind(
         branch.output,
         tuple(branch.conditions),
         branch.relation,
+        from_results=branch.from_results,
         rule=maker.rule if maker else branch.rule,
         added_ability=branch.added_ability,
         counter_kind=counter,
@@ -930,28 +965,57 @@ def conditional_graph(
     grants = [
         ref for ref, port in supplies if port.event == 'type-granted' and port.subject == 'deck' and not ref.trigger
     ]
+    receipts: _Receipts = {_result_key(a, branch): None for a in abilities for branch in a.from_results}
+    deferred_grants = any(grant.from_results for grant in grants)
+    pending_entries = []
     for source, out in supplies:
+        # Bind only the original output. Secondary ports such as the activation
+        # or searching player cannot certify the result's object.
+        listeners = consumers
+        receipt = None
+        if receipts and out is source.output and _result_key(source, source.branch) in receipts:
+            receipt = _Receipt(source)
+            listeners = {**consumers, out.event: [*consumers.get(out.event, ()), (_RECEIPT, _receipt_port(out))]}
         relevant = [
             event
             for event in candidate_events(out)
-            if event in consumers
+            if event in listeners
             and (source.line or event == out.event or ('permanent-enters-battlefield' not in (event, out.event)))
         ]
         if not relevant:
             continue
         controller = holders[source.holder].actor if source.holder else 'you'
         for bound, subject in _candidates(
-            source, out, controller, relevant, consumers, cards, subjects, makers, opposing_targeters
+            source, out, controller, relevant, listeners, cards, subjects, makers, opposing_targeters
         ):
             evidence: list[Ability] = []
-            result = _qualifies(bound, subject, cards, subjects, observed, rules, evidence)
+            matches = [] if receipt or source.from_results else None
+            result = _qualifies(bound, subject, cards, subjects, observed, rules, evidence, receipts, matches)
+            if receipt and bound.target is _RECEIPT:
+                # A copy supplies the spell Event. Its position gives provenance
+                # but cannot supply a physical card for a named result (CR 707.10).
+                if out.event != 'spell-copied' and bound.participant is not None and matches:
+                    receipt.matches[bound.participant].extend(matches)
+                continue
             if result is True:
+                if source.from_results and matches and all(m.binds_input for m in matches if m.eligible):
+                    bound = replace(bound, result_binds_input=True)
                 paths.append(_with_routes(bound, evidence))
                 continue
             if result is None:
                 unresolved.append(bound)
             if grants and bound.event == 'land-enters-battlefield' and bound.position is not None:
-                paths.extend(_granted_entries(bound, subject, cards, grants, subjects))
+                if deferred_grants:
+                    pending_entries.append((bound, subject))
+                else:
+                    paths.extend(_granted_entries(bound, subject, cards, grants, subjects, rules, receipts))
+        if receipt:
+            # Declaration order makes chains finite. Publish only after all
+            # participants were checked, so no result can serve as its own proof.
+            receipts[_result_key(source, source.branch)] = receipt
+    # A supporting grant may be printed later in the deck than the entering land.
+    for bound, subject in pending_entries:
+        paths.extend(_granted_entries(bound, subject, cards, grants, subjects, rules, receipts))
     for step in list(_ward_results(paths, consumers, cards)):
         routes: list[Ability] = []
         assert step.position is not None
@@ -967,7 +1031,7 @@ def conditional_graph(
                 paths.append(path)
             elif result is None:
                 unresolved.append(path)
-    unresolved = _follow_participants(paths, unresolved, cards, subjects, observed, rules)
+    unresolved = _follow_participants(paths, unresolved, cards, subjects, observed, rules, receipts)
     # Derive once per distinct definition, with no otags inherited from the maker.
     catalog = assets or load_assets()
     definitions_with_attributes = tuple(
@@ -984,7 +1048,7 @@ def conditional_graph(
         enablements(refs, bound, cards, tokens=subjects, rules=rules),
         tuple(derived),
         definitions_with_attributes,
-        _requirements(refs, supplies, cards, subjects, makers, rules, opposing_targeters),
+        _requirements(refs, supplies, cards, subjects, makers, rules, opposing_targeters, receipts),
         tuple(deepcopy(cards)) if any(ref.response for ref in refs) else (),
         opposing_targeters,
     )
@@ -1017,6 +1081,7 @@ def _requirements(
     makers: dict[AbilityKey, Ability],
     rules: AttachmentRules,
     opposing_targeters: frozenset[int],
+    receipts: _Receipts,
 ) -> tuple[RequirementSupport, ...]:
     """Reuse the trigger join for eligibility only. Each requirement keeps its own time window.
 
@@ -1055,13 +1120,163 @@ def _requirements(
             ):
                 path = replace(path, prerequisite=requirement)
                 routes: list[Ability] = []
-                result = _qualifies(path, subject, cards, subjects, rules=rules, evidence=routes)
+                result = _qualifies(path, subject, cards, subjects, rules=rules, evidence=routes, receipts=receipts)
                 if result is True:
                     hits.append(_with_routes(path, routes))
                 elif result is None:
                     unknown.append(path)
         results.append(RequirementSupport(target, requirement, tuple(hits), tuple(unknown)))
     return tuple(results)
+
+
+# A private, unrestricted endpoint lets the usual join check a result even
+# when no card listens for its Event. It supplies no listener identity.
+_RECEIPT = Ability('', -1, 0, 'result', '', None)
+type _ResultKey = tuple[int, AbilityKey | None, AbilityKey | None, str]
+
+_IN_PLACE = {'became-tapped', 'untap', 'counter-placed', 'counter-modified', 'type-granted', 'ability-granted'}
+
+
+@dataclass(frozen=True)
+class _Match:
+    """Keep identity and control together for each possible source of a result."""
+
+    eligible: bool | None
+    binds_input: bool
+    controller: str | None
+
+
+@dataclass
+class _Receipt:
+    """One earlier branch can have several eligible controller assignments per participant."""
+
+    source: Ability
+    matches: dict[tuple, list[_Match]] = field(default_factory=lambda: defaultdict(list))
+
+
+type _Receipts = dict[_ResultKey, _Receipt | None]
+
+
+def _result_key(source: Ability, branch: str) -> _ResultKey:
+    """An effect key is local to a printed position, token holder and grant."""
+    return source.position, source.holder, source.granted_by, branch
+
+
+def _direct_selection(path: Path) -> bool | None:
+    """A card selected directly in another zone cannot also pay its battlefield cost."""
+    out = path.producer
+    if path.source.holder or path.position != path.source.position or out.origin not in ('graveyard', 'hand'):
+        return True
+    if out.subject == 'deck' and path.source.cost and path.source.cost.tap:
+        return False
+    trigger = path.source.trigger
+    if out.origin == 'graveyard' and trigger and trigger.subject == 'self' and trigger.is_battlefield_entry:
+        # Having entered does not put this object back into the graveyard.
+        # Reuse needs evidence of another move, even when types match.
+        return None
+    return True
+
+
+def _trigger_participant(source: Ability, trigger: Endpoint, facts: dict, objects: dict) -> bool | None:
+    """Check the inherited object without borrowing the later Event's actor, zone or source."""
+    shared = {k: facts[k] for k in ('object', 'object_name', 'object_owner', 'token') if k in facts}
+    actors = ('you', 'opponent') if trigger.actor == 'either' else (trigger.actor,)
+    outcomes = []
+    for actor in actors:
+        observation = Observation(
+            trigger.event,
+            dict(shared, actor=actor, origin=trigger.origin, destination=trigger.destination, ordinal=trigger.ordinal),
+            objects,
+        )
+        outcomes.append(observation.check(trigger, holder=source.object_id))
+    return conjunction(
+        (
+            event_accepts(trigger.event, objects[facts['object']], token=facts['token']),
+            True if True in outcomes else None if None in outcomes else False,
+        )
+    )
+
+
+def _selection(
+    path: Path, receipts: _Receipts | None, rules: AttachmentRules | None, facts: dict, objects: dict
+) -> tuple[bool | None, bool]:
+    """Return eligibility and whether every eligible alternative requires the trigger object."""
+    source, out = path.source, path.producer
+    implicit = selected_result(rules, source, out, facts, objects) if rules and not path.targeting else True
+    if (
+        source.relation == 'same'
+        and source.trigger
+        and out == source.output
+        and receipts
+        and _result_key(source, source.branch) in receipts
+    ):
+        # The receipt must also constrain direct paths when nobody supplies
+        # the trigger in this deck. Later results inherit this same check.
+        implicit = conjunction((implicit, _trigger_participant(source, source.trigger, facts, objects)))
+    direct = conjunction((_direct_selection(path), implicit))
+    # A secondary player or activation port does not select the result's card.
+    if not source.from_results or out != source.output:
+        return direct, source.binds_input
+    if not receipts or path.participant is None:
+        return None, False
+    inherited_match = False
+    unknown = False
+    for branch in source.from_results:
+        receipt = receipts.get(_result_key(source, branch))
+        if receipt is None:
+            unknown = True
+            continue
+        same_action = source.action_id is not None and source.action_id == receipt.source.action_id
+        prior = receipt.source.output
+        selector = bool(prior and prior.event == 'became-target')
+        graveyard_entry = out.origin == 'graveyard' and out.is_battlefield_entry
+        for match in receipt.matches.get(path.participant, ()):
+            selected = direct
+            inherited = same_action and match.binds_input
+            if match.controller and same_action and not path.targeting:
+                if out.origin in (None, 'battlefield'):
+                    # Only an explicit selector can disambiguate matching target filters.
+                    selected = conjunction((True if selector else direct, match.controller == facts['actor']))
+                elif selector and graveyard_entry:
+                    # The action selected this permanent on the battlefield.
+                    # Return after a later death makes no graveyard choice at payment.
+                    selected = implicit
+            if (
+                not same_action
+                and source.kind == 'delayed'
+                and source.trigger
+                and source.trigger.event == 'permanent-dies'
+                and source.trigger.subject == 'any'
+                and selector
+                and graveyard_entry
+            ):
+                # A delayed return of the selected permanent needs its own death.
+                # A separate holder leaving play is not this transition.
+                inherited = True
+                selected = conjunction((selected, _trigger_participant(source, source.trigger, facts, objects)))
+            outcome = conjunction((match.eligible, selected))
+            if outcome is True:
+                if not inherited:
+                    return True, False
+                inherited_match = True
+            elif outcome is None:
+                unknown = True
+    if inherited_match:
+        return True, True
+    return (None if unknown else False), False
+
+
+def _receipt_port(out: Endpoint) -> Endpoint:
+    """Check the original Event and zones without imposing another card's restrictions."""
+    return Endpoint(
+        event=out.event,
+        subject='deck',
+        actor='either',
+        fragment='',
+        origin=out.origin,
+        destination=out.destination,
+        granted_type=out.granted_type,
+    )
 
 
 def _candidates(
@@ -1116,6 +1331,7 @@ def _follow_participants(
     subjects: dict[AbilityKey, dict],
     observed: Observation | None,
     rules: AttachmentRules,
+    receipts: _Receipts,
 ) -> list[Path]:
     """Admit follow-ups that require the particular dealer or attachment of their trigger."""
     if not any(p.linked for p in paths):
@@ -1139,7 +1355,7 @@ def _follow_participants(
         for item in sorted(matches, key=lambda r: r.controller or ''):
             step = replace(path, inherited=item)
             evidence = []
-            result = _qualifies(step, cards[path.position], cards, subjects, observed, rules, evidence)
+            result = _qualifies(step, cards[path.position], cards, subjects, observed, rules, evidence, receipts)
             if result is True:
                 paths.append(_with_routes(step, evidence))
             elif result is None:
@@ -1192,21 +1408,27 @@ def _crew_attacks(
 
 
 def _granted_entries(
-    path: Path, subject: dict, cards: list[dict], grants: list[Ability], subjects: dict[AbilityKey, dict]
+    path: Path,
+    subject: dict,
+    cards: list[dict],
+    grants: list[Ability],
+    subjects: dict[AbilityKey, dict],
+    rules: AttachmentRules,
+    receipts: _Receipts,
 ) -> Iterator[Path]:
     """Try conditional entry, then require an additional witness for a restricted search."""
     if not compile_fragment('t:land')(subject):
         return
     for grant in grants:
         alternative = replace(path, support=grant)
-        if _qualifies(alternative, subject, cards, subjects) is True:
+        if _qualifies(alternative, subject, cards, subjects, rules=rules, receipts=receipts) is True:
             yield alternative
             continue
         if path.producer.origin in ('library', 'graveyard', 'hand', 'exile'):
             for prior in grants:
                 if _same_grant(prior, grant):
                     both = replace(alternative, origin_support=prior)
-                    if _qualifies(both, subject, cards, subjects) is True:
+                    if _qualifies(both, subject, cards, subjects, rules=rules, receipts=receipts) is True:
                         yield both
 
 

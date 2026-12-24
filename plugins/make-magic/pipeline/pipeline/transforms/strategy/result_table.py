@@ -39,3 +39,9 @@ def roll_ranges(lines: list[str], header: int) -> dict[int, tuple[int, int | Non
         previous = None if plus else high
         ranges[number] = (low, previous)
     return ranges
+
+
+def mode_line(text: str) -> bool:
+    """A pawprint sequence marks a mode just like a bullet (CR 107.18, 700.2i)."""
+    body = text.rpartition(' | ')[2]
+    return body.startswith('•') or bool(re.match(r'(?:\{P\})+ — ', body))

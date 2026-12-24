@@ -66,6 +66,7 @@ TERMS: dict[str, tuple[str, ...]] = {
     'Destroy': ('permanent-destroyed', 'permanent-dies', 'permanent-leaves-battlefield'),
     'Discover': ('discover', 'card-exiled', 'spell-cast'),
     'Double': ('power-doubled', 'counters-doubled', 'counter-placed', 'mana-doubled', 'property:double-damage'),
+    'Earthbend': ('became-target', 'counter-placed', 'recursion-from-graveyard', 'permanent-enters-battlefield'),
     'Equip': ('permanent-attached', 'ability-activated'),
     'Exert': ('permanent-exerted',),
     'Exhaust': ('exhaust-activated', 'ability-activated'),
@@ -132,9 +133,9 @@ def resolve(term: str, clause: str, line: int) -> dict:
     }
 
 
-# CR 701.46a, 701.37a, 701.50a/d, 701.44a, 701.47a. The counter type
+# CR 701.46a, 701.37a, 701.50a/d, 701.44a, 701.47a, 701.66a. The counter type
 # follows from the action even if the printed line has no reminder text.
-_PLUS_ONE = ('adapt', 'became-monstrous', 'connive', 'explore', 'amass-orcs')
+_PLUS_ONE = ('adapt', 'became-monstrous', 'connive', 'explore', 'amass-orcs', 'earthbend')
 
 
 def counter_kind(branch: Branch) -> str | None:
@@ -173,6 +174,7 @@ def expand(branch: Branch) -> list[Branch]:
                     'quantity': quantity,
                     'conditions': conditions,
                     'relation': branch.relation if same else None,
+                    'from_results': branch.from_results if same else (),
                 }
             )
         )

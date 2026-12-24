@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.corpus_properties import enchant_eligible, property_fragment
-from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, ActionId, Observation
+from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, ActionId, Observation, SourceAbilityId
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 
@@ -22,6 +22,7 @@ class AttachmentRules:
     ):
         self._holders = holders or {}
         self._selectors: dict[tuple[ActionId, str | None, str], list[Endpoint]] = defaultdict(list)
+        self._prior_targets: dict[SourceAbilityId, list[Ability]] = defaultdict(list)
         self._attach_actions: set[ActionId] = set()
         self._missing_enchant = set(missing_enchant)
         self._enchant: dict[str, list[Ability]] = defaultdict(list)
@@ -45,6 +46,8 @@ class AttachmentRules:
             port = ability.output
             if port and port.event == 'became-target' and port.subject == 'deck' and ability.action_id is not None:
                 self._selectors[ability.action_id, ability.mode, port.fragment].append(port)
+                if ability.kind != 'delayed':
+                    self._prior_targets[ability.source_id].append(ability)
             if port and port.event == 'permanent-attached':
                 self._attach[ability.object_id].append(ability)
                 if ability.action_id is not None:
@@ -63,6 +66,24 @@ class AttachmentRules:
         if ability.action_id is None:
             return []
         return self._selectors.get((ability.action_id, ability.mode, fragment), [])
+
+    def prior_target(self, listener: Ability) -> Ability | None:
+        """Resolve an explicit delayed $target only within one printed selection."""
+        choices = self._prior_targets.get(listener.source_id, [])
+        if len(choices) != 1 or not listener.action_id:
+            return None
+        source = choices[0]
+        if (
+            source.single_target
+            and source.mode == listener.mode
+            and source.action_id
+            and source.action_id[1] < listener.action_id[1]
+            and not source.unqualified_target
+            and not source.from_results
+            and not source.target_player
+        ):
+            return source
+        return None
 
     def relative_to_holder(self, ability: Ability, actor: str | None) -> str | None:
         """A token's own restrictions use the controller on the creation route."""

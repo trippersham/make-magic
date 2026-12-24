@@ -6,7 +6,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pipeline.transforms.strategy.card_rules import Extraction
 from pipeline.transforms.strategy.casting_costs import casting_scope
+from pipeline.transforms.strategy.instruction_schema import validate_response
 from pipeline.transforms.strategy.instructions import Instructions, RejectedGroup, qualify
+from pipeline.transforms.strategy.result_table import mode_line
 
 
 class Envelope(BaseModel):
@@ -28,11 +30,27 @@ def _groups(packet: Envelope, lines: list[str]) -> list[tuple[set[int], set[int]
     headers = {}
     header = None
     for number, text in enumerate(lines, 1):
-        if not text.rpartition(' | ')[2].startswith('•'):
+        if not mode_line(text):
             header = number
         elif header:
             headers[number] = header
 
+    # A declaration and its consumers belong to the same recovery component.
+    # Account for all uses before removing any malformed row. Otherwise a
+    # repeated name could silently attach to a different producer.
+    names: dict[str, set[int]] = {}
+    for row in packet.instructions:
+        effects = row.get('effects')
+        if not isinstance(effects, list):
+            continue
+        for effect in effects:
+            if not isinstance(effect, dict):
+                continue
+            ref = effect.get('relation')
+            uses = ref.get('from') if isinstance(ref, dict) else None
+            for name in [effect.get('result_id'), *(uses if isinstance(uses, list) else [])]:
+                if isinstance(name, str) and type(row.get('line')) is int:
+                    names.setdefault(name, set()).add(row['line'])
     casts = casting_scope(lines)
     groups: list[tuple[set[int], set[int]]] = []
     for position, row in enumerate(packet.instructions, 1):
@@ -55,6 +73,9 @@ def _groups(packet: Envelope, lines: list[str]) -> list[tuple[set[int], set[int]
         # payment behind. Independent activations and triggers can survive.
         if not row.get('trigger') and not row.get('keyword') and row.get('kind') in (None, 'spell'):
             claimed.update(casts[n] for n in refs if n in casts)
+        for cited in names.values():
+            if row['line'] in cited:
+                claimed.update(cited)
         positions = {position}
         # An instruction can link several otherwise separate components.
         for other, sources in groups.copy():
@@ -102,8 +123,10 @@ def recover(packet: Envelope, lines: list[str], events: set[str]) -> Instruction
         indices = sorted(positions)
         rows = [packet.instructions[i - 1] for i in indices]
         try:
-            raw = Instructions.model_validate({'instructions': rows, 'unsupported': packet.unsupported})
+            document = {'instructions': rows, 'unsupported': packet.unsupported}
+            raw = Instructions.model_validate(document)
             review(raw.compile(lines), lines, events)
+            validate_response(document, events)
         except ValueError as error:
             rejected.append(RejectedGroup(positions=indices, lines=sorted(sources), reason=_reason(error, indices)))
             removed.update(positions)

@@ -23,6 +23,7 @@ def event_kinds() -> dict[str, str]:
     """Validate participant contracts even for a shared Event used by several families."""
     events = {
         'card-cycled': 'object',
+        'card-moved-from-exile': 'object',
         'investigate': 'player',
         'equipment-unattached': 'object',
     }

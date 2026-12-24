@@ -36,6 +36,7 @@ which points back here.
 | [0028](0028-conditional-event-edges.md) | Conditional Event edges with per-card extraction, participant bindings and deterministic replay | Implemented | Pending | card_extraction.py, card_rules.py, fragments.py, bindings.py, conditional_edges.py, relay.py, engine_report.py |
 | [0029](0029-shared-mechanics.md) | Shared mechanical definitions, token cards and casting costs | Implemented | Pending | mechanic_inventory.py, token_card.py, casting_costs.py, conditional_edges.py |
 | [0030](0030-source-ability-identity.md) | Source ability citations, action routes and shared payment evidence | Implemented | Pending | instructions.py, event_evidence.py, conditional_edges.py, semantic_verification.py |
+| [0031](0031-named-results.md) | Named result dependencies and the complete author schema | Implemented | Pending | instruction_schema.py, result_references.py, earthbend.py, conditional_edges.py |
 
 *0005–0006 (tribe catalog, config universal-or-gone) were authored in the same change that
 implemented them, from observed post-change behavior.*

@@ -78,6 +78,7 @@ class Ability:
     single_target: bool | None = None
     target_player: TargetPlayer | None = None
     response: StackResponse | None = None
+    from_results: tuple[str, ...] = ()
 
     @property
     def source_id(self) -> SourceAbilityId:
@@ -153,7 +154,26 @@ class Observation:
             if facts.get('origin') not in (None, origin):
                 return False
             facts['origin'] = origin
+        destination = None
+        if self.event == 'card-moved-from-exile':
+            # Even a token with its own return ability cannot move out of exile (CR 111.8).
+            if facts.get('token') is True:
+                return False
+            destination = port.destination
         obj = facts.get('object')
+        if port.guards and port.subject != 'player' and isinstance(obj, str) and obj.strip():
+            # The actor of an entry is the entrant's controller. Targeting has
+            # separate actors for the selecting spell and the selected permanent.
+            if port.is_battlefield_entry and facts.get('actor') in ('you', 'opponent'):
+                if facts.get('object_controller', facts['actor']) != facts['actor']:
+                    return False
+                facts['object_controller'] = facts['actor']
+            # Both guard spellings refer to the same object, including in $references.
+            object_owner = facts.get('object_owner', facts.get('owner'))
+            if object_owner is not None:
+                if facts.get('owner', object_owner) != object_owner:
+                    return False
+                facts['owner'] = facts['object_owner'] = object_owner
         results: list[bool | None] = []
         if port.subject in ('self', 'other'):
             owner = facts.get('source') if producer else holder
@@ -162,6 +182,7 @@ class Observation:
         for key, required in (
             ('actor', port.actor),
             ('origin', port.origin),
+            ('destination', destination),
             ('ordinal', port.ordinal),
             ('token', port.token),
         ):
