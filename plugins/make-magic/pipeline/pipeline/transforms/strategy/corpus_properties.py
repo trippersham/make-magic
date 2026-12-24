@@ -248,10 +248,9 @@ def resolve(term: str, clause: str, line: int) -> dict | list[dict]:
                 f'With priority, pay {mana} to turn this face-down permanent you control face up.',
             ],
         }
-    if term == 'To solve' and re.fullmatch(
-        r"to solve — you['\u2019]ve gained [1-9][0-9]* or more life this turn\.", text
-    ):
-        # CR 720.3a is an end-step trigger, never a trigger per life gain.
+    if term == 'To solve' and re.fullmatch(r'to solve — [^\s.][^.]*\.', text):
+        # CR 720.3a. Preserve the printed condition verbatim. It gates the end-step
+        # trigger regardless of which resources or actions the Case asks about.
         return {
             'line': line,
             'kind': 'triggered',

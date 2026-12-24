@@ -13,7 +13,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
-from pipeline.transforms.strategy.card_rules import Branch, Endpoint, Extraction, _price_corroborated
+from pipeline.transforms.strategy.card_rules import (
+    Branch,
+    Endpoint,
+    Extraction,
+    PaymentBindings,
+    _price_corroborated,
+    payment_bindings,
+)
 from pipeline.transforms.strategy.casting_costs import (
     CastingCost,
     CastingKind,
@@ -185,7 +192,7 @@ class Instruction(_Input):
             ):
                 raise ValueError('A missing trigger must cite a separate alternative on a partial modal header')
 
-    def payments(self, keyword_rule: str | None = None) -> list[Endpoint]:
+    def payments(self, keyword_rule: str | None = None, *, bindings: PaymentBindings | None = None) -> list[Endpoint]:
         """CR 107.5, 118.3b, 701.9a and 701.21a. A cost can act on several objects."""
         cost = self.cost
         if (not cost or cost.sacrifice is None) and (self.sacrifice_token is not None or self.sacrifice_guards):
@@ -194,6 +201,7 @@ class Instruction(_Input):
             return []
         if cost.additional:
             return [additional_payment(self)]
+        bindings = bindings or PaymentBindings()
         ports = []
         if cost.tap:
             ports.append(Endpoint(event='became-tapped', subject='self', actor='you', fragment=''))
@@ -226,15 +234,19 @@ class Instruction(_Input):
                     origin='battlefield',
                 )
             )
+        if bindings.counter_on_self:
+            ports.append(
+                Endpoint(event='counter-removed', subject='self', actor='you', fragment='', origin='battlefield')
+            )
         if cost.return_permanent is not None:
             ports.append(
                 Endpoint(
                     event='permanent-returned',
-                    subject='deck',
+                    subject='self' if bindings.returned == 'self' else 'deck',
                     actor='you',
                     fragment=cost.return_permanent,
                     origin='battlefield',
-                    guards=[other] if keyword_rule else [],
+                    guards=[other] if keyword_rule or bindings.returned == 'other' else [],
                 )
             )
         if cost.exile_self_from_hand:
@@ -298,7 +310,12 @@ class Instruction(_Input):
         return skipped
 
     def expand(
-        self, index: int, lines: list[str] | None = None, *, unsupported: list[int] | None = None
+        self,
+        index: int,
+        lines: list[str] | None = None,
+        *,
+        unsupported: list[int] | None = None,
+        source_name: str | None = None,
     ) -> list[Branch]:
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
         keyword = self.keyword or cycling_receipt(self, lines)
@@ -360,7 +377,18 @@ class Instruction(_Input):
                     raise ValueError('A mode must cite a bullet belonging to this header')
             elif not (effect.mode or self.casting):
                 raise ValueError('A separate line needs a named mode or an additional casting cost or a die result')
-        branches = self._branches(index, None, skipped, rows)
+        # A complete line can also omit a counter or return payment. Check the
+        # cited activation, never the result text or the author's conditions.
+        bindings = None
+        if lines and self.line <= len(lines) and not self.trigger:
+            body = self.source_clause or lines[self.line - 1].rpartition(' | ')[2]
+            price, colon, _ = body.partition('"')[0].partition(':')
+            cited = any(part.startswith(('Remove ', 'Return ')) or ' and return ' in part for part in price.split(', '))
+            if (colon and cited) or (self.cost and self.cost.return_permanent is not None):
+                bindings = payment_bindings(price, self.cost, source_name=source_name)
+                if self.kind != 'activated' or not colon or bindings is None:
+                    return []
+        branches = self._branches(index, None, skipped, rows, bindings=bindings)
         if not branches:
             raise ValueError('An unsupported outcome alone supplies no action')
         return branches
@@ -371,10 +399,12 @@ class Instruction(_Input):
         keyword_rule: str | None,
         skipped: set[int] | None = None,
         rows: dict[int, tuple[int, int | None]] | None = None,
+        *,
+        bindings: PaymentBindings | None = None,
     ) -> list[Branch]:
         """Attach the same ability and payment to every outcome, preserving alternatives."""
         prefix = f'instruction-{index}'
-        payments = self.payments(keyword_rule)
+        payments = self.payments(keyword_rule, bindings=bindings)
         event = self.trigger.event if self.trigger else None
         kind = self.kind
         produces = any(e.output and e.output.event == 'mana-produced' for e in self.effects)
@@ -434,6 +464,7 @@ class Instruction(_Input):
                 payment=index,
                 trigger=self.trigger,
                 output=port,
+                quantity=bindings.return_count if bindings and port.event == 'permanent-returned' else None,
                 keyword_rule=keyword_rule,
                 cost=payment,
                 casting=casting,
@@ -536,7 +567,7 @@ class Instructions(_Input):
             raise ValueError('Rejected instructions require distinct unsupported lines')
         return zip(sorted(positions.difference(omitted)), self.instructions, strict=True)
 
-    def compile(self, lines: list[str] | None = None) -> Extraction:
+    def compile(self, lines: list[str] | None = None, *, source_name: str | None = None) -> Extraction:
         # A keyword line cannot double as a handwritten effect or a mode on another header.
         keywords = {ins.line for ins in self.instructions if ins.keyword or cycling_receipt(ins, lines)}
         if keywords:
@@ -588,8 +619,11 @@ class Instructions(_Input):
                 if source in activations:
                     raise ValueError('Keep every result of a single activation under one payment')
                 activations.add(source)
-            expanded = ins.expand(index, lines, unsupported=self.unsupported)
+            expanded = ins.expand(index, lines, unsupported=self.unsupported, source_name=source_name)
             refs = {ins.line, *(e.line for e in ins.effects if e.line)}
+            if not expanded:
+                omissions.update(refs)
+                continue
             if ins.casting:
                 if not lines or scope.get(ins.line) != ins.line or ins.line in casts:
                     raise ValueError('Cite a single printed header for each cast')
@@ -617,11 +651,11 @@ class Instructions(_Input):
         )
 
 
-def project(raw: Extraction | Instructions, lines: list[str]) -> Extraction:
+def project(raw: Extraction | Instructions, lines: list[str], *, source_name: str | None = None) -> Extraction:
     """Only expand typed source instructions. Legacy captures are already normalized."""
     if isinstance(raw, Extraction):
         return raw
-    return qualify(raw.compile(lines), lines)
+    return qualify(raw.compile(lines, source_name=source_name), lines)
 
 
 def qualify(result: Extraction, lines: list[str]) -> Extraction:
@@ -649,6 +683,7 @@ class CardRecord(_Input):
     """Cache the intrinsic extraction only. Each deck derives participation afresh."""
 
     oracle_id: str = Field(min_length=1)
+    source_name: str | None = None
     fingerprint: str
     extraction_version: int
     model_id: str = Field(min_length=1)
@@ -681,4 +716,4 @@ class CardRecord(_Input):
     @cached_property
     def extraction(self) -> Extraction:
         """The cache has no second, independently editable set of payment Events."""
-        return project(self.raw, self.lines)
+        return project(self.raw, self.lines, source_name=self.source_name)

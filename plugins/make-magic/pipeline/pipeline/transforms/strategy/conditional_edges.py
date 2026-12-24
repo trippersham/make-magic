@@ -40,6 +40,7 @@ _NATIVE_EVENTS = {
     'spell-cast': '-t:land',
 }
 _PERMANENT = '(t:land or t:creature or t:artifact or t:enchantment or t:battle or t:planeswalker)'
+_FACE_DOWN = ('card-cloaked', 'card-manifested')
 _EVENT_TYPES = {
     **_NATIVE_EVENTS,
     'spell-copied': '-t:land',
@@ -51,6 +52,7 @@ _EVENT_TYPES = {
             'permanent-enters-battlefield',
             'permanent-sacrificed',
             'permanent-destroyed',
+            'permanent-returned',
             'permanent-leaves-battlefield',
             'permanent-dies',
         ),
@@ -72,9 +74,12 @@ class Path:
     listener: Endpoint
     support: Ability | None = None
     origin_support: Ability | None = None
+    player_role: str | None = None
 
     @property
     def participant(self) -> tuple | None:
+        if self.player_role:
+            return ('player', self.player_role)
         if self.position is not None:
             return ('printed', self.position)
         if self.producer.subject == 'created':
@@ -94,8 +99,12 @@ class Path:
             )
         if self.support:
             extra = (*extra, *self.support.conditions, f'Apply {self.support.card} ({self.support.branch}) first.')
-        if self.event == 'permanent-dies' and self.producer.event == 'permanent-sacrificed':
-            extra += ('The sacrificed creature must reach the graveyard.',)
+        if self.producer.event == 'permanent-sacrificed' and self.event in ('permanent-dies', 'card-enters-graveyard'):
+            extra += ('The sacrificed permanent must reach the graveyard.',)
+        if self.producer.event == 'power-doubled' and self.event == 'power-toughness-changed':
+            extra += ('The power being doubled must be nonzero.',)
+        if self.source.output and self.source.output.event == 'mana-doubled' and self.event == 'mana-produced':
+            extra += ('The player must already have mana of the specified type.',)
         return (*self.source.conditions, *extra, *self.target.conditions)
 
 
@@ -174,7 +183,15 @@ def candidate_events(output: Endpoint) -> tuple[str, ...]:
     if output.event in ('spell-cast', 'spell-copied'):
         return output.event, 'spell-on-stack'
     if output.event == 'permanent-sacrificed':
-        return output.event, 'permanent-dies'
+        return output.event, 'permanent-dies', 'permanent-leaves-battlefield', 'card-enters-graveyard'
+    if output.event == 'permanent-dies':
+        return output.event, 'card-enters-graveyard'
+    if output.event == 'card-exiled' and output.origin == 'battlefield':
+        return output.event, 'permanent-leaves-battlefield'
+    if output.event == 'power-doubled':
+        return output.event, 'power-toughness-changed'
+    if output.event in _FACE_DOWN:
+        return output.event, 'creature-enters-battlefield', 'permanent-enters-battlefield'
     if output.event in TYPED_ENTRY_EVENTS:
         return output.event, 'permanent-enters-battlefield'
     if output.event == 'permanent-enters-battlefield':
@@ -184,14 +201,34 @@ def candidate_events(output: Endpoint) -> tuple[str, ...]:
     return (output.event,)
 
 
-def event_accepts(event: str, subject: dict, projection: str | None = None) -> bool | None:
+def event_accepts(
+    event: str, subject: dict, projection: str | None = None, *, token: bool | None = None
+) -> bool | None:
     """The same participant must qualify for both the source Event and its projection."""
+    if token and projection == 'card-enters-graveyard':
+        return False  # A token can die but is never a card (CR 111.6).
+    if event in _FACE_DOWN and projection and projection != event:
+        subject = _face_down_card(event)
     restrictions = [_EVENT_TYPES.get(event, '')]
     if projection and projection != event:
         restrictions.append(_EVENT_TYPES.get(projection, ''))
         if event == 'permanent-sacrificed' and projection == 'permanent-dies':
             restrictions.append('t:creature')
     return conjunction(compile_fragment(fragment)(subject) for fragment in restrictions)
+
+
+def _face_down_card(event: str) -> dict:
+    """Entry characteristics only. The producer still selects the original card."""
+    return {
+        'type_line': 'Creature',
+        'power': '2',
+        'toughness': '2',
+        'colors': [],
+        'cmc': 0,
+        'name': '',
+        'mana_cost': '',
+        'oracle_text': 'Ward {2}' if event == 'card-cloaked' else '',
+    }
 
 
 def _occurrence(path: Path, subject: dict) -> dict:
@@ -238,7 +275,13 @@ def _qualifies(
         return False
     if path.event in ('spell-cast', 'spell-copied', 'spell-on-stack') and '{X}' in (subject.get('mana_cost') or ''):
         subject = {**subject, 'cmc': None}
-    base = event_accepts(out.event, subject, path.event)
+    face_down = out.event in _FACE_DOWN and path.event != out.event
+    if face_down and path.position == path.target.position and not path.target.holder:
+        # A face-down card cannot listen through a printed ability (CR 701.40a, 701.58a).
+        return False
+    participant = path.participant
+    token = participant is not None and participant[0] == 'token'
+    base = event_accepts(out.event, subject, path.event, token=token)
     if base is False:
         return False
     if (
@@ -270,8 +313,6 @@ def _qualifies(
         # Having entered does not put this object back into the graveyard.
         # Reuse needs evidence of another move, even when types match.
         base = None
-    participant = path.participant
-    token = participant is not None and participant[0] == 'token'
 
     # Creator, holder and affected object have distinct identities even on the same Oracle line.
     key = (
@@ -335,8 +376,13 @@ def _qualifies(
         # separate evidence that the same grant applies there as well.
         producer = Observation(out.event, facts, effective if path.origin_support else objects)
         if out.event != path.event:
-            origin = out.origin if out.is_battlefield_entry else None
+            origin = out.origin if out.is_battlefield_entry or face_down else None
+            if path.event in ('permanent-leaves-battlefield', 'card-enters-graveyard'):
+                origin = 'battlefield'
             facts = {**facts, 'ordinal': None, 'origin': origin}
+        if face_down:
+            effective = {**objects, key: _face_down_card(out.event)}
+            facts['object_name'] = ''
         facts = {**facts, **occurrence}
         support = True
         if path.support:
@@ -354,6 +400,8 @@ def _qualifies(
             )
         )
 
+    if path.player_role:
+        return witness(path.player_role)
     if out.actor != 'either':
         return witness(out.actor)
     if need.actor != 'either':
@@ -448,6 +496,31 @@ def _token_abilities(token: Token, definition: TokenCard, maker: Ability, card: 
     for branch in definition.branches():
         action = _bind(branch, maker.position, card, definition.lines[branch.line - 1], relative(branch.trigger), maker)
         yield replace(action, output=relative(action.output), activation=relative(action.activation))
+
+
+def _searcher(selection: Endpoint) -> Endpoint:
+    """CR 701.23. Searching happens once even when no eligible card is found.
+
+    The fragment and name select a card. Preserve restrictions on the
+    searching player and leave any unknown external guards unresolved.
+    """
+    guards = []
+    for guard in selection.guards:
+        if guard.slot == 'object':
+            remaining = {key: value for key, value in guard.bind.items() if key != 'object_name'}
+            if remaining:
+                guards.append(guard.model_copy(update={'fragment': '', 'bind': remaining, 'mv_above': None}))
+        else:
+            guards.append(guard)
+    return Endpoint(
+        event='search-library',
+        subject='player',
+        actor=selection.actor,
+        fragment='',
+        origin='library',
+        ordinal=selection.ordinal,
+        guards=guards,
+    )
 
 
 def conditional_graph(
@@ -558,6 +631,13 @@ def conditional_graph(
         if ref.output:
             supplies.append((ref, ref.output))
             # Secondary ports describe the same action and retain its object and price.
+            if ref.output.event == 'search-library' and ref.output.subject == 'deck' and ref.output.origin == 'library':
+                supplies.append((ref, _searcher(ref.output)))
+            if ref.output.event == 'mana-doubled':
+                # CR 701.10f. The source adds mana without establishing a fixed amount or a mana ability.
+                supplies.append(
+                    (ref, Endpoint(event='mana-produced', subject='self', actor=ref.output.actor, fragment=''))
+                )
             if ref.keyword_rule == 'cycling':
                 if ref.output.event == 'discard':
                     supplies.append((ref, ref.output.model_copy(update={'event': 'card-cycled'})))
@@ -624,6 +704,17 @@ def conditional_graph(
             for event in relevant:
                 for target, need in consumers[event]:
                     path = Path(source, target, event, subject.get('name', ''), pos, out, need, support)
+                    if out.subject == need.subject == 'player' and (source.binds_input or target.binds_input):
+                        # Preserve one possible role per path. Joining two 'either' witnesses
+                        # into a single path can change sides across successive relays.
+                        for role in ('you', 'opponent'):
+                            bound = replace(path, player_role=role)
+                            accepted = _qualifies(bound, subject, cards, subjects, observed)
+                            if accepted is True:
+                                paths.append(bound)
+                            elif accepted is None:
+                                unresolved.append(bound)
+                        continue
                     result = _qualifies(path, subject, cards, subjects, observed)
                     if result is True:
                         paths.append(path)
@@ -753,11 +844,22 @@ def _participants(
             yield position, card, None
         token_use = out.event in (
             'permanent-sacrificed',
+            'permanent-returned',
+            'card-exiled',
+            'counter-placed',
+            'permanent-destroyed',
             'permanent-dies',
             'permanent-leaves-battlefield',
             'damage-dealt',
-        ) or (source.relation == 'same' and out.event in ('untap', 'became-tapped', 'counter-placed'))
+        ) or (source.relation == 'same' and out.event in ('untap', 'became-tapped'))
         if token_use and out.origin in (None, 'battlefield'):
             for key, token in holders.items():
-                if source.holder or key[:2] != source.key[:2]:
+                # Amass selects an Army after its possible creation on this very action.
+                created_first = (
+                    source.branch.endswith('-amass-orcs-counter-placed')
+                    and makers[key].branch.endswith('-amass-orcs-token-created')
+                    and source.action_id is not None
+                    and source.action_id == makers[key].action_id
+                )
+                if source.holder or key[:2] != source.key[:2] or created_first:
                     yield None, token, makers[key]
