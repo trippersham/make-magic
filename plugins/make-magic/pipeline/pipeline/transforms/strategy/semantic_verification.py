@@ -69,7 +69,7 @@ def _matches(graph: ConditionalGraph, branch: Ability, claim: Obligation) -> boo
         elif key == 'output' and isinstance(expected, str) and out:
             if expected not in candidate_events(out):
                 return False
-            if token and event_accepts(out.event, token.subject(), expected) is not True:
+            if token and event_accepts(out.event, token.subject(), expected, token=True) is not True:
                 return False
         elif key in ('trigger', 'output'):
             endpoint = getattr(branch, key)
@@ -125,7 +125,7 @@ def _observe(a: Ability, probe: Probe, projection: str | None) -> bool | None:
     obs = Observation(port.event, {**facts, 'source': 'self'} if producer else facts, probe.objects)
     return conjunction(
         (
-            event_accepts(port.event, subject, projection if producer else None),
+            event_accepts(port.event, subject, projection if producer else None, token=facts.get('token')),
             obs.check(port, holder=facts.get('listener') if producer else 'self', producer=producer),
         )
     )

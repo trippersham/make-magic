@@ -41,6 +41,7 @@ EVENTS: dict[str, str] = {
             'explore',
             'permanent-attached',
             'permanent-destroyed',
+            'permanent-returned',
             'permanent-exerted',
             'permanent-transformed',
             'power-doubled',
@@ -210,6 +211,12 @@ def expand(branch: Branch) -> list[Branch]:
     elif event == 'permanent-destroyed' and root.origin == 'battlefield':  # CR 701.8a/c
         on_object('permanent-dies', 'Destruction must move this permanent to the graveyard.')
         on_object('permanent-leaves-battlefield', 'Destruction must remove this permanent from the battlefield.')
+    elif event == 'permanent-returned' and root.origin == 'battlefield':  # CR 603.6c
+        # A departure needs the exact permanent and its original zone, even for a paid return.
+        exit_port = root.model_copy(
+            update={'event': 'permanent-leaves-battlefield', 'ordinal': None, 'destination': None}
+        )
+        add(exit_port, 'The returned permanent must leave the battlefield.', same=True, quantity=branch.quantity)
     elif event == 'creature-fought':  # CR 701.14. Each authored participant is a potential victim.
         on_object(
             'damage-dealt',

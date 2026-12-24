@@ -30,9 +30,11 @@ there is no dedicated rule expansion. Keep representable operations and flag any
   deck output with an OR fragment covering just the permitted permanent types. For "any
   target" those permanent types are creature, planeswalker or battle.
   If a fixed printed amount is known, put the positive integer amount INSIDE this Event object.
-- On destroy, record possible permanent-dies with origin battlefield, affected permanent filter,
-  actor either unless restricted. This is conditional on destruction actually sending it to
-  the graveyard. Do not omit other results if destruction might be prevented.
+- On destroy, record permanent-destroyed with origin battlefield, the affected permanent filter
+  and actor either unless restricted. The reader derives possible death and departure.
+  Do not emit those consequences again. Preserve independently printed death triggers.
+- Return a permanent to hand with permanent-returned, origin battlefield and its object filter.
+  A return from a graveyard uses recursion-from-graveyard. Distinguish a payment from a result.
 - For Channel use one activated instruction with the full printed mana and `"discard":1` in cost when it requires discarding this card. Do not repeat payment Events as effects. Preserve printed restrictions and reductions in conditions.
 - A trigger that requires a tapped entrant needs `{"bind":{"tapped":true}}` on the trigger. Use `"relation":"same"` for an effect on that entrant. A new target needs its own selection. An effect sacrificing other objects excludes the source with `{"bind":{"object":{"ne":"$source"}}}` on the sacrifice output. Put that check in sacrifice_guards for an activation cost.
 - When the scoped rule lists standalone, use its keyword receipt even for static properties.
@@ -89,7 +91,8 @@ A trigger is an incoming Event. Omit it on activations, standalone effects and s
 Each effect contains output (Event, or null for a listener with no representable outcome or for populate).
 Optional effect fields only: investigate, property, relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
 added_ability, sacrifice_filter, mana (granted activation only), symbol, spell_filter.
-Use relation "same" for exactly the triggering object, "copy" for a selected spell copy, "independent"
+Use relation "same" for exactly the triggering object or the same player with matching actors,
+"copy" for a selected spell copy, "independent"
 for a separate participant or new token, "modify" for counter replacement. Otherwise omit it.
 Conditions never filter the subject. Where a necessary restriction is inexpressible, mark unsupported.
 
@@ -257,6 +260,9 @@ Do not expand reminder text as an ability of the creator.
   Use kind loyalty for a loyalty activation. Always identify the activation payment. When an
   activation only changes stats, keep ability-activated on self and flag the unrepresented effect.
   The reader uses this as an activation marker for listeners. It supplies no additional result.
+  Include every part of a compound activation price. For a tap, removal of a charge counter
+  from this artifact and return of that artifact to hand, cite tap, remove_counter "charge"
+  and return_permanent "t:artifact" together. Keep a printed count for a multiple return in conditions.
   If an action consumes several tokens, represent the selected sacrifice once with its type and
   sacrifice_token true. State the count in conditions. Keep other effects and flag missing details.
   Record any printed number of discards. A payment of several
@@ -311,8 +317,11 @@ For embedded actions, author one ordinary instruction per printed action or trig
 
 - Use player for mill, surveil, discover, amass-orcs, library-shuffled, ring-tempts, vote and mana-doubled. Preserve the player as actor. Use effect.quantity for fixed positive mill, surveil, discover, amass-orcs, adapt, became-monstrous or connive amounts. Keep X conditional. Skip zero surveil and zero connive. Use card-milled on the selected card only as a listener for specifically milled cards. Mill and surveil can both move a card to the graveyard.
 - Use the acting permanent for adapt, became-monstrous, connive and explore. The reader supplies possible counters and related actions. Preserve the printed restrictions, including no +1/+1 counters for Adapt or not already monstrous for Monstrosity. Explore does not imply a draw. For an action on the same object as the trigger, set relation same.
-- Select a deck card with fragment and origin for card-revealed, card-cloaked, card-manifested or card-played. Keep any permission, timing and price as conditions. Play can lead to a cast or land entry. A land placement alone cannot establish a play. A search-library result identifies the selected card. Keep explicit shuffle, reveal and placement as separate effects.
-- Use spell-countered for a spell going from stack to graveyard. For a spell or ability countered without that graveyard outcome, use spell-or-ability-countered and state explicit alternative results separately. Use permanent-destroyed with origin battlefield and actual permanent restrictions. The reader supplies a possible death and departure. Regeneration prohibitions create no shield. Use regeneration-shield only for a positive regeneration instruction.
+- Select a deck card with fragment and origin for card-revealed, card-cloaked, card-manifested or card-played. Keep any permission, timing and price as conditions. Play can lead to a cast or land entry. A land placement alone cannot establish a play. Keep explicit shuffle, reveal and placement as separate effects.
+- A search-library result selects a deck card with origin library. Its actor is the searching player,
+  even if the library belongs to someone else. A listener for a player searching uses subject player.
+  The reader exposes that action even if no card is found. Only a listener for the card found filters the card.
+- Use spell-countered for a spell going from stack to graveyard. For a spell or ability countered without that graveyard outcome, use spell-or-ability-countered and state explicit alternative results separately. Regeneration prohibitions create no shield. Use regeneration-shield only for a positive regeneration instruction.
 - Use creature-goaded or creature-suspected on the affected creature. Neither supplies an attack. For a fight use creature-fought on each actual participant with its own controller and filters. The reader supplies possible noncombat damage. Record permanent-exerted on the attacker under the printed optional cost. Use permanent-transformed for a transformation, never for entering transformed.
 - For permanent-attached select the recipient, with the attaching object and eligibility in evidence. Existing attachment is a constraint. Use equipment-unattached on the Equipment, or cost.unattach with an Equipment fragment for a price. Use exhaust-activated on self alongside the printed results of one priced activation with “Activate only once.” in conditions.
 - Use power-doubled on the affected creature or counters-doubled on the permanent with that kind of counter. A static damage replacement takes an effect with output null, property double-damage or triple-damage and effect.conditions naming its exact scope. This creates no independent damage.

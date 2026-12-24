@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal, Self
+import re
+from typing import Literal, NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -77,7 +78,12 @@ class Endpoint(_Record):
             raise ValueError('Only a type grant declares an additional subtype')
         if self.granted_type and self.subject not in ('deck', 'self'):
             raise ValueError('A type grant needs a holder or eligible deck objects')
-        if self.destination and self.event == 'search-library':
+        if self.event == 'permanent-returned':
+            if self.origin not in (None, 'battlefield') or self.destination not in (None, 'hand'):
+                raise ValueError('Returning a permanent moves it from the battlefield to hand')
+            if self.destination and self.origin != 'battlefield':
+                raise ValueError('An explicit return to hand needs a battlefield origin')
+        elif self.destination and self.event == 'search-library':
             if self.origin != 'library' or self.destination != 'hand' or self.subject != 'deck':
                 raise ValueError('A library search must select a card to put into hand')
         elif self.destination and (
@@ -198,6 +204,7 @@ class Branch(_Record):
             'discover',
             'amass-orcs',
             'counter-placed',
+            'permanent-returned',
             'draw-a-card',
             'lifegain',
             'life-loss-drain',
@@ -241,7 +248,10 @@ class Branch(_Record):
 
     @model_validator(mode='after')
     def check_direction(self) -> Self:
-        if self.relation in ('same', 'copy', 'modify'):
+        if self.relation == 'same' and self.trigger and self.trigger.subject == 'player':
+            if not self.output or self.output.subject != 'player' or self.trigger.actor != self.output.actor:
+                raise ValueError('The same player must have the same role at both endpoints')
+        elif self.relation in ('same', 'copy', 'modify'):
             if (
                 not self.trigger
                 or not self.output
@@ -289,8 +299,49 @@ class Branch(_Record):
         return self
 
 
+class PaymentBindings(NamedTuple):
+    """Participants verified against this activation, local to the reader."""
+
+    counter_on_self: bool = False
+    returned: Literal['self', 'deck', 'other'] = 'deck'
+    return_count: int | None = None
+
+
+def _counter_holder(clause: str, name: str | None) -> str | None:
+    """The typed cost removes one named counter from the holder (CR 122.1, 700.7)."""
+    match = re.fullmatch(r'Remove an? ([\w+/\u2212-]+) counter from this ([\w-]+)', clause)
+    return match[2] if match and match[1] == name else None
+
+
+def _return_subject(clause: str, fragment: str | None, holder: str | None) -> Literal['self', 'deck', 'other'] | None:
+    """Corroborate a typed return. Only a local antecedent can identify 'it'."""
+    match = re.fullmatch(r"Return (.+) to its owner['\u2019]s hand", clause)
+    if not match or fragment is None:
+        return None
+    obj = match[1]
+    if obj == 'it':
+        if not holder:
+            return None
+        obj = f'this {holder}'
+    who, _, noun = obj.partition(' ')
+    if who in ('a', 'an', 'another') and noun.endswith(' you control'):
+        noun = noun.removesuffix(' you control')
+    elif who != 'this':
+        return None
+    expected = '' if noun == 'permanent' else f't:{noun.casefold()}'
+    if not re.fullmatch(r'[\w-]+', noun) or fragment.casefold() != expected:
+        return None
+    if who == 'this':
+        return 'self'
+    return 'other' if who == 'another' else 'deck'
+
+
 def _price_corroborated(price: str, cost: Cost | None) -> bool:
-    """Veto missing activation costs on partial lines. Never derive a cost here.
+    return payment_bindings(price, cost) is not None
+
+
+def payment_bindings(price: str, cost: Cost | None, *, source_name: str | None = None) -> PaymentBindings | None:
+    """Check the supplied activation cost against its citation. Never derive a cost here.
 
     Check each printed requirement once (CR 602.1a). An extra payment
     could belong to the enclosing ability rather than a quoted one. The
@@ -299,11 +350,35 @@ def _price_corroborated(price: str, cost: Cost | None) -> bool:
     from pipeline.transforms.strategy.branch_coverage import self_discard_price
 
     if not cost:
-        return False
+        return None
     if price.startswith('Channel — ') or 'Discard this card' in price:
-        return self_discard_price(price, cost)
+        return PaymentBindings() if self_discard_price(price, cost) else None
+    if source_name and cost.remove_counter:
+        # CR 201.5 and 201.5c. Match the complete name before splitting on
+        # commas. A shorter citation must equal the full pre-comma name.
+        short = source_name.partition(',')[0]
+        price = re.sub(
+            rf'(?<= counter from )(?:{re.escape(source_name)}|{re.escape(short)})(?=, |$)',
+            'this permanent',
+            price,
+        )
     remaining = set(cost.model_dump(exclude_defaults=True)) - {'sacrifice_token'}
-    for part in price.split(', '):
+    bindings = PaymentBindings()
+    for clause in price.split(', '):
+        # An antecedent cannot cross a comma or an intervening payment.
+        part, joined, tail = clause.partition(' and return ')
+        holder = None
+        if part.startswith('Remove '):
+            holder = _counter_holder(part, cost.remove_counter)
+            if not holder or 'remove_counter' not in remaining:
+                return None
+            remaining.remove('remove_counter')
+            bindings = bindings._replace(counter_on_self=True)
+            if not joined:
+                continue
+            part = f'Return {tail}'
+        elif joined:
+            return None
         if part == cost.mana:
             field = 'mana'
         elif part == '{T}':
@@ -312,15 +387,15 @@ def _price_corroborated(price: str, cost: Cost | None) -> bool:
             field = 'sacrifice_self'
             if ' and ' in part:
                 if 'sacrifice' not in remaining:
-                    return False
+                    return None
                 remaining.remove('sacrifice')
         elif part.startswith('Sacrifice '):
             field = 'sacrifice'
         elif part.startswith('Discard '):
             if part.startswith(('Discard a ', 'Discard an ')) and cost.discard != 1:
-                return False
+                return None
             if part.startswith('Discard two ') and cost.discard != 2:
-                return False
+                return None
             field = 'discard'
         elif part == f'Pay {cost.life} life':
             field = 'life'
@@ -334,14 +409,22 @@ def _price_corroborated(price: str, cost: Cost | None) -> bool:
             field = 'unattach'
         elif part.startswith('Tap '):
             field = 'tap_permanent'
-        elif part.startswith('Remove ') and cost.remove_counter and cost.remove_counter in part:
-            field = 'remove_counter'
+        elif part.startswith('Return '):
+            pair = re.fullmatch(r"Return two ([\w-]+)s you control to their owner['\u2019]s hand", part)
+            if pair:
+                part = f"Return a {pair[1]} you control to its owner's hand"
+                bindings = bindings._replace(return_count=2)
+            subject = _return_subject(part, cost.return_permanent, holder)
+            if not subject:
+                return None
+            bindings = bindings._replace(returned=subject)
+            field = 'return_permanent'
         else:
-            return False
+            return None
         if field not in remaining:
-            return False
+            return None
         remaining.remove(field)
-    return not remaining
+    return None if remaining else bindings
 
 
 def _independent_result(b: Branch, source: str, modern: bool) -> bool:

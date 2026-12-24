@@ -238,9 +238,36 @@ affordability or prove all filters and quantities. An independently cited
 scheduled Investigate command can survive an unsupported sibling when its
 phase and complete variable restriction are present. A phase alone is insufficient.
 
+### Where a mechanical claim is evaluated
+
+Keep the printed operation, its required payments and expected listeners in
+[one example](../pipeline/pipeline/transforms/strategy/tests/event_expectations.py).
+Check each stage separately. An instruction score compares the admitted
+operations. Use the [listener tests](../pipeline/pipeline/transforms/strategy/tests/test_event_expectations.py)
+to verify what the assembled graph can explain. They read back saved synthetic
+instructions and check both eligible and forbidden participants.
+
+| Printed operation | Consequence to verify | Control |
+|---|---|---|
+| Destroy a target artifact | If that permanent reaches the graveyard it dies and leaves the battlefield. A card can also trigger graveyard entry. | The target must be an artifact. A token can die without being a card. Regeneration can replace destruction. |
+| Return a permanent to hand | Its departure retains the affected object, source zone and payment. | Returning a card from a graveyard to hand cannot trigger a battlefield departure. |
+| Search a library | The searching player can trigger an ability even if the search finds nothing. A second listener can select the eligible card. | Several eligible cards still represent one search. A different player's search cannot supply a restricted listener. |
+| Tap, remove a counter and return the same permanent | The activation, each payment and the result share a holder and price. | Another permanent of the same type cannot pay a self-return. Omitting a required cost withholds the dependent result. |
+
+For `relation="same"` on player Events, follow `graph.downstream(path)`.
+It carries the witnessed role through successive effects. The opponent role
+expresses a possible opponent. It cannot identify an individual in a multiplayer
+game. Count actions by action ID. Multiple eligible objects, roles or conditional
+consequences do not supply additional activations.
+
+The [regressions](../pipeline/pipeline/transforms/strategy/tests/test_graph_consumers.py)
+and [payment controls](../pipeline/pipeline/transforms/strategy/tests/test_return_payment.py)
+use the same offline consumer. Their scope ends at mechanical possibility.
+Inference quality needs separate evaluation against unseen source text.
+
 ### Admission and rule evidence
 
-Extraction version 10 accepts complete printed keyword clauses. Derivation version 9
+Extraction version 11 accepts complete printed keyword clauses. Derivation version 10
 binds the action, its payment, and each affected object. Refresh older extractions
 explicitly. A normal graph read remains offline. Use an isolated store for replay.
 

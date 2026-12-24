@@ -24,7 +24,6 @@ def event_kinds() -> dict[str, str]:
     events = {
         'card-cycled': 'object',
         'investigate': 'player',
-        'permanent-returned': 'object',
         'equipment-unattached': 'object',
     }
     for family in FAMILIES:

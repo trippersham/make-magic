@@ -76,6 +76,7 @@ def fresh(record: CardRecord, data: dict) -> bool:
     return (
         record.extraction_version == machine_vocab.EXTRACTION_VERSION
         and record.oracle_id == data['oracle_id']
+        and record.source_name in (None, data['name'])
         and record.lines == data['lines']
         and record.fingerprint == fingerprint(data)
     )
@@ -110,13 +111,13 @@ def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Ex
     else:
         try:
             raw = Instructions.model_validate(answer.model_dump())
-            result, missing = review(raw.compile(lines), lines, events)
+            result, missing = review(raw.compile(lines, source_name=data['name']), lines, events)
         except ValueError:
             repaired = recover(answer, lines, events)
             if repaired is None:
                 raise
             raw = repaired
-            result, missing = review(raw.compile(lines), lines, events)
+            result, missing = review(raw.compile(lines, source_name=data['name']), lines, events)
 
     # Neither omissions nor quarantined claims may displace current evidence.
     current = path.exists() and fresh(CardRecord.model_validate_json(path.read_bytes()), data)
@@ -160,6 +161,7 @@ def _materialize(
 
     record = CardRecord(
         oracle_id=data['oracle_id'],
+        source_name=data['name'],
         fingerprint=fingerprint(data),
         lines=lines,
         model_id=author,
