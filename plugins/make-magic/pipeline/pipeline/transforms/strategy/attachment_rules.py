@@ -1,9 +1,10 @@
-"""Static evidence for a possible attachment between two specific objects."""
+"""Static targeting and attachment restrictions on specific objects."""
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 
 from pipeline.transforms.strategy.bindings import conjunction
+from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.corpus_properties import enchant_eligible, property_fragment
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, ActionId, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
@@ -20,21 +21,30 @@ class AttachmentRules:
         holders: Mapping[AbilityKey, str] | None = None,
     ):
         self._holders = holders or {}
+        self._selectors: dict[tuple[ActionId, str | None, str], list[Endpoint]] = defaultdict(list)
         self._attach_actions: set[ActionId] = set()
         self._missing_enchant = set(missing_enchant)
         self._enchant: dict[str, list[Ability]] = defaultdict(list)
         self._attach: dict[str, list[Ability]] = defaultdict(list)
         self._protection: dict[str, list[Ability]] = defaultdict(list)
         self._shroud: set[str] = set()
+        self._hexproof: dict[str, bool] = {}
         self._moves: list[Ability] = []
         for ability in abilities:
             if ability.property_name == 'shroud':
                 self._shroud.add(ability.object_id)
+            if ability.property_name == 'hexproof':
+                unconditional = (ability.source_clause or '').casefold() == 'hexproof' and not (
+                    ability.conditions or ability.trigger or ability.granted_by
+                )
+                self._hexproof[ability.object_id] = self._hexproof.get(ability.object_id, False) or unconditional
             if ability.property_name == 'enchant':
                 self._enchant[ability.object_id].append(ability)
             if ability.property_name == 'protection':
                 self._protection[ability.object_id].append(ability)
             port = ability.output
+            if port and port.event == 'became-target' and port.subject == 'deck' and ability.action_id is not None:
+                self._selectors[ability.action_id, ability.mode, port.fragment].append(port)
             if port and port.event == 'permanent-attached':
                 self._attach[ability.object_id].append(ability)
                 if ability.action_id is not None:
@@ -48,6 +58,11 @@ class AttachmentRules:
                     and any(g.slot == 'attachment' and g.fragment and g.snapshot == 'objects' for g in port.guards)
                 ):
                     self._moves.append(ability)
+
+    def selectors_for(self, ability: Ability, fragment: str) -> list[Endpoint]:
+        if ability.action_id is None:
+            return []
+        return self._selectors.get((ability.action_id, ability.mode, fragment), [])
 
     def relative_to_holder(self, ability: Ability, actor: str | None) -> str | None:
         """A token's own restrictions use the controller on the creation route."""
@@ -65,6 +80,44 @@ class AttachmentRules:
     def targeted_allowed(self, recipient_id: str) -> bool:
         """CR 702.18a. Shroud bars targeting but does not break an existing attachment."""
         return recipient_id not in self._shroud
+
+    def target_legal(
+        self, recipient_id: str, *, source: dict | None, controller: str, object_controller: str
+    ) -> bool | None:
+        """Check admitted restrictions on a target. Both controllers use the same frame.
+
+        Use 'you' and 'opponent' for resolved controllers. An external action can
+        lack source characteristics even when its controller is known.
+        """
+        if not recipient_id.strip():
+            return None
+        if not self.targeted_allowed(recipient_id):
+            return False
+        hexproof: bool | None = True
+        if recipient_id in self._hexproof:
+            # CR 702.11b-d. Qualified or contingent hexproof needs further evidence.
+            hexproof = None
+            if controller in ('you', 'opponent') and object_controller in ('you', 'opponent'):
+                if controller == object_controller:
+                    hexproof = True
+                elif self._hexproof[recipient_id]:
+                    return False
+        # CR 702.16b. The actual targeting source supplies the relevant qualities.
+        return conjunction((hexproof, self._protection_allows(recipient_id, source)))
+
+    def _protection_allows(self, recipient_id: str, source: dict | None) -> bool | None:
+        """Evaluate each cited protection quality against the relevant source."""
+        restrictions = self._protection.get(recipient_id, ())
+        if source is None:
+            return None if restrictions else True
+        checks: list[bool | None] = []
+        for protection in restrictions:
+            try:
+                excluded = compile_fragment(property_fragment(protection))(source)
+            except ValueError:
+                excluded = None
+            checks.append(None if excluded is None else not excluded)
+        return conjunction(checks)
 
     def legal(
         self,
@@ -117,12 +170,7 @@ class AttachmentRules:
             checks.append(False if recipient is None else compile_fragment('t:creature')(recipient))
 
         # CR 702.16c-d. Protection applies even if a third party moves the attachment.
-        for protection in self._protection.get(recipient_id, ()):
-            try:
-                excluded = compile_fragment(property_fragment(protection))(attachment)
-            except ValueError:
-                excluded = None
-            checks.append(None if excluded is None else not excluded)
+        checks.append(self._protection_allows(recipient_id, attachment))
         return conjunction(checks)
 
     def eligible(
@@ -153,7 +201,9 @@ class AttachmentRules:
         legal = self.legal(source, attachment, recipient, recipient_id=recipient_id, actor=actor, token=token)
         if legal is False:
             return False, ()
-        targetable = self.targeted_allowed(recipient_id)
+        own_target = self.target_legal(
+            recipient_id, source=attachment, controller='you', object_controller=actor or 'either'
+        )
         accepted: list[Ability] = []
         own = self._attach.get(source, ())
         equipment = compile_fragment('t:equipment')(attachment)
@@ -161,7 +211,7 @@ class AttachmentRules:
             return None, ()
         # CR 303.4a. One cast uses every Enchant clause. The graph cites
         # the first clause for the entry and legal() checks them all.
-        if not equipment and targetable:
+        if not equipment and own_target is True:
             accepted.append(self._enchant[source][0])
 
         facts = {
@@ -177,7 +227,7 @@ class AttachmentRules:
         objects = {source: attachment, recipient_id: recipient}
         # CR 702.6c-d. Equip actions are alternatives. Other attachment
         # outputs need separate evidence of which object they move.
-        unknown = bool(equipment and not own)
+        unknown = bool(equipment and not own) or (not equipment and own_target is None)
         for action in (*own, *self._moves):
             port = action.output
             if not port:
@@ -189,7 +239,7 @@ class AttachmentRules:
             elif action.keyword_rule != 'equip':
                 unknown = True
                 continue
-            elif not targetable:
+            elif own_target is False:
                 continue
             elif action.holder:
                 # Token endpoints use the maker's frame. Here the actor is
@@ -201,9 +251,10 @@ class AttachmentRules:
                 continue
             # Outside movements lack per-role targeting evidence.
             uncertain_target = outside and (
-                (port.subject != 'self' and not targetable) or not self.targeted_allowed(source)
+                (port.subject != 'self' and not self.targeted_allowed(recipient_id))
+                or not self.targeted_allowed(source)
             )
-            if match is None or legal is None or uncertain_target:
+            if match is None or legal is None or uncertain_target or (not outside and own_target is None):
                 unknown = True
             else:
                 accepted.append(action)

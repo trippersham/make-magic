@@ -87,6 +87,13 @@ def test_keyword_reaches_only_matching_listener(tmp_path, name, clause, bad, hol
         Hit=[action(end('draw-a-card', 'player'), trigger=end(event, subject, actor=actor))],
         Miss=[action(end('draw-a-card', 'player'), trigger=miss)],
     )
+    if name == 'ward':
+        cards.append(card('Aim', 'Instant', 'Tap target creature.'))
+        author.answers['Aim'] = [
+            action(
+                end('became-target', 'deck', 't:creature', 'opponent', origin='battlefield'), kind='spell', targets=True
+            )
+        ]
     g = read(tmp_path, cards, author)
     assert not g.incomplete
     assert {p.target.card for p in g.paths if p.source.keyword_rule == name and p.event == event} == {'Hit'}
@@ -324,8 +331,11 @@ def test_ward_distinguishes_a_spell_from_an_ability(tmp_path):
         Ability=end('ability-countered', 'any', actor='opponent'),
         Mine=end('spell-countered', 'any', actor='you'),
     )
-    assert {p.target.card for p in g.paths} == {'Spell', 'Ability'}
-    assert all('{3}' in ' '.join(p.conditions) and p.source.cost is None for p in g.paths)
+    # No targeting action in this deck. The two conditional outcomes
+    # remain available, without inventing a spell or ability to counter.
+    assert not g.paths
+    assert {a.mode for a in g.abilities if a.keyword_rule == 'ward' and a.mode} == {'spell', 'ability'}
+    assert all('{3}' in ' '.join(a.conditions) and a.cost is None for a in g.abilities if a.keyword_rule == 'ward')
 
 
 @pytest.mark.parametrize(

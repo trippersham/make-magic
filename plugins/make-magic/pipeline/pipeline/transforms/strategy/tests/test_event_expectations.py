@@ -62,6 +62,12 @@ def deck(case: Case, checks: list[Observation]):
         tap = end('became-tapped', 'deck', 't:creature', 'either')
         answers['Spell'] = [action(tap, kind='spell')]
         answers['Scout'] = [action(tap, kind='activated', cost={'mana': '{1}'}, targets=True, moves_library=False)]
+        if case.name == 'became-target':
+            for key in ('Spell', 'Scout'):
+                answers[key][0]['targets'] = True
+                answers[key][0]['effects'].append(
+                    {'output': end('became-target', 'deck', 't:creature', 'opponent', origin='battlefield')}
+                )
     return cards, Author(**answers)
 
 

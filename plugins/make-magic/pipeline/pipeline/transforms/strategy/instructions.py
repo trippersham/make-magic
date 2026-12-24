@@ -18,6 +18,7 @@ from pipeline.transforms.strategy.card_rules import (
     Endpoint,
     Extraction,
     PaymentBindings,
+    RequiredEvent,
     _price_corroborated,
     payment_bindings,
 )
@@ -55,6 +56,7 @@ class Effect(_Input):
     added_ability: RuleId | None = None
     relation: Literal['same', 'copy', 'independent', 'modify'] | None = None
     conditions: list[str] = Field(default_factory=list)
+    requires: RequiredEvent | None = None
     sacrifice_filter: str | None = Field(default=None, min_length=1)
     mana: Mana | None = None
     symbol: Symbol | None = None
@@ -95,6 +97,7 @@ class Instruction(_Input):
     sacrifice_token: bool | None = None
     sacrifice_guards: list[Guard] = Field(default_factory=list, max_length=8)
     conditions: list[str] = Field(default_factory=list, max_length=16)
+    requires: RequiredEvent | None = None
     keyword: KeywordUse | None = None
     # Only an actual quoted ability can have its own source within this paragraph.
     source_clause: str | None = Field(default=None, min_length=1)
@@ -125,6 +128,12 @@ class Instruction(_Input):
         if self.casting and (self.kind != 'spell' or self.trigger):
             raise ValueError('An additional casting cost requires a spell without a trigger')
         for effect in self.effects:
+            if (
+                effect.output
+                and effect.output.event == 'became-target'
+                and (self.targets is False or (self.kind == 'spell' and self.trigger))
+            ):
+                raise ValueError('A permanent target needs a consistent targeting action')
             if self.casting:
                 if (effect.line or 0) <= self.line and (effect.output or effect.rule or effect.line):
                     raise ValueError('Cite the effect line after the casting cost')
@@ -191,6 +200,53 @@ class Instruction(_Input):
                 )
             ):
                 raise ValueError('A missing trigger must cite a separate alternative on a partial modal header')
+
+    def _check_requirements(self, lines: list[str]) -> None:
+        """Verify literal evidence within its printed ability. Only the author selects the Event."""
+        from pipeline.transforms.strategy.corpus_rules import _printed
+
+        def body(line: int) -> str:
+            if line > len(lines):
+                raise ValueError('A prior Event needs a numbered source line')
+            if self.source_clause:
+                if line != self.line:
+                    raise ValueError('A quoted requirement cannot cross lines')
+                return _printed(self.source_clause).casefold()
+            # An enclosing action cannot borrow a grant or its reminder text.
+            return '"'.join(_printed(lines[line - 1]).split('"')[::2]).casefold()
+
+        def cite(required: RequiredEvent, conditions: list[str], source: str) -> None:
+            if required.window != 'this-turn':
+                raise ValueError('Only the shared counter-use rule can supply a holder requirement')
+            clause = required.clause.casefold().removesuffix('.')
+            # A citation may include the introductory "if" or start just after it.
+            # Never accept a suffix that silently drops the participant or a filter.
+            before, found, after = source.partition(clause)
+            if (
+                not found
+                or not clause.endswith(' this turn')
+                or ('if ' not in clause and not before.endswith('if '))
+                or (after and after[0] not in ',.')
+                or clause not in {c.casefold().removesuffix('.') for c in conditions}
+            ):
+                raise ValueError('Cite the printed prior Event condition at its own scope')
+
+        header = body(self.line)
+        schedule = header.partition(', ')[0].rpartition(' — ')[2]
+        if schedule.startswith('at '):
+            if self.trigger or schedule not in {c.casefold() for c in self.conditions}:
+                raise ValueError('A prior Event cannot replace the printed schedule')
+        elif not self.trigger and (self.kind == 'triggered' or schedule.startswith(('when ', 'whenever '))):
+            raise ValueError('A prior Event cannot supply the trigger')
+        if self.requires:
+            cite(self.requires, self.conditions, header)
+        for effect in self.effects:
+            if not (self.requires or effect.requires):
+                continue
+            if not effect.output or effect.output.event == 'ability-activated':
+                raise ValueError('A prior Event must qualify an outcome')
+            if effect.requires:
+                cite(effect.requires, effect.conditions, body(effect.line or self.line))
 
     def payments(self, keyword_rule: str | None = None, *, bindings: PaymentBindings | None = None) -> list[Endpoint]:
         """CR 107.5, 118.3b, 701.9a and 701.21a. A cost can act on several objects."""
@@ -318,6 +374,8 @@ class Instruction(_Input):
         source_name: str | None = None,
     ) -> list[Branch]:
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
+        if self.requires or any(e.requires for e in self.effects):
+            self._check_requirements(lines or [])
         keyword = self.keyword or cycling_receipt(self, lines)
         if keyword:
             if keyword.clause is not None:
@@ -455,6 +513,15 @@ class Instruction(_Input):
         payment_conditions = [*self.conditions, *detail] if payment_only else self.conditions
         if payment and payment.additional:
             payment_conditions = [*payment_conditions, payment.additional.condition]
+        # A legacy targeting trigger can leave the restriction on the
+        # targeting action in prose. Gate its payments as well as its results.
+        unspecified = bool(
+            self.trigger
+            and self.trigger.event == 'became-target'
+            and not keyword_rule
+            and not any('targeting_kind' in g.bind for g in self.trigger.guards)
+        )
+        uncertain = unspecified and bool(self.conditions)
         branches = [
             Branch(
                 line=self.line,
@@ -471,6 +538,8 @@ class Instruction(_Input):
                 kind=kind,
                 is_mana_ability=mana_ability,
                 conditions=payment_conditions,
+                requires=(self.requires,) if self.requires else (),
+                unqualified_target=uncertain,
             )
             for i, port in enumerate(payments, 1)
         ]
@@ -523,6 +592,9 @@ class Instruction(_Input):
                     keyword_rule=keyword_rule,
                     added_ability=e.added_ability,
                     conditions=[*self.conditions, *e.conditions],
+                    requires=tuple(r for r in (self.requires, e.requires) if r),
+                    unqualified_target=uncertain
+                    or bool(unspecified and e.conditions and self.trigger and not self.trigger.guards),
                     cost=cost,
                     mana=e.mana,
                     production=ManaProduction(symbol=e.symbol, spell_filter=e.spell_filter) if e.symbol else None,
@@ -708,9 +780,11 @@ class CardRecord(_Input):
             or b.roll_range
             or b.incomplete_alternatives
             or b.activation
+            or b.requires
+            or b.unqualified_target
             for b in self.raw.branches
         ):
-            raise ValueError('Archived branches cannot supply keyword, casting or mana classifications')
+            raise ValueError('Archived branches cannot supply keyword, casting, mana or prerequisite classifications')
         return self
 
     @cached_property

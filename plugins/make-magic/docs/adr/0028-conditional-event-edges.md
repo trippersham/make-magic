@@ -96,11 +96,69 @@ These checks cover supported object bindings. They do not infer a missing
 target, resolve arbitrary changes of control, or determine a player's choice.
 The deck walk retains the existing player roles. It cannot distinguish two
 specific opposing seats. Unsupported Fortification and Reconfigure cases
-remain unresolved. The author uses extraction version 12 and derivation
-version 11. Refresh stale records explicitly. Replaying earlier answers tests
+remain unresolved. The author uses extraction version 13 and derivation
+version 12. Refresh stale records explicitly. Replaying earlier answers tests
 the reader independently of changes to the author prompt.
 
 Run the offline cases in `tests/test_attachment_{rules,paths,participants}.py`.
+
+## A target and the action selecting it
+
+Keep CardAttributes and Events as the graph nodes. The join binds the targeting action,
+its controller, the selected permanent and that permanent's controller together.
+A source-relative restriction must hold for the same assignment as the listener.
+`opposing_targeters` explicitly sets the perspective of the selected sources for a
+targeting comparison. No card silently becomes an opponent's action in a deck walk.
+An actor-preserving result on a player follows the targeting controller. A result on
+the same object follows the selected permanent.
+
+Use an authored `became-target` output, or the shared Equip activation or Aura cast
+rule. An effect on a permanent alone does not prove targeting. A cast-only listener
+needs a cast spell. A redirect requires an eligible original action. A redirector's
+own cost and controller cannot supply that action. Check Shroud, unconditional Hexproof
+and supported protection qualities on the selected object. An unknown protection
+quality stays unresolved. Recheck the selection on matching battlefield results of the
+same action and mode, including a derived death. This join uses the exact printed
+selector fragment. It cannot establish arbitrary identity across different selectors.
+
+Ward triggers on the targeting action. Its counter requires that same action, a compatible
+kind, a counterable object and an unpaid Ward cost. A copy can be countered without
+putting a card in the graveyard. Direct queries and downstream traversal use the same
+bound action. There is no generic Ward output on every spell in the deck. Unsupported
+external actions cannot be named as deck objects.
+
+## Earlier Events can enable an outcome
+
+Use `requires` on the instruction for a shared prerequisite, including the activation
+payment, or on an effect for a local prerequisite. Each authored scope allows one positive
+earlier Event in the current turn. Preserve its exact printed clause and the trigger
+or schedule separately. Validate the citation against the owning ability. The clause
+never selects an Event or passes a predicate at traversal time. Extraction supplies the
+participant, actor, fragment and applicable zone or token restriction.
+
+`ConditionalGraph.requirements` exposes potential suppliers and unresolved candidates
+separately for each dependent branch. Creating a token can support an end-step draw.
+It does not fire that draw. A prerequisite cannot start a relay. One eligible supplier
+does not establish a printed threshold, actual payment, order of play or probability.
+Absence of a supplier in the deck cannot rule out an external occurrence. For a
+restriction on the selected object itself use the participant guard. A cast-entry guard
+can distinguish native cast entry from direct placement without tracking a game.
+
+For a recognized counter win on the holder, reuse the existing counter-use and
+counter-kind checks on the admitted win ability. Derive an `on-holder` requirement
+for `counter-placed` with that kind on that same permanent. This requirement can
+span turns. Only the reader can create it. Preserve the threshold in the cited
+source. A placement may contribute to it, and proliferate may add to an existing
+counter. Neither establishes a win. Unknown kinds and other goal wordings still
+need separate evidence.
+
+Conditions outside these checks remain visible and conditional. A surviving output
+alone cannot demonstrate complete coverage. A verification obligation can require
+the exact prior inputs, including an empty list when none should exist. Omit that
+field to preserve older comparisons. Test dropping a requirement while keeping
+its prose, changing the actor and inventing a direct trigger independently.
+
+Run the offline cases in `tests/test_{targeting,target_permissions,prior_events,required_event_contract}.py`.
 
 ### How a branch reaches the engine report
 

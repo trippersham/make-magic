@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import re
-from typing import Literal, NamedTuple, Self
+from dataclasses import replace
+from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec, definitions
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.event_evidence import Observation
 
 TYPED_ENTRY_EVENTS = ('creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield')
 BATTLEFIELD_ENTRY_EVENTS = ('permanent-enters-battlefield', *TYPED_ENTRY_EVENTS)
@@ -108,6 +112,58 @@ class Endpoint(_Record):
         return self
 
 
+class RequiredEvent(_Record):
+    """A contributor to an earlier Event requirement. It never fires the ability."""
+
+    endpoint: Endpoint
+    window: Literal['this-turn', 'on-holder']
+    clause: str = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def check_input(self) -> Self:
+        from pipeline.transforms.strategy.assets import load_assets
+        from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS
+
+        port = self.endpoint
+        if self.window == 'on-holder':
+            if (
+                port.event != 'counter-placed'
+                or port.subject != 'self'
+                or port.actor != 'either'
+                or len(port.guards) != 1
+                or not isinstance(port.guards[0].bind.get('counter_kind'), str)
+                or len(port.guards[0].bind) != 1
+            ):
+                raise ValueError('An on-holder requirement needs a counter kind and the same recipient')
+            return self
+        if port.event not in EXTRA_EVENTS and port.event not in load_assets().events:
+            raise ValueError(f'Unknown Event {port.event!r}')
+        if port.subject in ('deck', 'created') or port.model_dump(
+            exclude={'event', 'subject', 'actor', 'fragment', 'origin', 'token'}, exclude_defaults=True
+        ):
+            raise ValueError('A prior Event needs a single input participant without counts or additional roles')
+        if port.event in ('permanent-dies', 'permanent-sacrificed', 'permanent-leaves-battlefield') and (
+            port.subject == 'player' or port.origin not in (None, 'battlefield')
+        ):
+            raise ValueError('A departing permanent must come from the battlefield')
+        if port.origin and (port.subject == 'player' or port.event == 'token-created'):
+            raise ValueError('A player or newly created token has no origin zone')
+        if port.event == 'token-created' and port.token is False:
+            raise ValueError('A token creation cannot require a nontoken')
+        return self
+
+    def compatible(
+        self, observation: Observation, *, holder: str | None = None, earlier_this_turn: bool | None = None
+    ) -> bool | None:
+        """Test the participant and window. This never establishes a threshold or a game state."""
+        if self.window == 'on-holder':
+            return observation.check(self.endpoint, holder=holder)
+        if observation.facts.get('actor') not in ('you', 'opponent'):
+            observation = replace(observation, facts={**observation.facts, 'actor': None})
+        window = earlier_this_turn if isinstance(earlier_this_turn, bool) else None
+        return conjunction((observation.check(self.endpoint, holder=holder), window))
+
+
 class Branch(_Record):
     """One pairing on a numbered Oracle line. Parallel branches can share that line."""
 
@@ -123,6 +179,8 @@ class Branch(_Record):
     output: Endpoint | None
     relation: Literal['same', 'copy', 'independent', 'modify'] | None = None
     conditions: list[str] = Field(default_factory=list, max_length=16)
+    requires: tuple[RequiredEvent, ...] = ()
+    unqualified_target: bool = False
 
     rule: RuleId | None = None
     token_card: TokenSpec | None = None
@@ -248,7 +306,16 @@ class Branch(_Record):
 
     @model_validator(mode='after')
     def check_direction(self) -> Self:
-        if self.relation == 'same' and self.trigger and self.trigger.subject == 'player':
+        if (
+            self.relation == 'same'
+            and self.trigger
+            and (
+                self.trigger.subject == 'player'
+                or (self.trigger.event == 'became-target' and self.output and self.output.subject == 'player')
+            )
+        ):
+            # On a targeting Event the actor denotes the spell or ability's
+            # controller. A result on that player follows the actor, not the permanent.
             if not self.output or self.output.subject != 'player' or self.trigger.actor != self.output.actor:
                 raise ValueError('The same player must have the same role at both endpoints')
         elif self.relation in ('same', 'copy', 'modify'):
@@ -595,6 +662,6 @@ class Extraction(_Record):
                     ' | ' in lines[i - 1] for i in (header, branch.line)
                 ):
                     raise ValueError('Mode header cannot belong to another face')
-            for endpoint in (branch.trigger, branch.output):
+            for endpoint in (branch.trigger, branch.output, *(r.endpoint for r in branch.requires)):
                 if endpoint and endpoint.event not in events:
                     raise ValueError(f'Unknown Event {endpoint.event!r}')
