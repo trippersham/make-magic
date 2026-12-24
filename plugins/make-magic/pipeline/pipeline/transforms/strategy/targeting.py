@@ -24,12 +24,13 @@ class Targeting:
     cast: bool | None
     counterable: bool | None
     opposing_source: bool = False
+    redirected: bool = False
 
     def facts(self, source: str) -> dict:
         facts: dict = {
             'targeting_controller': self.controller,
             'object_controller': self.object_controller,
-            'redirected': self.external,
+            'redirected': self.external or self.redirected,
             'targeting_cast': self.cast,
             'counterable': self.counterable,
         }

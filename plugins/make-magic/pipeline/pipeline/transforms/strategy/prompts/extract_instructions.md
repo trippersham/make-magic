@@ -85,13 +85,17 @@ Set instruction kind for every mana source and activation. Allowed values are ac
 triggered, delayed (delayed trigger), spell (direct spell effect), upkeep-payment (adding mana itself
 pays cumulative upkeep). Put a phase trigger or a delay in instruction conditions when there is no
 matching Event. Use trigger only for the actual cause of the effect. A selected spell does not
-trigger a later payment. For activations and triggers set targets to true if the ability requires targets
-(even "up to one target"), else false. For activated abilities set moves_library to true if the cost
+trigger a later payment. For every spell, activation and trigger give kind and targets.
+Set targets true even for optional targets, false for no targets (including sweeps).
+On the instruction set single_target true for exactly one required target, false for multiple required
+targets. Omit it for optional, variable or unknown counts. Count selections, not results.
+Only for an actual player target set target_player to you, opponent or either (including "any target").
+A player affected without targeting does not count. For activated abilities set moves_library to true if the cost
 or effect moves cards to or from a library, else false. The reader determines mana ability status.
 A trigger is an incoming Event. Omit it on activations, standalone effects and static grants.
 
-Each effect contains output (Event, or null for a listener with no representable outcome or for populate).
-Optional effect fields only: requires, investigate, property, relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
+Each effect contains output (Event, or null for a listener with no representable outcome, for populate or for changing targets).
+Optional effect fields only: response, requires, investigate, property, relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
 added_ability, sacrifice_filter, mana (granted activation only), symbol, spell_filter.
 Use relation "same" for exactly the triggering object or the same player with matching actors,
 "copy" for a selected spell copy, "independent"
@@ -220,7 +224,7 @@ For "{T}, Pay 1 life: Draw a card." the complete response is
   Keep every other result of the same spell in that effects array. Never split a payment into a separate
   instruction, attach it to an independent trigger or repeat a payment as an effect. Never include the
   printed mana cost. For a fixed optional additional cost use casting "optional" on its paid route.
-- Use cost.additional alone for the payments below. Keep printed variables symbolic. If additional.effect is present, cite the same result line in effects. For a stat change or retargeting without an Event, use {"line":2,"output":null} and list that result line in unsupported. Preserve the payment.
+- Use cost.additional alone for the payments below. Keep printed variables symbolic. If additional.effect is present, cite the same result line in effects. For a stat change without an Event, use {"line":2,"output":null} and list that result line in unsupported. Preserve the payment.
 - For mandatory X life or X sacrifices use casting "additional". Tie X to the printed stat change or number of targets to destroy. Example costs are {"additional":{"life":"X","effect":{"line":2,"fragment":"t:creature","modifier":"-X/-X"}}} and {"additional":{"sacrifice":"t:creature","count":"X","effect":{"line":2,"targets":"X"}}}. Use permanent-destroyed for the possible destruction result. Never substitute a fixed quantity.
 - For a required choice of life or mana use casting "additional" and {"additional":{"one_of":{"life":5,"mana":"{2}"}}}. Give both printed options. Do not choose one.
 - For optional exile of any number of cards of one color from hand use casting "optional". An example cost is {"additional":{"exile_from_hand":"c:w","count":"N","reduce_generic_each":2,"effect":{"line":2,"max_mana_value":"X"}}}. N may be zero. The generic reduction applies per card. X in the mana cost sets the target limit independently. Use card-exiled for the targeted exile result.
@@ -393,8 +397,21 @@ subject self for this holder, and {"bind":{"targeting_kind":"spell","targeting_c
 Casting differs from copying, activating and changing a target. Use {"bind":{"targeting_cast":false}}
 on a copy's targeting output. If the targeting spell itself cannot be countered include
 {"bind":{"counterable":false}} on its targeting output and cite that restriction. Ward may still trigger.
-If a spell or ability redirects a target without specifying a new permanent, do not invent a target.
-On a redirection to this permanent use became-target with subject self, actor either for an unrestricted
+For a response selecting one spell or ability on the stack, use targets true and single_target true.
+Keep the responder's kind and full cost. Put response on its effect. Cite the exact printed command
+in response.clause including punctuation, excluding the activation price and colon. Set response.kind
+to spell, ability or either for the original action. Its targets are not the responder's targets.
+- To change a target or choose new legal targets freely, use output null and
+  {"operation":"change","kind":"either","clause":"Choose new targets for target spell or ability."}
+  in response. Add single_only true only if the original must have a single target.
+- To counter based on what the original targets, use operation counter. Set controlled to the fragment
+  for a permanent you control ("" for any permanent, "t:creature" for a creature). Omit it without
+  that alternative. Set protects_you true if targeting you qualifies. Keep BOTH alternatives when printed.
+  Keep output subject deck, origin stack, actor either unless restricted, fragment "" for an unrestricted
+  stack object. Use spell-countered, ability-countered or spell-or-ability-countered matching response.kind.
+  Omit response on ordinary counters. Never replace a target restriction with a generic counter.
+These responses need no unsupported flag. Do not invent a trigger, permanent target or player target.
+On a redirection to this permanent omit response and use became-target with subject self, actor either for an unrestricted
 original spell or ability, and {"bind":{"redirected":true}}. Preserve the original targeting restrictions
 and the condition that the new target must be legal. Never describe the redirector as the original spell.
 Do not assert a permanent target for a player, card in another zone, spell on the stack, a mere choice,

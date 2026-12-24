@@ -19,6 +19,8 @@ from pipeline.transforms.strategy.card_rules import (
     Extraction,
     PaymentBindings,
     RequiredEvent,
+    StackResponse,
+    TargetPlayer,
     _price_corroborated,
     payment_bindings,
 )
@@ -44,6 +46,7 @@ class Effect(_Input):
     """One outcome. A bullet can cite its own line while sharing a header payment."""
 
     output: Endpoint | None
+    response: StackResponse | None = None
     property: RuleId | None = None
     investigate: bool = False
     line: int | None = Field(default=None, ge=1)
@@ -91,6 +94,8 @@ class Instruction(_Input):
     trigger: Endpoint | None = None
     kind: SourceKind | None = None
     targets: bool | None = None
+    single_target: bool | None = None
+    target_player: TargetPlayer | None = None
     moves_library: bool | None = None
     cost: Cost | None = None
     casting: CastingKind | None = None
@@ -127,6 +132,10 @@ class Instruction(_Input):
             raise ValueError('Put sacrifice_token on the instruction, alongside cost')
         if self.casting and (self.kind != 'spell' or self.trigger):
             raise ValueError('An additional casting cost requires a spell without a trigger')
+        if (self.single_target is not None or self.target_player) and (
+            self.targets is not True or not self.kind or (self.kind == 'spell' and self.trigger)
+        ):
+            raise ValueError('Target details need a targeting spell or ability')
         for effect in self.effects:
             if (
                 effect.output
@@ -135,7 +144,7 @@ class Instruction(_Input):
             ):
                 raise ValueError('A permanent target needs a consistent targeting action')
             if self.casting:
-                if (effect.line or 0) <= self.line and (effect.output or effect.rule or effect.line):
+                if (effect.line or 0) <= self.line and (effect.output or effect.rule or effect.response or effect.line):
                     raise ValueError('Cite the effect line after the casting cost')
                 if bool(effect.mode) != (self.casting == 'spree'):
                     raise ValueError('Only Spree takes a mode on a priced cast')
@@ -200,6 +209,71 @@ class Instruction(_Input):
                 )
             ):
                 raise ValueError('A missing trigger must cite a separate alternative on a partial modal header')
+
+    def _check_targets(self, lines: list[str]) -> None:
+        """An affected participant or a quoted target cannot attest to the action's selection."""
+        from pipeline.transforms.strategy.corpus_rules import _printed
+
+        refs = {self.line, *(effect.line for effect in self.effects if effect.line)}
+        if max(refs) > len(lines):
+            raise ValueError('Target details need a numbered source')
+        sources = [self.source_clause] if self.source_clause else [lines[n - 1] for n in refs]
+        text = ' '.join(_printed(s).split('"')[0].casefold() for s in sources)
+        if 'target' not in text:
+            raise ValueError('Target details need a printed selection')
+        if self.target_player and not any(
+            term in text for term in ('target player', 'any target', f'target {self.target_player}')
+        ):
+            raise ValueError('Cite the player target of this action')
+        responds = any(e.response for e in self.effects)
+        for effect in self.effects:
+            if not effect.output or effect.response:
+                continue
+            if responds and effect.output.event == 'became-target':
+                raise ValueError('The responder selects the stack object, not its target')
+
+    def _check_response(self, effect: Effect, lines: list[str]) -> None:
+        """Check the author's citation against its own command, outside reminders and grants."""
+        from pipeline.transforms.strategy.corpus_rules import _printed
+
+        response = effect.response
+        assert response
+        n = effect.line or self.line
+        if max(n, self.line) > len(lines) or (self.source_clause and n != self.line):
+            raise ValueError('A response needs its owning source line')
+        header = _printed(self.source_clause or lines[self.line - 1])
+        price, colon, command = header.partition(':')
+        if self.kind == 'activated':
+            if not colon or not _price_corroborated(price, self.cost):
+                raise ValueError('Cite the full activation price of the response')
+        elif colon or (self.cost and not self.casting):
+            raise ValueError('A spell cannot borrow an activation or its cost')
+        body = command.strip() if colon else header
+        if n != self.line:
+            body = _printed(lines[n - 1]).removeprefix('• ')
+        if response.clause != body or '"' in body:
+            raise ValueError('Cite the complete response command on its own line')
+
+        # The citation can veto contradictory fields. Only the author supplies
+        # the operation, stack kind, selection count and protected alternatives.
+        selector = 'target ' + ('spell or ability' if response.kind == 'either' else response.kind)
+        if response.operation == 'change':
+            command = body.casefold().removeprefix('you may ').removesuffix('.')
+            if response.single_only:
+                selector += ' with a single target'
+            if not command.startswith(('change ', 'choose new targets ')) or not command.endswith(' ' + selector):
+                raise ValueError('Cite an unrestricted choice of new legal targets')
+        else:
+            start, separator, protected = body.removesuffix('.').partition(' that targets ')
+            if (
+                not separator
+                or start != f'Counter {selector}'
+                or protected.startswith('only ')
+                or response.protects_you != ('you' in protected.split(' or '))
+                or (response.controlled is not None) != ('you control' in protected)
+                or (response.controlled == '') != ('a permanent you control' in protected)
+            ):
+                raise ValueError('Cite the original action and its protected targets')
 
     def _check_requirements(self, lines: list[str]) -> None:
         """Verify literal evidence within its printed ability. Only the author selects the Event."""
@@ -346,7 +420,7 @@ class Instruction(_Input):
             return skipped
         for i, effect in enumerate(self.effects, 1):
             n = effect.line
-            if not n or n not in unsupported or effect.output or effect.rule:
+            if not n or n not in unsupported or effect.output or effect.rule or effect.response:
                 continue
             if effect != Effect(line=n, mode=effect.mode, output=None, conditions=effect.conditions):
                 raise ValueError('An unsupported placeholder cannot supply effect details')
@@ -374,6 +448,8 @@ class Instruction(_Input):
         source_name: str | None = None,
     ) -> list[Branch]:
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
+        if self.single_target is not None or self.target_player:
+            self._check_targets(lines or [])
         if self.requires or any(e.requires for e in self.effects):
             self._check_requirements(lines or [])
         keyword = self.keyword or cycling_receipt(self, lines)
@@ -403,6 +479,8 @@ class Instruction(_Input):
                 resolved = resolved.model_copy(update={'conditions': [*self.conditions, *resolved.conditions]})
             return resolved._branches(index, keyword.name)
         for effect in self.effects:
+            if effect.response:
+                self._check_response(effect, lines or [])
             if effect.property:
                 from pipeline.transforms.strategy.corpus_rules import replacement
 
@@ -583,6 +661,10 @@ class Instruction(_Input):
                     casting=casting,
                     trigger=self.trigger,
                     output=None if marker else e.output,
+                    targets=self.targets,
+                    single_target=self.single_target,
+                    target_player=self.target_player,
+                    response=e.response,
                     mode=e.mode,
                     relation=e.relation,
                     property_name=e.property,
@@ -639,7 +721,9 @@ class Instructions(_Input):
             raise ValueError('Rejected instructions require distinct unsupported lines')
         return zip(sorted(positions.difference(omitted)), self.instructions, strict=True)
 
-    def compile(self, lines: list[str] | None = None, *, source_name: str | None = None) -> Extraction:
+    def compile(
+        self, lines: list[str] | None = None, *, source_name: str | None = None, require_responses: bool = True
+    ) -> Extraction:
         # A keyword line cannot double as a handwritten effect or a mode on another header.
         keywords = {ins.line for ins in self.instructions if ins.keyword or cycling_receipt(ins, lines)}
         if keywords:
@@ -714,7 +798,14 @@ class Instructions(_Input):
                     direct and headers and (ins.cost or not headers.issubset(self.unsupported))
                 ):
                     raise ValueError('Keep the additional casting cost and spell effects in a single instruction')
-            branches.extend(expanded)
+            for branch in expanded:
+                if require_responses and lines and branch.missing_response(lines):
+                    if branch.line not in self.unsupported:
+                        raise ValueError('Keep the target restriction on the counter result')
+                    # Keep the partial citation and its payments for inspection.
+                    # The unqualified result cannot supply an unrestricted counter.
+                    branch = branch.model_copy(update={'unqualified_target': True})
+                branches.append(branch)
         return Extraction(
             branches=branches,
             headers=[ins.line for ins in self.instructions if any(e.line and e.line != ins.line for e in ins.effects)],
@@ -723,11 +814,13 @@ class Instructions(_Input):
         )
 
 
-def project(raw: Extraction | Instructions, lines: list[str], *, source_name: str | None = None) -> Extraction:
+def project(
+    raw: Extraction | Instructions, lines: list[str], *, source_name: str | None = None, require_responses: bool = True
+) -> Extraction:
     """Only expand typed source instructions. Legacy captures are already normalized."""
     if isinstance(raw, Extraction):
         return raw
-    return qualify(raw.compile(lines, source_name=source_name), lines)
+    return qualify(raw.compile(lines, source_name=source_name, require_responses=require_responses), lines)
 
 
 def qualify(result: Extraction, lines: list[str]) -> Extraction:
@@ -782,12 +875,18 @@ class CardRecord(_Input):
             or b.activation
             or b.requires
             or b.unqualified_target
+            or b.targets is not None
+            or b.single_target is not None
+            or b.target_player
+            or b.response
             for b in self.raw.branches
         ):
-            raise ValueError('Archived branches cannot supply keyword, casting, mana or prerequisite classifications')
+            raise ValueError('Archived branches cannot supply keyword, casting, mana, prerequisite or targeting facts')
         return self
 
     @cached_property
     def extraction(self) -> Extraction:
         """The cache has no second, independently editable set of payment Events."""
-        return project(self.raw, self.lines, source_name=self.source_name)
+        return project(
+            self.raw, self.lines, source_name=self.source_name, require_responses=self.extraction_version >= 14
+        )

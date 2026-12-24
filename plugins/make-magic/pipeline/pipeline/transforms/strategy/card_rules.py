@@ -164,6 +164,43 @@ class RequiredEvent(_Record):
         return conjunction((observation.check(self.endpoint, holder=holder), window))
 
 
+type TargetPlayer = Literal['you', 'opponent', 'either']
+_COUNTER_RESULTS = {'spell-countered', 'spell-or-ability-countered', 'ability-countered'}
+
+
+class StackResponse(_Record):
+    """A restriction on the selected stack object and its targets (CR 115.7, 115.9)."""
+
+    operation: Literal['change', 'counter']
+    kind: Literal['spell', 'ability', 'either']
+    clause: str = Field(min_length=1)
+    single_only: bool = False
+    controlled: str | None = None
+    protects_you: bool = False
+
+    @model_validator(mode='after')
+    def check_selector(self) -> Self:
+        protects = self.controlled is not None or self.protects_you
+        if self.operation == 'change':
+            if protects:
+                raise ValueError('A target change cannot have protection filters')
+        elif self.single_only or not protects:
+            raise ValueError('A restricted counter needs a protected player or permanent')
+        if self.controlled is not None:
+            compile_fragment(self.controlled)
+        return self
+
+    def check_output(self, output: Endpoint | None) -> None:
+        """The stack object is the countered participant. Changing its targets creates no Event."""
+        if self.operation == 'change':
+            if output:
+                raise ValueError('A target change has no independent output')
+            return
+        event = 'spell-or-ability-countered' if self.kind == 'either' else f'{self.kind}-countered'
+        if not output or output.event != event or output.subject != 'deck' or output.origin != 'stack':
+            raise ValueError('A restricted counter needs the matching stack output')
+
+
 class Branch(_Record):
     """One pairing on a numbered Oracle line. Parallel branches can share that line."""
 
@@ -181,6 +218,10 @@ class Branch(_Record):
     conditions: list[str] = Field(default_factory=list, max_length=16)
     requires: tuple[RequiredEvent, ...] = ()
     unqualified_target: bool = False
+    targets: bool | None = None
+    single_target: bool | None = None
+    target_player: TargetPlayer | None = None
+    response: StackResponse | None = None
 
     rule: RuleId | None = None
     token_card: TokenSpec | None = None
@@ -200,9 +241,33 @@ class Branch(_Record):
     ability_line: int | None = Field(default=None, ge=1)
     mode: RuleId | None = None
 
+    def missing_response(self, lines: list[str]) -> bool:
+        """A literal target restriction can veto a plain counter but cannot supply a response."""
+        from pipeline.transforms.strategy.corpus_rules import _printed
+
+        if self.response or self.keyword_rule or not self.output or self.line > len(lines):
+            return False
+        if self.output.event not in _COUNTER_RESULTS:
+            return False
+        command = _printed(self.source_clause or lines[self.line - 1]).partition('"')[0]
+        return ' that targets ' in command.casefold()
+
     @model_validator(mode='after')
     def check_instruction(self) -> Self:
         out = self.output
+        if self.response:
+            self.response.check_output(out)
+            if (
+                self.targets is not True
+                or self.single_target is not True
+                or self.target_player
+                or self.kind not in ('spell', 'activated')
+                or self.trigger
+                or self.activation
+                or self.rule
+                or self.property_name
+            ):
+                raise ValueError('A response must target a single spell or ability')
         if self.property_name and (
             out
             or self.trigger
@@ -348,7 +413,7 @@ class Branch(_Record):
             or self.activation.subject != 'self'
         ):
             raise ValueError('An activation requires its own paid action')
-        if not self.trigger and not self.output and not self.rule and not self.activation and not self.property_name:
+        if not any((self.trigger, self.output, self.rule, self.activation, self.property_name, self.response)):
             raise ValueError('A branch needs an input or an output')
         if self.trigger and self.trigger.subject in ('deck', 'created'):
             raise ValueError('A trigger filters an existing participant')
@@ -498,6 +563,9 @@ def _independent_result(b: Branch, source: str, modern: bool) -> bool:
     """Decide whether a branch can survive a gap on its own line."""
     from pipeline.transforms.strategy.branch_coverage import conditional_investigate
 
+    if b.response or (b.unqualified_target and b.output and b.output.event in _COUNTER_RESULTS):
+        # An omitted restriction can change which original actions qualify.
+        return False
     if b.keyword_rule:
         # Only the compiler can produce this receipt, after verifying the
         # entire standalone keyword, including any printed payment.

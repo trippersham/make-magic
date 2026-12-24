@@ -67,7 +67,8 @@ def test_one_clue_definition_independent_routes_and_offline_delivery(tmp_path, c
     deck = tmp_path / 'deck.json'
     deck.write_text(json.dumps({'cards': cards}))
     main([str(deck), '--store-dir', str(tmp_path)])
-    assert json.loads(capsys.readouterr().out) == json.loads(json.dumps(asdict(graph), default=_encode))
+    evidence = {k: v for k, v in asdict(graph).items() if not k.startswith('_')}
+    assert json.loads(capsys.readouterr().out) == json.loads(json.dumps(evidence, default=_encode))
     reduced = read(tmp_path, cards[2:], author)
     assert not reduced.paths and len(reduced.token_cards) == 1
 
@@ -142,7 +143,7 @@ def test_author_input_carries_the_actual_contract_and_no_deck(tmp_path):
 
     data = card_input(card('Case', 'Sorcery', 'Investigate.'))
     prompt = extraction_prompt(data)
-    assert EXTRACTION_VERSION == 13 and DERIVATION_VERSION == 12
+    assert EXTRACTION_VERSION == 14 and DERIVATION_VERSION == 13
     assert json.loads(prompt.splitlines()[-1]) == data
     assert all(
         term in prompt

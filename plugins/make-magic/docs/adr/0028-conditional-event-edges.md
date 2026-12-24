@@ -127,6 +127,45 @@ putting a card in the graveyard. Direct queries and downstream traversal use the
 bound action. There is no generic Ward output on every spell in the deck. Unsupported
 external actions cannot be named as deck objects.
 
+### Responses to a targeting action
+
+The once-per-card author identifies which spell or ability the response can select,
+whether it must have a single target, and which player or controlled permanent it
+can protect. Keep the printed command with its effect. The original instruction
+supplies targeting, required count and player evidence. Preserve an unknown count
+for variable or optional choices. A card filter still uses a Scryfall fragment.
+The reader can reject a contradictory citation. It cannot invent a missing restriction.
+
+Call `graph.response(response, action, target=old, replacement=new)` on admitted
+branches. Use the original selector branch for a permanent and a player role for
+a targeted player. Both permanent arguments are printed positions. In this comparison
+`opposing_targeters` identifies the opposing positions, including proposed objects.
+The query checks one specified slot on demand. It never enumerates configurations
+or treats the responder as a generic source of counters.
+
+- `selected` says whether the response can select the original action. A spell
+  with no targets can be selected by an unrestricted change but has nothing to move.
+- `possible` checks the proposed change or conditional counter. Both the original
+  and replacement must meet the same selector and permissions. A change must use a
+  different position. A restricted counter checks the selected action's kind and
+  protected participant. Missing evidence stays unknown.
+- `paths` lists triggered responses to a newly chosen permanent from the original
+  source and controller. Changing a target never supplies a new cast. Ward can
+  follow the original action. These are conditional paths, without a resolution order.
+
+The query does not establish a complete legal combination of multiple choices,
+arbitrary copy chains, active protection grants, or a separate result's right to
+use an earlier result's object. A common action and equal card filters alone cannot
+establish that last relationship.
+
+For direct targeting benchmarks, distinguish a surviving positive witness, a conflict
+between runnable selectors, and a reviewed absence. Only an independent expectation
+with its required source evidence can certify absence. Missing or partial evidence
+cannot earn a negative. Keep these judgments separate from the response query.
+
+Run `tests/test_{response_contract,target_responses,target_verification}.py` offline.
+See [Comprehensive Rules](https://magic.wizards.com/en/rules) 115.7, 115.9 and 702.21.
+
 ## Earlier Events can enable an outcome
 
 Use `requires` on the instruction for a shared prerequisite, including the activation
