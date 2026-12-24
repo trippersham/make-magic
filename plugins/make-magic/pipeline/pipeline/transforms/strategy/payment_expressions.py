@@ -36,12 +36,14 @@ class StatChange(_Use):
 class DestroyTargets(_Use):
     """The target count gives no assurance that any permanent dies (CR 701.8)."""
 
-    event: ClassVar[str] = 'permanent-dies'
+    # Older receipts cite the possible death. New receipts name the removal
+    # action and let the graph project its conditional consequences.
+    events: ClassVar[tuple[str, ...]] = ('permanent-destroyed', 'permanent-dies')
     targets: Literal['X']
 
 
 class ExileLimit(_Use):
-    event: ClassVar[str] = 'card-exiled'
+    events: ClassVar[tuple[str, ...]] = ('card-exiled',)
     max_mana_value: Literal['X']
 
 

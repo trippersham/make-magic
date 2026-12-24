@@ -61,7 +61,7 @@ def additional_payment(instruction: 'Instruction') -> 'Endpoint':
             or out.subject != 'deck'
             or not out.fragment.strip()
             or out.origin != 'battlefield'
-            or out.event != use.event
+            or out.event not in use.events
         ):
             raise ValueError('Identify the targeted permanent and its removal Event')
         elif isinstance(payment, RepeatedExile) and re.search(r'\bmv[<>=!]', out.fragment, re.I):

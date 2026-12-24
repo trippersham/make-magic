@@ -50,6 +50,7 @@ _EVENT_TYPES = {
             'untap',
             'permanent-enters-battlefield',
             'permanent-sacrificed',
+            'permanent-destroyed',
             'permanent-leaves-battlefield',
             'permanent-dies',
         ),

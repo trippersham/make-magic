@@ -176,3 +176,35 @@ def test_a_raw_result_cannot_bypass_the_command_or_card_payment(name, subject):
         Instructions.model_validate({'instructions': [action(end(name, subject))], 'unsupported': []}).compile(
             ['Draw a card.']
         )
+
+
+@pytest.mark.parametrize('text', ['Draw a card, then investigate.', 'Scry 1. Then investigate twice.'])
+def test_later_investigation_is_bound_to_its_clue(tmp_path, text):
+    clue = {
+        'rule': 'clue',
+        'investigate': True,
+        'output': end('token-created', 'created', token_type='Artifact — Clue'),
+    }
+    first = action(end('draw-a-card' if text.startswith('Draw') else 'scry', 'player'))
+    first['effects'].append(clue)
+    g = read(
+        tmp_path,
+        [card('Maker', 'Sorcery', text), card('Listener', 'Enchantment', 'Whenever you investigate, draw a card.')],
+        Author(Maker=[first], Listener=[action(end('draw-a-card', 'player'), trigger=end('investigate', 'player'))]),
+    )
+    assert [p.source.rule for p in g.paths if p.event == 'investigate'] == ['clue']
+
+
+@pytest.mark.parametrize(
+    'text', ['Whenever you investigate, create a Clue token.', 'Create a Clue token. (Then investigate.)']
+)
+def test_mention_in_a_trigger_or_reminder_cannot_prove_the_action(text):
+    clue = {
+        'rule': 'clue',
+        'investigate': True,
+        'output': end('token-created', 'created', token_type='Artifact — Clue'),
+    }
+    with pytest.raises(ValueError, match='Investigate command'):
+        Instructions.model_validate({'instructions': [{'line': 1, 'effects': [clue]}], 'unsupported': []}).compile(
+            [text]
+        )

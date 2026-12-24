@@ -196,3 +196,25 @@ def test_bad_expression_cannot_release_an_effect(tmp_path, spell, row):
     gaps = [2] if row['effects'][0]['output'] is None else []
     with pytest.raises(ValueError):
         read_cast(tmp_path, spell['oracle_text'], row, unsupported=gaps)
+
+
+def test_symbolic_destruction_keeps_the_selection_separate_from_the_payment(tmp_path):
+    removal = {**DESTROY, 'event': 'permanent-destroyed'}
+    g = graph(
+        tmp_path,
+        SACRIFICE,
+        receipt(COUNT, removal),
+        end('permanent-dies', 'any'),
+        card('Spell', 'Instant'),
+        card('Body', 'Land Creature'),
+        card('Rock', 'Artifact'),
+    )
+    assert {(p.source.line, p.subject) for p in g.paths} == {(1, 'Body'), (2, 'Rock'), (2, 'Observer')}
+    assert {p.source.payment_id for p in g.paths} == {(0, 1)}
+    with pytest.raises(ValueError):
+        graph(
+            tmp_path / 'wrong',
+            SACRIFICE,
+            receipt(COUNT, {**removal, 'event': 'card-exiled'}),
+            end('permanent-dies', 'any'),
+        )

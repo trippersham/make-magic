@@ -119,7 +119,11 @@ def resolve(name: str, clause: str, line: int, source: str) -> list[tuple[int, d
 
 def investigate_command(source: str) -> bool:
     """Require the printed instruction in addition to the explicit Clue receipt."""
-    return bool(re.search(r'(?:^|[,.:] |— |[|] )(?:you )?investigate(?:[. ]|$)', _printed(source).lower()))
+    try:
+        body = _printed(source).lower()
+    except ValueError:
+        return False
+    return bool(re.search(r'(?:^|[,.:] |— )(?:then )?(?:you )?investigate(?:[. ]|$)', body))
 
 
 def replacement(source: str, name: str) -> bool:

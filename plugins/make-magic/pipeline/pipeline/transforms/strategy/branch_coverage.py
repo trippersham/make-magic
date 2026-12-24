@@ -57,6 +57,8 @@ def _review(text: str, outputs: set[str]) -> tuple[bool, str | None]:
 
 def check_coverage(data: dict, result: Extraction) -> Extraction:
     """Flag missing effects without filling unclaimed lines or masking invalid claims."""
+    from pipeline.transforms.strategy.corpus_rules import investigate_command
+
     by_line: dict[int, list[Branch]] = defaultdict(list)
     for branch in result.branches:
         by_line[branch.line].append(branch)
@@ -90,7 +92,7 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
             )
         # A type alone never supplies a Clue's activation. Require a receipt
         # for an Investigate command, even when there is no reminder text.
-        if re.search(r'(?:^|[,.:] |— |[|] )(?:you )?investigate(?:[. ]|$)', body):
+        if investigate_command(body):
             partial |= not any(b.rule == 'clue' for b in by_line[number])
         # An instruction referring to the entrant cannot untap a fresh
         # selection. Keep the input, with a gap, if the link is missing.
