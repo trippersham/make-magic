@@ -22,6 +22,7 @@ _SUBTYPE = 'Artifact subtype'
 def _index() -> tuple[dict[str, dict], dict[str, str], re.Pattern[str]]:
     """Bind summaries to validated reader support and index the longest spelling first."""
     # The inventory validates against the Event set in card_extraction, our caller.
+    from pipeline.transforms.strategy.corpus_rules import keywords, routes, slug
     from pipeline.transforms.strategy.mechanic_inventory import load_inventory
 
     inventory = load_inventory()
@@ -44,6 +45,17 @@ def _index() -> tuple[dict[str, dict], dict[str, str], re.Pattern[str]]:
             raise ValueError(f'Unknown reader reference for {term}')
         if row.disposition == 'partial' and not clause.startswith('111.'):
             fact.setdefault('limit', row.limit)
+        if term in routes():
+            # A heading can cover several different roles. Present only this term's routes.
+            fact['ports'] = list(routes()[term])
+            if term in keywords():
+                fact['standalone'] = {'name': slug(term), 'tip': keywords()[term]}
+            if (
+                row.disposition == 'partial'
+                and row.rule not in ('702.29', '701.16', '702.172')
+                and term not in {'Search', 'Play', 'Destroy', 'Equip', 'Cumulative Upkeep'}
+            ):
+                fact['via'] = list(routes()[term])
         for word in [term.casefold(), *fact.pop('forms', [])]:
             forms[word] = term
 

@@ -55,6 +55,11 @@ class Endpoint(_Record):
 
     @model_validator(mode='after')
     def check_subject(self) -> Self:
+        from pipeline.transforms.strategy.corpus_rules import event_kinds
+
+        required = event_kinds().get(self.event)
+        if (required == 'object' and self.subject == 'player') or (required == 'player' and self.subject != 'player'):
+            raise ValueError('Event and participant kind disagree')
         players = {'draw-a-card', 'lifegain', 'life-loss-drain', 'proliferate', 'extra-turn', 'scry', 'extra-combat'}
         objects = {
             *BATTLEFIELD_ENTRY_EVENTS,
@@ -125,12 +130,24 @@ class Branch(_Record):
     kind: SourceKind | None = None
     is_mana_ability: bool | None = None
     keyword_rule: str | None = None
+    occurrence: int = Field(default=1, ge=1)
+    property_name: RuleId | None = None
+    investigate: bool = False
     ability_line: int | None = Field(default=None, ge=1)
     mode: RuleId | None = None
 
     @model_validator(mode='after')
     def check_instruction(self) -> Self:
         out = self.output
+        if self.property_name and (
+            out
+            or self.trigger
+            or self.rule
+            or (not self.keyword_rule and self.property_name not in {'double-damage', 'triple-damage'})
+        ):
+            raise ValueError('A static property needs its own verified keyword')
+        if self.investigate and self.rule != 'clue':
+            raise ValueError('Investigate requires the predefined Clue')
         if (self.cost and self.cost.additional and not self.casting) or (self.mana and self.mana.cost.additional):
             raise ValueError('A symbolic additional payment requires a cast')
         if self.trigger and (self.trigger.destination or self.trigger.granted_keyword):
@@ -172,7 +189,20 @@ class Branch(_Record):
             return self
         # A printed amount is evidence about this one result. Only a maker
         # uses quantity for token multiplicity. Never unroll other Events.
-        amount = out and out.event in {'counter-placed', 'draw-a-card', 'lifegain', 'life-loss-drain', 'mana-produced'}
+        amount = out and out.event in {
+            'mill',
+            'surveil',
+            'adapt',
+            'became-monstrous',
+            'connive',
+            'discover',
+            'amass-orcs',
+            'counter-placed',
+            'draw-a-card',
+            'lifegain',
+            'life-loss-drain',
+            'mana-produced',
+        }
         entry = out and out.is_battlefield_entry
         if (
             (self.rule or (self.quantity and not amount) or (self.tapped is not None and not entry))
@@ -241,7 +271,7 @@ class Branch(_Record):
             or self.activation.subject != 'self'
         ):
             raise ValueError('An activation requires its own paid action')
-        if not self.trigger and not self.output and not self.rule and not self.activation:
+        if not self.trigger and not self.output and not self.rule and not self.activation and not self.property_name:
             raise ValueError('A branch needs an input or an output')
         if self.trigger and self.trigger.subject in ('deck', 'created'):
             raise ValueError('A trigger filters an existing participant')
@@ -296,6 +326,12 @@ def _price_corroborated(price: str, cost: Cost | None) -> bool:
             field = 'life'
         elif part.startswith('Exile this ') and part.endswith(' from your hand'):
             field = 'exile_self_from_hand'
+        elif part.startswith('Exile this ') and part.endswith(' from your graveyard'):
+            field = 'exile_self_from_graveyard'
+        elif part.startswith('Exile a ') and part.endswith(' from your graveyard'):
+            field = 'exile_from_graveyard'
+        elif part.startswith('Unattach '):
+            field = 'unattach'
         elif part.startswith('Tap '):
             field = 'tap_permanent'
         elif part.startswith('Remove ') and cost.remove_counter and cost.remove_counter in part:
@@ -314,8 +350,8 @@ def _independent_result(b: Branch, source: str, modern: bool) -> bool:
 
     if b.keyword_rule:
         # Only the compiler can produce this receipt, after verifying the
-        # entire standalone keyword, its mana and the holder's discard.
-        return modern and b.keyword_rule == 'cycling'
+        # entire standalone keyword, including any printed payment.
+        return modern and (b.keyword_rule == 'cycling' or bool(b.source_clause))
     if b.production and b.kind not in ('triggered', 'delayed', 'spell'):
         return False
     if b.mana:

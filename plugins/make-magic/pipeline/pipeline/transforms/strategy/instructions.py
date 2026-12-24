@@ -36,6 +36,8 @@ class Effect(_Input):
     """One outcome. A bullet can cite its own line while sharing a header payment."""
 
     output: Endpoint | None
+    property: RuleId | None = None
+    investigate: bool = False
     line: int | None = Field(default=None, ge=1)
     mode: RuleId | None = None
     mode_cost: Cost | None = None
@@ -54,6 +56,8 @@ class Effect(_Input):
     @model_validator(mode='after')
     def check_effect(self) -> Self:
         out = self.output
+        if out and out.event in {'investigate', 'card-cycled'}:
+            raise ValueError('This Event requires a verified keyword or Clue production')
         if out and out.event == 'ability-granted' and not (out.granted_keyword or self.mana):
             raise ValueError('Identify the granted keyword or activation')
         if self.mana and (not out or out.event != 'ability-granted' or out.granted_keyword):
@@ -193,20 +197,67 @@ class Instruction(_Input):
         ports = []
         if cost.tap:
             ports.append(Endpoint(event='became-tapped', subject='self', actor='you', fragment=''))
+        other = Guard(bind={'object': {'ne': '$source'}})
         if cost.tap_permanent is not None:
-            ports.append(Endpoint(event='became-tapped', subject='deck', actor='you', fragment=cost.tap_permanent))
+            guards = [other] if keyword_rule else []
+            ports.append(
+                Endpoint(event='became-tapped', subject='deck', actor='you', fragment=cost.tap_permanent, guards=guards)
+            )
+        if cost.exile_self_from_graveyard:
+            ports.append(Endpoint(event='card-exiled', subject='self', actor='you', fragment='', origin='graveyard'))
+        exiles: tuple[tuple[Literal['hand', 'graveyard'], str | None], ...] = (
+            ('hand', cost.exile_from_hand),
+            ('graveyard', cost.exile_from_graveyard),
+        )
+        for zone, fragment in exiles:
+            if fragment is not None:
+                ports.append(
+                    Endpoint(
+                        event='card-exiled', subject='deck', actor='you', fragment=fragment, origin=zone, guards=[other]
+                    )
+                )
+        if cost.unattach is not None:
+            ports.append(
+                Endpoint(
+                    event='equipment-unattached',
+                    subject='deck',
+                    actor='you',
+                    fragment=cost.unattach,
+                    origin='battlefield',
+                )
+            )
+        if cost.return_permanent is not None:
+            ports.append(
+                Endpoint(
+                    event='permanent-returned',
+                    subject='deck',
+                    actor='you',
+                    fragment=cost.return_permanent,
+                    origin='battlefield',
+                    guards=[other] if keyword_rule else [],
+                )
+            )
         if cost.exile_self_from_hand:
             ports.append(Endpoint(event='card-exiled', subject='self', actor='you', fragment='', origin='hand'))
         if cost.discard:
             subject = 'self' if keyword_rule == 'cycling' else 'deck'
-            ports.append(Endpoint(event='discard', subject=subject, actor='you', fragment='', origin='hand'))
+            ports.append(
+                Endpoint(
+                    event='discard',
+                    subject=subject,
+                    actor='you',
+                    fragment='',
+                    origin='hand',
+                    guards=[other] if keyword_rule and subject == 'deck' else [],
+                )
+            )
         if cost.life:
             ports.append(Endpoint(event='life-loss-drain', subject='player', actor='you', fragment=''))
         if cost.sacrifice_self:
             ports.append(Endpoint(event='permanent-sacrificed', subject='self', actor='you', fragment=''))
         if cost.sacrifice is not None:
             guards = list(self.sacrifice_guards)
-            if cost.sacrifice_self:
+            if cost.sacrifice_self or keyword_rule:
                 guards.append(Guard(bind={'object': {'ne': '$source'}}))
             ports.append(
                 Endpoint(
@@ -252,10 +303,48 @@ class Instruction(_Input):
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
         keyword = self.keyword or cycling_receipt(self, lines)
         if keyword:
+            if keyword.clause is not None:
+                if keyword.value is not None or keyword.mana is not None or keyword.land_type is not None:
+                    raise ValueError('A cited clause already contains its parameters')
+                if not lines or not 1 <= self.line <= len(lines):
+                    raise ValueError('A keyword needs a numbered source line')
+                from pipeline.transforms.strategy.corpus_rules import resolve
+
+                actions = resolve(keyword.name, keyword.clause, self.line, lines[self.line - 1])
+                branches = []
+                for ordinal, (occurrence, action) in enumerate(actions):
+                    resolved = Instruction.model_validate(action)
+                    if resolved.keyword or resolved.line != self.line:
+                        raise ValueError('Invalid rule expansion')
+                    # Each additional action gets its own identity outside the 128 author positions.
+                    resolved = resolved.model_copy(update={'source_clause': keyword.clause})
+                    branches.extend(
+                        b.model_copy(update={'occurrence': occurrence})
+                        for b in resolved._branches(index + 128 * ordinal, keyword.name)
+                    )
+                return branches
             resolved = Instruction.model_validate(keyword.resolve(self.line, lines))
             if self.conditions:
                 resolved = resolved.model_copy(update={'conditions': [*self.conditions, *resolved.conditions]})
             return resolved._branches(index, keyword.name)
+        for effect in self.effects:
+            if effect.property:
+                from pipeline.transforms.strategy.corpus_rules import replacement
+
+                if (
+                    not lines
+                    or not 1 <= self.line <= len(lines)
+                    or effect.line
+                    or not effect.conditions
+                    or not replacement(lines[self.line - 1], effect.property)
+                ):
+                    raise ValueError('Only a reviewed replacement can establish a damage property')
+            if effect.investigate:
+                from pipeline.transforms.strategy.corpus_rules import investigate_command
+
+                n = effect.line or self.line
+                if not lines or not 1 <= n <= len(lines) or not investigate_command(lines[n - 1]):
+                    raise ValueError('Missing printed Investigate command')
         skipped = self._placeholders(lines or [], unsupported) if unsupported else set()
         rows = roll_ranges(lines or [], self.line)
         for effect in self.effects:
@@ -396,6 +485,8 @@ class Instruction(_Input):
                     output=None if marker else e.output,
                     mode=e.mode,
                     relation=e.relation,
+                    property_name=e.property,
+                    investigate=e.investigate,
                     rule=e.rule,
                     token_card=e.token_card,
                     keyword_rule=keyword_rule,
@@ -451,11 +542,32 @@ class Instructions(_Input):
         if keywords:
             claims = Counter(ins.line for ins in self.instructions)
             claims.update(e.line for ins in self.instructions for e in ins.effects if e.line is not None)
-            if any(claims[line] != 1 for line in keywords):
-                raise ValueError('Duplicate instruction on a keyword line')
+            for line in keywords:
+                if claims[line] == 1:
+                    continue
+                cited = {
+                    ins.keyword.clause.casefold()
+                    for ins in self.instructions
+                    if ins.line == line and ins.keyword and ins.keyword.clause
+                }
+                if len(cited) != claims[line]:
+                    raise ValueError('Duplicate instruction on a keyword line')
         omissions = {n for n in self.ignored if lines and 1 <= n <= len(lines) and missed_keyword(lines[n - 1])}
         if omissions.intersection(self.unsupported) or any(ins.line in omissions for ins in self.instructions):
             raise ValueError('An ignored line cannot also be claimed')
+        from pipeline.transforms.strategy.corpus_rules import printed_members
+
+        if lines:
+            for n in set(self.ignored) | keywords:
+                if not 1 <= n <= len(lines):
+                    continue
+                named = {
+                    ins.keyword.clause.casefold()
+                    for ins in self.instructions
+                    if ins.line == n and ins.keyword and ins.keyword.clause
+                }
+                if printed_members(lines[n - 1]) - named:
+                    omissions.add(n)
         scope = casting_scope(lines or [])
         casts = set()
         # Shared row references must not license an action divorced from its roll.
@@ -500,7 +612,7 @@ class Instructions(_Input):
         return Extraction(
             branches=branches,
             headers=[ins.line for ins in self.instructions if any(e.line and e.line != ins.line for e in ins.effects)],
-            unsupported=[*self.unsupported, *sorted(omissions)],
+            unsupported=[*self.unsupported, *sorted(omissions.difference(self.unsupported))],
             ignored=[n for n in self.ignored if n not in omissions],
         )
 
@@ -549,6 +661,9 @@ class CardRecord(_Input):
         """Only compilation of the original keyword can attest to a rule-derived branch."""
         if isinstance(self.raw, Extraction) and any(
             b.keyword_rule
+            or b.occurrence != 1
+            or b.property_name
+            or b.investigate
             or b.kind
             or b.casting
             or b.production

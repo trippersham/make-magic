@@ -240,15 +240,37 @@ phase and complete variable restriction are present. A phase alone is insufficie
 
 ### Admission and rule evidence
 
-Extraction version 9 includes scoped rules, quoted activations and conditional
-results. Derivation version 8 binds their source and action identities. Refresh
-older extractions explicitly. Archived v8 responses can be exercised in isolated
-replay stores. A normal graph read remains offline. A stored instruction
-can carry an intrinsic keyword receipt. The reader checks its printed value and
-derives supported Firebending, Crew, Fabricate, Populate and Cycling instructions.
-Cycling discards this holder from hand. Supported land typecycling uses a filtered
-library search in place of the draw. Embedded Populate actions retain their payment and mode. A variable
-keyword or a grant needs separate evidence. The catalog covers a subset of Magic.
+Extraction version 10 accepts complete printed keyword clauses. Derivation version 9
+binds the action, its payment, and each affected object. Refresh older extractions
+explicitly. A normal graph read remains offline. Use an isolated store for replay.
+
+The author identifies a supported standalone clause on a numbered source line.
+For example, the receipt for Flashback {2}{R} is
+`{"line":1,"keyword":{"name":"flashback","clause":"Flashback {2}{R}"}}`.
+The reader checks the citation and the price. The resulting cast originates in
+the graveyard. A permission granted to a different card needs its own recipient.
+A reference, a tag and a parenthesized reminder cannot authorize a cast.
+
+Cite each distinct clause in a list once. Four printed occurrences of Cascade
+give four source IDs even when they have the same spelling. A single clause
+can also give several actions. Foretell has a setup payment and a later cast.
+Both share a source ID. Use the action and payment IDs to separate them.
+
+| What the player asks | Evidence to follow |
+|---|---|
+| Which permanents have shroud? | `graph.with_property('shroud', position=None)` returns printed properties. Inspect explicit grants separately. The property alone creates no Event. |
+| Which cards can trigger a cycling listener? | `card-cycled` retains the holder and discard payment. A different discard has no such route. Typecycling uses a filtered search, reveal and shuffle in place of drawing. |
+| Does making a Clue always trigger Investigate listeners? | Only an explicit Investigate command with its Clue receipt supplies that Event. A direct Clue creation still supplies the token's paid activation. |
+| Which creature gets sacrificed at the next end step? | Mobilize links the delayed result to its specific maker through `created_by`. A different Warrior cannot stand in for that token. |
+| How many cards must be exiled? | Inspect the payment's zone, filter and `exile_count`. The count constrains that payment. It contributes no additional source or proof of affordability. |
+
+The [rule families](../pipeline/pipeline/transforms/strategy/corpus_rules.py)
+cover a bounded set of printed forms. In the scoped rule facts, `standalone`
+describes the keyword receipt and `ports` lists possible roles. An action,
+a listener, a prohibition and a grant can all mention the same mechanic.
+Check the bound branch before attributing a role to a particular card.
+Inspect the selected face before using a multi-face source. A missing face
+name or ambiguous boundary remains unresolved.
 
 | Question | Inspect |
 |---|---|

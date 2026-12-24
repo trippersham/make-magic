@@ -38,7 +38,7 @@ def test_untagged_action_keeps_both_participants_and_no_claim_of_graph_support()
     rows = references('It fights another target creature.', 'Each creature fights itself.')
     fight = rows['Fight']
     assert fight['lines'] == [1, 2]
-    assert fight['disposition'] == 'unsupported' and 'via' not in fight
+    assert fight['disposition'] == 'partial' and 'creature-fought' in fight['via']
     assert '701.14b' in fight['cr'] and 'creatures' in fight['requires']
     assert 'noncombat' in fight['operation'] and 'power' in fight['operation']
 
@@ -86,7 +86,7 @@ def test_partial_references_keep_the_inventory_boundary():
 def test_ability_word_and_mechanical_prefix_have_different_requirements():
     rows = references('Landfall — Whenever a land enters, scry 1.', 'Solved — {T}: Scry 2.')
     assert rows['Landfall']['disposition'] == 'label'
-    assert rows['Solved']['disposition'] == 'unsupported'
+    assert rows['Solved']['disposition'] == 'partial' and 'case-solved' in rows['Solved']['via']
     assert 'solved' in rows['Solved']['requires']
     assert rows['Scry']['lines'] == [1, 2]
 
@@ -143,7 +143,7 @@ def test_attachment_relations_do_not_supply_an_equip_or_attach_action():
     assert not {'Attach', 'Equip', 'Enchant'}.intersection(rows)
     assert '301.5d' in rows['Equipped']['cr'] and '303.4e' in rows['Enchanted']['cr']
     assert rows['Equipped']['lines'] == [1] and rows['Enchanted']['lines'] == [2]
-    assert all('via' not in rows[term] for term in ('Equipped', 'Enchanted'))
+    assert all(rows[term]['ports'] == ['ability-granted'] for term in ('Equipped', 'Enchanted'))
 
 
 def test_explicit_artifact_subtype_does_not_import_a_predefined_token():

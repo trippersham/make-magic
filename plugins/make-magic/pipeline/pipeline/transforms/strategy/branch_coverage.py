@@ -32,7 +32,9 @@ def _review(text: str, outputs: set[str]) -> tuple[bool, str | None]:
     if re.search(r'\bwould\b[^.]*\binstead\b', text):
         # Replacing an event is not listening for it. A counter modifier has
         # its own representation and does not place counters independently.
-        if not (re.search(r'\bcounters?\b', text) and 'counter-modified' in outputs):
+        if not (re.search(r'\bcounters?\b', text) and 'counter-modified' in outputs) and not outputs.intersection(
+            {'double-damage', 'triple-damage'}
+        ):
             return True, None
         text = re.sub(r'[^.]*\bwould\b[^.]*\binstead\b[^.]*\.?', '', text).strip()
 
@@ -70,6 +72,7 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
         if number not in by_line and number not in ignored:
             continue
         outputs = {b.output.event for b in by_line[number] if b.output}
+        outputs.update(b.property_name for b in by_line[number] if b.property_name)
         body = re.sub(r'\([^()]*\)', '', text.lower()).strip()
         # A quoted token ability has its own coverage check. Do not demand
         # another copy of its effects on the creator's instruction.
