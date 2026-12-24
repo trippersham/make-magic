@@ -24,6 +24,7 @@ class SourceAbilityId(NamedTuple):
     grant: AbilityKey | None
     line: int
     clause: str | None
+    occurrence: int = 1
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,8 @@ class Ability:
     kind: SourceKind | None = None
     is_mana_ability: bool | None = None
     keyword_rule: str | None = None
+    property_name: str | None = None
+    investigate: bool = False
     ability_line: int | None = None
     mode: str | None = None
     holder: AbilityKey | None = None
@@ -67,12 +70,16 @@ class Ability:
     source_clause: str | None = None
     roll_range: tuple[int, int | None] | None = None
     activation: Endpoint | None = None
+    occurrence: int = 1
+    created_by: AbilityKey | None = None
 
     @property
     def source_id(self) -> SourceAbilityId:
         """Alternatives share a source. A separate casting cost retains its own citation."""
         header = self.ability_line if self.mode or self.roll_range else None
-        return SourceAbilityId(self.position, self.holder, self.granted_by, header or self.line, self.source_clause)
+        return SourceAbilityId(
+            self.position, self.holder, self.granted_by, header or self.line, self.source_clause, self.occurrence
+        )
 
     @property
     def object_id(self) -> str:

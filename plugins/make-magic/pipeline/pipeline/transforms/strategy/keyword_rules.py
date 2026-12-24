@@ -124,6 +124,7 @@ class KeywordUse(BaseModel):
     value: int | None = Field(default=None, gt=0)
     mana: str | None = None
     land_type: str | None = None
+    clause: str | None = Field(default=None, min_length=1)
 
     def resolve(self, line: int, lines: list[str] | None) -> dict:
         """Use a verified effect template or the existing token mechanism for a keyword action."""

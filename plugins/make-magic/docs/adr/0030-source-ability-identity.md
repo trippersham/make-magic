@@ -20,8 +20,8 @@ several abilities in one action. See CR 113.2, 118.8, 602.1, 603.2, 700.2 and
 
 | What to group | Identity within one saved deck graph |
 |---|---|
-| Printed source | `source_id` contains deck position, holder, grant, numbered source line and optional quoted clause. Lines run across all faces. Modes and die rows point to the header. A separate additional casting cost retains its own citation. |
-| One possible action | `action_id` pairs the holder or position with the original instruction index. A token's local line 1 and its creator's line 1 have separate owners. |
+| Printed source | `source_id` contains deck position, holder, grant, numbered source line with its clause and occurrence number. Lines run across all faces. Modes and die rows point to the header. A separate additional casting cost retains its own citation. |
+| One possible action | `action_id` pairs the holder or position with the instruction index. Rule-derived actions after the first use disjoint blocks of 128 above the author range. A token's local line 1 and its creator's line 1 have separate owners. |
 | Shared payment | `payment_id` links the payment Events and the results that require them. It can be absent. `cost` describes what is required. A Spree receipt prices the selected modes individually. |
 | One result | `key`, `line`, `evidence`, `mode` and `roll_range` preserve the particular branch and any alternative. |
 

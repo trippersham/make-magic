@@ -50,6 +50,7 @@ _EVENT_TYPES = {
             'untap',
             'permanent-enters-battlefield',
             'permanent-sacrificed',
+            'permanent-destroyed',
             'permanent-leaves-battlefield',
             'permanent-dies',
         ),
@@ -77,7 +78,7 @@ class Path:
         if self.position is not None:
             return ('printed', self.position)
         if self.producer.subject == 'created':
-            return ('token', self.source.key)
+            return ('token', self.source.created_by or self.source.key)
         if self.support and self.support.output and self.support.output.event == 'token-created':
             return ('token', self.support.key)
         return None
@@ -109,6 +110,12 @@ class ConditionalGraph:
     enablements: tuple[Enablement, ...] = ()
     tokens: tuple[Token, ...] = ()
     token_cards: tuple[TokenCard, ...] = ()
+
+    def with_property(self, slug: str, position: int | None = None) -> tuple[Ability, ...]:
+        """Return exact, source-bound properties without synthesizing an Event."""
+        return tuple(
+            a for a in self.abilities if a.property_name == slug and (position is None or a.position == position)
+        )
 
     def action_branches(self, branch: Ability) -> tuple[Ability, ...]:
         """Return all payment and effect branches of one instruction on this holder."""
@@ -298,6 +305,7 @@ def _qualifies(
             'token': token,
             'ordinal': out.ordinal,
             'object': key,
+            'object_name': subject.get('name'),
             'source': source,
         }
         if 'tapped' in occurrence:
@@ -374,11 +382,20 @@ def _bind(
     branch: Branch, pos: int, card: dict, evidence: str, trigger: Endpoint | None, maker: Ability | None = None
 ) -> Ability:
     """Bind one instruction to its printed position or to a particular token creation route."""
+    from pipeline.transforms.strategy import corpus_actions, corpus_properties, corpus_spells, corpus_triggers
+
     holder = maker.key if maker else None
     counter = None
     if branch.output and branch.output.event == 'counter-placed':
         counter = (
             definitions()['fabricate'].counter_kind if branch.keyword_rule == 'fabricate' else counter_kind(evidence)
+        )
+        counter = (
+            corpus_triggers.counter_kind(branch, card)
+            or corpus_actions.counter_kind(branch)
+            or corpus_spells.COUNTER_KINDS.get(branch.keyword_rule or '')
+            or corpus_properties.COUNTER_KINDS.get(branch.keyword_rule or '')
+            or counter
         )
     return Ability(
         card['name'],
@@ -405,6 +422,9 @@ def _bind(
         kind=branch.kind,
         is_mana_ability=branch.is_mana_ability,
         keyword_rule=branch.keyword_rule,
+        occurrence=branch.occurrence,
+        property_name=branch.property_name,
+        investigate=branch.investigate,
         quantity=branch.quantity,
         tapped=branch.tapped,
         ability_line=branch.ability_line,
@@ -472,8 +492,23 @@ def conditional_graph(
         for branch in extraction.supported_branches(record.lines, independent_effects=not record.replayed_branches):
             if branch.line not in lines or (branch.ability_line and branch.ability_line not in lines):
                 continue
-            trigger = _self_entry(branch.trigger, card) if not record.replayed_branches else branch.trigger
-            abilities.append(_bind(branch, pos, card, record.lines[branch.line - 1], trigger))
+            from pipeline.transforms.strategy import corpus_actions, corpus_triggers
+
+            if branch.keyword_rule:
+                branch = corpus_triggers.bind_holder(branch, card)
+            expanded = [branch] if record.replayed_branches else corpus_actions.expand(branch)
+            for result in expanded:
+                trigger = result.trigger if record.replayed_branches else _self_entry(result.trigger, card)
+                abilities.append(_bind(result, pos, card, record.lines[result.line - 1], trigger))
+
+    from pipeline.transforms.strategy.corpus_properties import effective_characteristics
+
+    properties: dict[int, list[Ability]] = defaultdict(list)
+    for ability in abilities:
+        if ability.property_name and not ability.holder:
+            properties[ability.position].append(ability)
+    for pos, group in properties.items():
+        cards[pos] = effective_characteristics(cards[pos], group)
 
     observed = death.observe(cards) if death else None
     token_cards: dict[str, TokenCard] = {}
@@ -491,6 +526,30 @@ def conditional_graph(
             maker = makers[key]
             abilities.extend(_token_abilities(token, token_cards[token.card_id], maker, cards[maker.position]))
 
+    # A delayed effect belongs to the maker. It is neither an intrinsic
+    # ability of every such token nor another way of creating that token.
+    from pipeline.transforms.strategy.corpus_triggers import TOKEN_RESULTS
+
+    for maker in makers.values():
+        result = TOKEN_RESULTS.get(maker.keyword_rule or '')
+        if result and maker.output and maker.output.event == 'token-created':
+            event, condition = result
+            delayed = event != 'permanent-attached'
+            abilities.append(
+                replace(
+                    maker,
+                    branch=f'{maker.branch}-{event}',
+                    output=maker.output.model_copy(update={'event': event, 'origin': 'battlefield'}),
+                    conditions=(*maker.conditions, condition),
+                    created_by=maker.key,
+                    tapped=None,
+                    quantity=None,
+                    trigger=None if delayed else maker.trigger,
+                    action_id=None if delayed else maker.action_id,
+                    kind='delayed' if delayed else maker.kind,
+                )
+            )
+
     # A payment and all its outcomes share one activation on the same holder.
     activations = {ref.payment_id for ref in abilities if ref.output and ref.output.event == 'ability-activated'}
     for ref in abilities:
@@ -498,6 +557,30 @@ def conditional_graph(
             consumers[ref.trigger.event].append((ref, ref.trigger))
         if ref.output:
             supplies.append((ref, ref.output))
+            # Secondary ports describe the same action and retain its object and price.
+            if ref.keyword_rule == 'cycling':
+                if ref.output.event == 'discard':
+                    supplies.append((ref, ref.output.model_copy(update={'event': 'card-cycled'})))
+                elif ref.output.event == 'search-library':
+                    supplies.append(
+                        (ref, Endpoint(event='library-shuffled', subject='player', actor='you', fragment=''))
+                    )
+                    supplies.append(
+                        (
+                            ref,
+                            Endpoint(
+                                event='card-revealed',
+                                subject='deck',
+                                actor='you',
+                                fragment=ref.output.fragment,
+                                origin='library',
+                            ),
+                        )
+                    )
+            if ref.investigate:
+                supplies.append(
+                    (ref, Endpoint(event='investigate', subject='player', actor=ref.output.actor, fragment=''))
+                )
         if ref.activation and ref.payment_id not in activations:
             activations.add(ref.payment_id)
             supplies.append((ref, ref.activation))
@@ -649,8 +732,9 @@ def _participants(
     elif out.subject == 'player':
         yield None, {'name': out.actor}, None
     elif out.subject == 'created':
-        if source.key in holders:
-            yield None, holders[source.key], None
+        route = source.created_by or source.key
+        if route in holders:
+            yield None, holders[route], None
         else:
             # Legacy ports can refer directly to an already-created holder.
             yield (

@@ -10,7 +10,7 @@ Record mechanically possible operations in isolation. Do not flag a supported op
 unsupported because it depends on priority, counter stock, changing targets, the current game,
 a replacement effect that might apply, or the lifetime of a temporary effect. Keep those
 prerequisites in conditions. Mark a line unsupported when an actual relevant operation or
-participant restriction has no representation. A cost reduction with no Event is ignored.
+participant restriction has no representation. Ignore a cost reduction only if it lacks both a standalone receipt and an Event.
 Do not invent removal, entry, damage or other consequences already projected by the reader.
 
 Scoped rule facts are references for the cited lines. Verify the actual operation and participant.
@@ -35,9 +35,8 @@ there is no dedicated rule expansion. Keep representable operations and flag any
   the graveyard. Do not omit other results if destruction might be prevented.
 - For Channel use one activated instruction with the full printed mana and `"discard":1` in cost when it requires discarding this card. Do not repeat payment Events as effects. Preserve printed restrictions and reductions in conditions.
 - A trigger that requires a tapped entrant needs `{"bind":{"tapped":true}}` on the trigger. Use `"relation":"same"` for an effect on that entrant. A new target needs its own selection. An effect sacrificing other objects excludes the source with `{"bind":{"object":{"ne":"$source"}}}` on the sacrifice output. Put that check in sacrifice_guards for an activation cost.
-- For equip record ability-activated on self with the equip cost. State attachment as a
-  prerequisite of a continuous grant. A standalone evergreen keyword (including lifelink)
-  does not itself supply an independent Event. Ignore such a line. Do record explicit grants.
+- When the scoped rule lists standalone, use its keyword receipt even for static properties.
+  Ignore an unlisted evergreen keyword without an Event. Record grants on the recipient.
 - A counter donor described as a permanent takes the fragment
   "(t:land or t:creature or t:artifact or t:enchantment or t:battle or t:planeswalker)".
   When the recipient is this card, use self, fragment "", and omit relation. Bind the donor
@@ -47,9 +46,16 @@ there is no dedicated rule expansion. Keep representable operations and flag any
 ## Wire contract
 
 Return {"instructions":[...],"unsupported":[],"ignored":[]}. Account for every one-based index into
-lines. ignored and unsupported contain integers. Ignore a standalone evasion keyword with no relevant
-Event. Mark an unrepresentable clause unsupported and preserve any supported siblings on that line.
+lines. ignored and unsupported contain integers. For cited keywords follow the standalone contract below. Mark an unrepresentable clause unsupported and preserve any supported siblings on that line.
 An extra land play is a potential land entry with a t:land subject and the permission as a condition.
+
+For every standalone printed keyword flagged with standalone in the scoped facts, supply only
+{"line":1,"keyword":{"name":"flashback","clause":"Flashback {2}{R}"}} using the exact standalone.name
+and the exact clause on the cited line. Preserve case, punctuation, dashes, names and complete costs.
+Omit parenthesized reminders and face labels. Cite each distinct supported keyword in a list separately
+and once, even when repeated. The reader expands every printed occurrence. A mention, grant or listener
+never uses this form. Use the actual separate printed instructions for those. Never repeat the derived
+effects. The ports in the scoped facts describe possible roles. They are not a checklist of results.
 
 For a standalone Firebending N, Crew N or Fabricate N, including in a comma-separated list with evergreen
 keywords, supply ONLY {"line":1,"keyword":{"name":"firebending","value":4}} using the actual
@@ -81,7 +87,7 @@ or effect moves cards to or from a library, else false. The reader determines ma
 A trigger is an incoming Event. Omit it on activations, standalone effects and static grants.
 
 Each effect contains output (Event, or null for a listener with no representable outcome or for populate).
-Optional effect fields only: relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
+Optional effect fields only: investigate, property, relation, conditions, mode, mode_cost, line (bullet, die result or spell effect), rule, token_card, quantity, tapped,
 added_ability, sacrifice_filter, mana (granted activation only), symbol, spell_filter.
 Use relation "same" for exactly the triggering object, "copy" for a selected spell copy, "independent"
 for a separate participant or new token, "modify" for counter replacement. Otherwise omit it.
@@ -191,7 +197,7 @@ For "{T}, Pay 1 life: Draw a card." the complete response is
   instruction, attach it to an independent trigger or repeat a payment as an effect. Never include the
   printed mana cost. For a fixed optional additional cost use casting "optional" on its paid route.
 - Use cost.additional alone for the payments below. Keep printed variables symbolic. If additional.effect is present, cite the same result line in effects. For a stat change or retargeting without an Event, use {"line":2,"output":null} and list that result line in unsupported. Preserve the payment.
-- For mandatory X life or X sacrifices use casting "additional". Tie X to the printed stat change or number of targets to destroy. Example costs are {"additional":{"life":"X","effect":{"line":2,"fragment":"t:creature","modifier":"-X/-X"}}} and {"additional":{"sacrifice":"t:creature","count":"X","effect":{"line":2,"targets":"X"}}}. Use permanent-dies for the possible destruction result. Never substitute a fixed quantity.
+- For mandatory X life or X sacrifices use casting "additional". Tie X to the printed stat change or number of targets to destroy. Example costs are {"additional":{"life":"X","effect":{"line":2,"fragment":"t:creature","modifier":"-X/-X"}}} and {"additional":{"sacrifice":"t:creature","count":"X","effect":{"line":2,"targets":"X"}}}. Use permanent-destroyed for the possible destruction result. Never substitute a fixed quantity.
 - For a required choice of life or mana use casting "additional" and {"additional":{"one_of":{"life":5,"mana":"{2}"}}}. Give both printed options. Do not choose one.
 - For optional exile of any number of cards of one color from hand use casting "optional". An example cost is {"additional":{"exile_from_hand":"c:w","count":"N","reduce_generic_each":2,"effect":{"line":2,"max_mana_value":"X"}}}. N may be zero. The generic reduction applies per card. X in the mana cost sets the target limit independently. Use card-exiled for the targeted exile result.
 - For both targeted results use subject deck, origin battlefield and the target type filter. Preserve a variable limit only in additional.effect. Substitute the printed prices, lines, fragments and signs. Never emit payment Events. Mark other unsupported payment forms and costs imposed on other spells unsupported.
@@ -212,8 +218,11 @@ Do not expand reminder text as an ability of the creator.
   Use quantity for token creation or a fixed amount of mana produced. For direct land or permanent
   placement also use tapped on the effect if specified. Do not emit a tap Event for entering tapped.
   Never put quantity, tapped or rule inside output.
+- Use trigger investigate on player for an Investigate listener. Creating a Clue directly does
+  not count as investigating. Use trigger card-cycled on the actual card for cycling listeners.
+  If a single trigger says cycle OR discard, use discard once, since cycling pays a discard.
 - Investigate creates a predefined Clue, even without reminder text. Use the effect
-  {"rule":"clue","relation":"independent","quantity":1,"output":{"event":"token-created","subject":"created","actor":"you","fragment":"","token_type":"Artifact — Clue"}}.
+  {"investigate":true,"rule":"clue","relation":"independent","quantity":1,"output":{"event":"token-created","subject":"created","actor":"you","fragment":"","token_type":"Artifact — Clue"}}.
   Omit quantity for a variable count. Put the exact "for each ..." phrase alone in one effect
   conditions entry, ending at its comma or period. Do not paraphrase or extend this quotation.
   For "For each land you control, investigate." use "conditions":["For each land you control"].
@@ -241,7 +250,9 @@ Do not expand reminder text as an ability of the creator.
   for the holder), sacrifice (pasteable filter on the chosen permanent, e.g. "t:creature -t:demon"),
   life (positive integer), discard (true for one unrestricted card, or a positive integer
   for a fixed number of cards), remove_counter (name of the one counter removed from self),
-  exile_self_from_hand (true), tap_permanent (filter for an untapped permanent you control,
+  exile_self_from_hand or exile_self_from_graveyard (true), exile_from_graveyard or exile_from_hand
+  (fragment selecting a different card), return_permanent or unattach (a permanent fragment),
+  optional positive exile_count or sacrifice_count on a selection, tap_permanent (filter for an untapped permanent you control,
   e.g. "t:legendary t:creature", distinct from {T}), loyalty (signed integer, e.g. 1 for +1).
   Use kind loyalty for a loyalty activation. Always identify the activation payment. When an
   activation only changes stats, keep ability-activated on self and flag the unrepresented effect.
@@ -294,5 +305,28 @@ Do not expand reminder text as an ability of the creator.
   recipient must differ, including "move all" from a group. The counter-placed recipient with its
   counter_source guard represents the transfer. Omit counter inventory and implicit removal.
 
+## Action receipts
+
+For embedded actions, author one ordinary instruction per printed action or trigger alternative. Keep the full cost, trigger, conditions, modes and participant filters. Supply the root Event only, plus genuinely separate printed effects. Never duplicate the reader's consequences. A mention, reminder, prohibition, state or listener alone cannot supply an action.
+
+- Use player for mill, surveil, discover, amass-orcs, library-shuffled, ring-tempts, vote and mana-doubled. Preserve the player as actor. Use effect.quantity for fixed positive mill, surveil, discover, amass-orcs, adapt, became-monstrous or connive amounts. Keep X conditional. Skip zero surveil and zero connive. Use card-milled on the selected card only as a listener for specifically milled cards. Mill and surveil can both move a card to the graveyard.
+- Use the acting permanent for adapt, became-monstrous, connive and explore. The reader supplies possible counters and related actions. Preserve the printed restrictions, including no +1/+1 counters for Adapt or not already monstrous for Monstrosity. Explore does not imply a draw. For an action on the same object as the trigger, set relation same.
+- Select a deck card with fragment and origin for card-revealed, card-cloaked, card-manifested or card-played. Keep any permission, timing and price as conditions. Play can lead to a cast or land entry. A land placement alone cannot establish a play. A search-library result identifies the selected card. Keep explicit shuffle, reveal and placement as separate effects.
+- Use spell-countered for a spell going from stack to graveyard. For a spell or ability countered without that graveyard outcome, use spell-or-ability-countered and state explicit alternative results separately. Use permanent-destroyed with origin battlefield and actual permanent restrictions. The reader supplies a possible death and departure. Regeneration prohibitions create no shield. Use regeneration-shield only for a positive regeneration instruction.
+- Use creature-goaded or creature-suspected on the affected creature. Neither supplies an attack. For a fight use creature-fought on each actual participant with its own controller and filters. The reader supplies possible noncombat damage. Record permanent-exerted on the attacker under the printed optional cost. Use permanent-transformed for a transformation, never for entering transformed.
+- For permanent-attached select the recipient, with the attaching object and eligibility in evidence. Existing attachment is a constraint. Use equipment-unattached on the Equipment, or cost.unattach with an Equipment fragment for a price. Use exhaust-activated on self alongside the printed results of one priced activation with “Activate only once.” in conditions.
+- Use power-doubled on the affected creature or counters-doubled on the permanent with that kind of counter. A static damage replacement takes an effect with output null, property double-damage or triple-damage and effect.conditions naming its exact scope. This creates no independent damage.
+
+- Preserve prices and scope on the recipient of a granted keyword in conditions. Use grant_amount
+  for a printed number. Equipped or enchanted describes a constraint on that recipient. A grant
+  to an attached creature can use guard {"bind":{"attached_to":"$object"}}. A graveyard grant
+  needs origin graveyard and its actual filter. A permission alone does not realize a return.
+- For Kicked, escaped, promised and suspended results retain each gate on its own effect.
+  Keep the whole discount sentence on a Flashback keyword line. For To solve cite the entire
+  printed heading and condition. Solved gates the following ability, including any payment.
+- Use creature-evolved or creature-exploited on self for those results. A generic counter or sacrifice
+  cannot prove either. Use would-draw for a proposed draw. Dredge replaces it. For became-target
+  identify the targeted permanent with actor the targeting controller.
+
 Before answering, check each result has the right recipient and controller, each payment belongs
-to its own ability, and no payment is repeated in effects. Only token creation and fixed mana output use quantity.
+to its own ability, and no payment is repeated in effects. Use quantity only for a supported fixed amount.

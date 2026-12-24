@@ -35,6 +35,13 @@ class Cost(_Fact):
     tap_permanent: str | None = None
     remove_counter: str | None = Field(default=None, min_length=1)
     exile_self_from_hand: bool = False
+    exile_self_from_graveyard: bool = False
+    exile_from_graveyard: str | None = None
+    exile_from_hand: str | None = None
+    unattach: str | None = None
+    return_permanent: str | None = None
+    sacrifice_count: int | None = Field(default=None, gt=0)
+    exile_count: int | None = Field(default=None, gt=0)
     loyalty: int | None = None
     crew_power: int | None = Field(default=None, ge=0)
     sacrifice_self: bool = False
@@ -50,6 +57,12 @@ class Cost(_Fact):
             if self.model_dump(exclude={'additional'}, exclude_defaults=True):
                 raise ValueError('An additional expression must describe the whole payment')
             return self
+        if self.sacrifice_count and self.sacrifice is None:
+            raise ValueError('A counted sacrifice needs a selection')
+        if self.exile_count and (self.exile_from_hand is None) == (self.exile_from_graveyard is None):
+            raise ValueError('A counted exile needs a single selection')
+        if self.exile_self_from_hand and self.exile_self_from_graveyard:
+            raise ValueError('The same card cannot be paid from two zones')
         if self.sacrifice_token is not None and self.sacrifice is None:
             raise ValueError('Token status requires a selected sacrifice')
         if not (
@@ -62,13 +75,20 @@ class Cost(_Fact):
             or self.tap_permanent is not None
             or self.remove_counter
             or self.exile_self_from_hand
+            or self.exile_self_from_graveyard
+            or self.exile_from_graveyard is not None
+            or self.exile_from_hand is not None
+            or self.unattach is not None
+            or self.return_permanent is not None
             or self.loyalty is not None
             or self.crew_power is not None
         ):
             raise ValueError('An empty cost is not evidence of a payment')
         return self
 
-    @field_validator('sacrifice', 'tap_permanent')
+    @field_validator(
+        'sacrifice', 'tap_permanent', 'exile_from_hand', 'exile_from_graveyard', 'return_permanent', 'unattach'
+    )
     @classmethod
     def eligible(cls, value: str | None) -> str | None:
         if value is None:

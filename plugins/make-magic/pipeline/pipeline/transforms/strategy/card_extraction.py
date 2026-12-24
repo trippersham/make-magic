@@ -17,6 +17,7 @@ from typing import Any
 from pipeline.transforms.strategy import machine_vocab
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Extraction
+from pipeline.transforms.strategy.corpus_rules import event_kinds
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
 from pipeline.transforms.strategy.instruction_recovery import Envelope, recover, review
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
@@ -28,7 +29,7 @@ _PROMPT = Path(__file__).parent / 'prompts' / 'extract_card_branches.md'
 
 # Bounded actions missing from the curated adjacency. These are local to the
 # qualified graph until there is a native producer/trigger catalog for them.
-EXTRA_EVENTS = frozenset(
+_ORIGINAL_EVENTS = frozenset(
     {
         'became-tapped',
         'damage-dealt',
@@ -43,6 +44,9 @@ EXTRA_EVENTS = frozenset(
         'search-library',
     }
 )
+
+
+EXTRA_EVENTS = _ORIGINAL_EVENTS.union(event_kinds())
 
 
 def card_input(card: dict[str, Any]) -> dict[str, Any]:
@@ -81,7 +85,7 @@ def extraction_prompt(data: dict, *, replay_branches: bool = False) -> str:
     """Give the author source lines, the allowed vocabulary and no proposed pairings."""
     template = _PROMPT if replay_branches else _PROMPT.with_name('extract_instructions.md')
     rules = template.read_text(encoding='utf-8')
-    extra = EXTRA_EVENTS - {'damage-dealt', 'search-library'} if replay_branches else EXTRA_EVENTS
+    extra = _ORIGINAL_EVENTS - {'damage-dealt', 'search-library'} if replay_branches else EXTRA_EVENTS
     events = sorted(set(load_assets().events) | extra)
     # The rules supply the counter kind during derivation. The author only identifies the grant.
     catalog = {

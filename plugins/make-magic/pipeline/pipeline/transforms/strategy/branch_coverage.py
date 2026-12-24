@@ -32,7 +32,9 @@ def _review(text: str, outputs: set[str]) -> tuple[bool, str | None]:
     if re.search(r'\bwould\b[^.]*\binstead\b', text):
         # Replacing an event is not listening for it. A counter modifier has
         # its own representation and does not place counters independently.
-        if not (re.search(r'\bcounters?\b', text) and 'counter-modified' in outputs):
+        if not (re.search(r'\bcounters?\b', text) and 'counter-modified' in outputs) and not outputs.intersection(
+            {'double-damage', 'triple-damage'}
+        ):
             return True, None
         text = re.sub(r'[^.]*\bwould\b[^.]*\binstead\b[^.]*\.?', '', text).strip()
 
@@ -55,6 +57,8 @@ def _review(text: str, outputs: set[str]) -> tuple[bool, str | None]:
 
 def check_coverage(data: dict, result: Extraction) -> Extraction:
     """Flag missing effects without filling unclaimed lines or masking invalid claims."""
+    from pipeline.transforms.strategy.corpus_rules import investigate_command
+
     by_line: dict[int, list[Branch]] = defaultdict(list)
     for branch in result.branches:
         by_line[branch.line].append(branch)
@@ -70,6 +74,7 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
         if number not in by_line and number not in ignored:
             continue
         outputs = {b.output.event for b in by_line[number] if b.output}
+        outputs.update(b.property_name for b in by_line[number] if b.property_name)
         body = re.sub(r'\([^()]*\)', '', text.lower()).strip()
         # A quoted token ability has its own coverage check. Do not demand
         # another copy of its effects on the creator's instruction.
@@ -87,7 +92,7 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
             )
         # A type alone never supplies a Clue's activation. Require a receipt
         # for an Investigate command, even when there is no reminder text.
-        if re.search(r'(?:^|[,.:] |— |[|] )(?:you )?investigate(?:[. ]|$)', body):
+        if investigate_command(body):
             partial |= not any(b.rule == 'clue' for b in by_line[number])
         # An instruction referring to the entrant cannot untap a fresh
         # selection. Keep the input, with a gap, if the link is missing.

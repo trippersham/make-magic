@@ -1,0 +1,134 @@
+"""Bindings between reviewed rule families and the shared instruction compiler.
+
+The author names the operation. The reader can verify a receipt or reject it.
+A word match in a reminder, grant, tag or listening ability grants no operation.
+"""
+
+import re
+from functools import cache
+
+from pipeline.transforms.strategy import corpus_actions, corpus_properties, corpus_spells, corpus_triggers
+
+FAMILIES = (corpus_actions, corpus_properties, corpus_spells, corpus_triggers)
+PORTS = {
+    'Cycle': ('card-cycled',),
+    'Cycling': ('card-cycled', 'discard', 'draw-a-card'),
+    'Typecycling': ('card-cycled', 'discard', 'search-library', 'library-shuffled', 'card-revealed'),
+    'Investigate': ('investigate', 'token-created'),
+}
+
+
+@cache
+def event_kinds() -> dict[str, str]:
+    """Validate participant contracts even for a shared Event used by several families."""
+    events = {
+        'card-cycled': 'object',
+        'investigate': 'player',
+        'permanent-returned': 'object',
+        'equipment-unattached': 'object',
+    }
+    for family in FAMILIES:
+        for name, kind in family.EVENTS.items():
+            if kind not in {'object', 'player', 'either'} or events.setdefault(name, kind) != kind:
+                raise ValueError(f'Inconsistent Event participant for {name}')
+    return events
+
+
+@cache
+def routes() -> dict[str, tuple[str, ...]]:
+    result = dict(PORTS)
+    for family in FAMILIES:
+        for term, ports in family.TERMS.items():
+            if term in result or not ports:
+                raise ValueError(f'A term needs a single reviewed definition: {term}')
+            result[term] = ports
+    return result
+
+
+def slug(term: str) -> str:
+    return term.lower().replace(' ', '-')
+
+
+@cache
+def keywords() -> dict[str, str]:
+    return {term: tip for family in FAMILIES for term, tip in family.KEYWORDS.items()}
+
+
+def _printed(text: str) -> str:
+    clause = text.rpartition(' | ')[2]
+    while '(' in clause:
+        clause, count = re.subn(r' *\([^()]*\)', '', clause)
+        if not count:
+            raise ValueError('Incomplete reminder text')
+    return clause.strip()
+
+
+def _list_item(item: str) -> bool:
+    """Reject grants and other sentences that merely start with a keyword name."""
+    from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
+
+    body = item.casefold()
+    if body in _NEIGHBORS:
+        return True
+    for family in FAMILIES:
+        for term in family.KEYWORDS:
+            if not body.startswith(term.casefold()) and term != 'Landwalk':
+                continue
+            try:
+                family.resolve(term, item, 1)
+            except ValueError:
+                continue
+            return True
+    return False
+
+
+def printed_members(source: str) -> set[str]:
+    """Veto silent omissions. This check never contributes an operation to a card."""
+    from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
+
+    try:
+        body = _printed(source)
+    except ValueError:
+        return set()
+    items = [body] if _list_item(body) else body.split(', ')
+    if not all(_list_item(item) for item in items):
+        return set()
+    return {item.casefold() for item in items} - _NEIGHBORS
+
+
+def resolve(name: str, clause: str, line: int, source: str) -> list[tuple[int, dict]]:
+    """Validate the full printed price before treating commas as keyword separators."""
+    printed = _printed(source)
+    copies = 1
+    if clause != printed:
+        members = printed.split(', ')
+        if not all(_list_item(item) for item in members) or clause not in members:
+            raise ValueError('Expected an exact standalone keyword receipt')
+        copies = sum(item.casefold() == clause.casefold() for item in members)
+    for family in FAMILIES:
+        for term in family.KEYWORDS:
+            if slug(term) != name:
+                continue
+            resolved = family.resolve(term, clause, line)
+            actions = resolved if isinstance(resolved, list) else [resolved]
+            if not actions:
+                raise ValueError('Empty keyword expansion')
+            return [(i, a) for i in range(1, copies + 1) for a in actions]
+    raise ValueError(f'Unsupported keyword receipt {name}')
+
+
+def investigate_command(source: str) -> bool:
+    """Require the printed instruction in addition to the explicit Clue receipt."""
+    try:
+        body = _printed(source).lower()
+    except ValueError:
+        return False
+    return bool(re.search(r'(?:^|[,.:] |— )(?:then )?(?:you )?investigate(?:[. ]|$)', body))
+
+
+def replacement(source: str, name: str) -> bool:
+    """Only admit a damage replacement. The property cannot itself deal damage."""
+    factor = name.removesuffix('-damage')
+    return name in {'double-damage', 'triple-damage'} and bool(
+        re.search(rf'\bwould\b[^.]*\bdamage\b[^.]*\b{factor}\b[^.]*\binstead\b', _printed(source).lower())
+    )

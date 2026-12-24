@@ -283,6 +283,22 @@ def test_only_exercised_routes_claim_support(inventory):
     expected['Cycling'] = 'partial', ('keyword_rules.cycling',)
     expected['Investigate'] = 'partial', ('token_rules.clue',)
     expected['Spree'] = 'partial', ('casting.spree',)
+    from pipeline.transforms.strategy.corpus_rules import routes
+
+    # Family fixtures exercise the new routes through the public reader. Tie each
+    # declaration to the cited heading independently of the inventory file.
+    facts = json.loads((DATA / 'mechanic_grounding.json').read_bytes())['rules']
+    source = json.loads((DATA / 'rule_sources.json').read_bytes())
+    additions = {}
+    assert len(routes()) == 120
+    for term, ports in routes().items():
+        clauses = facts[term]['cr'].split()
+        assert set(clauses) <= source['clauses'].keys()
+        heading = source['headings'][clauses[0][:-1]]
+        if heading not in expected:
+            additions.setdefault(heading, []).extend(ports)
+    for heading, ports in additions.items():
+        expected[heading] = 'partial', tuple(dict.fromkeys(ports))
     assert claims == expected
 
 

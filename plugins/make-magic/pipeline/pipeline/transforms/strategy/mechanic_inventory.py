@@ -105,7 +105,12 @@ def load_inventory(directory: Path = _DATA) -> Inventory:
         elif row.disposition == 'characteristic':
             valid = via == (f"keyword:'{row.name.lower()}'",)
         elif row.disposition == 'partial':
-            valid = set(via) <= events | {reference for _, reference in definitions.values()} | {'casting.spree'}
+            from pipeline.transforms.strategy.corpus_rules import routes
+
+            properties = {port for ports in routes().values() for port in ports if port.startswith('property:')}
+            valid = set(via) <= events | properties | {reference for _, reference in definitions.values()} | {
+                'casting.spree'
+            }
         elif row.disposition == 'event':
             valid = set(via) <= events
         else:
