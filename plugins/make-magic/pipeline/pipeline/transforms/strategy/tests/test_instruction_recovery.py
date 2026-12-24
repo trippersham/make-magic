@@ -212,7 +212,7 @@ def test_partial_named_grant_counts_as_independent_evidence_without_completing_t
     author = Partial(
         Wing=[
             action(end('ability-granted', 'deck', 't:creature', granted_keyword='flying')),
-            action(DRAW, line=2, trigger=end('creature-attacks', 'any', 'keyword:flying')),
+            action(DRAW, line=2, trigger=end('creature-attacks', 'any', 'invalid-keyword:flying')),
         ]
     )
     record = admit(tmp_path, source, author)

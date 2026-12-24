@@ -666,3 +666,20 @@ def test_countering_an_ability_never_puts_its_source_in_a_graveyard(tmp_path):
     )
     assert [(p.subject, p.target.card) for p in g.paths] == [('Body', 'Reader')]
     assert set(outputs(g)) == {'ability-countered', 'spell-or-ability-countered'}
+
+
+def test_explore_keeps_the_selected_creature_only_for_its_counter():
+    from pipeline.transforms.strategy.corpus_actions import expand
+    from pipeline.transforms.strategy.instructions import Instructions
+
+    choice = action(end('became-target', 'deck', 't:creature'), kind='spell', targets=True)
+    choice['effects'][0]['result_id'] = 'explorer'
+    choice['effects'].append({'output': end('explore', 'deck'), 'relation': {'from': ['explorer']}})
+    source = Instructions.model_validate({'instructions': [choice], 'unsupported': []})
+    target, explorer = source.compile(['Target creature you control explores.']).branches
+    assert {b.output.event: b.from_results for b in expand(explorer) if b.output} == {
+        'explore': (target.branch,),
+        'counter-placed': (target.branch,),
+        'card-revealed': (),
+        'card-enters-graveyard': (),
+    }

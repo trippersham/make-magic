@@ -21,6 +21,7 @@ MECHANICS = TOKENS | {f'701.{n}' for n in range(2, 73)} | {f'702.{n}' for n in r
 LABELS = {
     '106.12.',
     '106.12a',
+    '107.18.',
     '111.3.',
     '111.6.',
     '111.10.',
@@ -48,12 +49,14 @@ LABELS = {
     '700.2d',
     '700.2g',
     '700.2h',
+    '700.2i',
     # Pin the defining clauses for each claimed Event, partial form
     # and characteristic as well as those used by shared definitions.
     *(f'701.{n}a' for n in (2, 5, 7, 8, 9, 13, 16, 18, 21, 22, 23, 26, 34)),
     '701.26b',
     '701.36a',
     '701.36b',
+    '701.66a',
     *(f'702.{n}a' for n in (2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 15, 17, 19, 20, 24, 111)),
     '702.11b',
     '702.11c',

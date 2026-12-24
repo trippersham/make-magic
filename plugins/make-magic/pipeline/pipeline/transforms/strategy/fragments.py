@@ -35,11 +35,14 @@ _CARD_TYPES = {
     'tribal',
 }
 _SUPERTYPES = {'basic', 'legendary', 'snow', 'world'}
-_LAND_TYPES = {'desert', 'forest', 'island', 'mountain', 'plains', 'swamp'}
+# Supported land and spell subtypes from CR 205.3i and 205.3k.
+_LAND_TYPES = {'cave', 'desert', 'forest', 'island', 'mountain', 'plains', 'swamp'}
+_SPELL_TYPES = {'lesson'}
 _SOURCES = json.loads((Path(__file__).parent / 'data' / 'rule_sources.json').read_bytes())
 _OTHER_SUBTYPES = {s.lower() for kind in ('artifact_types', 'enchantment_types') for s in _SOURCES[kind]}
+_KEYWORDS = {name.lower() for rule, name in _SOURCES['headings'].items() if rule.startswith('702.')}
 _HEAD_TERMS = _CARD_TYPES | _SUPERTYPES | {'token'}
-_TYPES = _CARD_TYPES | _SUPERTYPES | _LAND_TYPES | _OTHER_SUBTYPES | _CREATURE_TYPES_BY_LOWER.keys()
+_TYPES = _CARD_TYPES | _SUPERTYPES | _LAND_TYPES | _SPELL_TYPES | _OTHER_SUBTYPES | _CREATURE_TYPES_BY_LOWER.keys()
 _FIELDS = {'mv': 'cmc', 'pow': 'power', 'tou': 'toughness'}
 _OPS = {'=': operator.eq, '!=': operator.ne, '<': operator.lt, '>': operator.gt, '<=': operator.le, '>=': operator.ge}
 
@@ -67,6 +70,21 @@ def _has_color(colors: object, color: str) -> bool | None:
     return color in ''.join(colors).lower()
 
 
+def _has_keyword(keywords: object, term: str) -> bool | None:
+    """An explicit empty keyword list establishes absence. Missing evidence cannot."""
+    if not isinstance(keywords, list) or not all(isinstance(k, str) and k.strip() for k in keywords):
+        return None
+    return any(k.strip().lower() == term for k in keywords)
+
+
+def _has_name(name: object, term: str) -> bool | None:
+    """Use the same name as extraction, without the deck adapter's printing suffix."""
+    from pipeline.transforms.strategy.engine_synthesis import _canonical_card_name
+
+    actual = _canonical_card_name(name) if isinstance(name, str) else ''
+    return actual.lower() == term if actual and '//' not in actual else None
+
+
 def _number(value: object, field: str) -> int | float | None:
     """Scryfall supplies numeric mana values but prints stats as strings, including variable '*'."""
     if field != 'cmc' and isinstance(value, str) and re.fullmatch(r'-?[0-9]+(?:\.[0-9]+)?', value):
@@ -76,6 +94,14 @@ def _number(value: object, field: str) -> int | float | None:
     return None
 
 
+def _mana_parity(value: object, parity: str) -> bool | None:
+    """Only integral mana values have parity, including zero."""
+    actual = _number(value, 'cmc')
+    if actual is None or not actual.is_integer():
+        return None
+    return actual % 2 == (1 if parity == 'odd' else 0)
+
+
 def _atom(token: str) -> _Predicate:
     """Compile a positive term, including its comparator and threshold."""
     field, _, value = token.partition(':')
@@ -83,6 +109,14 @@ def _atom(token: str) -> _Predicate:
         return lambda card: _has_type(card.get('type_line'), value)
     if field in ('c', 'color') and len(value) == 1 and value in 'wubrg':
         return lambda card: _has_color(card.get('colors'), value)
+    if field in ('kw', 'keyword') and value in _KEYWORDS:
+        return lambda card: _has_keyword(card.get('keywords'), value)
+    if field == 'mv' and value in ('even', 'odd'):
+        return lambda card: _mana_parity(card.get('cmc'), value)
+    if re.fullmatch(r'!"[^"\\|]+"', token) and token.isprintable() and '//' not in token:
+        name = token[2:-1]
+        if name == ' '.join(name.split()):
+            return lambda card: _has_name(card.get('name'), name)
     match = re.fullmatch(r'(mv|pow|tou)(>=|<=|!=|=|>|<)(-?[0-9]+)', token)
     if not match:
         raise ValueError(f'Unsupported fragment term {token!r}')
@@ -143,20 +177,30 @@ def _expression(tokens: deque[str]) -> _Predicate:
         tokens.popleft()
 
 
+def _tokens(text: str) -> deque[str]:
+    """Keep a quoted name intact and require spaces between adjacent terms."""
+    tokens: deque[str] = deque()
+    for match in re.finditer(r'-?!"[^"]*"|[()]|[^\s()]+', text):
+        if tokens and tokens[-1] != '(' and match[0] != ')' and not text[match.start() - 1].isspace():
+            raise ValueError('Missing space between fragment terms')
+        tokens.append(match[0].lower())
+    return tokens
+
+
 @lru_cache
 def compile_fragment(text: str) -> _Predicate:
     """Return a cached predicate or raise ValueError for unsupported syntax.
 
     Blank text adds no restriction. Use t:/type:, c:/color: (one color),
-    mv/pow/tou comparisons, -atom, spaces for AND, OR and parentheses.
+    kw:/keyword:, !"exact name", mv:even, mv:odd or mv/pow/tou comparisons.
+    Combine atoms with spaces for AND, OR, parentheses and -atom for negation.
     """
     # Bound both the recursive parse depth and the size of a cached expression.
     if not isinstance(text, str) or len(text) > 400:
         raise ValueError('Expected a fragment of at most 400 characters')
     if not text.strip():
         return lambda card: True
-    # Separate only the insides of groups so adjacent terms still need whitespace.
-    tokens = deque(text.lower().replace('(', '( ').replace(')', ' )').split())
+    tokens = _tokens(text)
     predicate = _expression(tokens)
     if tokens:
         raise ValueError('Unexpected closing parenthesis in fragment')

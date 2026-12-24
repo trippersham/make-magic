@@ -47,6 +47,7 @@
     "Discover": {"cr": "701.57a", "requires": "acting player, maximum mana value N", "operation": "exile library top through first nonland within limit. May cast it without mana cost if spell also within limit, else to hand. Randomize rest on bottom", "forms": ["discovers", "discovered"]},
     "Cloak": {"cr": "701.58a 701.58b", "requires": "specified card", "operation": "battlefield as face-down 2/2 creature with ward {2}, no name, subtypes or mana cost. Creature card may turn up for mana cost", "forms": ["cloaks", "cloaked"]},
     "Suspect": {"cr": "701.60a 701.60c 701.60d", "requires": "creature without suspected designation", "operation": "designate suspected, menace and cannot block while suspected", "forms": ["suspects", "suspected"]},
+    "Earthbend": {"cr": "701.66a", "requires": "one earthbend=true effect with output null per command on the original action", "operation": "Target land you control becomes a 0/0 land creature with haste and gets N +1/+1 counters. If it dies or is exiled, return it tapped under your control. The reader supplies these results."},
     "Deathtouch": {"cr": "702.2b", "requires": "source damages a creature", "operation": "damage counts as lethal, no independent death"},
     "Defender": {"cr": "702.3b", "requires": "creature with defender", "operation": "cannot attack"},
     "Double Strike": {"cr": "702.4b", "requires": "participating attacker or blocker", "operation": "eligible in both combat damage steps, no damage multiplier"},

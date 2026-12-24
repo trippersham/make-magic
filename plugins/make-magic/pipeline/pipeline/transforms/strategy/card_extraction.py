@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -20,6 +21,7 @@ from pipeline.transforms.strategy.card_rules import Extraction
 from pipeline.transforms.strategy.corpus_rules import event_kinds
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
 from pipeline.transforms.strategy.instruction_recovery import Envelope, recover, review
+from pipeline.transforms.strategy.instruction_schema import validate_response, validator
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
 from pipeline.transforms.strategy.mechanic_grounding import grounding
 from pipeline.transforms.strategy.token_rules import definitions
@@ -82,6 +84,13 @@ def fresh(record: CardRecord, data: dict) -> bool:
     )
 
 
+def extraction_schema() -> dict:
+    """Return an independently mutable JSON Schema for the complete live author response."""
+    schema = validator(frozenset(load_assets().events) | EXTRA_EVENTS).schema
+    assert isinstance(schema, dict)
+    return deepcopy(schema)
+
+
 def extraction_prompt(data: dict, *, replay_branches: bool = False) -> str:
     """Give the author source lines, the allowed vocabulary and no proposed pairings."""
     template = _PROMPT if replay_branches else _PROMPT.with_name('extract_instructions.md')
@@ -97,6 +106,7 @@ def extraction_prompt(data: dict, *, replay_branches: bool = False) -> str:
     }
     rules += '\nAvailable definitions (CR references): ' + json.dumps(catalog, separators=(',', ':'))
     if not replay_branches:
+        rules += '\nResponse JSON Schema: ' + json.dumps(extraction_schema(), separators=(',', ':'))
         rules += '\nScoped rule facts: ' + json.dumps(grounding(data), ensure_ascii=False, separators=(',', ':'))
     return f'{rules}\nAllowed Events: {", ".join(events)}\nCard data:\n{json.dumps(data, ensure_ascii=False)}'
 
@@ -110,8 +120,10 @@ def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Ex
         result, missing = review(raw, lines, events)
     else:
         try:
-            raw = Instructions.model_validate(answer.model_dump())
+            document = answer.model_dump()
+            raw = Instructions.model_validate(document)
             result, missing = review(raw.compile(lines, source_name=data['name']), lines, events)
+            validate_response(document, events)
         except ValueError:
             repaired = recover(answer, lines, events)
             if repaired is None:
@@ -121,8 +133,8 @@ def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Ex
 
     # Neither omissions nor quarantined claims may displace current evidence.
     current = path.exists() and fresh(CardRecord.model_validate_json(path.read_bytes()), data)
-    if current and isinstance(raw, Instructions) and set(raw.ignored).intersection(result.unsupported):
-        raise ValueError('An ignored mechanical instruction cannot replace current evidence')
+    if current and isinstance(raw, Instructions) and set(result.unsupported).difference(raw.unsupported, missing):
+        raise ValueError('An omitted mechanical instruction cannot replace current evidence')
     rejected = raw.rejected if isinstance(raw, Instructions) else []
     if (missing or rejected) and (
         not result.supported_branches(lines, independent_effects=isinstance(raw, Instructions)) or current

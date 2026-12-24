@@ -88,7 +88,7 @@
     {"rule": "701.63", "name": "Endure", "disposition": "unsupported", "limit": "No shared alternative between Spirit creation and counters on the enduring permanent."},
     {"rule": "701.64", "name": "Harness", "disposition": "unsupported", "limit": "No persistent harnessed designation."},
     {"rule": "701.65", "name": "Airbend", "disposition": "unsupported", "limit": "No delayed casting permission at a fixed price follows the airbent object into exile."},
-    {"rule": "701.66", "name": "Earthbend", "disposition": "unsupported", "limit": "No linked animation, counters and delayed return for the same land."},
+    {"rule": "701.66", "name": "Earthbend", "disposition": "partial", "limit": "Select a land you control, place counters and conditionally return that land tapped after death or exile. Add Creature only at counter placement. No counter totals or later type tracking.", "via": ["became-target", "counter-placed", "recursion-from-graveyard", "permanent-enters-battlefield"]},
     {"rule": "701.67", "name": "Waterbend", "disposition": "unsupported", "limit": "No allocation of tapped artifacts or creatures against individual generic mana payments."},
     {"rule": "701.68", "name": "Blight", "disposition": "unsupported", "limit": "No shared rule assigns the required negative counters to a controlled creature."},
     {"rule": "701.69", "name": "Heal", "disposition": "unsupported", "limit": "No marked damage is tracked or removed."},

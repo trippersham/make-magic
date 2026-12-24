@@ -11,6 +11,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from pipeline.transforms.strategy import earthbend
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
 from pipeline.transforms.strategy.card_rules import (
@@ -34,7 +35,8 @@ from pipeline.transforms.strategy.casting_costs import (
 )
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, cycling_receipt, missed_keyword
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind, Symbol, classify
-from pipeline.transforms.strategy.result_table import roll_ranges
+from pipeline.transforms.strategy.result_references import ResultName, ResultReference, bind_result, resolve_sources
+from pipeline.transforms.strategy.result_table import mode_line, roll_ranges
 from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec
 
 
@@ -57,7 +59,9 @@ class Effect(_Input):
     quantity: int | None = Field(default=None, gt=0)
     tapped: bool | None = None
     added_ability: RuleId | None = None
-    relation: Literal['same', 'copy', 'independent', 'modify'] | None = None
+    result_id: ResultName | None = None
+    relation: Literal['same', 'copy', 'independent', 'modify'] | ResultReference | None = None
+    earthbend: bool = False
     conditions: list[str] = Field(default_factory=list)
     requires: RequiredEvent | None = None
     sacrifice_filter: str | None = Field(default=None, min_length=1)
@@ -65,9 +69,40 @@ class Effect(_Input):
     symbol: Symbol | None = None
     spell_filter: str = ''
 
+    @model_validator(mode='before')
+    @classmethod
+    def fixed_life_quantity(cls, value: object) -> object:
+        """A printed life change describes the result. Keep damage on its own Event."""
+        if (
+            not isinstance(value, dict)
+            or not isinstance(out := value.get('output'), dict)
+            or out.get('event') not in ('lifegain', 'life-loss-drain')
+            or out.get('amount') is None
+        ):
+            return value
+        port = dict(out)
+        amount = port.pop('amount')
+        quantity = value.get('quantity')
+        if type(amount) is not int or (quantity is not None and (type(quantity) is not int or quantity != amount)):
+            raise ValueError('A life result needs a single consistent printed amount')
+        return {**value, 'quantity': amount, 'output': port}
+
     @model_validator(mode='after')
     def check_effect(self) -> Self:
         out = self.output
+        if self.earthbend:
+            if (
+                self.model_dump(
+                    exclude={'earthbend', 'line', 'result_id', 'mode', 'mode_cost', 'conditions', 'requires', 'output'},
+                    exclude_defaults=True,
+                )
+                or out
+            ):
+                raise ValueError('Earthbend supplies its own land selection and results')
+        elif (self.result_id or isinstance(self.relation, ResultReference)) and (
+            not out or out.subject not in ('deck', 'self')
+        ):
+            raise ValueError('A result reference needs a card participant')
         if out and out.event in {'investigate', 'card-cycled'}:
             raise ValueError('This Event requires a verified keyword or Clue production')
         if out and out.event == 'ability-granted' and not (out.granted_keyword or self.mana):
@@ -200,11 +235,7 @@ class Instruction(_Input):
                 and header.startswith(('When ', 'Whenever '))
                 and header.endswith(' or ' + self.missing_trigger)
                 and all(
-                    e.mode
-                    and e.line
-                    and e.line > self.line
-                    and e.line <= len(lines)
-                    and lines[e.line - 1].rpartition(' | ')[2].startswith('•')
+                    e.mode and e.line and e.line > self.line and e.line <= len(lines) and mode_line(lines[e.line - 1])
                     for e in self.effects
                 )
             ):
@@ -219,7 +250,7 @@ class Instruction(_Input):
             raise ValueError('Target details need a numbered source')
         sources = [self.source_clause] if self.source_clause else [lines[n - 1] for n in refs]
         text = ' '.join(_printed(s).split('"')[0].casefold() for s in sources)
-        if 'target' not in text:
+        if 'target' not in text and not any(e.earthbend for e in self.effects):
             raise ValueError('Target details need a printed selection')
         if self.target_player and not any(
             term in text for term in ('target player', 'any target', f'target {self.target_player}')
@@ -317,7 +348,7 @@ class Instruction(_Input):
         for effect in self.effects:
             if not (self.requires or effect.requires):
                 continue
-            if not effect.output or effect.output.event == 'ability-activated':
+            if not effect.earthbend and (not effect.output or effect.output.event == 'ability-activated'):
                 raise ValueError('A prior Event must qualify an outcome')
             if effect.requires:
                 cite(effect.requires, effect.conditions, body(effect.line or self.line))
@@ -420,7 +451,7 @@ class Instruction(_Input):
             return skipped
         for i, effect in enumerate(self.effects, 1):
             n = effect.line
-            if not n or n not in unsupported or effect.output or effect.rule or effect.response:
+            if not n or n not in unsupported or effect.output or effect.rule or effect.response or effect.earthbend:
                 continue
             if effect != Effect(line=n, mode=effect.mode, output=None, conditions=effect.conditions):
                 raise ValueError('An unsupported placeholder cannot supply effect details')
@@ -432,7 +463,7 @@ class Instruction(_Input):
                 face = lines[self.line - 1].rpartition(' | ')[0]
                 for line in lines[self.line : n]:
                     label, _, body = line.rpartition(' | ')
-                    if label != face or not body.startswith('•'):
+                    if label != face or not mode_line(body):
                         raise ValueError('Unsupported mode must be in the same list')
                 if any((e.mode == effect.mode) != (e.line == n) for e in self.effects):
                     raise ValueError('Unsupported mode conflicts with another choice')
@@ -448,6 +479,12 @@ class Instruction(_Input):
         source_name: str | None = None,
     ) -> list[Branch]:
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
+        if any(e.earthbend for e in self.effects):
+            earthbend.validate(self, lines or [])
+            if self.targets is False:
+                raise ValueError('Earthbend selects a land')
+            if self.targets is None:
+                self = self.model_copy(update={'targets': True})
         if self.single_target is not None or self.target_player:
             self._check_targets(lines or [])
         if self.requires or any(e.requires for e in self.effects):
@@ -508,7 +545,7 @@ class Instruction(_Input):
                     raise ValueError('A die result cannot be a mode or a separate cast')
             elif effect.mode and not self.casting and lines:
                 if not self.line < effect.line <= len(lines) or any(
-                    not body.rpartition(' | ')[2].startswith('•') for body in lines[self.line : effect.line]
+                    not mode_line(body) for body in lines[self.line : effect.line]
                 ):
                     raise ValueError('A mode must cite a bullet belonging to this header')
             elif not (effect.mode or self.casting):
@@ -647,45 +684,50 @@ class Instruction(_Input):
                 )
                 else None
             )
-            branches.append(
-                Branch(
-                    line=e.line or self.line,
-                    ability_line=self.line if e.line and e.line != self.line else None,
-                    branch=f'{prefix}-effect-{i}',
-                    action=index,
-                    source_clause=self.source_clause,
-                    incomplete_alternatives=bool(self.missing_trigger),
-                    roll_range=rows.get(e.line) if rows and e.line else None,
-                    activation=marker,
-                    payment=index if cost else None,
-                    casting=casting,
-                    trigger=self.trigger,
-                    output=None if marker else e.output,
-                    targets=self.targets,
-                    single_target=self.single_target,
-                    target_player=self.target_player,
-                    response=e.response,
-                    mode=e.mode,
-                    relation=e.relation,
-                    property_name=e.property,
-                    investigate=e.investigate,
-                    rule=e.rule,
-                    token_card=e.token_card,
-                    keyword_rule=keyword_rule,
-                    added_ability=e.added_ability,
-                    conditions=[*self.conditions, *e.conditions],
-                    requires=tuple(r for r in (self.requires, e.requires) if r),
-                    unqualified_target=uncertain
-                    or bool(unspecified and e.conditions and self.trigger and not self.trigger.guards),
-                    cost=cost,
-                    mana=e.mana,
-                    production=ManaProduction(symbol=e.symbol, spell_filter=e.spell_filter) if e.symbol else None,
-                    kind=kind,
-                    is_mana_ability=mana_ability,
-                    quantity=e.quantity,
-                    tapped=e.tapped,
-                )
+            output = None if marker else e.output
+            if e.earthbend:
+                output = earthbend.selector()
+            branch = Branch(
+                line=e.line or self.line,
+                ability_line=self.line if e.line and e.line != self.line else None,
+                branch=f'{prefix}-effect-{i}',
+                action=index,
+                source_clause=self.source_clause,
+                incomplete_alternatives=bool(self.missing_trigger),
+                roll_range=rows.get(e.line) if rows and e.line else None,
+                activation=marker,
+                payment=index if cost else None,
+                casting=casting,
+                trigger=self.trigger,
+                output=output,
+                targets=self.targets,
+                single_target=self.single_target,
+                target_player=self.target_player,
+                response=e.response,
+                mode=e.mode,
+                relation=None if isinstance(e.relation, ResultReference) else e.relation,
+                property_name=e.property,
+                investigate=e.investigate,
+                rule=e.rule,
+                token_card=e.token_card,
+                keyword_rule=keyword_rule,
+                added_ability=e.added_ability,
+                conditions=[*self.conditions, *e.conditions],
+                requires=tuple(r for r in (self.requires, e.requires) if r),
+                unqualified_target=uncertain
+                or bool(unspecified and e.conditions and self.trigger and not self.trigger.guards),
+                cost=cost,
+                mana=e.mana,
+                production=ManaProduction(symbol=e.symbol, spell_filter=e.spell_filter) if e.symbol else None,
+                kind=kind,
+                is_mana_ability=mana_ability,
+                quantity=e.quantity,
+                tapped=e.tapped,
             )
+            if e.earthbend:
+                branches.extend(earthbend.expand(branch))
+            else:
+                branches.append(branch)
         return branches
 
 
@@ -697,12 +739,17 @@ class RejectedGroup(_Input):
     reason: str = Field(min_length=1)
 
 
-class Instructions(_Input):
-    """Keep derived Events out of the author's wire format."""
+class AuthorResponse(_Input):
+    """One intrinsic card response. Each numbered line is cited or accounted for."""
 
     instructions: list[Instruction] = Field(max_length=128)
     unsupported: list[int]
     ignored: list[int] = Field(default_factory=list)
+
+
+class Instructions(AuthorResponse):
+    """The reader alone can attach diagnostics for quarantined groups."""
+
     rejected: list[RejectedGroup] = Field(default_factory=list, max_length=128)
 
     def numbered(self):
@@ -755,10 +802,12 @@ class Instructions(_Input):
                 }
                 if printed_members(lines[n - 1]) - named:
                     omissions.add(n)
+        omissions.update(earthbend.omissions(self, lines or []))
         scope = casting_scope(lines or [])
         casts = set()
         # Shared row references must not license an action divorced from its roll.
         row_headers = {row: h for h in range(1, len(lines or []) + 1) for row in roll_ranges(lines or [], h)}
+        links = resolve_sources(self.numbered(), row_headers.keys())
         activations = set()
         branches = []
         for index, ins in self.numbered():
@@ -798,7 +847,14 @@ class Instructions(_Input):
                     direct and headers and (ins.cost or not headers.issubset(self.unsupported))
                 ):
                     raise ValueError('Keep the additional casting cost and spell effects in a single instruction')
+            inherited: set[str] = set()
             for branch in expanded:
+                if origins := links.get(branch.branch):
+                    # An intermediate result may itself be the trigger's object.
+                    same = all(origin in inherited for origin in origins)
+                    branch = bind_result(branch, origins, same, lines)
+                if branch.relation == 'same':
+                    inherited.add(branch.branch)
                 if require_responses and lines and branch.missing_response(lines):
                     if branch.line not in self.unsupported:
                         raise ValueError('Keep the target restriction on the counter result')
@@ -861,6 +917,7 @@ class CardRecord(_Input):
         """Only compilation of the original keyword can attest to a rule-derived branch."""
         if isinstance(self.raw, Extraction) and any(
             b.keyword_rule
+            or b.from_results
             or b.occurrence != 1
             or b.property_name
             or b.investigate

@@ -12,6 +12,7 @@ from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
+from pipeline.transforms.strategy.result_table import mode_line
 from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec, definitions
 
 if TYPE_CHECKING:
@@ -87,6 +88,11 @@ class Endpoint(_Record):
                 raise ValueError('Returning a permanent moves it from the battlefield to hand')
             if self.destination and self.origin != 'battlefield':
                 raise ValueError('An explicit return to hand needs a battlefield origin')
+        elif self.event == 'card-moved-from-exile':
+            if self.origin != 'exile' or self.destination not in ('hand', 'library'):
+                raise ValueError('An exiled card must move from exile to hand or library')
+            if self.subject == 'created' or self.token:
+                raise ValueError('A token cannot move out of exile')
         elif self.destination and self.event == 'search-library':
             if self.origin != 'library' or self.destination != 'hand' or self.subject != 'deck':
                 raise ValueError('A library search must select a card to put into hand')
@@ -215,6 +221,7 @@ class Branch(_Record):
     trigger: Endpoint | None
     output: Endpoint | None
     relation: Literal['same', 'copy', 'independent', 'modify'] | None = None
+    from_results: tuple[str, ...] = ()
     conditions: list[str] = Field(default_factory=list, max_length=16)
     requires: tuple[RequiredEvent, ...] = ()
     unqualified_target: bool = False
@@ -279,8 +286,10 @@ class Branch(_Record):
             raise ValueError('Investigate requires the predefined Clue')
         if (self.cost and self.cost.additional and not self.casting) or (self.mana and self.mana.cost.additional):
             raise ValueError('A symbolic additional payment requires a cast')
-        if self.trigger and (self.trigger.destination or self.trigger.granted_keyword):
-            raise ValueError('Return destinations and keyword grants describe outputs')
+        if self.trigger and self.trigger.granted_keyword:
+            raise ValueError('Keyword grants describe outputs')
+        if self.trigger and self.trigger.destination and self.trigger.event != 'card-moved-from-exile':
+            raise ValueError('Only a move from exile can specify a trigger destination')
         if (
             out
             and out.granted_keyword == 'fabricate'
@@ -653,7 +662,7 @@ class Extraction(_Record):
         for number, line in enumerate(lines, 1):
             # The face label and bullet are source delimiters. Their structure
             # can veto a branch but can never supply a cost, trigger or output.
-            if line.rpartition(' | ')[2].startswith('•'):
+            if mode_line(line):
                 if missing_header:
                     blocked_modes[number] = missing_header
             else:
