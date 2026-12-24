@@ -67,7 +67,11 @@ def deck(case: Case, checks: list[Observation]):
 
 def matches(endpoint, port: dict) -> bool:
     """Compare supplied fields only. A reader can add facts to an endpoint."""
-    return endpoint is not None and all(getattr(endpoint, key) == value for key, value in port.items())
+    if endpoint is None:
+        return False
+    # A nested guard is a typed model. Compare the saved data on both sides.
+    actual = endpoint.model_dump(exclude_defaults=True)
+    return all(actual.get(key, getattr(endpoint, key)) == value for key, value in port.items())
 
 
 def check_source(case: Case, graph):

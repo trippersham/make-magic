@@ -7,6 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from pipeline.transforms.strategy.attachment_roles import check_port
+from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 if TYPE_CHECKING:
@@ -45,7 +47,12 @@ class Enablement:
 
 
 def _controllers(
-    ability: Ability, position: int | None, cards: list[dict], tokens: dict[AbilityKey, dict], tap: Path | None = None
+    ability: Ability,
+    position: int | None,
+    cards: list[dict],
+    tokens: dict[AbilityKey, dict],
+    tap: Path | None = None,
+    rules: AttachmentRules | None = None,
 ) -> set[str]:
     """Intersect possible controllers across actions. A guard can narrow an 'either' endpoint."""
     from pipeline.transforms.strategy.conditional_edges import Observation
@@ -68,8 +75,8 @@ def _controllers(
     result = set()
     for actor in ('you', 'opponent'):
         obs = Observation(out.event, {**facts, 'actor': actor}, objects)
-        if obs.check(out, holder=holder, producer=True) is True and (
-            not tap or obs.check(tap.listener, holder=holder) is True
+        if check_port(obs, out, ability, rules, listener=holder, producer=True) is True and (
+            not tap or check_port(obs, tap.listener, tap.target, rules, listener=holder) is True
         ):
             result.add(actor)
     return result
@@ -156,6 +163,7 @@ def enablements(
     cards: list[dict],
     *,
     tokens: dict[AbilityKey, dict] | None = None,
+    rules: AttachmentRules | None = None,
 ) -> tuple[Enablement, ...]:
     """Report a possible second tap and support for an already present counter, never a trigger or loop."""
     outputs: dict[str, list[Ability]] = defaultdict(list)
@@ -174,9 +182,9 @@ def enablements(
                 continue
             if not (role := _tap_role(path)):
                 continue
-            actors = _controllers(path.source, path.position, cards, tokens, path)
+            actors = _controllers(path.source, path.position, cards, tokens, path, rules)
             for reset in resets:
-                if actors & _controllers(reset, path.position, cards, tokens):
+                if actors & _controllers(reset, path.position, cards, tokens, rules=rules):
                     rows.append(Enablement('untap-reuse', reset, path.source, path.subject, path.position, role, path))
 
     # A player output with guards needs facts outside the printed counter recipient.

@@ -606,7 +606,11 @@ CASES = (
         'permanent-attached',
         '701.3a,b',
         'Attach target Equipment you control to target Scout you control.',
-        effect('permanent-attached', fragment='t:scout', gate='The Equipment can equip that Scout.'),
+        effect(
+            'permanent-attached',
+            fragment='t:scout',
+            guards=[{'slot': 'attachment', 'fragment': 't:equipment', 'bind': {'attachment_controller': 'you'}}],
+        ),
         (obj('permanent-attached', SCOUT), forbid('permanent-attached', fragment='t:equipment'), forbid(CREATURE)),
     ),
     Case(

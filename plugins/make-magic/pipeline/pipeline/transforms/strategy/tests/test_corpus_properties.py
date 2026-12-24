@@ -341,9 +341,16 @@ def test_infect_changes_only_damage_by_its_holder_to_the_same_victim(tmp_path):
     ]
 
     def deal(line):
-        result = action(end('damage-dealt', 'player', actor='opponent', amount=1), line=line, cost={'tap': True})
+        guards = [{'bind': {'dealer': '$source'}}]
+        result = action(
+            end('damage-dealt', 'player', actor='opponent', amount=1, guards=guards), line=line, cost={'tap': True}
+        )
         result['effects'].append(
-            {'output': end('damage-dealt', 'deck', 't:creature or t:planeswalker', actor='either', amount=1)}
+            {
+                'output': end(
+                    'damage-dealt', 'deck', 't:creature or t:planeswalker', actor='either', amount=1, guards=guards
+                )
+            }
         )
         return result
 

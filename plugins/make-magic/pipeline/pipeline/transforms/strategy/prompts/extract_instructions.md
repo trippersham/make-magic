@@ -133,7 +133,8 @@ For outputs, token-created always uses created. Grounds for a trigger restrictio
   a second distinct creature in a supplied observation. Never encode these bindings in Scryfall syntax.
 - Report ordinary setup in conditions. Put structured payments in cost. Never require proof of available mana, the current turn,
   tapped status or a board state to record a possible interaction. For a selection such as "enchanted creature",
-  use deck with the type fragment and state the attachment prerequisite in conditions.
+  use deck with the type fragment and guard {"bind":{"attached_to":"$object"}}. Include the attachment
+  prerequisite in conditions too. The same guard on a trigger refers to that listener's attachment.
 
 ## Extract independently
 
@@ -323,12 +324,34 @@ For embedded actions, author one ordinary instruction per printed action or trig
   The reader exposes that action even if no card is found. Only a listener for the card found filters the card.
 - Use spell-countered for a spell going from stack to graveyard. For a spell or ability countered without that graveyard outcome, use spell-or-ability-countered and state explicit alternative results separately. Regeneration prohibitions create no shield. Use regeneration-shield only for a positive regeneration instruction.
 - Use creature-goaded or creature-suspected on the affected creature. Neither supplies an attack. For a fight use creature-fought on each actual participant with its own controller and filters. The reader supplies possible noncombat damage. Record permanent-exerted on the attacker under the printed optional cost. Use permanent-transformed for a transformation, never for entering transformed.
-- For permanent-attached select the recipient, with the attaching object and eligibility in evidence. Existing attachment is a constraint. Use equipment-unattached on the Equipment, or cost.unattach with an Equipment fragment for a price. Use exhaust-activated on self alongside the printed results of one priced activation with “Activate only once.” in conditions.
+- For permanent-attached select the recipient. Its actor is the recipient controller. Use the shared
+  definitions for Enchant and Equip. For an effect that moves this Equipment use
+  {"bind":{"attachment":"$source"}}. For a separately selected Equipment use
+  {"slot":"attachment","fragment":"t:equipment"}. Only supply such a selector when the action itself
+  selects that object. Never substitute a new selection for an earlier linked object.
+  On a trigger for this Equipment becoming attached use {"bind":{"attachment":"$listener"}}.
+  On a trigger for an Aura you control attaching use
+  {"slot":"attachment","fragment":"t:aura","bind":{"attachment_controller":"you"}}.
+  Apply the recipient restrictions separately. An existing attachment never creates another attach Event.
+  When an Aura itself enters attached to a creature, the entry subject is the Aura. On that entry
+  use {"slot":"recipient","fragment":"t:creature"} with the actual recipient restriction. Keep any
+  earlier identity requirements explicit. If the identity cannot be represented, mark the gap.
+  On a subsequent effect on the attaching object use {"bind":{"object":"$attachment"}}. Use
+  {"bind":{"object":"$dealer"}} for a result on the damage dealer.
+- For damage by the source itself use {"bind":{"dealer":"$source"}} on the output.
+  For a selected creature you control dealing damage use
+  {"slot":"dealer","fragment":"t:creature","bind":{"dealer_controller":"you"}}.
+  Keep the victim as the subject. For a trigger on damage by the enchanted creature use
+  {"slot":"dealer","fragment":"t:creature","bind":{"attached_to":"$dealer"}}.
+  If it can damage anything, use subject any, empty fragment and actor either on that trigger.
+- Use equipment-unattached on the Equipment, or cost.unattach with an Equipment fragment for a price.
+  Use exhaust-activated on self alongside the printed results of one priced activation with
+  “Activate only once.” in conditions.
 - Use power-doubled on the affected creature or counters-doubled on the permanent with that kind of counter. A static damage replacement takes an effect with output null, property double-damage or triple-damage and effect.conditions naming its exact scope. This creates no independent damage.
 
 - Preserve prices and scope on the recipient of a granted keyword in conditions. Use grant_amount
   for a printed number. Equipped or enchanted describes a constraint on that recipient. A grant
-  to an attached creature can use guard {"bind":{"attached_to":"$object"}}. A graveyard grant
+  to an attached creature needs guard {"bind":{"attached_to":"$object"}}. A graveyard grant
   needs origin graveyard and its actual filter. A permission alone does not realize a return.
 - For Kicked, escaped, promised and suspended results retain each gate on its own effect.
   Keep the whole discount sentence on a Flashback keyword line. For To solve cite the entire
