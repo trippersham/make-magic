@@ -68,7 +68,7 @@ def test_source_match_requires_explicit_recipient_and_preserves_dealer_predicate
     def check(kind, controller):
         obs = Observation(
             'combat-damage-dealt',
-            {'dealer': 'a', 'dealer_controller': controller, 'actor': 'opponent'},
+            {'dealer': 'a', 'dealer_controller': controller, 'actor': 'opponent', 'victim_type': 'player'},
             {'a': {'type_line': kind}},
         )
         assert draw.trigger

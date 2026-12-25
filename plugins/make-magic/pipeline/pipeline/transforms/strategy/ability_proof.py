@@ -8,12 +8,14 @@ from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import (
+    Branch,
     Endpoint,
     PaymentBindings,
     RedirectToSource,
     RequiredEvent,
     TargetPlayer,
     _price_corroborated,
+    payment_bindings,
 )
 from pipeline.transforms.strategy.casting_costs import CastingKind
 from pipeline.transforms.strategy.corpus_rules import _printed
@@ -49,6 +51,79 @@ def activation_source(line: int, source_clause: str | None, cost: Cost | None, l
     if len(candidates) == 1 and not priced(outer):
         return candidates[0]
     return None
+
+
+def selected_payment(port: Endpoint, bindings: PaymentBindings | None) -> tuple[Endpoint, int | None]:
+    """Attach restrictions that belong to a verified price, never to a sibling effect."""
+    if not bindings:
+        return port, None
+    if port.event == 'permanent-returned':
+        return port, bindings.return_count
+    if port.event == 'permanent-sacrificed' and port.subject == 'deck' and bindings.variable_sacrifice:
+        guard = Guard(bind={'x': {'min': 1}})
+        return port.model_copy(update={'guards': [*port.guards, guard]}), None
+    if port.event == 'discard':
+        if bindings.discard_hand:
+            # One observed discard cannot establish that the whole hand was paid.
+            guard = Guard(bind={'discard_hand': True})
+            return port.model_copy(update={'guards': [*port.guards, guard]}), None
+        if bindings.discard_fragment:
+            return port.model_copy(update={'fragment': bindings.discard_fragment}), None
+    if port.event == 'became-tapped' and port.subject == 'deck' and bindings.tap_count == 2:
+        second = Guard(
+            slot='second', fragment=port.fragment, bind={'object': {'ne': '$second'}, 'second_controller': 'you'}
+        )
+        return port.model_copy(update={'guards': [*port.guards, second]}), None
+    return port, None
+
+
+def archived_prices(branches: list[Branch], lines: list[str], gaps: set[int]) -> tuple[list[Branch], frozenset[int]]:
+    """Recover a shared proof for older instructions lacking typed receipts.
+
+    Corroborate one activation against its printed price. Only its own
+    payment ports may supply missing selectors. Reject inconsistent siblings.
+    """
+    from collections import defaultdict
+
+    groups: dict[int, list[Branch]] = defaultdict(list)
+    for branch in branches:
+        if branch.payment is not None:
+            groups[branch.payment].append(branch)
+    updates = {}
+    verified = set()
+    for index, group in groups.items():
+        head = group[0]
+        if head.kind != 'activated' or head.line not in gaps or not head.cost:
+            continue
+        if any(
+            (b.action, b.line, b.source_clause, b.cost) != (head.action, head.line, head.source_clause, head.cost)
+            for b in group
+        ):
+            continue
+        body = head.source_clause or lines[head.line - 1].rpartition(' | ')[2]
+        price, colon, _ = body.partition(':')
+        ports = [b for b in group if b.branch.startswith(f'instruction-{index}-pay-') and b.output]
+        if not colon or not ports:
+            continue
+        guards = tuple(
+            g
+            for b in ports
+            if b.output and b.output.event == 'permanent-sacrificed' and b.output.subject == 'deck'
+            for g in b.output.guards
+        )
+        proof = payment_bindings(price, head.cost, conditions=tuple(ports[0].conditions), sacrifice_guards=guards)
+        if not proof or proof.sacrifice_other or proof.discard_hand:
+            continue
+        changes = {}
+        for b in ports:
+            if b.output and b.output.subject == 'deck':
+                out, _ = selected_payment(b.output, proof)
+                if out != b.output:
+                    changes[b.branch] = b.model_copy(update={'output': out})
+        if changes or not proof.needs_port_filter:
+            verified.add(index)
+            updates.update(changes)
+    return [updates.get(b.branch, b) for b in branches], frozenset(verified)
 
 
 def payment_events(
@@ -124,7 +199,7 @@ def payment_events(
                 actor='you',
                 fragment='',
                 origin='hand',
-                guards=[other] if keyword_rule and subject == 'deck' else [],
+                guards=[other] if (keyword_rule or cost.sacrifice_self) and subject == 'deck' else [],
             )
         )
     if cost.life:

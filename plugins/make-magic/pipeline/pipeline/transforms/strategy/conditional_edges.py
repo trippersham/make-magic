@@ -454,6 +454,12 @@ def _qualifies(
             'object_name': subject.get('name'),
             'source': source,
         }
+        # This producer is the cost itself. Its verified scope allows a
+        # card in hand to participate, independent of hand size or timing.
+        if out.event == 'discard' and path.source.payment_evidence and path.source.payment_evidence.discard_hand:
+            facts['discard_hand'] = True
+        if out.event == 'damage-dealt' and out.subject == 'player':
+            facts['victim_type'] = 'player'
         # A printed card keeps its deck owner through control changes (CR 108.3, 110.2).
         # A spell copy uses the original position only for provenance (CR 112.2).
         if participant and participant[0] == 'printed' and out.event != 'spell-copied':
@@ -1107,7 +1113,9 @@ def compile_graph(
         if direct:
             continue
         for branch in record.extraction.supported_branches(
-            record.lines, independent_effects=not record.replayed_branches
+            record.lines,
+            independent_effects=not record.replayed_branches,
+            verified=record.raw.prices() if isinstance(record.raw, ResolvedCard) else None,
         ):
             if branch.line not in lines or (branch.ability_line and branch.ability_line not in lines):
                 continue

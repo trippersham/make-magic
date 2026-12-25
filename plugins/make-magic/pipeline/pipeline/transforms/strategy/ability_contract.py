@@ -7,8 +7,9 @@ compiler resolves references, checks citations and derives the qualified results
 
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, RootModel, model_validator
 
+from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import keyword_rules, token_rules
 from pipeline.transforms.strategy.ability_events import Color, Effect, Endpoint, Evidence
 from pipeline.transforms.strategy.ability_participants import (
@@ -106,10 +107,50 @@ class Populate(_Keyword):
 type KeywordUse = NumberedKeyword | Cycling | Populate | PrintedKeyword
 
 
-class Trigger(Closed):
+class SubjectTrigger(Closed):
     match: Endpoint
-    role: Role | None
+    role: Literal['subject'] | None
     same_as: Ref | None
+
+
+class _NamedTrigger[Match: Endpoint, Name: Role](Closed):
+    match: Match
+    role: Name
+    same_as: Ref | None
+
+
+class Trigger(
+    RootModel[
+        SubjectTrigger
+        | _NamedTrigger[
+            ev.DamageMatch | ev.FlexibleMatch[Literal['combat-damage-dealt']], Literal['source', 'recipient']
+        ]
+        | _NamedTrigger[ev.EventMatch[Literal['spell-copied']], Literal['original', 'copy']]
+        | _NamedTrigger[ev.EventMatch[Literal['became-target']], Literal['target']]
+        | _NamedTrigger[ev.EventMatch[Literal['creature-exploited']], Literal['exploiter']]
+        | _NamedTrigger[ev.EventMatch[Literal['creature-becomes-blocked']], Literal['blocker']]
+        | _NamedTrigger[ev.FlexibleMatch[Literal['counter-placed']], Literal['placer']]
+    ]
+):
+    """Bind the role to the observed Event on the wire, including for token abilities.
+
+    A result reference has a different set of possible roles. Its supplier can
+    only be verified after resolving the reference in its owning ability.
+    """
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    @property
+    def match(self) -> Endpoint:
+        return self.root.match
+
+    @property
+    def role(self) -> Role | None:
+        return self.root.role
+
+    @property
+    def same_as(self) -> Ref | None:
+        return self.root.same_as
 
 
 class Step(Closed):

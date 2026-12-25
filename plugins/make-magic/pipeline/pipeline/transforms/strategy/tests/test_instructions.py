@@ -512,3 +512,29 @@ def test_mode_reference_cannot_supply_an_omitted_tap_payment(tmp_path):
     ]
     with pytest.raises(ValueError, match='tap payment'):
         read(tmp_path, [c], Author(Modes=[{'line': 1, 'effects': modes}]))
+
+
+@pytest.mark.parametrize(
+    'payment,price,expected',
+    [
+        ({'discard': 1}, 'Discard a creature card', 't:creature'),
+        ({'tap_permanent': 't:artifact'}, 'Tap two untapped artifacts you control', 't:artifact'),
+        ({'sacrifice': 't:clue'}, 'Sacrifice X Clues', 't:clue'),
+    ],
+)
+def test_archive_rebinds_restricted_prices_before_preserving_a_partial_line(payment, price, expected):
+    from pipeline.transforms.strategy.instructions import Instructions
+
+    lines = [price + ': Draw a card.']
+
+    def restored(condition):
+        row = action(end('draw-a-card', 'player'), kind='activated', cost=payment, conditions=[condition])
+        doc = Instructions.model_validate({'instructions': [row], 'unsupported': [1], 'ignored': []})
+        return doc.compile(lines).supported_branches(lines, independent_effects=True)
+
+    assert not restored('Different price')
+    payment_edge, draw = restored(price + '.')
+    assert payment_edge.output and payment_edge.output.fragment == expected
+    assert payment_edge.payment == draw.payment
+    if 'discard' not in payment:
+        assert payment_edge.output.guards

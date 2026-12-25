@@ -25,6 +25,7 @@ from pipeline.transforms.strategy.ability_lowering import (
     prerequisite,
     requirements,
 )
+from pipeline.transforms.strategy.ability_proof import selected_payment
 from pipeline.transforms.strategy.ability_resolution import (
     PlayerLink,
     Scope,
@@ -45,7 +46,7 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import qualify_branch
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS
-from pipeline.transforms.strategy.card_rules import Endpoint, Extraction, payment_bindings
+from pipeline.transforms.strategy.card_rules import Endpoint, Extraction, PaymentBindings, payment_bindings
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.contingent_payments import verify_link, verify_price
 from pipeline.transforms.strategy.corpus_rules import _printed, check_trigger_action
@@ -53,7 +54,7 @@ from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.instruction_recovery import review
 from pipeline.transforms.strategy.instructions import Action, Effect, derive_events
 from pipeline.transforms.strategy.result_table import mode_line, roll_ranges
-from pipeline.transforms.strategy.token_rules import Mana, TokenSpec
+from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
 from pipeline.transforms.strategy.trigger_links import resolve_trigger
 
 
@@ -70,6 +71,7 @@ class Receipt(p.Closed):
     slot: str | None = None
     creator: str | None = None
     on_payment: str | None = None
+    bindings: PaymentBindings | None = None
     trigger_checks: tuple[Guard, ...] = ()
     created_from: tuple[str, ...] = ()
     after: tuple[str, ...] = ()
@@ -95,6 +97,14 @@ class ResolvedCard(p.Closed):
     def numbered(self):
         return enumerate(self.instructions, 1)
 
+    def prices(self) -> frozenset[int]:
+        """Payment IDs are local to this compilation, including split actions."""
+        return frozenset(
+            n
+            for n, row in self.numbered()
+            if not row.keyword and self.evidence[f'instruction-{n}-effect-1'].bindings is not None
+        )
+
     def cite(self, bound: Ability, action: int | None) -> Ability:
         """Recover the typed source of an admitted edge, including derived payments."""
         receipt = self.evidence.get(bound.branch)
@@ -106,6 +116,7 @@ class ResolvedCard(p.Closed):
         return replace(
             bound,
             declaration=self.declaration.abilities[owner.ability],
+            payment_evidence=owner.bindings if not receipt else None,
             route_index=owner.route,
             result_index=receipt.effect if receipt else None,
             selection_id=receipt.slot if receipt else None,
@@ -145,6 +156,9 @@ class ResolvedCard(p.Closed):
                 action = actions.setdefault((owner.ability, owner.route), branch.action)
                 occurrence = self.declaration.abilities[owner.ability].occurrence
                 branch = branch.model_copy(update={'action': action, 'occurrence': occurrence})
+                if not receipt and branch.output and owner.bindings:
+                    port, quantity = selected_payment(branch.output, owner.bindings)
+                    branch = branch.model_copy(update={'output': port, 'quantity': quantity})
                 if owner.on_payment:
                     # Only the derived payment Event occurs on acceptance.
                     if receipt:
@@ -233,6 +247,33 @@ def _cost(row: ac.Payment | ac.ActivatedAbility) -> dict[str, Any]:
         )
         if second not in guards:
             guards.append(second)
+    return {'cost': cost, 'sacrifice_guards': guards}
+
+
+def _instruction_cost(fields: dict[str, Any], bindings: PaymentBindings | None = None) -> dict[str, Any]:
+    """Both projections carry token status and guard predicates beside the price."""
+    cost: Cost = fields['cost']
+    guards = fields['sacrifice_guards']
+    if bindings and bindings.discard_fragment:
+        # The printed singular and the matching declaration establish one,
+        # even when the author supplied only the boolean component flag.
+        cost = cost.model_copy(update={'discard': 1})
+    if bindings and bindings.sacrifice_other:
+        # A wire self flag is relative to the producer. Use the executable
+        # object comparison, keeping every unrelated guard and selector.
+        normalized = []
+        for guard in guards:
+            bind = dict(guard.bind)
+            if guard.slot == 'object':
+                for key in ('self', 'is_self'):
+                    if key in bind and bind.pop(key) is not False:
+                        raise ValueError('Conflicting sacrifice of another permanent')
+            if bind or guard.fragment or guard.mv_above:
+                normalized.append(guard.model_copy(update={'bind': bind}))
+        guards = normalized
+        other = Guard(bind={'object': {'ne': '$source'}})
+        if other not in guards:
+            guards.append(other)
     return {
         'cost': cost.model_copy(update={'sacrifice_token': None}),
         'sacrifice_token': cost.sacrifice_token,
@@ -275,7 +316,8 @@ def _custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
         child = ac.Extraction(abilities=token.abilities, keywords=[], tokens=[], unsupported=[], ignored=[])
         compiled = resolve_card(child, token.lines, source_name=token.name or token.type_line, token_definition=True)
         if compiled.diagnostics or any(
-            r.trigger_from
+            (r.bindings and r.bindings.needs_port_filter)
+            or r.trigger_from
             or r.player_link
             or r.trigger_checks
             or r.dealer_from
@@ -468,7 +510,9 @@ class Routes(ABC):
         """Reject an unrepresentable effect before it can supply another participant."""
 
     @abstractmethod
-    def commit(self, base: dict, effects: list[Effect], receipts: dict[str, Receipt]) -> None:
+    def commit(
+        self, base: dict, effects: list[Effect], receipts: dict[str, Receipt], bindings: PaymentBindings | None
+    ) -> None:
         """Publish the entire route only after shared prerequisites have passed."""
 
     @abstractmethod
@@ -479,10 +523,12 @@ class Routes(ABC):
         """Retain the declaration as evidence even when binding an equivalent participant spelling."""
         return a
 
-    def check_price(self, a: ac.Ability, paid: ac.Payment, cost) -> None:
+    def check_price(self, a: ac.Ability, paid: ac.Payment, cost: Cost) -> None:
         verify_price(a, paid, cost, self.lines[a.line - 1], self.name)
 
-    def base(self, a: ac.Ability, entry: ac.Trigger | ac.Step | None, modes: dict[str, ac.Mode]) -> dict:
+    def base(
+        self, a: ac.Ability, entry: ac.Trigger | ac.Step | None, modes: dict[str, ac.Mode]
+    ) -> tuple[dict, PaymentBindings | None]:
         base: dict[str, Any] = dict(
             line=a.line,
             kind=None if a.kind == 'static' else a.kind,
@@ -504,8 +550,10 @@ class Routes(ABC):
         header = a.source_clause or self.lines[a.line - 1]
         if not isinstance(a, ac.ActivatedAbility) and ':' in header and ':' in _printed(header).partition('"')[0]:
             raise ValueError('A printed activation needs its own price')
+        bindings = None
         if isinstance(a, ac.ActivatedAbility):
-            base.update(_cost(a))
+            fields = _cost(a)
+            cost = fields['cost']
             body = a.source_clause or self.lines[a.line - 1].rpartition(' | ')[2]
             price, colon, _ = body.partition(':')
             if a.cost.loyalty is not None:
@@ -514,12 +562,24 @@ class Routes(ABC):
                 if (
                     not colon
                     or price.replace('\u2212', '-') != expected
-                    or base['cost'].model_dump(exclude_defaults=True) != {'loyalty': value}
+                    or cost.model_dump(exclude_defaults=True) != {'loyalty': value}
                 ):
                     raise ValueError('Loyalty price does not match its source')
                 base['kind'] = 'loyalty'
-            elif not colon or not payment_bindings(price, base['cost'], source_name=self.name):
-                raise ValueError('Activation price does not match its source')
+            else:
+                if colon:
+                    bindings = payment_bindings(
+                        price,
+                        # Verify the declared count before projection folds
+                        # a singleton into the implicit one-object port.
+                        a.cost.as_cost(),
+                        source_name=self.name,
+                        conditions=tuple(a.conditions),
+                        sacrifice_guards=tuple(fields['sacrifice_guards']),
+                    )
+                if bindings is None:
+                    raise ValueError('Activation price does not match its source')
+            base.update(_instruction_cost(fields, bindings))
         if isinstance(a, ac.TriggeredAbility):
             if isinstance(entry, ac.Step):
                 schedule = _schedule(a, self.lines[a.line - 1])
@@ -538,7 +598,7 @@ class Routes(ABC):
                 if self.casts.get(a.line) != a.additional.line:
                     raise ValueError('Additional payment outside this cast')
                 base.update(
-                    _cost(a.additional),
+                    _instruction_cost(_cost(a.additional)),
                     line=a.additional.line,
                     casting='optional' if a.additional.optional else 'additional',
                 )
@@ -554,7 +614,7 @@ class Routes(ABC):
             )
             if a.targets:
                 base['single_target'] = single_target(a.targets)
-        return base
+        return base, bindings
 
     def route(
         self,
@@ -562,11 +622,11 @@ class Routes(ABC):
         a: ac.Ability,
         route: int,
         entry: ac.Trigger | ac.Step | None,
-        paid: ac.Payment | None,
+        paid: dict[str, Any] | None,
         values: list[tuple[int, ev.Effect]],
     ) -> dict[str, list[Supply]]:
         modes = _modes(a, self.lines)
-        base = self.base(a, entry, modes)
+        base, bindings = self.base(a, entry, modes)
         creator = (
             self.creator(a)
             if isinstance(a, ac.TriggeredAbility) and a.created_by and isinstance(entry, ac.Step)
@@ -589,7 +649,7 @@ class Routes(ABC):
                 base['line'] = a.line
         on_payment = declined_payment(a, self.lines[a.line - 1]) if a.payments and not paid else None
         if on_payment:
-            base.update(_cost(a.payments[0]))
+            base.update(_instruction_cost(_cost(a.payments[0])))
         elif isinstance(a, ac.TriggeredAbility) and len(a.effects) == 1:
             # A missing polarity cannot turn a conditional effect into a free one.
             printed = _printed(a.source_clause or self.lines[a.line - 1]).partition('"')[0].casefold()
@@ -598,10 +658,9 @@ class Routes(ABC):
         if paid:
             if any(c.casefold().startswith('unless you ') for _, value in values for c in value.conditions):
                 raise ValueError('A declined payment cannot supply the paid outcome')
-            if paid.line != a.line or base.get('cost') or base.get('casting'):
+            if base.get('cost') or base.get('casting'):
                 raise ValueError('Cannot bind a second price to this action')
-            base.update(_cost(paid))
-            self.check_price(a, paid, base['cost'])
+            base.update(paid)
         rolls = roll_ranges(self.lines, a.line)
         face = self.lines[a.line - 1].rpartition(' | ')[0]
         visible = {
@@ -618,7 +677,10 @@ class Routes(ABC):
             trigger_from = resolve_trigger(entry, index, self.doc, visible, self.evidence)
         except ValueError as error:
             raise _TriggerGap(_reason(error)) from error
-        scope = route_scope(visible, a.kind, base['trigger'])
+        # The cast/copy predicate establishes type compatibility only. Do not
+        # export an identity to dependent uses or discard unrelated results.
+        predicate_only = isinstance(entry, ac.Trigger) and entry.role in ('copy', 'original')
+        scope = route_scope(visible, a.kind, None if predicate_only else base['trigger'])
         if isinstance(entry, ac.Step):
             scope.put('trigger', [Supply('player', {'subject': 'player', 'actor': entry.player, 'fragment': ''})])
         receipts: dict[str, Receipt] = {}
@@ -715,8 +777,8 @@ class Routes(ABC):
                 if (
                     isinstance(value, ev.MissingResult)
                     and paid
-                    and paid.cost.mana
-                    and not paid.cost.as_cost().model_dump(exclude={'mana'}, exclude_defaults=True)
+                    and paid['cost'].mana
+                    and not paid['cost'].model_dump(exclude={'mana'}, exclude_defaults=True)
                     and base['trigger']
                     and len(values) == 1
                     and not (
@@ -785,7 +847,7 @@ class Routes(ABC):
             except ValueError as error:
                 self.gap(n if n <= len(self.lines) else a.line, f'Effect {ordinal + 1}: {_reason(error)}')
         if effects:
-            self.commit(base, effects, receipts)
+            self.commit(base, effects, receipts, bindings)
             self.evidence.update(receipts)
             self.number += 1
         return exports
@@ -958,13 +1020,27 @@ class Routes(ABC):
                 if local:
                     self._admit_spell(index, a, local)
                 groups.pop(None, None)
-            for route, entry in enumerate(routes):
-                for label, values in groups.items():
+            # A price belongs to the declaration. Resolve each group once
+            # before alternative triggers fan out into independent actions.
+            checked = []
+            for label, values in groups.items():
+                payment = None
+                if label:
                     try:
                         options = [pmt for pmt in a.payments if pmt.id == label]
-                        if label and len(options) != 1:
+                        if len(options) != 1 or options[0].line != a.line:
                             raise ValueError('Missing or ambiguous payment')
-                        new = self.route(index, a, route, entry, options[0] if options else None, values)
+                        fields = _cost(options[0])
+                        self.check_price(a, options[0], fields['cost'])
+                        payment = _instruction_cost(fields)
+                    except ValueError as error:
+                        self.gap(a.line, _reason(error))
+                        continue
+                checked.append((payment, values))
+            for route, entry in enumerate(routes):
+                for payment, values in checked:
+                    try:
+                        new = self.route(index, a, route, entry, payment, values)
                         for name, supplies in new.items():
                             exported.setdefault(name, []).extend(supplies)
                     except _TriggerGap as error:
@@ -1021,7 +1097,13 @@ class _Compiler(Routes):
                 if branch.missing_response(self.lines):
                     raise ValueError('Counter omits its targeting restriction')
 
-    def commit(self, base: dict, effects: list[Effect], receipts: dict[str, Receipt]) -> None:
+    def commit(
+        self, base: dict, effects: list[Effect], receipts: dict[str, Receipt], bindings: PaymentBindings | None
+    ) -> None:
+        if bindings:
+            # The owner also identifies derived payment branches in compile().
+            key = next(iter(receipts))
+            receipts[key] = receipts[key].model_copy(update={'bindings': bindings})
         self.admit(Action(effects=[self._project(e) for e in effects], **base), receipts)
 
     def snapshot(self) -> ResolvedCard:
@@ -1062,7 +1144,7 @@ class _Compiler(Routes):
             raise ValueError('Missing or ambiguous creator for a delayed trigger')
         raw, _ = review(self.snapshot().compile(), self.lines, self.events)
         keys = []
-        for b in raw.supported_branches(self.lines, independent_effects=True):
+        for b in raw.supported_branches(self.lines, independent_effects=True, verified=self.snapshot().prices()):
             receipt = self.evidence.get(b.branch)
             if not receipt or receipt.effect is None or b.line != a.line or not b.output:
                 continue

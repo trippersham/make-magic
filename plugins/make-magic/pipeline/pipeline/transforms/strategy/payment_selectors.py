@@ -1,0 +1,118 @@
+"""Corroborate complete object prices without counting available objects.
+
+A selector must be declared and corroborated. Unrepresented adjectives,
+alternatives and quantities cannot silently broaden that fragment.
+"""
+
+import re
+
+from pipeline.transforms.strategy.token_rules import Cost
+
+
+def _number(word: str) -> int | None:
+    from pipeline.transforms.strategy.corpus_spells import _COUNTS
+
+    if word.isdigit() and len(word) < 5:
+        return int(word)
+    return _COUNTS.get(word) or {'eleven': 11, 'twelve': 12, 'thirteen': 13}.get(word)
+
+
+def archived_token_count(price: str) -> int | None:
+    """Recover a missing archive field from the printed cost, never the author's prose.
+
+    The caller must corroborate the entire candidate price before using it.
+    """
+    match = re.search(r'(?:^Sacrifice |, Sacrifice | and )(\w+) [\w-]+ tokens$', price)
+    return _number(match[1].casefold()) if match else None
+
+
+def _quantity(phrase: str, count: int | None) -> str | None:
+    """Check the entire quantifier and return the singular noun phrase."""
+
+    word, _, noun = phrase.casefold().partition(' ')
+    if not noun.strip():
+        return None
+    if count in (None, 1):
+        return noun if word in ('a', 'an', 'one') else None
+    if _number(word) != count or not noun.endswith('s'):
+        return None
+    return noun[:-1]
+
+
+def _types(words: list[str], fragment: str) -> bool:
+    """An intersection can reorder types, but cannot drop a negative term."""
+    terms = fragment.casefold().split()
+    if not all(re.fullmatch(r'-?t:[\w-]+', term) for term in terms):
+        return False
+    declared = [term.replace('-t:', 'non').removeprefix('t:') for term in terms]
+    return sorted(word.replace('non-', 'non') for word in words) == sorted(declared)
+
+
+def sacrifice_matches(phrase: str, cost: Cost) -> bool:
+    """Match a selected sacrifice, distinct from any payment of the source itself."""
+    noun = _quantity(phrase, cost.sacrifice_count)
+    if not noun or cost.sacrifice is None:
+        return False
+    words = noun.split()
+    token = True if 'token' in words else False if 'nontoken' in words else None
+    if token != cost.sacrifice_token:
+        return False
+    if token is not None:
+        words.remove('token' if token else 'nontoken')
+    if words and words[-1] == 'permanent':
+        words.pop()
+    # The pair projection needs an executable second selector. Its guard
+    # cannot check a second token restriction independently.
+    if cost.sacrifice_count == 2 and (not cost.sacrifice or token is not None):
+        return False
+    if 'or' in words:
+        # One object may satisfy either arm. Do not reinterpret a conjunction,
+        # a token qualifier on just one arm, or a mixed pair as a union.
+        if len(words) != 3 or words[1] != 'or' or token is not None or cost.sacrifice_count not in (None, 1):
+            return False
+        fragment = cost.sacrifice.casefold()
+        if fragment.startswith('(') and fragment.endswith(')'):
+            fragment = fragment[1:-1]
+        return sorted(fragment.split(' or ')) == sorted(['t:' + words[0], 't:' + words[2]])
+    return _types(words, cost.sacrifice)
+
+
+def cards_match(phrase: str, count: int | None, fragment: str | None) -> bool:
+    """A bare card can pay only an unrestricted discard or exile price."""
+    noun = _quantity(phrase, count)
+    if not noun or fragment is None:
+        return False
+    words = noun.split()
+    return bool(words) and words.pop() == 'card' and _types(words, fragment)
+
+
+def discard_selector(clause: str) -> str | None:
+    """Translate a corroborated single-type declaration into an executable filter."""
+    from pipeline.transforms.strategy.fragments import _TYPES
+
+    noun = _quantity(clause.removeprefix('Discard '), 1)
+    if not noun or not noun.endswith(' card'):
+        return None
+    kind = noun.removesuffix(' card')
+    return f't:{kind}' if kind in _TYPES else None
+
+
+def tap_matches(phrase: str, fragment: str | None, count: int = 1) -> bool:
+    """Verify the whole selection against the declared permanent type and count."""
+    if fragment is None or not phrase.endswith(' you control'):
+        return False
+    noun = _quantity(phrase.removesuffix(' you control'), count)
+    if not noun or not noun.startswith('untapped '):
+        return False
+    words = noun.removeprefix('untapped ').split()
+    if words and words[-1] == 'permanent':
+        words.pop()
+    return _types(words, fragment)
+
+
+def unattach_matches(phrase: str, fragment: str | None) -> bool:
+    """A named attachment and a selection by type need different evidence."""
+    if fragment == f'!"{phrase}"':
+        return True
+    noun = _quantity(phrase.removesuffix(' you control'), 1)
+    return bool(noun and fragment and _types(noun.split(), fragment))

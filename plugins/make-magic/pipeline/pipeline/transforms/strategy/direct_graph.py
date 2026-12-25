@@ -21,15 +21,15 @@ from pipeline.transforms.strategy import (
 from pipeline.transforms.strategy.ability_compiler import Receipt, Routes, continuation_lines, validate_citations
 from pipeline.transforms.strategy.ability_permissions import PermissionEffect
 from pipeline.transforms.strategy.ability_proof import (
-    activation_source,
     check_scope,
     payment_events,
     qualify_participants,
+    selected_payment,
     validate_effects,
 )
 from pipeline.transforms.strategy.ability_selection import independent_mode, selection_base
 from pipeline.transforms.strategy.branch_coverage import qualify_branch, review_edges
-from pipeline.transforms.strategy.card_rules import Endpoint, payment_bindings
+from pipeline.transforms.strategy.card_rules import Endpoint, PaymentBindings
 from pipeline.transforms.strategy.casting_costs import (
     CastingCost,
     ModeCost,
@@ -48,19 +48,12 @@ from pipeline.transforms.strategy.targeting import relative
 from pipeline.transforms.strategy.token_rules import Cost, TokenSpec
 
 
-def _price(base: dict, effects: list[Effect], lines: list[str], name: str, keyword: str | None, *, declared: bool):
-    """Corroborate the price at its own source before projecting any result."""
+def _price(base: dict, effects: list[Effect], lines: list[str], keyword: str | None, bindings: PaymentBindings | None):
+    """Project the verified activation or check the complete set of casting modes."""
     cost: Cost | None = base.get('cost')
-    bindings = None
     header = base['line']
     if cost and cost.mana:
         mana_symbols(cost.mana)
-    if base.get('kind') == 'activated' and declared:
-        clause = activation_source(header, base.get('source_clause'), cost, lines)
-        text = clause or lines[header - 1].rpartition(' | ')[2]
-        bindings = payment_bindings(text.partition(':')[0], cost, source_name=name)
-        if not bindings:
-            raise ValueError('Unverified activation payment')
     if cost and cost.additional and base.get('sacrifice_token') is None and not base.get('sacrifice_guards'):
         ports = [symbolic_payment(cost, base.get('casting'), effects, base.get('targets'))]
     else:
@@ -87,7 +80,7 @@ def _price(base: dict, effects: list[Effect], lines: list[str], name: str, keywo
         )
         casting = CastingCost(kind=kind, line=header, cost=cost, modes=modes)
         casting.validate_source(lines, scope)
-    return cost, casting, ports, bindings
+    return cost, casting, ports
 
 
 def _mana(base: dict, effects: list[Effect]) -> bool | None:
@@ -119,6 +112,7 @@ def _emit(
     keyword: str | None = None,
     occurrence: int = 1,
     declaration: ac.Ability | None = None,
+    bindings: PaymentBindings | None = None,
 ) -> list[Ability]:
     """Materialize payment and result Events on the same holder and source identity."""
     if not effects:
@@ -126,9 +120,7 @@ def _emit(
     line = base['line']
     kind = base.get('kind')
     trigger = base.get('trigger')
-    cost, casting, ports, bindings = _price(
-        base, effects, lines, card['name'], keyword, declared=declaration is not None
-    )
+    cost, casting, ports = _price(base, effects, lines, keyword, bindings)
     prefix = f'instruction-{number}'
     rows = roll_ranges(lines, line)
     conditions = tuple(base.get('conditions', ()))
@@ -170,10 +162,11 @@ def _emit(
             shared,
             branch=f'{prefix}-pay-{i}',
             output=port,
+            payment_evidence=bindings,
             conditions=pay_conditions,
-            quantity=bindings.return_count if bindings and port.event == 'permanent-returned' else None,
+            quantity=quantity,
         )
-        for i, port in enumerate(ports, 1)
+        for i, (port, quantity) in enumerate((selected_payment(p, bindings) for p in ports), 1)
     ]
     if only_payment:
         return edges
@@ -361,7 +354,9 @@ class _Graph(Routes):
             effect.token_card.validate_source(self.lines[n - 1], unsupported=False)
         validate_effects(base, [effect], self.lines)
 
-    def commit(self, base: dict, effects: list[Effect], receipts: dict[str, Receipt]) -> None:
+    def commit(
+        self, base: dict, effects: list[Effect], receipts: dict[str, Receipt], bindings: PaymentBindings | None
+    ) -> None:
         from pipeline.transforms.strategy import ability_proof
 
         line = base['line']
@@ -435,7 +430,9 @@ class _Graph(Routes):
             for b in self.edges
         ):
             raise ValueError('An activation must share its payment')
-        edges = _emit(base, effects, self.lines, self.card, self.position, number, declaration=source)
+        edges = _emit(
+            base, effects, self.lines, self.card, self.position, number, declaration=source, bindings=bindings
+        )
         pending = []
         inherited = set()
         for edge in edges:

@@ -8,16 +8,19 @@ import re
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
+from pipeline.transforms.strategy.ability_participants import Object, Ref
 from pipeline.transforms.strategy.branch_coverage import _EFFECTS
 from pipeline.transforms.strategy.card_rules import payment_bindings
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
+from pipeline.transforms.strategy.payment_selectors import sacrifice_matches
 from pipeline.transforms.strategy.token_rules import Cost
 
 # A citation must contain the whole offer and its acceptance, outside quoted
 # abilities and reminders. A bare "if you do" can follow a nonpayment action.
 _OFFER = re.compile(
-    r'(?:^|[.,:] | — )(?P<optional>you may )?(?P<price>(?:pay|sacrifice|discard|tap|exile|remove|return) [^".]+)'
+    r'(?:^|[.,:] | — )(?:then )?(?P<optional>you may )?'
+    r'(?P<price>(?:pay|sacrifice|discard|tap|exile|remove|return) [^".]+)'
     r'\. (?P<condition>if|when) you do, ',
     re.I,
 )
@@ -28,57 +31,25 @@ def _unquoted(line: str) -> str:
     return '"'.join(_printed(line).split('"')[::2])
 
 
-def _sacrifice(clause: str, cost: Cost) -> bool:
-    """Check the entire selected type and token status, including negative type terms."""
-    if clause.startswith('sacrifice two '):
-        # The shared verifier checks both the pair and its exact type.
-        return cost.sacrifice_token is None
-    if cost.sacrifice is None or cost.sacrifice_count not in (None, 1):
-        return False
-    article, _, noun = clause.removeprefix('sacrifice ').partition(' ')
-    if article not in ('a', 'an'):
-        return False
-    words = noun.split()
-    token = True if 'token' in words else False if 'nontoken' in words else None
-    if token != cost.sacrifice_token:
-        return False
-    if token is not None:
-        words.remove('token' if token else 'nontoken')
-    if words == ['permanent']:
-        words = []
-    terms = cost.sacrifice.casefold().split()
-    if not all(re.fullmatch(r'-?t:[\w-]+', term) for term in terms):
-        return False
-    return sorted(words) == sorted(term.replace('-t:', 'non-').removeprefix('t:') for term in terms)
-
-
 def _component(part: str, cost: Cost, name: str) -> str:
     """Adapt one printed requirement to the shared activation price notation."""
     clause = part.casefold()
     if clause.startswith('pay {') and part[4:] == cost.mana:
         return part[4:]
-    if clause.startswith('pay '):
+    if name and clause == f'sacrifice {name.casefold()}':
+        return 'Sacrifice this permanent'
+    if clause.startswith('sacrifice another '):
+        # The static permission consumer has no exclusion guard for the caster.
+        raise ValueError('A selected sacrifice must exclude the source')
+    if clause.startswith(('pay ', 'discard ', 'sacrifice ')):
         return clause.capitalize()
-    if clause.startswith('discard '):
-        many = re.fullmatch(r'discard (\w+) cards', clause)
-        if clause == 'discard a card' or (many and _COUNTS.get(many[1]) == cost.discard):
-            return clause.capitalize()
-    if clause.startswith('sacrifice '):
-        if cost.sacrifice_self and (
-            clause == f'sacrifice {name.casefold()}' or re.fullmatch(r'sacrifice this [\w-]+', clause)
-        ):
-            return 'Sacrifice this permanent'
-        if _sacrifice(clause, cost):
-            return clause.capitalize()
     raise ValueError('Unverified contingent payment component or restriction')
 
 
 def verify_price(ability: ac.Ability, payment: ac.Payment, cost: Cost, line: str, name: str) -> None:
     """Check one complete price. Never join alternatives or reuse a printed offer.
 
-    The shared verifier consumes each field exactly once. Check selectors
-    and counts first because the activation checks only establish the
-    resource kind for some wordings.
+    Preserve selectors, counts and token status through the same check as an activation.
     """
     text = _unquoted(line)
     offers = list(_OFFER.finditer(text))
@@ -90,8 +61,7 @@ def verify_price(ability: ac.Ability, payment: ac.Payment, cost: Cost, line: str
         or (ability.source_clause and ability.source_clause != text)
     ):
         raise ValueError('Missing or ambiguous contingent payment citation')
-    declared = payment.cost.as_cost()
-    parts = [_component(part, declared, name) for part in re.split(r', (?:and )?| and ', offers[0]['price'])]
+    parts = [_component(part, cost, name) for part in re.split(r', (?:and )?| and ', offers[0]['price'])]
     if len(set(parts)) != len(parts) or not payment_bindings(', '.join(parts), cost, source_name=name):
         raise ValueError('Incomplete or conflicting contingent payment')
 
@@ -139,6 +109,85 @@ def _cited(effect: ev.Effect, text: str) -> bool:
     return bool(pattern and pattern.search(text))
 
 
+def _result_price(ability: ac.Ability, index: int, marker: re.Match[str]) -> bool:
+    """A mandatory sacrifice can itself be an observable result (CR 118.12).
+
+    Qualify the supplier here. The compiler still has to resolve its exact
+    receipt via prerequisite() or resolve_trigger() before emitting a benefit.
+    A missing declaration alone is never evidence that a price is free.
+    """
+    effect = ability.effects[index]
+    price = marker['price'].casefold()
+    if (
+        marker['optional']
+        or not price.startswith('sacrifice ')
+        or ability.payments
+        or effect.payment
+        or (effect.line or ability.line) != ability.line
+        or _OFFER.search(marker.string, marker.end())
+    ):
+        return False
+
+    if marker['condition'].casefold() == 'when':
+        if price != 'sacrifice it' or not isinstance(ability, ac.TriggeredAbility) or len(ability.triggers) != 1:
+            return False
+        trigger = ability.triggers[0]
+        if not isinstance(trigger, ac.Trigger) or trigger.match.subject != 'self' or trigger.match.actor != 'you':
+            return False
+        if ability.created_by:
+            # The reflexive trigger must cite the whole continuation, including
+            # its own antecedent. The creator and result are checked together.
+            return bool(
+                trigger.match.event == 'permanent-sacrificed'
+                and trigger.same_as
+                and isinstance(trigger.same_as.origin, str)
+                and ability.source_clause == marker.string[marker.start('condition') :]
+            )
+        # "It" must refer to the entering source, never an unrelated trigger.
+        entry = {
+            'land-enters-battlefield': 'land',
+            'creature-enters-battlefield': 'creature',
+            'artifact-enters': 'artifact',
+            'permanent-enters-battlefield': 'permanent',
+        }.get(trigger.match.event)
+        return bool(
+            entry
+            and marker.string[: marker.start()].casefold() == f'when this {entry} enters'
+            and len(ability.effects) == 1
+            and isinstance(effect, ev.ObjectResult)
+            and effect.event == 'permanent-sacrificed'
+            and isinstance(effect.subject, Ref)
+            and effect.subject.origin == 'self'
+            and not effect.subject.via
+        )
+
+    # Within one action, a named earlier sacrifice and an ordered prerequisite
+    # keep the chosen creature distinct from the object receiving the benefit.
+    suppliers = [
+        (i, e)
+        for i, e in enumerate(ability.effects)
+        if isinstance(e, ev.ObjectResult) and e.event == 'permanent-sacrificed'
+    ]
+    if len(suppliers) != 1:
+        return False
+    prior, supplier = suppliers[0]
+    obj = supplier.subject
+    if (
+        not isinstance(obj, Object)
+        or obj.controller != 'you'
+        or obj.zone != 'battlefield'
+        or obj.destination
+        or supplier.payment
+        or (supplier.line or ability.line) != ability.line
+        or supplier.mode != effect.mode
+        or not sacrifice_matches(
+            price.removeprefix('sacrifice '), Cost(sacrifice=obj.fragment, sacrifice_token=obj.token)
+        )
+    ):
+        return False
+    return index == prior or (index > prior and len(effect.after) == 1 and effect.after[0].origin == supplier.result_id)
+
+
 def verify_link(ability: ac.Ability, index: int, line: str) -> None:
     """Never let a missing or transposed price reference create a free result."""
     effect = ability.effects[index]
@@ -150,6 +199,8 @@ def verify_link(ability: ac.Ability, index: int, line: str) -> None:
     if not marker:
         if not effect.payment and any(not p.optional for p in ability.payments):
             raise ValueError('Unverified result of a required payment')
+        return
+    if marker.re is _OFFER and _result_price(ability, index, marker):
         return
     before = text[: marker.start()]
     if isinstance(ability, ac.TriggeredAbility):

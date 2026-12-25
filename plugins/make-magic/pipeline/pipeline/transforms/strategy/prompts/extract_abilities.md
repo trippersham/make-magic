@@ -46,6 +46,15 @@ sibling. Never omit a restriction to make an operation representable.
 - Restrict an incoming Event at the trigger. For a result conditional on one
   of its participants use check on that participant. Keep the directed source
   and recipient of damage or attachment. A grant and use are distinct.
+- An ordinary trigger observes the Event subject (role null). For damage,
+  prefer the recipient as subject, with restrictions on the dealer in a
+  source guard. When observing a damage source instead, use role source.
+  If the victim must be a player, include a recipient guard binding kind
+  equal to player. Keep the spell causing damage separate from the dealer.
+  A copy trigger can share a spell type filter with a cast trigger. Never
+  infer an original's identity from the identity of its copy.
+- Discard selects a card in hand. Graveyard is its implicit destination.
+  Preserve a separately printed replacement as a separate operation.
 - Write intrinsic card filters as simple Scryfall fragments such as t:creature.
   Keep controller, zone, participant and token restrictions separate. Use
   snapshot objects unless the text checks at resolution. Never infer controller

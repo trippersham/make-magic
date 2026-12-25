@@ -375,7 +375,10 @@ def _priced(term: str, price: dict, line: int) -> dict | list[dict]:
             line,
             _port('spell-cast'),
             'Copy this spell for each time you paid this additional cost as you cast it. You may choose new targets.',
-            {**_effect('spell-copied', subject='deck'), 'relation': 'copy'},
+            {
+                **_effect('spell-copied', subject='deck', origin='stack', guards=[{'bind': {'object': '$source'}}]),
+                'relation': 'copy',
+            },
             cost=price,
         )
     raise ValueError(f'Unsupported spell price for {term}')

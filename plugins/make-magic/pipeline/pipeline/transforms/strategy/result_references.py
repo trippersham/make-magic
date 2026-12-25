@@ -43,12 +43,9 @@ def _check_transfer(source: Effect, effect: Effect) -> None:
     # revealed in the library as part of that search, before it moves.
     if out.event == 'search-library' and effect.output.event == 'card-revealed' and effect.output.origin == 'library':
         return
-    if out.event == 'card-exiled':
-        destination = 'exile'
-    elif out.is_battlefield_entry:
-        destination = 'battlefield'
-    elif out.event == 'permanent-returned':
-        destination = 'hand'
+    from pipeline.transforms.strategy.card_rules import RESULT_ZONE
+
+    destination = RESULT_ZONE.get(out.event, destination)
     if destination and destination != effect.output.origin:
         raise ValueError('A linked result contradicts the previous destination')
 

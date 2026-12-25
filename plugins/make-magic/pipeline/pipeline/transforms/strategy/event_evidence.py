@@ -6,7 +6,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.transforms.strategy.bindings import conjunction
-from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent, StackResponse, TargetPlayer
+from pipeline.transforms.strategy.card_rules import (
+    RESULT_ZONE,
+    Endpoint,
+    PaymentBindings,
+    RequiredEvent,
+    StackResponse,
+    TargetPlayer,
+)
 from pipeline.transforms.strategy.casting_costs import CastingCost
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
@@ -99,6 +106,9 @@ class Ability:
     # Success of an earlier operation need not select this operation's participant.
     after: tuple[str, ...] = ()
     counted_exile: str | None = None
+    # Populated only by the activation verifier. A condition string or an
+    # arbitrary observed discard cannot establish a whole-hand payment.
+    payment_evidence: PaymentBindings | None = None
 
     @property
     def printed_result(self) -> ability_events.Effect | None:
@@ -191,12 +201,16 @@ class Observation:
             if facts.get('origin') not in (None, origin):
                 return False
             facts['origin'] = origin
-        destination = None
-        if self.event == 'card-moved-from-exile':
-            # Even a token with its own return ability cannot move out of exile (CR 111.8).
-            if facts.get('token') is True:
-                return False
-            destination = port.destination
+        # A stated destination can never match a different observed move.
+        # Keep an unspecified destination open to a replacement effect.
+        destination = port.destination
+        if destination and facts.get('destination') is None:
+            # A producer declares its own move. A listener needs independent
+            # evidence for any destination the Event itself does not imply.
+            facts['destination'] = destination if producer else RESULT_ZONE.get(self.event)
+        # Even a token with its own return ability cannot move out of exile (CR 111.8).
+        if self.event == 'card-moved-from-exile' and facts.get('token') is True:
+            return False
         obj = facts.get('object')
         if port.guards and port.subject != 'player' and isinstance(obj, str) and obj.strip():
             # The actor of an entry is the entrant's controller. Targeting has

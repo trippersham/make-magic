@@ -12,7 +12,7 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.bindings import Guard
-from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, Endpoint
+from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, RESULT_ZONE, Endpoint
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 
@@ -43,18 +43,15 @@ class Supply:
             if self.selection and event not in ('ability-granted', 'permanent-sacrificed'):
                 _require_token(fields)
             # Destination is a constraint on the operation, never on selecting the card.
-            implied = (
-                'exile' if event == 'card-exiled' else 'battlefield' if event in BATTLEFIELD_ENTRY_EVENTS else None
-            )
-            if implied and fields.pop('destination', None) not in (None, implied):
+            implied = RESULT_ZONE.get(event)
+            if implied and fields.get('destination') not in (None, implied):
                 raise ValueError('The selected destination contradicts the operation')
+            # Keep explicit destinations on ports which can express them.
+            if implied and event not in ('discard', 'permanent-returned'):
+                fields.pop('destination', None)
             return fields
-        origin = self.fields.get('destination') or self.fields.get('origin')
-        if self.event == 'card-exiled':
-            origin = 'exile'
-        elif self.event == 'permanent-returned':
-            origin = 'hand'
-        elif self.event == 'search-library':
+        origin = RESULT_ZONE.get(self.event or '') or self.fields.get('destination') or self.fields.get('origin')
+        if self.event == 'search-library':
             if self.fields.get('destination') == 'battlefield' and event not in (
                 *BATTLEFIELD_ENTRY_EVENTS,
                 'card-revealed',
@@ -63,15 +60,6 @@ class Supply:
             if self.fields.get('destination') == 'hand' and event in BATTLEFIELD_ENTRY_EVENTS:
                 raise ValueError('A transfer to hand does not place the found card')
             origin = 'library'
-        elif self.event in ('permanent-dies', 'card-enters-graveyard', 'permanent-sacrificed'):
-            origin = 'graveyard'
-        elif self.event == 'token-created' or self.event in (
-            'creature-enters-battlefield',
-            'permanent-enters-battlefield',
-            'artifact-enters',
-            'land-enters-battlefield',
-        ):
-            origin = 'battlefield'
         if event == 'recursion-from-graveyard' and origin != 'graveyard':
             raise ValueError('Return requires a graveyard supplier')
         # CR 110.2. For a direct placement the searcher puts the found
@@ -103,6 +91,55 @@ def _controlled_by_attack_destination(slot: p.Slot | p.Participant) -> bool:
     )
 
 
+def _damage_source(port: Endpoint) -> Endpoint:
+    """Route a damage predicate through its recipient while binding the actual dealer.
+
+    The action may instruct a different permanent to deal the damage. Its
+    source ID and controller cannot substitute for those of the dealer.
+    """
+    recipient = Guard(slot='recipient', bind={'kind': 'player'})
+    if (
+        port.subject not in ('self', 'any')
+        or port.token is not None
+        or port.origin
+        or port.ordinal
+        or port.amount is not None
+        or [g for g in port.guards if g.slot != 'source'] != [recipient]
+    ):
+        raise ValueError('Damage source needs a separate player recipient and an assignable dealer')
+    bindings: dict[str, Any] = {} if port.actor == 'either' else {'dealer_controller': port.actor}
+    if port.subject == 'self':
+        bindings['dealer'] = '$listener'
+    guards = [
+        Guard(slot='dealer', fragment=port.fragment, snapshot=port.snapshot, bind=bindings),
+        Guard(bind={'victim_type': 'player'}),
+        *(g.model_copy(update={'slot': 'dealer'}) for g in port.guards if g.slot == 'source'),
+    ]
+    return Endpoint(event=port.event, actor='either', subject='player', fragment='', guards=guards)
+
+
+def _copy_predicate(port: Endpoint, ability: ac.Ability) -> None:
+    """CR 707.10. Copied types agree. Identity, targeting and control can differ."""
+    if (
+        not isinstance(ability, ac.TriggeredAbility)
+        or port.subject != 'any'
+        or port.actor != 'you'
+        or port.origin
+        or port.token is not None
+        or port.ordinal
+        or port.guards
+        or port.snapshot != 'objects'
+        or not any(
+            isinstance(other, ac.Trigger)
+            and not other.same_as
+            and other.match.event == 'spell-cast'
+            and other.match.as_endpoint() == port.model_copy(update={'event': 'spell-cast'})
+            for other in ability.triggers
+        )
+    ):
+        raise ValueError('Copy and original require distinct assignments beyond a shared cast predicate')
+
+
 def qualified_trigger(
     entry: ac.Trigger | ac.Step | None, ability: ac.Ability, *, token_definition: bool = False
 ) -> Endpoint | None:
@@ -110,9 +147,20 @@ def qualified_trigger(
     if not isinstance(entry, ac.Trigger):
         return None
     damage = entry.match.event in _DAMAGE
-    if entry.role not in (None, 'subject') and not (damage and entry.role == 'recipient'):
-        raise ValueError('Trigger requires a distinct role or earlier result')
     port = entry.match.as_endpoint()
+    if entry.role in ('source', 'copy', 'original'):
+        if entry.same_as or not isinstance(ability, ac.TriggeredAbility) or ability.created_by:
+            raise ValueError('A secondary participant needs an independent creator assignment')
+        if entry.role == 'source':
+            return _damage_source(port.for_trigger_holder(dealer=True))
+        _copy_predicate(port, ability)
+    elif entry.role in ('blocker', 'placer'):
+        # Neither the blocked attacker nor the counter holder identifies this participant.
+        raise ValueError(f'No independent {entry.role} witness for {port.event}')
+    elif entry.role not in (None, 'subject', 'target', 'exploiter', 'recipient'):
+        raise ValueError(f'No executable participant for {entry.role} on {port.event}')
+    # The observed objects for targeting and exploit are the target and the exploiter.
+
     # A token definition has no maker yet. Delayed and linked triggers
     # inherit their participants from the creating action or earlier result.
     if (

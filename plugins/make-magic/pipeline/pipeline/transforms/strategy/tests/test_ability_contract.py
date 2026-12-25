@@ -234,7 +234,8 @@ def test_catalog_coverage_and_role_layouts():
 
     defs = SCHEMA['$defs']
     assert labels(defs['SpellAbility']['properties']['effects']) == inventory - {'became-target'}
-    assert labels(defs['Trigger']['properties']['match']) == inventory
+    inputs = [defs[option['$ref'].split('/')[-1]] for option in defs['Trigger']['anyOf']]
+    assert set().union(*(labels(item['properties']['match']) for item in inputs)) == inventory
     assert labels(defs['RequiredEvent']['properties']['endpoint']) == inventory
 
 

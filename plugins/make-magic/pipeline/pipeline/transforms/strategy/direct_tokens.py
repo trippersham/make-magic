@@ -16,6 +16,7 @@ from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.token_rules import TokenSpec
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.card_rules import PaymentBindings
     from pipeline.transforms.strategy.instructions import Effect
     from pipeline.transforms.strategy.token_card import TokenCard
 
@@ -43,7 +44,9 @@ class _TokenGraph(_Graph):
         self.rows: list[dict] = []
         self.names: dict[str, str] = {}
 
-    def commit(self, base: dict, effects: list[Effect], receipts: dict[str, Receipt]) -> None:
+    def commit(
+        self, base: dict, effects: list[Effect], receipts: dict[str, Receipt], bindings: PaymentBindings | None
+    ) -> None:
         # Only continuous grants can stand alone on a newly created holder.
         if (
             not base.get('kind')
@@ -88,7 +91,7 @@ class _TokenGraph(_Graph):
                     raise ValueError('Missing result on this token holder')
                 data['relation'] = {'from': [self.names[ref] for ref in receipt.created_from]}
             results.append(data)
-        super().commit(base, effects, receipts)
+        super().commit(base, effects, receipts, bindings)
         self.rows.append({**row, 'effects': results})
 
 

@@ -98,10 +98,59 @@ a named Event and a generic placement. Both ports retain one Ability
 identity, the same restrictions and the declared quantity when present.
 Neither an object counter nor a poison counter establishes a player loss.
 
+## How a declared interaction earns a witness
+
+Bind the role to its Event in the generated schema. A damage trigger can
+observe the dealer or recipient. A targeting trigger can observe the
+target. A reference to a named result must also resolve to the right role
+on that result. The schema checks the shape of a reference. The compiler
+checks the supplier and its scope. Keep a missing independent participant,
+such as a blocker, as a gap. Never substitute the observed object.
+
+A copy and its original can satisfy a common spell-type predicate. This
+does not establish identity or control for a dependent effect. Keep the
+independent payoff. Match the original of a self-copying spell against the
+spell that supplied the copy. For damage, distinguish the dealer from the
+action that instructed it to deal damage.
+
+Carry the source selection and the subsequent zone separately. A discard
+selects in hand. A later use of the discarded card follows the ordinary
+move to the graveyard even when the author omits that destination. Use
+the same zone rules for references and observations. A conflicting
+destination cannot support the ordinary route.
+
+Prove each typed activation price before projecting effects. Both builders
+carry the same receipt through the payment ports, including any selector,
+count and requirement for another object. Evidence about a sibling cannot
+pay the cost. Interpret a recognized whole-hand price as a requirement on
+the action. One arbitrary discard cannot establish that requirement. The
+graph does not select a hand, count a board or choose a value of X. The
+archive reader can reconstruct missing fields only from a corroborated
+price and its own payment ports.
+
+## Comparing two builds
+
+Use [compare_graphs](../../pipeline/pipeline/transforms/strategy/benchmark_continuity.py)
+on the same roster in the same order. Pair exact witnesses first, once
+each. Keep the cited action, holder, selected participants, linked
+suppliers and payment scope. A newly admitted sibling may share an
+existing price. Learning whether an ability is a mana ability can add
+information without invalidating an earlier witness.
+
+Read `assignments` for which interactions still appear, `paths` for
+which proofs still hold and `changed_evidence` for retained observations
+that need review. A weaker price can produce the same answer. Count that
+as a changed proof and check the exclusions. A missing path alone never
+proves incompatibility. Keep the signed differences for prerequisites,
+unresolved assignments and source gaps alongside those for positive paths.
+
 ## Migration limits
 
-The persisted input is the typed declaration. Derivation version 20
-reuses extraction version 17. Choose the builder once per process
+The persisted input is the typed declaration. Derivation version 21
+uses extraction version 18. Version 17 allowed role and Event pairs that
+the new wire contract rejects. Record rejections in cross-version replay.
+Keep historical replies immutable and separately label any diagnostic
+that isolates a valid sibling from an invalid response. Choose the builder once per process
 with `MAKE_MAGIC_GRAPH_BUILDER`. An unknown value is an error.
 
 - `reader` (default) projects declarations through the instruction reader.

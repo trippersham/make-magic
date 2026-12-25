@@ -336,6 +336,7 @@ class Action(_Input):
         # A complete line can also omit a counter or return payment. Check the
         # cited activation, never the result text or the author's conditions.
         bindings = None
+        selected = self
         if lines and self.line <= len(lines) and not self.trigger:
             body = self.source_clause or lines[self.line - 1].rpartition(' | ')[2]
             price, colon, _ = body.partition('"')[0].partition(':')
@@ -344,7 +345,19 @@ class Action(_Input):
                 bindings = payment_bindings(price, self.cost, source_name=source_name)
                 if self.kind != 'activated' or not colon or bindings is None:
                     return []
-        branches = self._branches(index, None, skipped, rows, bindings=bindings)
+            elif colon and self.sacrifice_token and self.cost and self.cost.sacrifice_count is None:
+                # Earlier archive formats could name the type and token status
+                # without a count. Typed admission already rejects that omission.
+                from pipeline.transforms.strategy.payment_selectors import archived_token_count
+
+                if count := archived_token_count(price):
+                    candidate = self.cost.model_copy(update={'sacrifice_count': count})
+                    proof = candidate.model_copy(update={'sacrifice_token': True})
+                    bindings = payment_bindings(price, proof, source_name=source_name)
+                    if bindings is None:
+                        return []
+                    selected = self.model_copy(update={'cost': candidate})
+        branches = selected._branches(index, None, skipped, rows, bindings=bindings)
         if not branches:
             raise ValueError('An unsupported outcome alone supplies no action')
         return branches

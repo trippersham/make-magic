@@ -16,6 +16,8 @@ Line = Annotated[int, Field(ge=1)]
 Text = Annotated[str, Field(min_length=1)]
 type Side = Literal['you', 'opponent', 'either']
 type Snapshot = Literal['objects', 'resolution']
+type DiscardOrigin = Literal['hand'] | None
+type DiscardDestination = Literal['graveyard'] | None
 type Zone = Literal['battlefield', 'hand', 'library', 'graveyard', 'exile', 'stack']
 type Role = Literal[
     'subject',
@@ -112,15 +114,15 @@ class Filter(Closed):
     guards: Guards
 
 
-class _Object(Filter):
+class _Object[Origin: Zone | None, Destination: Zone | None](Filter):
     kind: Literal['object']
-    zone: Zone | None
-    destination: Zone | None
+    zone: Origin
+    destination: Destination
     token: bool | None
     snapshot: Snapshot
 
 
-class Object(_Object):
+class Object[Origin: Zone | None, Destination: Zone | None](_Object[Origin, Destination]):
     controller: Side | None
 
 

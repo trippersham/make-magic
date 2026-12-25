@@ -12,6 +12,8 @@ from pipeline.transforms.strategy import card_rules
 from pipeline.transforms.strategy.ability_participants import (
     AbilityParticipant,
     Closed,
+    DiscardDestination,
+    DiscardOrigin,
     Fragment,
     Guard,
     Guards,
@@ -126,29 +128,33 @@ FlexibleEvent = Literal[
     'counter-modified',
     'counter-placed',
     'combat-damage-dealt',
-    'discard',
 ]
 MoveEvent = Literal[Return, 'recursion-from-graveyard', 'search-library']
 type Color = Literal['W', 'U', 'B', 'R', 'G']
 type Duration = Literal['end-of-turn', 'next-turn', 'next-end-step', 'while-source-applies']
 
 
-class _Selector(Closed):
+class _Selector[Origin: Zone | None](Closed):
     actor: Side
     fragment: Fragment
-    origin: Zone | None
+    origin: Origin
     token: bool | None
 
 
-class PriorEndpoint(_Selector):
+class PriorEndpoint(_Selector[Zone | None]):
     """A prerequisite points to one earlier participant, without a count or output fields."""
 
     event: Literal[ObjectObservation, Return, 'recursion-from-graveyard', 'type-granted']
     subject: Literal['self', 'other', 'any']
 
 
-class FlexiblePrior(_Selector):
+class FlexiblePrior(_Selector[Zone | None]):
     event: Literal[FlexibleEvent, 'search-library', 'ability-granted', 'damage-dealt']
+    subject: Literal['self', 'other', 'any', 'player']
+
+
+class DiscardPrior(_Selector[DiscardOrigin]):
+    event: Literal['discard']
     subject: Literal['self', 'other', 'any', 'player']
 
 
@@ -174,7 +180,7 @@ class HolderEndpoint(Closed):
 
 
 class RequiredEvent(Closed):
-    endpoint: PriorEndpoint | FlexiblePrior | PlayerPrior | HolderEndpoint
+    endpoint: PriorEndpoint | DiscardPrior | FlexiblePrior | PlayerPrior | HolderEndpoint
     window: Literal['this-turn', 'on-holder']
     clause: Text
 
@@ -197,7 +203,7 @@ class RequiredEvent(Closed):
         return self
 
 
-class _Match(_Selector):
+class _Match[Origin: Zone | None](_Selector[Origin]):
     """A trigger or replacement observes a filtered role supplied by the incoming Event."""
 
     snapshot: Snapshot
@@ -210,17 +216,22 @@ class _Match(_Selector):
         )
 
 
-class EventMatch(_Match):
-    event: ObjectObservation
+class EventMatch[E: ObjectObservation](_Match[Zone | None]):
+    event: E
     subject: Literal['self', 'other', 'any', 'deck']
 
 
-class _FlexibleMatch(_Match):
+class DiscardMatch(_Match[DiscardOrigin]):
+    event: Literal['discard']
     subject: Literal['self', 'other', 'any', 'player', 'deck']
 
 
-class FlexibleMatch(_FlexibleMatch):
-    event: FlexibleEvent
+class _FlexibleMatch(_Match[Zone | None]):
+    subject: Literal['self', 'other', 'any', 'player', 'deck']
+
+
+class FlexibleMatch[E: FlexibleEvent](_FlexibleMatch):
+    event: E
 
 
 class PlayerMatch(PlayerPrior):
@@ -255,7 +266,16 @@ class TypeGrantMatch(_FlexibleMatch):
     granted_type: Text
 
 
-type Endpoint = EventMatch | FlexibleMatch | PlayerMatch | MoveMatch | DamageMatch | AbilityGrantMatch | TypeGrantMatch
+type Endpoint = (
+    EventMatch
+    | DiscardMatch
+    | FlexibleMatch
+    | PlayerMatch
+    | MoveMatch
+    | DamageMatch
+    | AbilityGrantMatch
+    | TypeGrantMatch
+)
 
 
 class Evidence(Closed):
@@ -306,9 +326,13 @@ class CountedResult(Outcome):
     quantity: Line | PowerOf | None
 
 
+class DiscardObject(Object[DiscardOrigin, DiscardDestination]):
+    """CR 701.9a. A discard selects a card in hand even when the destination is implicit."""
+
+
 class DiscardResult(Outcome):
     event: Literal['discard']
-    subject: Object | Ref
+    subject: DiscardObject | Ref
     quantity: Line | PowerOf | None
 
 

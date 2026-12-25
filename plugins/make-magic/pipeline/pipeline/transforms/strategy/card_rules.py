@@ -7,8 +7,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
+from pipeline.transforms.strategy.ability_participants import DiscardDestination, DiscardOrigin, Zone
 from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.fragments import compile_fragment
@@ -19,8 +20,21 @@ from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSp
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
+_DISCARD_ROUTE = TypeAdapter(tuple[DiscardOrigin, DiscardDestination])
+
 TYPED_ENTRY_EVENTS = ('creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield')
 BATTLEFIELD_ENTRY_EVENTS = ('permanent-enters-battlefield', *TYPED_ENTRY_EVENTS)
+
+# Zone after the ordinary operation, for a subsequent use of the same card.
+# A replacement is a separate route. Destruction alone proves no destination.
+RESULT_ZONE: dict[str, Zone] = {
+    **dict.fromkeys((*BATTLEFIELD_ENTRY_EVENTS, 'token-created', 'card-manifested', 'card-cloaked'), 'battlefield'),
+    **dict.fromkeys(
+        ('discard', 'permanent-dies', 'card-enters-graveyard', 'permanent-sacrificed', 'card-milled'), 'graveyard'
+    ),
+    'permanent-returned': 'hand',
+    'card-exiled': 'exile',
+}
 
 # The actor of these Events is the observed permanent's controller. Targeting,
 # placing counters and receiving damage can involve a separate actor.
@@ -53,8 +67,8 @@ class Endpoint(_Record):
     snapshot: Literal['objects', 'resolution'] = 'objects'
     guards: list[Guard] = Field(default_factory=list, max_length=8)
     actor: Literal['you', 'opponent', 'either']
-    origin: Literal['hand', 'library', 'graveyard', 'exile', 'battlefield', 'stack'] | None = None
-    destination: Literal['hand', 'battlefield', 'library', 'exile'] | None = None
+    origin: Zone | None = None
+    destination: Zone | None = None
     granted_keyword: RuleId | None = None
     amount: int | None = Field(default=None, gt=0)
     grant_amount: int | None = Field(default=None, ge=1)
@@ -71,14 +85,14 @@ class Endpoint(_Record):
         """Recognize an entry Event or a return to the battlefield."""
         return self.event in BATTLEFIELD_ENTRY_EVENTS or self.destination == 'battlefield'
 
-    def for_trigger_holder(self) -> Self:
+    def for_trigger_holder(self, *, dealer: bool = False) -> Self:
         """Bind an ordinary self trigger relative to the permanent that has it.
 
         CR 603.3a and 603.10a use the controller at the trigger, looking
         back for departures. A move from another zone lacks that evidence.
         """
         departure = self.origin == 'battlefield' and self.event in ('card-exiled', 'card-enters-graveyard')
-        if self.subject != 'self' or not (self.event in _HOLDER_EVENTS or departure):
+        if self.subject != 'self' or not (dealer or self.event in _HOLDER_EVENTS or departure):
             return self
         if self.actor == 'opponent':
             raise ValueError('The observed permanent and its own trigger need the same controller')
@@ -114,7 +128,10 @@ class Endpoint(_Record):
             raise ValueError('Only a type grant declares an additional subtype')
         if self.granted_type and self.subject not in ('deck', 'self'):
             raise ValueError('A type grant needs a holder or eligible deck objects')
-        if self.event == 'permanent-returned':
+        if self.event == 'discard':
+            # Earlier-result references acquire zones after schema validation.
+            _DISCARD_ROUTE.validate_python((self.origin, self.destination), strict=True)
+        elif self.event == 'permanent-returned':
             if self.origin not in (None, 'battlefield') or self.destination not in (None, 'hand'):
                 raise ValueError('Returning a permanent moves it from the battlefield to hand')
             if self.destination and self.origin != 'battlefield':
@@ -129,6 +146,7 @@ class Endpoint(_Record):
                 raise ValueError('A library search must select a card to put into hand')
         elif self.destination and (
             self.event != 'recursion-from-graveyard'
+            or self.destination not in ('hand', 'battlefield', 'library', 'exile')
             or self.origin != 'graveyard'
             or self.subject not in ('self', 'deck')
         ):
@@ -523,11 +541,21 @@ def _check_direction(edge: Branch | Ability) -> None:
 
 
 class PaymentBindings(NamedTuple):
-    """Participants verified against this activation, local to the reader."""
+    """Local participants of one verified activation, shared by both projections."""
 
     counter_on_self: bool = False
+    sacrifice_other: bool = False
     returned: Literal['self', 'deck', 'other'] = 'deck'
     return_count: int | None = None
+    discard_fragment: str = ''
+    discard_hand: bool = False
+    variable_sacrifice: bool = False
+    tap_count: int | None = None
+
+    @property
+    def needs_port_filter(self) -> bool:
+        """The plain Cost fields cannot express these participant restrictions."""
+        return bool(self.discard_fragment or self.discard_hand or self.tap_count or self.variable_sacrifice)
 
 
 def _counter_holder(clause: str, name: str | None) -> str | None:
@@ -563,7 +591,14 @@ def _price_corroborated(price: str, cost: Cost | None) -> bool:
     return payment_bindings(price, cost) is not None
 
 
-def payment_bindings(price: str, cost: Cost | None, *, source_name: str | None = None) -> PaymentBindings | None:
+def payment_bindings(
+    price: str,
+    cost: Cost | None,
+    *,
+    source_name: str | None = None,
+    conditions: tuple[str, ...] = (),
+    sacrifice_guards: tuple[Guard, ...] = (),
+) -> PaymentBindings | None:
     """Check the supplied activation cost against its citation. Never derive a cost here.
 
     Check each printed requirement once (CR 602.1a). An extra payment
@@ -572,12 +607,29 @@ def payment_bindings(price: str, cost: Cost | None, *, source_name: str | None =
     """
     from pipeline.transforms.strategy.branch_coverage import self_discard_price
     from pipeline.transforms.strategy.mechanic_grounding import activation_price
+    from pipeline.transforms.strategy.payment_selectors import (
+        cards_match,
+        discard_selector,
+        sacrifice_matches,
+        tap_matches,
+        unattach_matches,
+    )
 
     if not cost:
         return None
     price = activation_price(price)
+    conditions = tuple(c.removesuffix('.') for c in conditions)
     if price.startswith('Channel — ') or 'Discard this card' in price:
         return PaymentBindings() if self_discard_price(price, cost) else None
+    if source_name and 'Sacrifice ' in price:
+        # Names can include commas. Resolve the complete self reference
+        # before splitting the price into independently consumed clauses.
+        short = source_name.partition(',')[0]
+        price = re.sub(
+            rf'(^|, )Sacrifice (?:{re.escape(source_name)}|{re.escape(short)})(?=, | and |$)',
+            r'\g<1>Sacrifice this permanent',
+            price,
+        )
     if source_name and cost.remove_counter:
         # CR 201.5 and 201.5c. Match the complete name before splitting on
         # commas. A shorter citation must equal the full pre-comma name.
@@ -608,37 +660,68 @@ def payment_bindings(price: str, cost: Cost | None, *, source_name: str | None =
             field = 'mana'
         elif part == '{T}':
             field = 'tap'
-        elif part.startswith('Sacrifice this '):
-            field = 'sacrifice_self'
-            if ' and ' in part:
-                if 'sacrifice' not in remaining:
-                    return None
-                remaining.remove('sacrifice')
         elif part.startswith('Sacrifice '):
-            if part.startswith('Sacrifice two '):
-                # A count alone cannot verify what both sacrifices must be.
-                pair = re.fullmatch(r'Sacrifice two ([\w-]+)s', part)
-                if not pair or cost.sacrifice_count != 2 or cost.sacrifice != f't:{pair[1].casefold()}':
+            noun = part.removeprefix('Sacrifice ')
+            if noun.startswith('this '):
+                own, joined, noun = noun.partition(' and ')
+                if not re.fullmatch(r'this [\w-]+', own) or 'sacrifice_self' not in remaining:
                     return None
-                remaining.remove('sacrifice_count')
+                remaining.remove('sacrifice_self')
+                if not joined:
+                    continue
+            if noun.startswith('another '):
+                bindings = bindings._replace(sacrifice_other=True)
+                noun = 'a ' + noun.removeprefix('another ')
+            if noun.endswith(' of the chosen type'):
+                if not any(
+                    g.slot == 'object' and (g.bind.get('chosen_type') is True or g.bind.get('has_chosen_type') is True)
+                    for g in sacrifice_guards
+                ):
+                    return None
+                noun = noun.removesuffix(' of the chosen type')
+            if noun.startswith('X '):
+                if part not in conditions or cost.sacrifice_count is not None or not noun.endswith('s'):
+                    return None
+                # Any one eligible object can take part for X >= 1. This
+                # does not choose X or establish that X objects exist.
+                bindings = bindings._replace(variable_sacrifice=True)
+                noun = 'a ' + noun[2:-1]
+            if not sacrifice_matches(noun, cost):
+                return None
+            remaining.discard('sacrifice_count')
             field = 'sacrifice'
         elif part.startswith('Discard '):
-            if part.startswith(('Discard a ', 'Discard an ')) and cost.discard != 1:
-                return None
-            if part.startswith('Discard two ') and cost.discard != 2:
-                return None
+            if not cards_match(part.removeprefix('Discard '), cost.discard, ''):
+                # The wire discard flag has no selector. Require both a
+                # component and its exact declaration on this action. The
+                # port must enforce the restriction even without the prose.
+                if part not in conditions:
+                    return None
+                if part == 'Discard your hand' and cost.discard is True:
+                    bindings = bindings._replace(discard_hand=True)
+                elif cost.discard == 1 and (fragment := discard_selector(part)):
+                    bindings = bindings._replace(discard_fragment=fragment)
+                else:
+                    return None
             field = 'discard'
         elif part == f'Pay {cost.life} life':
             field = 'life'
-        elif part.startswith('Exile this ') and part.endswith(' from your hand'):
-            field = 'exile_self_from_hand'
-        elif part.startswith('Exile this ') and part.endswith(' from your graveyard'):
-            field = 'exile_self_from_graveyard'
-        elif part.startswith('Exile a ') and part.endswith(' from your graveyard'):
+        elif part in ('Exile this card from your hand', 'Exile this card from your graveyard'):
+            field = 'exile_self_from_hand' if part.endswith('hand') else 'exile_self_from_graveyard'
+        elif part.startswith('Exile ') and part.endswith(' from your graveyard'):
+            noun = part.removeprefix('Exile ').removesuffix(' from your graveyard')
+            if not cards_match(noun, cost.exile_count, cost.exile_from_graveyard):
+                return None
+            remaining.discard('exile_count')
             field = 'exile_from_graveyard'
-        elif part.startswith('Unattach '):
+        elif part.startswith('Unattach ') and unattach_matches(part.removeprefix('Unattach '), cost.unattach):
             field = 'unattach'
         elif part.startswith('Tap '):
+            noun = part.removeprefix('Tap ')
+            if not tap_matches(noun, cost.tap_permanent):
+                if part not in conditions or not cost.tap_permanent or not tap_matches(noun, cost.tap_permanent, 2):
+                    return None
+                bindings = bindings._replace(tap_count=2)
             field = 'tap_permanent'
         elif part.startswith('Return '):
             pair = re.fullmatch(r"Return two ([\w-]+)s you control to their owner['\u2019]s hand", part)
@@ -658,7 +741,7 @@ def payment_bindings(price: str, cost: Cost | None, *, source_name: str | None =
     return None if remaining else bindings
 
 
-def _independent_result(b: Branch | Ability, source: str, modern: bool) -> bool:
+def _independent_result(b: Branch | Ability, source: str, modern: bool, *, paid: bool) -> bool:
     """Decide whether a branch can survive a gap on its own line."""
     from pipeline.transforms.strategy.branch_coverage import conditional_investigate
 
@@ -708,7 +791,7 @@ def _independent_result(b: Branch | Ability, source: str, modern: bool) -> bool:
     # Mode effects inherit their already-checked header. A bullet is not
     # another activation and does not repeat the price.
     activation = not b.ability_line and (b.kind == 'activated' or (colon and price.startswith('{') and not b.trigger))
-    if activation and (not colon or not _price_corroborated(price, b.cost)):
+    if activation and not paid and (not colon or not _price_corroborated(price, b.cost)):
         return False
     if grant:
         return grant != 'fabricate' and not b.rule
@@ -728,6 +811,9 @@ def supported_edges(
         lines,
         unsupported,
         independent_effects=True,
+        verified=frozenset(
+            e.payment_id[1] for e in edges if e.payment_evidence is not None and e.payment_id is not None
+        ),
         partial=lambda edge: edge.branch in partial,
         has_header=lambda edge: edge.declaration is not None and edge.ability_line == edge.declaration.line,
     )
@@ -739,6 +825,7 @@ def _supported[T: (Branch, Ability)](
     gaps: set[int],
     *,
     independent_effects: bool,
+    verified: frozenset[int],
     partial: Callable[[T], bool],
     has_header: Callable[[T], bool],
 ) -> list[T]:
@@ -773,7 +860,12 @@ def _supported[T: (Branch, Ability)](
             return False
         if b.line not in gaps or (scoped and not b.ability_line):
             return True
-        return _independent_result(b, lines[b.line - 1], independent_effects)
+        # Typed activations have already been proven against the source
+        # before projection. Only an archive can lack the compiler receipt.
+        price = b.payment if isinstance(b, Branch) else b.payment_id[1] if b.payment_id else None
+        return _independent_result(
+            b, lines[b.line - 1], independent_effects, paid=price is not None and price in verified
+        )
 
     return [b for b in edges if supported(b)]
 
@@ -800,13 +892,21 @@ class Extraction(_Record):
         covered.update(self.headers)
         return set(range(1, len(lines) + 1)) - covered
 
-    def supported_branches(self, lines: list[str], *, independent_effects: bool = False) -> list[Branch]:
+    def supported_branches(
+        self, lines: list[str], *, independent_effects: bool = False, verified: frozenset[int] | None = None
+    ) -> list[Branch]:
         """A shared gap blocks every mode unless only another trigger is missing."""
+        branches = self.branches
+        if verified is None and independent_effects and self.unsupported:
+            from pipeline.transforms.strategy.ability_proof import archived_prices
+
+            branches, verified = archived_prices(branches, lines, set(self.unsupported))
         return _supported(
-            self.branches,
+            branches,
             lines,
             set(self.unsupported),
             independent_effects=independent_effects,
+            verified=verified or frozenset(),
             partial=lambda branch: branch.incomplete_alternatives,
             has_header=lambda branch: branch.ability_line in self.headers,
         )
