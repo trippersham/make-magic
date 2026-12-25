@@ -264,7 +264,7 @@ def _custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
     rows = []
     if token.abilities:
         child = ac.Extraction(abilities=token.abilities, keywords=[], tokens=[], unsupported=[], ignored=[])
-        compiled = resolve_card(child, token.lines, source_name=token.name or token.type_line)
+        compiled = resolve_card(child, token.lines, source_name=token.name or token.type_line, token_definition=True)
         if compiled.diagnostics or any(
             r.trigger_from
             or r.player_link
@@ -429,7 +429,8 @@ def _assignments(scope: Scope, values: list[tuple[int, ev.Effect]]) -> Iterator[
 class _Compiler:
     """Keep provisional declarations private until their entire action passes source checks."""
 
-    def __init__(self, doc: ac.Extraction, lines: list[str], name: str):
+    def __init__(self, doc: ac.Extraction, lines: list[str], name: str, *, token_definition: bool):
+        self.token_definition = token_definition
         self.doc = doc
         self.lines = lines
         self.name = name
@@ -515,7 +516,7 @@ class _Compiler:
         try:
             if isinstance(entry, ac.Trigger):
                 check_trigger_action(entry.match.event, a.source_clause or self.lines[a.line - 1])
-            base['trigger'] = qualified_trigger(entry, a)
+            base['trigger'] = qualified_trigger(entry, a, token_definition=self.token_definition)
         except ValueError as exc:
             raise _TriggerGap(_reason(exc)) from exc
         if base['trigger']:
@@ -1007,13 +1008,15 @@ class _Compiler:
         return self.snapshot()
 
 
-def resolve_card(extraction: ac.Extraction, lines: list[str], *, source_name: str) -> ResolvedCard:
+def resolve_card(
+    extraction: ac.Extraction, lines: list[str], *, source_name: str, token_definition: bool = False
+) -> ResolvedCard:
     """Compile a structurally valid response against its exact numbered face lines."""
     cited = {a.line for a in [*extraction.abilities, *extraction.keywords, *extraction.unsupported]}
     ignored = set(extraction.ignored)
     if any(n > len(lines) for n in cited | ignored) or len(ignored) != len(extraction.ignored) or cited & ignored:
         raise ValueError('Invalid or conflicting numbered source lines')
-    return _Compiler(extraction, lines, source_name).run()
+    return _Compiler(extraction, lines, source_name, token_definition=token_definition).run()
 
 
 # Keep the public compiler entrypoint for offline diagnostics.

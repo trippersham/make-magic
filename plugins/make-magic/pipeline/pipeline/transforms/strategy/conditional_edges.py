@@ -759,7 +759,9 @@ def _bind(
     return bound
 
 
-def _token_abilities(token: Token, definition: TokenCard, maker: Ability, card: dict) -> Iterator[Ability]:
+def _token_abilities(
+    token: Token, definition: TokenCard, maker: Ability, card: dict, gaps: set[int]
+) -> Iterator[Ability]:
     """The definition supplies the text. The creation route supplies the controller and provenance."""
 
     def relative(port: Endpoint | None) -> Endpoint | None:
@@ -769,7 +771,16 @@ def _token_abilities(token: Token, definition: TokenCard, maker: Ability, card: 
         return port.model_copy(update={'actor': actor})
 
     for branch in definition.branches():
-        action = _bind(branch, maker.position, card, definition.lines[branch.line - 1], relative(branch.trigger), maker)
+        trigger = branch.trigger
+        if trigger and branch.kind == 'triggered':
+            # Binding changes neither the catalog key nor another maker's
+            # copy. A conflicting trigger only invalidates its own route.
+            try:
+                trigger = trigger.for_trigger_holder()
+            except ValueError:
+                gaps.add(maker.position)
+                continue
+        action = _bind(branch, maker.position, card, definition.lines[branch.line - 1], relative(trigger), maker)
         yield replace(action, output=relative(action.output), activation=relative(action.activation))
 
 
@@ -1066,7 +1077,6 @@ def compile_graph(
     observed = death.observe(cards) if death else None
     token_cards: dict[str, TokenCard] = {}
     abilities, derived, gaps = expand_tokens(abilities, cards, observed, token_cards=token_cards)
-    missing.extend(Gap(pos, 'token') for pos in sorted(gaps))
     holders = {token.maker: token for token in derived if not token.unresolved_rule}
     subjects = {
         key: token_cards[token.card_id].subject() if token.card_id else token.subject()
@@ -1077,7 +1087,8 @@ def compile_graph(
     for key, token in holders.items():
         if token.card_id:
             maker = makers[key]
-            abilities.extend(_token_abilities(token, token_cards[token.card_id], maker, cards[maker.position]))
+            abilities.extend(_token_abilities(token, token_cards[token.card_id], maker, cards[maker.position], gaps))
+    missing.extend(Gap(pos, 'token') for pos in sorted(gaps))
 
     # A delayed effect belongs to the maker. It is neither an intrinsic
     # ability of every such token nor another way of creating that token.

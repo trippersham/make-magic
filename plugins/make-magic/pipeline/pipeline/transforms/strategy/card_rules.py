@@ -21,6 +21,23 @@ if TYPE_CHECKING:
 TYPED_ENTRY_EVENTS = ('creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield')
 BATTLEFIELD_ENTRY_EVENTS = ('permanent-enters-battlefield', *TYPED_ENTRY_EVENTS)
 
+# The actor of these Events is the observed permanent's controller. Targeting,
+# placing counters and receiving damage can involve a separate actor.
+_HOLDER_EVENTS = frozenset(
+    {
+        *BATTLEFIELD_ENTRY_EVENTS,
+        'creature-attacks',
+        'creature-becomes-blocked',
+        'became-tapped',
+        'untap',
+        'permanent-destroyed',
+        'permanent-dies',
+        'permanent-leaves-battlefield',
+        'permanent-sacrificed',
+        'permanent-returned',
+    }
+)
+
 
 class _Record(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
@@ -52,6 +69,19 @@ class Endpoint(_Record):
     def is_battlefield_entry(self) -> bool:
         """Recognize an entry Event or a return to the battlefield."""
         return self.event in BATTLEFIELD_ENTRY_EVENTS or self.destination == 'battlefield'
+
+    def for_trigger_holder(self) -> Self:
+        """Bind an ordinary self trigger relative to the permanent that has it.
+
+        CR 603.3a and 603.10a use the controller at the trigger, looking
+        back for departures. A move from another zone lacks that evidence.
+        """
+        departure = self.origin == 'battlefield' and self.event in ('card-exiled', 'card-enters-graveyard')
+        if self.subject != 'self' or not (self.event in _HOLDER_EVENTS or departure):
+            return self
+        if self.actor == 'opponent':
+            raise ValueError('The observed permanent and its own trigger need the same controller')
+        return self.model_copy(update={'actor': 'you'})
 
     @field_validator('fragment')
     @classmethod

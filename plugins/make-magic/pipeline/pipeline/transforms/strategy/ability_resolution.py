@@ -103,7 +103,9 @@ def _controlled_by_attack_destination(slot: p.Slot | p.Participant) -> bool:
     )
 
 
-def qualified_trigger(entry: ac.Trigger | ac.Step | None, ability: ac.Ability) -> Endpoint | None:
+def qualified_trigger(
+    entry: ac.Trigger | ac.Step | None, ability: ac.Ability, *, token_definition: bool = False
+) -> Endpoint | None:
     """Apply only restrictions carried by this input or its dependent selections."""
     if not isinstance(entry, ac.Trigger):
         return None
@@ -111,6 +113,15 @@ def qualified_trigger(entry: ac.Trigger | ac.Step | None, ability: ac.Ability) -
     if entry.role not in (None, 'subject') and not (damage and entry.role == 'recipient'):
         raise ValueError('Trigger requires a distinct role or earlier result')
     port = entry.match.as_endpoint()
+    # A token definition has no maker yet. Delayed and linked triggers
+    # inherit their participants from the creating action or earlier result.
+    if (
+        isinstance(ability, ac.TriggeredAbility)
+        and not token_definition
+        and not ability.created_by
+        and not entry.same_as
+    ):
+        port = port.for_trigger_holder()
     if damage:
         # A third party can cause another object to deal damage. The graph
         # reserves source for that third party and dealer for the object.
