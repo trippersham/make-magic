@@ -88,7 +88,11 @@ assignment. Use `after` when an earlier operation must succeed. A discard
 can depend on a draw without selecting the drawing player as the card
 to discard. A success dependency names one result in the same action,
 mode and payment scope. It accepts no owner or attachment transformation.
-Keep alternatives on the selection itself.
+Keep alternatives on the selection itself. In `after`, an omitted role
+and `role: action` both require the named operation to succeed. For example,
+a shuffle can require a search while the land entry selects its `found`
+object. Neither an unrelated action nor an unresolved selection can prove
+that the search occurred.
 
 A reference to an equipped or enchanted permanent can constrain a
 trigger as well as a result. When the attached creature deals damage,
@@ -167,9 +171,14 @@ unresolved assignments and source gaps alongside those for positive paths.
 
 ## Migration limits
 
-The persisted input is the typed declaration. Derivation version 21
-uses extraction version 18. Version 17 allowed role and Event pairs that
-the new wire contract rejects. Record rejections in cross-version replay.
+The persisted input is the typed declaration. Extraction version 19
+puts `event` first in each Event and preserves the order of shared keys.
+The four ability shapes begin with `kind`. Hash the ordered schema with
+the author contract so a change in generation order invalidates the cache.
+Derivation version 23 accepts an explicit action role on an earlier
+operation. This change only needs deterministic replay of version 19
+declarations. Version 17 allowed role and Event pairs that the new wire
+contract rejects. Record rejections in cross-version replay.
 Keep historical replies immutable and separately label any diagnostic
 that isolates a valid sibling from an invalid response. Choose the builder once per process
 with `MAKE_MAGIC_GRAPH_BUILDER`. An unknown value is an error.
@@ -192,7 +201,6 @@ recover a missing reference from prose. Test edited declarations separately
 and keep those results out of the scored replay. Require independent review
 of discrepancies and fresh paired corpus evidence before retiring the
 earlier path or relying on the results for Strategy work.
-
 
 ## Early comparison before a full run
 

@@ -65,8 +65,9 @@ def search(after, subtype='Plains'):
     )
 
 
-def test_shuffle_requires_a_search_witness_without_reusing_the_land():
-    source = search([ref('search', 'subject')])
+@pytest.mark.parametrize('role', ['subject', 'action', 'found', None])
+def test_shuffle_requires_a_search_witness_without_reusing_the_land(role):
+    source = search([ref('search', role)])
     listener = watcher('library-shuffled', subject='player')
     for subtype in ('Forest', 'Plains'):
         graph = deck(source, listener, (card(subtype, 'Basic Land — ' + subtype), packet()))
@@ -168,7 +169,7 @@ def test_exile_and_later_play_require_a_legal_damage_recipient():
             assert bool(result.witnesses) == eligible, event
 
 
-@pytest.mark.parametrize('bad', [ref('absent'), ref('self'), ref('search', 'recipient')])
+@pytest.mark.parametrize('bad', [ref('absent'), ref('self'), ref('search', 'recipient'), ref('self', 'action')])
 def test_invalid_prerequisite_cannot_be_dropped(bad):
     graph = deck(search([bad]))
     assert graph.gaps
@@ -248,7 +249,8 @@ def test_a_successful_exported_result_cannot_supply_a_second_action():
     assert graph.gaps and not graph.select(Selector(0, 'draw-a-card'))
 
 
-def test_a_paid_exile_cannot_authorize_an_unpriced_draw():
+@pytest.mark.parametrize('role', [None, 'action'])
+def test_a_paid_exile_cannot_authorize_an_unpriced_draw(role):
     from pipeline.transforms.strategy.token_rules import Cost
 
     text = (
@@ -259,7 +261,7 @@ def test_a_paid_exile_cannot_authorize_an_unpriced_draw():
     exile = dict(RESULT, event='card-exiled', result_id='gone', subject=ref('body'), payment='price')
     for paid in (True, False):
         source = card('Price', 'Sorcery', text + (' and draw a card.' if paid else '. Draw a card.'))
-        draw = dict(DRAW, payment='price' if paid else None, after=[ref('gone')])
+        draw = dict(DRAW, payment='price' if paid else None, after=[ref('gone', role)])
         doc = packet(dict(SPELL, line=2, targets=[CREATURE], additional=payment, effects=[exile, draw]))
         graph = deck((source, doc), (card('Body', 'Creature'), packet()), watcher('draw-a-card', subject='player'))
         assert graph.select(Selector(0, 'card-exiled'))
@@ -267,7 +269,8 @@ def test_a_paid_exile_cannot_authorize_an_unpriced_draw():
         assert bool(result.witnesses) == paid
 
 
-def test_player_result_supplies_success_without_becoming_the_discarded_card():
+@pytest.mark.parametrize('role', [None, 'action'])
+def test_player_result_supplies_success_without_becoming_the_discarded_card(role):
     from pipeline.transforms.strategy import benchmark_contract as grade
 
     source = card(
@@ -281,7 +284,7 @@ def test_player_result_supplies_success_without_becoming_the_discarded_card():
         event='discard',
         quantity=1,
         subject=dict(OBJ, zone='hand', destination='graveyard', controller='you'),
-        after=[ref('draw_1')],
+        after=[ref('draw_1', role)],
         conditions=['If you do'],
     )
 

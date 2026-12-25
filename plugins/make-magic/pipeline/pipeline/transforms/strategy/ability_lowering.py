@@ -315,11 +315,12 @@ def prerequisite(value: ev.Effect, scope: Scope, *, independent: bool) -> tuple[
             raise ValueError('An ordered prerequisite needs an independent receipt')
         return ()
 
-    # Search names the found object on its primary port. Its subject is
-    # the searcher. A bare damage reference requires the operation itself.
+    # An explicit action or an unqualified name requires the operation's
+    # success. Resolve its actual port so scope, payment and receipt checks
+    # still apply. A search can expose the found object as its primary port.
     options = scope.names.get(ref.origin)
     role = ref.role
-    if options and (role is None or (role == 'subject' and options[0].event == 'search-library')):
+    if options and (role in (None, 'action') or (role == 'subject' and options[0].event == 'search-library')):
         role = options[0].role
     # Success belongs to the operation. A draw can authorize a discard
     # without making the drawing player the card that gets discarded.
