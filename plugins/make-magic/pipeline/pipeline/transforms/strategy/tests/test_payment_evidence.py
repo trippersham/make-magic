@@ -2,6 +2,7 @@
 
 import pytest
 
+from pipeline.transforms.strategy.benchmark_contract import dependency
 from pipeline.transforms.strategy.graph_observation import Selector, observe
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
     ACT,
@@ -229,13 +230,16 @@ def test_ordered_payment_requires_the_qualified_sacrifice(builder):
         draw = dict(DRAW, after=[ref(after)] if after else [])
         return deck((source, packet(dict(SPELL, effects=[sacrifice, draw]))))
 
+    result, prior = Selector(0, 'draw-a-card'), Selector(0, SAC)
     for bad in (read(after=None), read(after='other'), read('t:land')):
-        assert not bad.select(Selector(0, 'draw-a-card'))
+        assert not bad.select(result)
+        assert dependency(bad, result, prior) == 'missing'
     view = read()
-    (paid,) = view.select(Selector(0, SAC))
+    (paid,) = view.select(prior)
     if builder == 'direct':
-        (draw,) = view.select(Selector(0, 'draw-a-card'))
+        (draw,) = view.select(result)
         assert view.dependency_roles(draw) == {'after': (paid,)}
+        assert dependency(view, result, prior) == 'supported'
     else:
         assert view.gaps and not view.select(Selector(0, 'draw-a-card'))
 
