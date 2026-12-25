@@ -6,12 +6,12 @@ citations independently of deck membership.
 """
 
 from collections import Counter
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from pipeline.transforms.strategy import earthbend
+from pipeline.transforms.strategy import ability_contract, earthbend
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
 from pipeline.transforms.strategy.card_rules import (
@@ -19,6 +19,7 @@ from pipeline.transforms.strategy.card_rules import (
     Endpoint,
     Extraction,
     PaymentBindings,
+    RedirectToSource,
     RequiredEvent,
     StackResponse,
     TargetPlayer,
@@ -292,6 +293,10 @@ class Instruction(_Input):
             command = body.casefold().removeprefix('you may ').removesuffix('.')
             if response.single_only:
                 selector += ' with a single target'
+            if isinstance(response, RedirectToSource):
+                if self.kind != 'activated' or command != f'change a target of {selector} to this creature':
+                    raise ValueError('Cite the redirection and its specified replacement')
+                return
             if not command.startswith(('change ', 'choose new targets ')) or not command.endswith(' ' + selector):
                 raise ValueError('Cite an unrestricted choice of new legal targets')
         else:
@@ -324,13 +329,13 @@ class Instruction(_Input):
             if required.window != 'this-turn':
                 raise ValueError('Only the shared counter-use rule can supply a holder requirement')
             clause = required.clause.casefold().removesuffix('.')
-            # A citation may include the introductory "if" or start just after it.
-            # Never accept a suffix that silently drops the participant or a filter.
+            # A complete leading clause already carries the participant and filters.
+            # Inside a sentence require the condition boundary to reject a clipped citation.
             before, found, after = source.partition(clause)
             if (
                 not found
                 or not clause.endswith(' this turn')
-                or ('if ' not in clause and not before.endswith('if '))
+                or (before and 'if ' not in clause and not before.endswith('if '))
                 or (after and after[0] not in ',.')
                 or clause not in {c.casefold().removesuffix('.') for c in conditions}
             ):
@@ -576,6 +581,8 @@ class Instruction(_Input):
         bindings: PaymentBindings | None = None,
     ) -> list[Branch]:
         """Attach the same ability and payment to every outcome, preserving alternatives."""
+        from pipeline.transforms.strategy.ability_permissions import PermissionBranch, PermissionEffect
+
         prefix = f'instruction-{index}'
         payments = self.payments(keyword_rule, bindings=bindings)
         event = self.trigger.event if self.trigger else None
@@ -687,7 +694,8 @@ class Instruction(_Input):
             output = None if marker else e.output
             if e.earthbend:
                 output = earthbend.selector()
-            branch = Branch(
+            build = partial(PermissionBranch, permission=e.permission) if isinstance(e, PermissionEffect) else Branch
+            branch = build(
                 line=e.line or self.line,
                 ability_line=self.line if e.line and e.line != self.line else None,
                 branch=f'{prefix}-effect-{i}',
@@ -907,9 +915,22 @@ class CardRecord(_Input):
     source_name: str | None = None
     fingerprint: str
     extraction_version: int
+    author_contract: str | None = None
     model_id: str = Field(min_length=1)
     lines: list[str]
-    raw: Instructions | Extraction = Field(alias='extraction')
+    packet: Instructions | Extraction | ability_contract.Extraction = Field(alias='extraction')
+
+    @cached_property
+    def raw(self) -> Instructions | Extraction:
+        """Rebuild scoped evidence from the single source declaration on every store load."""
+        if not isinstance(self.packet, ability_contract.Extraction):
+            return self.packet
+        from pipeline.transforms.strategy.ability_compiler import compile_abilities
+
+        if not self.source_name:
+            raise ValueError('A typed ability must identify its source')
+        return compile_abilities(self.packet, self.lines, source_name=self.source_name)
+
     replayed_branches: bool = False
 
     @model_validator(mode='after')

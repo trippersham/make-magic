@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent, StackResponse, TargetPlayer
@@ -11,6 +11,10 @@ from pipeline.transforms.strategy.casting_costs import CastingCost
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy import ability_contract, ability_events
+    from pipeline.transforms.strategy.ability_permissions import Permission
 
 type AbilityKey = tuple[int, int, str]
 type ActionId = tuple[int | AbilityKey, int]
@@ -79,6 +83,29 @@ class Ability:
     target_player: TargetPlayer | None = None
     response: StackResponse | None = None
     from_results: tuple[str, ...] = ()
+    permission: Permission | None = None
+
+    # The declaration is source evidence. Only the qualified edge and its
+    # checked dependencies authorize traversal, never a sibling in this list.
+    declaration: ability_contract.Ability | None = None
+    result_index: int | None = None
+    selection_id: str | None = None
+    route_index: int | None = None
+
+    @property
+    def printed_result(self) -> ability_events.Effect | None:
+        if self.declaration is None or self.result_index is None:
+            return None
+        return self.declaration.effects[self.result_index]
+
+    @property
+    def dealer_from(self) -> tuple[str, ...]:
+        """A damage source can require its own selection in addition to the victim's."""
+        if not self.output or self.output.event != 'damage-dealt':
+            return ()
+        from pipeline.transforms.strategy.ability_lowering import DealerEndpoint
+
+        return self.output.dealer_from if isinstance(self.output, DealerEndpoint) else ()
 
     @property
     def source_id(self) -> SourceAbilityId:

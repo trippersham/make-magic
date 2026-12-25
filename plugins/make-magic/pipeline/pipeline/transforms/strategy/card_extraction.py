@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from pipeline.transforms.strategy import machine_vocab
+from pipeline.transforms.strategy import ability_contract, machine_vocab
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Extraction
 from pipeline.transforms.strategy.corpus_rules import event_kinds
@@ -24,6 +24,7 @@ from pipeline.transforms.strategy.instruction_recovery import Envelope, recover,
 from pipeline.transforms.strategy.instruction_schema import validate_response, validator
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
 from pipeline.transforms.strategy.mechanic_grounding import grounding
+from pipeline.transforms.strategy.structured_author import GenerationError, StructuredAuthor, checked_document
 from pipeline.transforms.strategy.token_rules import definitions
 
 _ARCHIVE_RULES = {'treasure', 'food', 'gold', 'powerstone', 'vibranium', 'fabricate', 'populate', 'copy'}
@@ -84,6 +85,25 @@ def fresh(record: CardRecord, data: dict) -> bool:
     )
 
 
+def ability_prompt(data: dict[str, Any]) -> str:
+    """Supply grounding separately from the provider-enforced response shape."""
+    rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
+    scope = json.dumps(grounding(data), ensure_ascii=False, separators=(',', ':'))
+    tokens = ', '.join(sorted(definitions()))
+    source = json.dumps(data, ensure_ascii=False)
+    return f'{rules}\nShared definitions: {tokens}\nScoped rules: {scope}\nCard data:\n{source}'
+
+
+def author_card(data: dict[str, Any], backend: object) -> ability_contract.Extraction:
+    """Reject the entire invalid envelope before attempting any semantic recovery."""
+    if not isinstance(backend, StructuredAuthor):
+        raise GenerationError('Card extraction requires a structured output backend')
+    schema = ability_contract.Extraction.model_json_schema()
+    reply = backend.generate(ability_prompt(data), schema=schema)
+    checked_document(reply.encode(), schema)
+    return ability_contract.Extraction.model_validate_json(reply)
+
+
 def extraction_schema() -> dict:
     """Return an independently mutable JSON Schema for the complete live author response."""
     schema = validator(frozenset(load_assets().events) | EXTRA_EVENTS).schema
@@ -132,7 +152,7 @@ def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Ex
             result, missing = review(raw.compile(lines, source_name=data['name']), lines, events)
 
     # Neither omissions nor quarantined claims may displace current evidence.
-    current = path.exists() and fresh(CardRecord.model_validate_json(path.read_bytes()), data)
+    current = path.exists() and fresh(machine_vocab.read_card(path), data)
     if current and isinstance(raw, Instructions) and set(result.unsupported).difference(raw.unsupported, missing):
         raise ValueError('An omitted mechanical instruction cannot replace current evidence')
     rejected = raw.rejected if isinstance(raw, Instructions) else []
@@ -148,22 +168,45 @@ def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Ex
 
 
 def _materialize(
-    data: dict, path: Path, backend: SynthBackend, model_id: str, force: bool, replay_branches: bool
+    data: dict,
+    path: Path,
+    backend: StructuredAuthor | SynthBackend,
+    model_id: str,
+    force: bool,
+    replay_branches: bool,
+    archived: bool,
 ) -> CardRecord:
-    if path.exists() and (not force or replay_branches):
-        record = CardRecord.model_validate_json(path.read_bytes())
+    incompatible = False
+    try:
+        record = machine_vocab.read_card(path) if path.exists() else None
+    except machine_vocab.IncompatibleRecord:
+        if archived or not force:
+            raise
+        incompatible = True
+        record = None
+    if record is not None:
         if replay_branches and not record.replayed_branches:
             raise ValueError('Use an isolated store for archived branches')
+        # An override requests another generation from this author. It never
+        # authorizes mixing formats or discarding the historical baseline.
+        structured = isinstance(record.packet, ability_contract.Extraction)
+        if record.lines and structured == archived:
+            raise ValueError('Use an isolated store for archived instructions')
         if not force and fresh(record, data) and record.replayed_branches == replay_branches:
             record.extraction.validate_source(data['lines'], set(load_assets().events) | EXTRA_EVENTS)
             return record
 
     lines = data['lines']
-    result: Extraction | Instructions
+    result: Extraction | Instructions | ability_contract.Extraction
     if not lines:
         result = Extraction(branches=[], unsupported=[])
         author = 'native'
+    elif not archived:
+        result = author_card(data, backend)
+        author = model_id
     else:
+        if isinstance(backend, StructuredAuthor):
+            raise ValueError('Replay requires a saved answer')
         response = backend.synthesize(extraction_prompt(data, replay_branches=replay_branches))
         extracted = (
             Extraction.model_validate_json(response) if replay_branches else Envelope.model_validate_json(response)
@@ -171,6 +214,7 @@ def _materialize(
         result = _admit_response(data, extracted, path)
         author = model_id
 
+    previous = record
     record = CardRecord(
         oracle_id=data['oracle_id'],
         source_name=data['name'],
@@ -178,9 +222,20 @@ def _materialize(
         lines=lines,
         model_id=author,
         extraction_version=machine_vocab.EXTRACTION_VERSION,
+        author_contract=machine_vocab.author_contract() if isinstance(result, ability_contract.Extraction) else None,
         extraction=result,
         replayed_branches=replay_branches,
     )
+    if isinstance(result, ability_contract.Extraction):
+        validated = record.extraction
+        validated.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
+        if (
+            previous is not None
+            and fresh(previous, data)
+            and (validated.unsupported or (not validated.branches and previous.extraction.branches))
+        ):
+            raise ValueError('Incomplete evidence cannot replace the current record')
+
     # Publish all branches together, including removal of obsolete branches. A
     # rejected correction cannot discard the last complete record.
     with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
@@ -188,6 +243,15 @@ def _materialize(
         try:
             tmp.write(record.model_dump_json(by_alias=True).encode())
             tmp.close()
+            if incompatible:
+                # The caller holds the card lock. Preserve the old wire bytes
+                # for rollback before atomically replacing the active record.
+                backup = path.parent / 'superseded' / sha256(path.read_bytes()).hexdigest()
+                backup.parent.mkdir(exist_ok=True)
+                if not backup.exists():
+                    backup.hardlink_to(path)
+                elif backup.read_bytes() != path.read_bytes():
+                    raise ValueError('Cannot verify previously preserved card record')
             staged.replace(path)
         finally:
             staged.unlink(missing_ok=True)
@@ -197,7 +261,51 @@ def _materialize(
 def materialize_card_edges(
     cards: Iterable[dict[str, Any]],
     *,
+    backend: StructuredAuthor,
+    model_id: str,
+    store_dir: Path | str | None = None,
+    force: bool = False,
+) -> dict[str, CardRecord]:
+    """Author new records only through a provider-enforced card schema."""
+    return _load_cards(
+        cards,
+        backend=backend,
+        model_id=model_id,
+        store_dir=store_dir,
+        force=force,
+        archived=False,
+        replay_branches=False,
+    )
+
+
+def replay_card_edges(
+    cards: Iterable[dict[str, Any]],
+    *,
     backend: SynthBackend,
+    model_id: str,
+    store_dir: Path | str,
+    force: bool = False,
+    replay_branches: bool = False,
+) -> dict[str, CardRecord]:
+    """Read pre-contract answers in an explicitly supplied archive store."""
+    if store_dir is None:
+        raise ValueError('Use an isolated store for archived branches')
+    return _load_cards(
+        cards,
+        backend=backend,
+        model_id=model_id,
+        store_dir=store_dir,
+        force=force,
+        archived=True,
+        replay_branches=replay_branches,
+    )
+
+
+def _load_cards(
+    cards: Iterable[dict[str, Any]],
+    *,
+    backend: SynthBackend | StructuredAuthor,
+    archived: bool,
     model_id: str,
     store_dir: Path | str | None = None,
     force: bool = False,
@@ -205,7 +313,6 @@ def materialize_card_edges(
 ) -> dict[str, CardRecord]:
     """Extract once per distinct resolved source, including explicit no-op results.
 
-    Pass an author implementing the same backend protocol as engine synthesis.
     Validated records are checkpointed independently. Retrying a failed batch
     reuses completed cards. A forced correction still requires valid evidence.
     replay_branches is exclusively for archived responses in a separate store.
@@ -233,5 +340,5 @@ def materialize_card_edges(
         # each other. Recheck freshness *inside* the lock after a competing run.
         with path.with_suffix('.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            results[key] = _materialize(data, path, backend, model_id, force, replay_branches)
+            results[key] = _materialize(data, path, backend, model_id, force, replay_branches, archived)
     return results

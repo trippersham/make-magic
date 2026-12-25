@@ -80,6 +80,26 @@ def _index() -> tuple[dict[str, dict], dict[str, str], re.Pattern[str]]:
     return facts, forms, pattern
 
 
+@cache
+def _activation_headings() -> frozenset[str]:
+    """The printed price can follow an ability word or a cited activation keyword."""
+    source = json.loads((_DATA / 'mechanic_grounding.json').read_bytes())
+    return frozenset(source['ability_words']) | {word.casefold() for word in source['activation_headings']}
+
+
+def activation_price(text: str) -> str:
+    """Separate recognized activation headings before checking the entire price.
+
+    Ability words have no rules meaning (CR 207.2c). Channel retains
+    its own discard check. Exhaust limits use, outside the payment
+    (CR 702.177a). Preserve all headings on the original source.
+    """
+    heading, sep, price = text.partition(' — ')
+    if not sep or heading.casefold() == 'channel':
+        return text
+    return price if heading.casefold() in _activation_headings() else text
+
+
 def _terms(line: str, name: str) -> list[str]:
     """Exclude face labels, self references (CR 201.5c) and reminder text (CR 207.2a)."""
     line = line.rpartition(' | ')[2]

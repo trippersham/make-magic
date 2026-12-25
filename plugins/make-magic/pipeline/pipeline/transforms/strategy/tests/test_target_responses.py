@@ -3,7 +3,7 @@
 import pytest
 
 from pipeline.transforms.strategy.assets import load_assets
-from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.conditional_edges import conditional_graph
 from pipeline.transforms.strategy.tests.test_corpus_properties import keyword
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end
@@ -75,7 +75,7 @@ def build(tmp_path, *, opposing=True, count=True, owner='opponent'):
             )
         ],
     )
-    records = materialize_card_edges(cards, backend=author, model_id='test', store_dir=tmp_path)
+    records = replay_card_edges(cards, backend=author, model_id='test', store_dir=tmp_path)
     g = conditional_graph(
         cards,
         records,
@@ -157,7 +157,7 @@ def test_use_the_selected_slot_even_when_both_slots_require_a_creature(tmp_path)
 
     pair = action(slot('you'), kind='spell', targets=True, single_target=False)
     pair['effects'].append({'output': slot('opponent')})
-    records = materialize_card_edges(
+    records = replay_card_edges(
         cards,
         backend=Author(Pair=[pair], Choose=[response(CHOOSE, 'change', 'either')]),
         model_id='slots',
@@ -178,7 +178,7 @@ def test_uncounterable_selected_action_stays_uncounterable(tmp_path):
         card('Body', 'Creature', ''),
     ]
     out = end(TARGET, 'deck', 't:creature', guards=[{'bind': {'counterable': False}}])
-    records = materialize_card_edges(
+    records = replay_card_edges(
         cards,
         backend=Author(
             Aim=[action(out, kind='spell', targets=True, single_target=True)],
@@ -202,7 +202,7 @@ def test_cli_exports_the_response_without_private_card_inputs(tmp_path, capsys):
     from pipeline.transforms.strategy.card_edges import main
 
     source = card('Choose', 'Instant', CHOOSE, collection_note='private note')
-    materialize_card_edges(
+    replay_card_edges(
         [source], backend=Author(Choose=[response(CHOOSE, 'change', 'either')]), model_id='test', store_dir=tmp_path
     )
     deck = tmp_path / 'deck.json'

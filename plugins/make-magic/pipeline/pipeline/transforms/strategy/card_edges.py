@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from pipeline.transforms.strategy.card_extraction import materialize_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
-from pipeline.transforms.strategy.engine_synthesis import ClaudeCliBackend
+from pipeline.transforms.strategy.structured_author import ClaudeAuthor, CodexAuthor
 
 
 def _encode(value: BaseModel) -> dict:
@@ -23,7 +23,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('deck', type=Path, help='Resolved deck JSON with a cards array')
     parser.add_argument('--store-dir', type=Path, help='Local machine vocabulary directory')
-    parser.add_argument('--model', help='Opt into one Claude CLI request per uncached Oracle card with rules text')
+    parser.add_argument('--model', help='Opt into one structured request per uncached Oracle card with rules text')
+    parser.add_argument('--provider', choices=('claude', 'codex'), default='claude')
     parser.add_argument('--force', action='store_true', help='Replace existing extractions after validation')
     args = parser.parse_args(argv)
     if args.force and not args.model:
@@ -34,7 +35,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.model:
         materialize_card_edges(
             deck['cards'],
-            backend=ClaudeCliBackend(model=args.model, disable_tools=True),
+            backend=CodexAuthor(args.model) if args.provider == 'codex' else ClaudeAuthor(args.model),
             model_id=args.model,
             store_dir=args.store_dir,
             force=args.force,

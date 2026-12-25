@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.machine_vocab import load_store
 from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify, verify_inventory
@@ -96,7 +96,7 @@ def check_card(tmp_path: Path, k: str, replay: Captured):
     claims = [row for row in CLAIMS if row['card'] == k]
     maker = {r['maker'] for r in claims if 'maker' in r}
     deck = [source(k), *(source(m) for m in sorted(maker))]
-    materialize_card_edges(
+    replay_card_edges(
         deck, replay_branches=replay.replay_branches, backend=replay, model_id='captured', store_dir=tmp_path
     )
     assert len(replay.calls) == len(deck)
@@ -170,9 +170,7 @@ def test_source_verification_discriminates_changes(tmp_path: Path, edit: dict):
 def test_fresh_colossus_checks_the_second_controller_and_reports_unknown(tmp_path: Path):
     """The second sacrifice belongs to the Event. A bare cost fragment has no controller."""
     deck = [source('05-10')]
-    materialize_card_edges(
-        deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path
-    )
+    replay_card_edges(deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path)
     g = identify_engines({'cards': deck}, store_dir=tmp_path).conditional
     row = next(c for c in CLAIMS if c['id'] == 'colossus-payment')
     check = row['tests'][0]
@@ -199,7 +197,7 @@ def test_replayed_deck_carries_the_same_objects_through_real_paths(tmp_path: Pat
     deck = [source(k) for k in ('05-31', '05-34', '05-0', '02-33', '05-48', '05-10')]
     backend = Captured(reviewed=True)
     for _ in range(2):
-        materialize_card_edges(deck, replay_branches=True, backend=backend, model_id='fresh', store_dir=tmp_path)
+        replay_card_edges(deck, replay_branches=True, backend=backend, model_id='fresh', store_dir=tmp_path)
     assert len(backend.calls) == len(deck)
     graph = identify_engines({'cards': deck}, store_dir=tmp_path).conditional
     returned = [p for p in graph.paths if p.producer.destination == 'battlefield']
@@ -272,9 +270,7 @@ def test_sibling_evidence_cannot_hide_an_incorrect_claim(tmp_path: Path, key: st
 
 def test_sacrificing_a_noncreature_does_not_supply_a_death(tmp_path: Path):
     deck = [source('05-10')]
-    materialize_card_edges(
-        deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path
-    )
+    replay_card_edges(deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path)
     graph = identify_engines({'cards': deck}, store_dir=tmp_path).conditional
     sample = next(c for c in CLAIMS if c['id'] == 'colossus-payment')['tests'][0]
     # Both artifacts can pay the cost. Only the artifact creature can die.
@@ -294,9 +290,7 @@ def test_sacrificing_a_noncreature_does_not_supply_a_death(tmp_path: Path):
 
 def test_a_possible_listener_type_alone_does_not_prove_a_projected_output(tmp_path: Path):
     deck = [source('05-31')]
-    materialize_card_edges(
-        deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path
-    )
+    replay_card_edges(deck, replay_branches=True, backend=Captured(reviewed=True), model_id='fresh', store_dir=tmp_path)
     graph = identify_engines({'cards': deck}, store_dir=tmp_path).conditional
     claim = Obligation(
         id='untested',
@@ -338,7 +332,7 @@ class ArchivedInstructionAuthor(InstructionAuthor):
 def test_branch_prompt_cannot_request_an_instruction_reply(tmp_path: Path):
     """Both prompts end in identical card data. Only one asks for instructions."""
     with pytest.raises(AssertionError, match='instruction prompt'):
-        materialize_card_edges(
+        replay_card_edges(
             [source(next(iter(CARDS)))],
             replay_branches=True,
             backend=InstructionAuthor(),
@@ -353,7 +347,7 @@ def test_replay_rejects_a_digest_from_a_different_card(tmp_path: Path, monkeypat
     first, other, *_ = CARDS
     monkeypatch.setitem(author.answers[first], 'prompt_sha256', author.answers[other]['prompt_sha256'])
     with pytest.raises(AssertionError, match=version):
-        materialize_card_edges([source(first)], backend=author(), model_id='captured', store_dir=tmp_path)
+        replay_card_edges([source(first)], backend=author(), model_id='captured', store_dir=tmp_path)
 
 
 @pytest.mark.parametrize('key', CARDS)
@@ -367,7 +361,7 @@ def test_paid_sacrifice_reaches_only_the_damaged_creature(tmp_path: Path):
     """The creature the source killed must be the creature the Spider damaged."""
     cards = [source(k) for k in ('04-57', '04-49', '04-0', '05-0')]
     author = InstructionAuthor()
-    materialize_card_edges(cards, backend=author, model_id='captured', store_dir=tmp_path)
+    replay_card_edges(cards, backend=author, model_id='captured', store_dir=tmp_path)
 
     def paths(damaged):
         death = {

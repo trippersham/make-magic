@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.tests.test_conditional_edges import card, end
 from pipeline.transforms.strategy.tests.test_instructions import Author, action
 
@@ -34,7 +34,7 @@ def read_cast(path, text, *instructions, name='Spell', base='{1}', unsupported=(
     author = Receipt(**{name: list(instructions)})
 
     def load():
-        return materialize_card_edges([source], backend=author, model_id='fixed', store_dir=path)[name].extraction
+        return replay_card_edges([source], backend=author, model_id='fixed', store_dir=path)[name].extraction
 
     first = load()
     result = load()

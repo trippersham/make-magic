@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.instructions import Instructions
 from pipeline.transforms.strategy.machine_vocab import load_store
@@ -16,7 +16,7 @@ GAIN = end('lifegain', 'player')
 
 
 def admit(path, source, author, *, force=False):
-    records = materialize_card_edges([source], backend=author, store_dir=path, model_id='offline', force=force)
+    records = replay_card_edges([source], backend=author, store_dir=path, model_id='offline', force=force)
     return records[source['oracle_id']]
 
 

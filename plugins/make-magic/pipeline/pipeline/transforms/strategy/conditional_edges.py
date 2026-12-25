@@ -8,12 +8,13 @@ activation was paid for, or a strategy is reachable in a particular game.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
+from pipeline.transforms.strategy.ability_permissions import PermissionBranch
 from pipeline.transforms.strategy.assets import StrategyAssets, load_assets
 from pipeline.transforms.strategy.attachment_roles import (
     Participant,
@@ -38,7 +39,7 @@ from pipeline.transforms.strategy.casting_costs import SelectedCost
 from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 from pipeline.transforms.strategy.enablement import Enablement, counter_goal, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
-from pipeline.transforms.strategy.event_evidence import AbilityKey
+from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.instructions import CardRecord
@@ -56,6 +57,7 @@ from pipeline.transforms.strategy.token_derivation import Death, Token, expand_t
 from pipeline.transforms.strategy.token_rules import definitions
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.graph_observation import Selector
     from pipeline.transforms.strategy.target_responses import ResponseResult
 
 # These restrictions belong to the Event regardless of which ability supplies it.
@@ -354,6 +356,7 @@ def _qualifies(
     evidence: list[Ability] | None = None,
     receipts: _Receipts | None = None,
     matches: list[_Match] | None = None,
+    absent_grants: Sequence[Ability] = (),
 ) -> bool | None:
     """Use one witness for both ends. Either denotes a domain of possible actors."""
     out, need = path.producer, path.listener
@@ -439,7 +442,7 @@ def _qualifies(
             # Under the native cast route a nonland can enter by resolving
             # as its own spell. Putting it onto the battlefield directly is
             # a different route, even when the result is the same permanent.
-            if path.source.line == 0 and path.source.branch in BATTLEFIELD_ENTRY_EVENTS:
+            if path.source.line == 0 and out.event in BATTLEFIELD_ENTRY_EVENTS:
                 facts['cast'] = compile_fragment('-t:land')(subject)
             elif out.subject == 'created' or out.is_battlefield_entry or out.event in _FACE_DOWN:
                 facts['cast'] = False
@@ -537,16 +540,16 @@ def _qualifies(
             selected, _ = _selection(support_path, receipts, rules, context.facts, context.objects)
             return conjunction((eligible, selected))
 
-        effective = objects
-        if path.support and path.support.output:
-            grant = path.support.output
-            # Crew already supplies the card type at declaration, before the base Event check.
-            if grant.granted_type and path.support.keyword_rule != 'crew':
-                line = subject['type_line']
-                line += (' ' if '—' in line else ' — ') + grant.granted_type
-                effective = {**objects, key: {**subject, 'type_line': line}}
-        # A type at entry does not qualify a library search unless we have
-        # separate evidence that the same grant applies there as well.
+        def characteristics(support: Ability | None) -> dict:
+            # Crew already supplied the card type at attack declaration.
+            if not support or not support.output or not support.output.granted_type or support.keyword_rule == 'crew':
+                return objects
+            line = subject['type_line']
+            line += (' ' if '—' in line else ' — ') + support.output.granted_type
+            return {**objects, key: {**subject, 'type_line': line}}
+
+        # The search and entry can see different characteristics of the same card.
+        effective = characteristics(path.support)
         producer_facts = facts
         if path.targeting and path.targeting.opposing_source:
             producer_facts = {
@@ -555,7 +558,7 @@ def _qualifies(
             }
             if 'object_owner' in facts:
                 producer_facts['object_owner'] = relative(facts['object_owner'], True)
-        producer = Observation(out.event, producer_facts, effective if path.origin_support else objects)
+        producer = Observation(out.event, producer_facts, characteristics(path.origin_support))
         if out.event != path.event:
             origin = out.origin if out.is_battlefield_entry or face_down else None
             if path.event in ('permanent-leaves-battlefield', 'card-enters-graveyard'):
@@ -581,6 +584,14 @@ def _qualifies(
             zone = 'battlefield' if path.support.output and path.support.output.granted_type else None
             support = apply_support(path.support, zone)
         before = apply_support(path.origin_support, out.origin) if path.origin_support else True
+        # A single continuous ability cannot be switched off in the other
+        # zone to satisfy a negated type filter. Its recipient may differ.
+        for omitted in absent_grants:
+            applies = apply_support(omitted, out.origin if path.support else 'battlefield')
+            if applies is True:
+                return False
+            if applies is None:
+                support = conjunction((support, None))
         if path.targeting and path.target.keyword_rule == 'ward' and controlling == 'opponent':
             # A token the opponent creates reads "opponent" from its own side.
             facts = {**facts, 'actor': relative(actor, True)}
@@ -624,10 +635,11 @@ def _qualifies(
         if result and evidence is not None:
             evidence.extend(routes)
         if matches is not None and result is not False:
-            # Keep an assignment only through operations on the same permanent.
-            # An entry or a zone change does not preserve its controller.
+            # A move ends the previous assignment. Entry establishes the new
+            # permanent's controller for subsequent results on this action.
             in_place = out.origin in (None, 'battlefield') and out.event in _IN_PLACE
-            controller = controlling if path.targeting or in_place else None
+            enters = out.is_battlefield_entry or out.event == 'token-created'
+            controller = controlling if path.targeting or in_place or enters else None
             matches.append(_Match(result, binds_input, controller))
         return result
 
@@ -712,6 +724,7 @@ def _bind(
         target_player=branch.target_player,
         response=branch.response,
         property_name=branch.property_name,
+        permission=branch.permission if isinstance(branch, PermissionBranch) else None,
         investigate=branch.investigate,
         quantity=branch.quantity,
         tapped=branch.tapped,
@@ -784,20 +797,178 @@ def conditional_graph(
     if not any(c.get('oracle_id') in records for c in cards):
         return ConditionalGraph(incomplete=tuple(range(len(cards))))
 
-    cards = list(cards)
+    return compile_graph(
+        cards, records, events, death=death, assets=assets, opposing_targeters=opposing_targeters
+    ).traverse()
+
+
+def _payment_events(abilities: Sequence[Ability]) -> Iterator[Ability]:
+    """Locate the actual paid ports of a bound instruction before counting its consequences.
+
+    The price is shared with every effect. Use the reader's typed projection
+    to locate each payment once, even if an effect supplies the same Event.
+    A symbolic cast places its single payment on the casting header.
+    """
+    from pipeline.transforms.strategy.card_rules import PaymentBindings
+    from pipeline.transforms.strategy.instructions import Instruction
+
+    groups: dict[ActionId, list[Ability]] = defaultdict(list)
+    for a in abilities:
+        if a.payment_id and a.cost and a.output:
+            groups[a.payment_id].append(a)
+    for group in groups.values():
+        first = group[0]
+        cost = first.cost
+        assert cost
+        if cost.additional:
+            yield from (a for a in group if a.casting and a.line == a.casting.line)
+            continue
+        # Ask only for the cost projection of the admitted price. Return
+        # and discard can acquire a narrower subject at source validation.
+        bindings = PaymentBindings(counter_on_self=bool(cost.remove_counter))
+        price = Instruction.model_construct(cost=cost)
+        for port in price.payments(first.keyword_rule, bindings=bindings):
+            for a in group:
+                out = a.output
+                if not out or out.event != port.event or out.origin != port.origin:
+                    continue
+                if out.subject != port.subject and out.event not in ('permanent-returned', 'discard'):
+                    continue
+                yield a
+                break
+
+
+type Port = tuple[Ability, Endpoint]
+
+
+@dataclass(frozen=True)
+class Source:
+    """The selected face keeps the identity and numbering of its complete printed source."""
+
+    position: int
+    oracle_id: str | None
+    fingerprint: str | None
+    face: str | None
+    lines: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class Gap:
+    """A missing source or rule is distinct from an unsupported printed line."""
+
+    position: int
+    reason: Literal['unnamed', 'missing', 'stale', 'face', 'unsupported', 'token']
+    lines: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class CompiledGraph:
+    """Bound evidence before any listener joins. Each port retains its actual owning Ability."""
+
+    sources: tuple[Source, ...]
+    gaps: tuple[Gap, ...]
+    abilities: tuple[Ability, ...]
+    payments: tuple[Ability, ...]
+    tokens: tuple[Token, ...]
+    token_cards: tuple[TokenCard, ...]
+    _ordinary: tuple[Port, ...] = field(repr=False)
+    _causes: dict[AbilityKey, Ability] = field(repr=False)
+    _crew: tuple[tuple[Ability, Endpoint, Ability, dict], ...] = field(repr=False)
+    _cards: tuple[dict, ...] = field(repr=False)
+    _subjects: dict[AbilityKey, dict] = field(repr=False)
+    _makers: dict[AbilityKey, Ability] = field(repr=False)
+    _missing_enchant: frozenset[str] = field(repr=False)
+    _observed: Observation | None = field(repr=False)
+    _opposing: frozenset[int] = field(repr=False)
+
+    @property
+    def cards(self) -> tuple[dict, ...]:
+        """Return isolated effective characteristics so inspection cannot change traversal."""
+        return deepcopy(self._cards)
+
+    @property
+    def incomplete(self) -> tuple[int, ...]:
+        return tuple(sorted({gap.position for gap in self.gaps}))
+
+    @property
+    def supplies(self) -> tuple[Port, ...]:
+        """Crew ports require the granted type even when no listener is present."""
+        return self._ordinary + tuple((a, port) for a, port, _, _ in self._crew)
+
+    def derived_from(self, result: Ability) -> Ability | None:
+        """The operation expanded by a shared action rule, distinct from an earlier selected object."""
+        return self._causes.get(result.key)
+
+    @property
+    def native(self) -> tuple[Port, ...]:
+        return tuple((a, p) for a, p in self.supplies if not a.line)
+
+    @property
+    def secondary(self) -> tuple[Port, ...]:
+        """Alternate participants and consequences, including activation and keyword selection."""
+        return tuple((a, p) for a, p in self.supplies if a.line and p is not a.output)
+
+    def select(self, query: Selector) -> tuple[Ability, ...]:
+        """Return all matching results, preserving alternate proofs."""
+        return tuple(a for a in self.abilities if query.matches(a))
+
+    def dependency_roles(self, result: Ability) -> dict[str, tuple[Ability | None, ...]]:
+        """Each required role accepts any one of its suppliers. None marks an unresolved reference."""
+        roles: dict[str, tuple[Ability | None, ...]] = {}
+        if result.from_results:
+            primary = 'recipient' if result.output and result.output.event == 'damage-dealt' else 'subject'
+            roles[primary] = tuple(self._results.get(_result_key(result, ref)) for ref in result.from_results)
+        if refs := result.dealer_from:
+            selectors = (self._results.get(_result_key(result, ref)) for ref in refs)
+            roles['dealer'] = tuple(a if a and _dealer_target(result, a) else None for a in selectors)
+        return roles
+
+    def dependencies(self, result: Ability) -> tuple[Ability | None, ...]:
+        """Visit every cited supplier for completeness. Use dependency_roles for necessity."""
+        return tuple(supplier for group in self.dependency_roles(result).values() for supplier in group)
+
+    @cached_property
+    def _results(self) -> dict[_ResultKey, Ability]:
+        return {_result_key(a, a.branch): a for a in self.abilities if a.output}
+
+    def traverse(
+        self,
+        *,
+        on_failure: Callable[[Path, bool | None], None] | None = None,
+        player: Literal['you', 'opponent'] | None = None,
+    ) -> ConditionalGraph:
+        """Run the deck consumer. Only scoped inquiries need explicit player roles and failed routes."""
+        return _traverse(self, on_failure, player)
+
+
+def compile_graph(
+    cards: list[dict],
+    records: dict[str, CardRecord],
+    events: set[str],
+    *,
+    death: Death | None = None,
+    assets: StrategyAssets | None = None,
+    opposing_targeters: frozenset[int] = frozenset(),
+) -> CompiledGraph:
+    """Bind cached instructions, native actions and shared rules before choosing any listener."""
+    from pipeline.transforms.strategy.ability_compiler import CompiledInstructions
+
+    cards = deepcopy(cards)
     supplies: list[tuple[Ability, Endpoint]] = []
-    consumers: dict[str, list[tuple[Ability, Endpoint]]] = defaultdict(list)
     abilities = []
-    incomplete = []
+    citations = []
+    causes: dict[AbilityKey, Ability] = {}
+    missing: list[Gap] = []
     missing_enchant = set()
     for pos, card in enumerate(cards):
+        citations.append(Source(pos, card.get('oracle_id'), None, None))
         if not card.get('name'):
-            incomplete.append(pos)
+            missing.append(Gap(pos, 'unnamed'))
             continue
         supplies.extend(_native(card, pos))
         record = records.get(card.get('oracle_id', ''))
         if record is None or not fresh(record, card_input(card)):
-            incomplete.append(pos)
+            missing.append(Gap(pos, 'missing' if record is None else 'stale'))
             continue
         extraction = record.extraction
         extraction.validate_source(record.lines, events | EXTRA_EVENTS)
@@ -805,15 +976,16 @@ def conditional_graph(
         if card.get('card_faces') or '//' in (card.get('type_line') or ''):
             selection = select_face(card, record.lines)
             if not selection:
-                incomplete.append(pos)
+                missing.append(Gap(pos, 'face'))
                 continue
             card, lines = selection
             cards[pos] = card
             supplies.extend(_native(card, pos))
+        citations[pos] = Source(pos, record.oracle_id, record.fingerprint, card['name'], tuple(sorted(lines)))
         if gaps := lines.intersection(extraction.unsupported):
             from pipeline.transforms.strategy.corpus_rules import printed_members
 
-            incomplete.append(pos)
+            missing.append(Gap(pos, 'unsupported', tuple(sorted(gaps))))
             # An uncited Enchant restriction can only veto evidence. It
             # cannot supply a property or remove an unrelated ability.
             if any(item.startswith('enchant ') for line in gaps for item in printed_members(record.lines[line - 1])):
@@ -825,12 +997,28 @@ def conditional_graph(
 
             if branch.keyword_rule:
                 branch = corpus_triggers.bind_holder(branch, card)
-            expanded = [branch] if record.replayed_branches else corpus_actions.expand(branch)
-            for result in expanded:
-                trigger = result.trigger if record.replayed_branches else _self_entry(result.trigger, card)
-                abilities.append(_bind(result, pos, card, record.lines[result.line - 1], trigger))
+            trigger = branch.trigger if record.replayed_branches else _self_entry(branch.trigger, card)
+            primary = _bind(branch, pos, card, record.lines[branch.line - 1], trigger)
+            if isinstance(record.raw, CompiledInstructions):
+                primary = record.raw.cite(primary, branch.action)
+            abilities.append(primary)
+            if record.replayed_branches:
+                continue
+            for result in corpus_actions.expand(branch):
+                if result is branch:
+                    continue
+                consequence = _bind(result, pos, card, record.lines[result.line - 1], _self_entry(result.trigger, card))
+                consequence = replace(
+                    consequence,
+                    declaration=primary.declaration,
+                    route_index=primary.route_index,
+                    result_index=primary.result_index,
+                    selection_id=primary.selection_id,
+                )
+                causes[consequence.key] = primary
+                abilities.append(consequence)
 
-    from pipeline.transforms.strategy.corpus_properties import effective_characteristics
+    from pipeline.transforms.strategy.corpus_properties import effective_characteristics, enchant_eligible
 
     properties: dict[int, list[Ability]] = defaultdict(list)
     for ability in abilities:
@@ -842,7 +1030,7 @@ def conditional_graph(
     observed = death.observe(cards) if death else None
     token_cards: dict[str, TokenCard] = {}
     abilities, derived, gaps = expand_tokens(abilities, cards, observed, token_cards=token_cards)
-    incomplete = sorted(set(incomplete).union(gaps))
+    missing.extend(Gap(pos, 'token') for pos in sorted(gaps))
     holders = {token.maker: token for token in derived if not token.unresolved_rule}
     subjects = {
         key: token_cards[token.card_id].subject() if token.card_id else token.subject()
@@ -882,8 +1070,6 @@ def conditional_graph(
     # A payment and all its outcomes share one activation on the same holder.
     activations = {ref.payment_id for ref in abilities if ref.output and ref.output.event == 'ability-activated'}
     for ref in abilities:
-        if ref.trigger:
-            consumers[ref.trigger.event].append((ref, ref.trigger))
         # Ward's subject is the actual targeting action. Generate its
         # consequences only after binding the trigger (CR 702.21a).
         # A restricted counter also needs its particular targeting action.
@@ -945,27 +1131,74 @@ def conditional_graph(
         abilities.append(ref)
         supplies.extend((ref, port) for port in ports)
 
-    rules = AttachmentRules(
-        abilities, missing_enchant=missing_enchant, holders={k: t.actor for k, t in holders.items()}
+    # A player-only Aura retains its Enchant property. Neither of these
+    # object Events can represent an attachment to a player.
+    player_auras = {
+        ref.object_id for ref in abilities if ref.property_name == 'enchant' and enchant_eligible(ref, None)
+    }
+    supplies.extend(aura_entries(ref for ref in abilities if ref.object_id not in player_auras))
+    # A spell with multiple Enchant clauses selects one recipient.
+    seen_auras: set[str] = set()
+    for ref in abilities:
+        if ref.property_name == 'enchant':
+            if ref.object_id in player_auras or ref.object_id in seen_auras or ref.holder:
+                continue
+            seen_auras.add(ref.object_id)
+        supplies.extend((ref, port) for port in selections(ref))
+
+    # Derive once per distinct definition, with no otags inherited from the maker.
+    catalog = assets or load_assets()
+    definitions_with_attributes = tuple(
+        replace(card_def, attributes=tuple(sorted(derive_full_card_attributes(card_def.subject(), catalog))))
+        for card_def in token_cards.values()
     )
-    needed = {r.endpoint.event for a in abilities for r in a.requires}
-    if 'permanent-attached' in consumers or 'permanent-attached' in needed:
-        supplies.extend(aura_entries(abilities))
-    if 'became-target' in consumers or 'became-target' in needed:
-        # A spell with multiple Enchant clauses selects one recipient.
-        seen_auras: set[str] = set()
-        for ref in abilities:
-            if ref.property_name == 'enchant':
-                if ref.object_id in seen_auras or ref.holder:
-                    continue
-                seen_auras.add(ref.object_id)
-            supplies.extend((ref, port) for port in selections(ref))
+    payments = {a.key for a in _payment_events([a for a in abilities if a.key not in causes])}
+    return CompiledGraph(
+        sources=tuple(citations),
+        gaps=tuple(missing),
+        abilities=tuple(abilities),
+        _ordinary=tuple(supplies),
+        _causes=causes,
+        payments=tuple(a for a in abilities if causes.get(a.key, a).key in payments),
+        tokens=tuple(derived),
+        token_cards=definitions_with_attributes,
+        _crew=tuple(_crew_attacks(abilities, cards)),
+        _cards=tuple(cards),
+        _subjects=subjects,
+        _makers=makers,
+        _missing_enchant=frozenset(missing_enchant),
+        _observed=observed,
+        _opposing=opposing_targeters,
+    )
+
+
+def _traverse(
+    deck: CompiledGraph,
+    on_failure: Callable[[Path, bool | None], None] | None,
+    player: Literal['you', 'opponent'] | None,
+) -> ConditionalGraph:
+    cards = list(deck._cards)
+    subjects, makers = deck._subjects, deck._makers
+    observed, opposing_targeters = deck._observed, deck._opposing
+    abilities = deck.abilities
+    # Crew requires the granted type on the attacker, never an ordinary attack by the printed Vehicle.
+    supplies = deck._ordinary
+    consumers: dict[str, list[Port]] = defaultdict(list)
+    for ref in abilities:
+        if ref.trigger:
+            consumers[ref.trigger.event].append((ref, ref.trigger))
+    holders = {token.maker: token for token in deck.tokens if not token.unresolved_rule}
+    rules = AttachmentRules(
+        abilities, missing_enchant=deck._missing_enchant, holders={k: t.actor for k, t in holders.items()}
+    )
     paths = []
     unresolved = []
     grants = [
         ref for ref, port in supplies if port.event == 'type-granted' and port.subject == 'deck' and not ref.trigger
     ]
-    receipts: _Receipts = {_result_key(a, branch): None for a in abilities for branch in a.from_results}
+    receipts: _Receipts = {
+        _result_key(a, branch): None for a in abilities for branch in (*a.from_results, *a.dealer_from)
+    }
     deferred_grants = any(grant.from_results for grant in grants)
     pending_entries = []
     for source, out in supplies:
@@ -988,6 +1221,8 @@ def conditional_graph(
         for bound, subject in _candidates(
             source, out, controller, relevant, listeners, cards, subjects, makers, opposing_targeters
         ):
+            if player and not bound.player_role and out.subject == bound.listener.subject == 'player':
+                bound = replace(bound, player_role=player)
             evidence: list[Ability] = []
             matches = [] if receipt or source.from_results else None
             result = _qualifies(bound, subject, cards, subjects, observed, rules, evidence, receipts, matches)
@@ -1004,18 +1239,24 @@ def conditional_graph(
                 continue
             if result is None:
                 unresolved.append(bound)
+            elif on_failure:
+                on_failure(bound, False)
             if grants and bound.event == 'land-enters-battlefield' and bound.position is not None:
                 if deferred_grants:
                     pending_entries.append((bound, subject))
                 else:
-                    paths.extend(_granted_entries(bound, subject, cards, grants, subjects, rules, receipts))
+                    paths.extend(
+                        _granted_entries(
+                            bound, subject, cards, grants, subjects, rules, receipts, unresolved, on_failure
+                        )
+                    )
         if receipt:
             # Declaration order makes chains finite. Publish only after all
             # participants were checked, so no result can serve as its own proof.
             receipts[_result_key(source, source.branch)] = receipt
     # A supporting grant may be printed later in the deck than the entering land.
     for bound, subject in pending_entries:
-        paths.extend(_granted_entries(bound, subject, cards, grants, subjects, rules, receipts))
+        paths.extend(_granted_entries(bound, subject, cards, grants, subjects, rules, receipts, unresolved, on_failure))
     for step in list(_ward_results(paths, consumers, cards)):
         routes: list[Ability] = []
         assert step.position is not None
@@ -1024,32 +1265,30 @@ def conditional_graph(
             paths.append(_with_routes(step, routes))
         elif outcome is None:
             unresolved.append(step)
-    if attacks := consumers.get('creature-attacks'):
-        for path, attacker in _crew_attacks(abilities, cards, attacks):
+        elif on_failure:
+            on_failure(step, False)
+    for source, out, grant, attacker in deck._crew:
+        for target, need in consumers.get(out.event, ()):
+            path = Path(source, target, out.event, grant.card, grant.position, out, need, support=grant)
             result = _qualifies(path, attacker, cards, subjects, rules=rules)
             if result is True:
                 paths.append(path)
             elif result is None:
                 unresolved.append(path)
+            elif on_failure:
+                on_failure(path, False)
     unresolved = _follow_participants(paths, unresolved, cards, subjects, observed, rules, receipts)
-    # Derive once per distinct definition, with no otags inherited from the maker.
-    catalog = assets or load_assets()
-    definitions_with_attributes = tuple(
-        replace(card_def, attributes=tuple(sorted(derive_full_card_attributes(card_def.subject(), catalog))))
-        for card_def in token_cards.values()
-    )
     bound = tuple(paths)
-    refs = tuple(abilities)
     return ConditionalGraph(
         bound,
         tuple(unresolved),
-        tuple(incomplete),
-        refs,
-        enablements(refs, bound, cards, tokens=subjects, rules=rules),
-        tuple(derived),
-        definitions_with_attributes,
-        _requirements(refs, supplies, cards, subjects, makers, rules, opposing_targeters, receipts),
-        tuple(deepcopy(cards)) if any(ref.response for ref in refs) else (),
+        deck.incomplete,
+        abilities,
+        enablements(abilities, bound, cards, tokens=subjects, rules=rules),
+        deck.tokens,
+        deck.token_cards,
+        _requirements(abilities, supplies, cards, subjects, makers, rules, opposing_targeters, receipts),
+        tuple(deepcopy(cards)) if any(ref.response for ref in abilities) else (),
         opposing_targeters,
     )
 
@@ -1075,7 +1314,7 @@ def _ward_results(
 
 def _requirements(
     abilities: tuple[Ability, ...],
-    supplies: list[tuple[Ability, Endpoint]],
+    supplies: Sequence[Port],
     cards: list[dict],
     subjects: dict[AbilityKey, dict],
     makers: dict[AbilityKey, Ability],
@@ -1197,6 +1436,44 @@ def _trigger_participant(source: Ability, trigger: Endpoint, facts: dict, object
     )
 
 
+def _dealer_target(source: Ability, selector: Ability) -> bool:
+    """Only a selection on the damage action can supply its named dealer."""
+    return (
+        source.action_id is not None
+        and selector.action_id == source.action_id
+        and selector.output is not None
+        and selector.output.event == 'became-target'
+    )
+
+
+def _dealer_selection(path: Path, receipts: _Receipts | None, recipient: str | None) -> bool | None:
+    """Check the dealer against this choice of recipient receipt."""
+    source = path.source
+    if path.producer is not source.output or not source.dealer_from:
+        return True
+    dealer = path.linked
+    if not receipts or not dealer or dealer.role != 'dealer' or not dealer.object_id.isdecimal():
+        return None
+    participant = ('printed', int(dealer.object_id))
+    unknown = False
+    for branch in source.dealer_from:
+        # Reusing a selection reuses its object. Separate slots can have identical filters.
+        if branch == recipient and participant != path.participant:
+            continue
+        receipt = receipts.get(_result_key(source, branch))
+        if receipt is None:
+            unknown = True
+            continue
+        if not _dealer_target(source, receipt.source):
+            continue
+        for match in receipt.matches.get(participant, ()):
+            if match.controller == dealer.controller:
+                if match.eligible:
+                    return True
+                unknown = True
+    return None if unknown else False
+
+
 def _selection(
     path: Path, receipts: _Receipts | None, rules: AttachmentRules | None, facts: dict, objects: dict
 ) -> tuple[bool | None, bool]:
@@ -1216,12 +1493,15 @@ def _selection(
     direct = conjunction((_direct_selection(path), implicit))
     # A secondary player or activation port does not select the result's card.
     if not source.from_results or out != source.output:
-        return direct, source.binds_input
+        return conjunction((direct, _dealer_selection(path, receipts, None))), source.binds_input
     if not receipts or path.participant is None:
         return None, False
     inherited_match = False
     unknown = False
     for branch in source.from_results:
+        dealer = _dealer_selection(path, receipts, branch)
+        if dealer is False:
+            continue
         receipt = receipts.get(_result_key(source, branch))
         if receipt is None:
             unknown = True
@@ -1235,8 +1515,13 @@ def _selection(
             inherited = same_action and match.binds_input
             if match.controller and same_action and not path.targeting:
                 if out.origin in (None, 'battlefield'):
-                    # Only an explicit selector can disambiguate matching target filters.
-                    selected = conjunction((True if selector else direct, match.controller == facts['actor']))
+                    # A named chain already checked its selection. Repeating a
+                    # type filter after entry must not retarget the new object
+                    # under its previous controller.
+                    entrant = prior and (prior.is_battlefield_entry or prior.event == 'token-created')
+                    if selector or entrant or receipt.source.from_results:
+                        selected = True
+                    selected = conjunction((selected, match.controller == facts['actor']))
                 elif selector and graveyard_entry:
                     # The action selected this permanent on the battlefield.
                     # Return after a later death makes no graveyard choice at payment.
@@ -1254,7 +1539,7 @@ def _selection(
                 # A separate holder leaving play is not this transition.
                 inherited = True
                 selected = conjunction((selected, _trigger_participant(source, source.trigger, facts, objects)))
-            outcome = conjunction((match.eligible, selected))
+            outcome = conjunction((match.eligible, selected, dealer))
             if outcome is True:
                 if not inherited:
                     return True, False
@@ -1380,9 +1665,7 @@ def _player_bindings(path: Path) -> Iterator[Path]:
         yield path
 
 
-def _crew_attacks(
-    abilities: list[Ability], cards: list[dict], listeners: list[tuple[Ability, Endpoint]]
-) -> Iterator[tuple[Path, dict]]:
+def _crew_attacks(abilities: Sequence[Ability], cards: list[dict]) -> Iterator[tuple[Ability, Endpoint, Ability, dict]]:
     """Crew can enable a normal attack by its own Vehicle. Keep entry and payment separate."""
     for grant in abilities:
         port = grant.output
@@ -1403,8 +1686,7 @@ def _crew_attacks(
             grant.card, pos, 0, 'creature-attacks', card['type_line'], grant.oracle_id, conditions=(condition,)
         )
         out = Endpoint(event='creature-attacks', subject='self', actor='you', fragment='')
-        for target, need in listeners:
-            yield Path(source, target, out.event, grant.card, pos, out, need, support=grant), attacker
+        yield source, out, grant, attacker
 
 
 def _granted_entries(
@@ -1415,32 +1697,111 @@ def _granted_entries(
     subjects: dict[AbilityKey, dict],
     rules: AttachmentRules,
     receipts: _Receipts,
+    unresolved: list[Path],
+    on_failure: Callable[[Path, bool | None], None] | None = None,
 ) -> Iterator[Path]:
-    """Try conditional entry, then require an additional witness for a restricted search."""
+    """Try the minimal support in each zone, then both scopes of one grant."""
     if not compile_fragment('t:land')(subject):
         return
-    for grant in grants:
+
+    def eligible(candidate: Path, scoped: _Receipts, absent: Sequence[Ability] = ()) -> bool:
+        result = _qualifies(candidate, subject, cards, subjects, rules=rules, receipts=scoped, absent_grants=absent)
+        if result is None:
+            unresolved.append(candidate)
+        elif result is False and on_failure:
+            on_failure(candidate, False)
+        return result is True
+
+    fields = [g for g in grants if g.output and g.output.origin in (None, 'battlefield')]
+    zone = path.producer.origin
+    origins = []
+    if zone in ('library', 'graveyard', 'hand', 'exile'):
+        for prior in grants:
+            port = prior.output
+            # An unscoped grant covers the battlefield only.
+            if port and (port.origin == zone or (not port.origin and any('origin' in g.bind for g in port.guards))):
+                origins.append(prior)
+
+    # Check the complete route before dropping unnecessary evidence. If the
+    # pair fails, a single scope can work only if the other does not apply.
+    conflicts: dict[AbilityKey, list[Ability]] = defaultdict(list)
+    paired = []
+    singles = set()
+    for prior in origins:
+        before = replace(path, origin_support=prior)
+        scoped = _granted_search(before, subject, cards, subjects, rules, receipts)
+        for grant in fields:
+            if not _same_grant(prior, grant):
+                continue
+            both = replace(before, support=grant)
+            if eligible(both, scoped):
+                paired.append((prior.key, grant.key, both))
+            else:
+                conflicts[prior.key].append(grant)
+                conflicts[grant.key].append(prior)
+        if eligible(before, scoped, conflicts[prior.key]):
+            singles.add(prior.key)
+            yield before
+    for grant in fields:
         alternative = replace(path, support=grant)
-        if _qualifies(alternative, subject, cards, subjects, rules=rules, receipts=receipts) is True:
+        if eligible(alternative, receipts, conflicts[grant.key]):
+            singles.add(grant.key)
             yield alternative
+    for origin_key, field_key, both in paired:
+        if origin_key not in singles and field_key not in singles:
+            yield both
+
+
+def _granted_search(
+    path: Path,
+    subject: dict,
+    cards: list[dict],
+    subjects: dict[AbilityKey, dict],
+    rules: AttachmentRules,
+    receipts: _Receipts,
+) -> _Receipts:
+    """Recheck each named selection under this origin grant, keeping other routes untouched."""
+    participant = path.participant
+    if participant is None:
+        return receipts
+    scoped = {}
+    for branch in path.source.from_results:
+        key = _result_key(path.source, branch)
+        receipt = receipts.get(key)
+        if not receipt or not (port := receipt.source.output):
             continue
-        if path.producer.origin in ('library', 'graveyard', 'hand', 'exile'):
-            for prior in grants:
-                if _same_grant(prior, grant):
-                    both = replace(alternative, origin_support=prior)
-                    if _qualifies(both, subject, cards, subjects, rules=rules, receipts=receipts) is True:
-                        yield both
+        if port.event != 'search-library' or port.origin != path.producer.origin or port.subject != 'deck':
+            continue
+        search = Path(
+            receipt.source,
+            _RECEIPT,
+            port.event,
+            path.subject,
+            path.position,
+            port,
+            _receipt_port(port),
+            origin_support=path.origin_support,
+        )
+        selected = _Receipt(receipt.source)
+        matches = selected.matches[participant]
+        _qualifies(search, subject, cards, subjects, rules=rules, receipts=receipts, matches=matches)
+        scoped[key] = selected
+    return {**receipts, **scoped} if scoped else receipts
 
 
 def _same_grant(prior: Ability, grant: Ability) -> bool:
-    """An unscoped grant covers the battlefield only."""
+    """Match distinct outputs of one cited action on the same holder and route."""
     return bool(
         prior.output
         and grant.output
         and prior.key != grant.key
-        and (prior.position, prior.line) == (grant.position, grant.line)
+        and prior.source_id == grant.source_id
+        and prior.line == grant.line
+        and prior.action_id == grant.action_id
+        and prior.mode == grant.mode
+        and prior.roll_range == grant.roll_range
+        and prior.payment_id == grant.payment_id
         and prior.output.granted_type == grant.output.granted_type
-        and (prior.output.origin or any('origin' in g.bind for g in prior.output.guards))
     )
 
 
@@ -1491,7 +1852,10 @@ def _participants(
             'permanent-leaves-battlefield',
             'damage-dealt',
         ) or (source.relation == 'same' and out.event in ('untap', 'became-tapped'))
-        if token_use and out.origin in (None, 'battlefield'):
+        # A named result may act on a token made on the same line. Check every
+        # route against its receipt so an unrelated maker gets an explicit veto.
+        named = bool(source.from_results) and out is source.output
+        if (token_use or (named and out.event == 'ability-granted')) and out.origin in (None, 'battlefield'):
             for key, token in holders.items():
                 # Amass selects an Army after its possible creation on this very action.
                 created_first = (
@@ -1500,5 +1864,5 @@ def _participants(
                     and source.action_id is not None
                     and source.action_id == makers[key].action_id
                 )
-                if source.holder or key[:2] != source.key[:2] or created_first:
+                if named or source.holder or key[:2] != source.key[:2] or created_first:
                     yield None, token, makers[key]

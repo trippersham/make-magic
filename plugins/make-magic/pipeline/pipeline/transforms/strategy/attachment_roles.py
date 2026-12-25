@@ -77,7 +77,8 @@ def participants(
     constraint = binding(port, role + '_controller')
     # A controller explicitly identified with the actor takes part in
     # the same assignment. The guard will reject the opposite value.
-    if constraint == '$actor':
+    if constraint == '$actor' or (role == 'dealer' and source.dealer_from and constraint is None):
+        # A named selector can establish permission for just one controller.
         controllers = ('you', 'opponent')
     else:
         controllers = (constraint if constraint in ('you', 'opponent') else None,)

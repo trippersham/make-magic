@@ -65,7 +65,7 @@ def test_named_sources_survive_cache_replay_and_new_siblings(tmp_path):
         def synthesize(self, prompt):
             return json.dumps(packet(EXILE, RETURN))
 
-    store = author.materialize_card_edges([SOURCE], store_dir=tmp_path, backend=Backend(), model_id='local')
+    store = author.replay_card_edges([SOURCE], store_dir=tmp_path, backend=Backend(), model_id='local')
     rec = store[SOURCE['oracle_id']]
     cached = CardRecord.model_validate_json(rec.model_dump_json(by_alias=True))
     assert cached.extraction.branches[-1].from_results == ('instruction-1-effect-1',)
@@ -211,11 +211,11 @@ def test_reader_omission_cannot_overwrite_a_complete_extraction(tmp_path):
     source = card('Lesson', 'Sorcery', 'Earthbend 4. Draw a card.')
     full = action(end('draw-a-card', 'player'), kind='spell')
     full['effects'].insert(0, {'output': None, 'earthbend': True})
-    initial = author.materialize_card_edges([source], backend=Author(Lesson=[full]), model_id='all', store_dir=tmp_path)
+    initial = author.replay_card_edges([source], backend=Author(Lesson=[full]), model_id='all', store_dir=tmp_path)
     incomplete = Author(Lesson=[action(end('draw-a-card', 'player'), kind='spell')])
     with pytest.raises(ValueError):
-        author.materialize_card_edges([source], backend=incomplete, model_id='one', store_dir=tmp_path, force=True)
-    assert initial == author.materialize_card_edges([source], backend=Author(), model_id='cached', store_dir=tmp_path)
+        author.replay_card_edges([source], backend=incomplete, model_id='one', store_dir=tmp_path, force=True)
+    assert initial == author.replay_card_edges([source], backend=Author(), model_id='cached', store_dir=tmp_path)
 
 
 @pytest.mark.parametrize(

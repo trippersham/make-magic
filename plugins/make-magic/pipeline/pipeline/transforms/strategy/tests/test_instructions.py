@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.tests.test_conditional_edges import card, end
 
@@ -31,7 +31,7 @@ def action(output, *, line=1, **fields):
 
 
 def read(tmp_path: Path, cards: list, author: Author):
-    materialize_card_edges(cards, backend=author, model_id='one-pass', store_dir=tmp_path)
+    replay_card_edges(cards, backend=author, model_id='one-pass', store_dir=tmp_path)
     return identify_engines({'cards': cards}, store_dir=tmp_path).conditional
 
 

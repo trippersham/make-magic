@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.machine_vocab import load_store
 
@@ -47,7 +47,7 @@ class Recorded:
 
 
 def hydrate(path: Path, cards: list[dict], backend: Recorded, *, force: bool = False):
-    return materialize_card_edges(
+    return replay_card_edges(
         cards, replay_branches=True, backend=backend, model_id='recorded', store_dir=path, force=force
     )
 
@@ -257,20 +257,63 @@ def test_no_inference_without_explicit_author(tmp_path: Path, capsys, monkeypatc
     opts = [str(deck), '--store-dir', str(tmp_path)]
     backend = author()
 
+    from pipeline.transforms.strategy.ability_contract import Extraction
+    from pipeline.transforms.strategy.tests.test_ability_author import EFFECT, REPLY, SPELL
+
     def provider(command, **kwargs):
         assert command[0:2] == ['claude', '-p']
-        assert command[3:] == ['--output-format', 'json', '--model', 'example', '--tools', '']
-        rows = json.loads(backend.synthesize(command[2]))['branches']
-        result = json.dumps(
-            {
-                'instructions': [
-                    {'line': row['line'], 'trigger': row['trigger'], 'effects': [{'output': row['output']}]}
-                    for row in rows
-                ],
-                'unsupported': [],
+        assert command[2:8] == ['--output-format', 'json', '--model', 'example', '--tools', '']
+        assert command[8] == '--json-schema' and json.loads(command[9]) == Extraction.model_json_schema()
+        (row,) = json.loads(backend.synthesize(kwargs['input']))['branches']
+        obj = {
+            'kind': 'object',
+            'controller': 'you',
+            'snapshot': 'objects',
+            'token': None,
+            'guards': [],
+            'fragment': '',
+            'zone': None,
+            'destination': None,
+        }
+        effect = {k: v for k, v in EFFECT.items() if k not in {'event', 'subject', 'quantity'}}
+        if row['trigger']:
+            match = {
+                **row['trigger'],
+                'guards': [],
+                'origin': None,
+                'ordinal': None,
+                'snapshot': 'objects',
+                'token': None,
             }
-        )
-        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({'result': result}))
+            trigger = {'match': match, 'role': None, 'same_as': None}
+            token = {
+                'name': None,
+                'type_line': 'Creature — Warrior',
+                'colors': None,
+                'power': None,
+                'toughness': None,
+                'lines': [],
+                'abilities': [],
+                'captures': [],
+                'keywords': [],
+            }
+            output = dict(
+                effect,
+                event=TOKEN,
+                subject=dict(obj, token=True),
+                definition='warrior',
+                rule=None,
+                quantity=2,
+                tapped=None,
+            )
+            action = {k: v for k, v in SPELL.items() if k != 'additional'}
+            action.update(kind='triggered', triggers=[trigger], effects=[output], missing_trigger=None, created_by=None)
+            packet = dict(REPLY, abilities=[action], tokens=[{'definition': 'warrior', 'token': token}])
+        else:
+            subject = dict(obj, zone='library', fragment=row['output']['fragment'])
+            output = dict(effect, event=LAND, subject=subject, tapped=None)
+            packet = dict(REPLY, abilities=[dict(SPELL, effects=[output])])
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({'structured_output': packet}))
 
     monkeypatch.setattr(subprocess, 'run', provider)
     main(opts)

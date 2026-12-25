@@ -1,6 +1,10 @@
 {
   "edition": "2026-11-06",
   "ability_words": ["adamant", "addendum", "alliance", "battalion", "battlefront", "bloodrush", "celebration", "channel", "chroma", "cohort", "constellation", "converge", "council’s dilemma", "coven", "delirium", "descend 4", "descend 8", "disappear", "domain", "eerie", "eminence", "enrage", "fateful hour", "fathomless descent", "federation", "ferocious", "flurry", "formidable", "grandeur", "hellbent", "heroic", "imprint", "infusion", "inspired", "join forces", "kinship", "landfall", "lieutenant", "magecraft", "metalcraft", "morbid", "opus", "pack tactics", "paradox", "parley", "radiance", "raid", "rally", "renew", "repartee", "revolt", "rulebreaker", "secret council", "seek out", "spell mastery", "strange new worlds", "strive", "survival", "sweep", "tempting offer", "threshold", "undergrowth", "valiant", "vivid", "void", "will of the council"],
+  "activation_headings": {
+    "Corrupted": "https://magic.wizards.com/en/news/feature/phyrexia-all-will-be-one-mechanics",
+    "Exhaust": "CR 702.177a"
+  },
   "rules": {
     "Activate": {"cr": "701.2a", "requires": "controller of source or authorized player plus activation costs", "operation": "activate once per payment, resolution separate", "forms": ["activates"]},
     "Attached": {"cr": "701.3a 701.3d", "requires": "attachment and recipient", "operation": "check relationship separately from attaching or moving an object"},

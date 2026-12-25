@@ -8,6 +8,8 @@
 
 ## Decision
 
+[0032](0032-structured-ability-evidence.md) describes the candidate typed declaration. The JSON examples here document the earlier instruction format retained for historical replay.
+
 Keep the unified Event graph. A second effect can require the card selected,
 found or moved by an earlier effect. Declare that dependency once during card
 extraction. Validate the names when compiling the response. Reuse the graph's

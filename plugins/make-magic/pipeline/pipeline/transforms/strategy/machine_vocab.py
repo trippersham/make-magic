@@ -58,10 +58,13 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
+from functools import cache
 from hashlib import sha256
 from pathlib import Path
 
+from pipeline.transforms.strategy import ability_contract
 from pipeline.transforms.strategy.instructions import CardRecord
+from pipeline.transforms.strategy.structured_author import GenerationError, decode_document
 
 # ---------------------------------------------------------------------------
 # Version constants (ADR 0021 Phase A -- two-layer staleness key)
@@ -70,11 +73,11 @@ from pipeline.transforms.strategy.instructions import CardRecord
 #: Bump when text-to-features extraction logic or prompt changes.
 #: This is the only layer that can trigger a haiku re-run (and then only for
 #: candidate cards whose text could carry a newly-added concept).
-EXTRACTION_VERSION: int = 15
+EXTRACTION_VERSION: int = 16
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 14
+DERIVATION_VERSION: int = 15
 
 
 @dataclass(frozen=True)
@@ -352,6 +355,42 @@ def card_record_path(store_dir: Path | str | None, oracle_id: str) -> Path:
     return directory / (sha256(oracle_id.encode()).hexdigest() + '.json')
 
 
+@cache
+def author_contract() -> str:
+    """Tie the wire format to the schema actually sent to the author."""
+    schema = ability_contract.Extraction.model_json_schema()
+    return sha256(json.dumps(schema, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+class IncompatibleRecord(ValueError):
+    """A different author contract cannot be decoded as the current version."""
+
+
+def read_card(path: Path) -> CardRecord:
+    """Check the envelope before attempting version-sensitive decoding."""
+    raw = path.read_bytes()
+    try:
+        data = decode_document(raw)
+    except GenerationError as exc:
+        raise ValueError(f'Invalid card record in {path}: {exc}') from exc
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get('oracle_id'), str)
+        or card_record_path(path.parent.parent, data['oracle_id']) != path
+    ):
+        raise ValueError(f'Card record identity mismatch in {path}')
+    payload = data.get('extraction')
+    typed = isinstance(payload, dict) and 'abilities' in payload
+    stamp = data.get('author_contract')
+    if typed and stamp != author_contract():
+        raise IncompatibleRecord(
+            f'Card {path.stem} uses an incompatible author schema. Refresh explicitly to replace it.'
+        )
+    if stamp is not None and not typed:
+        raise ValueError('A structured record must contain the original declaration')
+    return CardRecord.model_validate_json(raw)
+
+
 def load_store(
     store_dir: Path | str | None = None, *, card_ids: Iterable[str] | None = None
 ) -> ProvisionalAttributeStore:
@@ -381,9 +420,7 @@ def load_store(
     cards = {}
     for path in files:
         if path.is_file():
-            record = CardRecord.model_validate_json(path.read_bytes())
-            if path != card_record_path(store_dir, record.oracle_id):
-                raise ValueError(f'Card record identity mismatch in {path}')
+            record = read_card(path)
             cards[record.oracle_id] = record
 
     attrs: list[CardAttribute] = []

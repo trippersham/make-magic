@@ -197,7 +197,7 @@ def test_redirection_is_not_a_cast_or_the_original_action(tmp_path):
 
 def test_opposing_action_does_not_lend_ward_our_own_target(tmp_path):
     from pipeline.transforms.strategy.assets import load_assets
-    from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+    from pipeline.transforms.strategy.card_extraction import replay_card_edges
     from pipeline.transforms.strategy.conditional_edges import conditional_graph
 
     cards = [
@@ -213,7 +213,7 @@ def test_opposing_action_does_not_lend_ward_our_own_target(tmp_path):
             targets=True,
         )
 
-    records = materialize_card_edges(
+    records = replay_card_edges(
         cards,
         backend=Author(Aim=[choose('opponent')], Buff=[choose('you')], Body=[keyword('ward', 'Ward {2}')]),
         model_id='example',

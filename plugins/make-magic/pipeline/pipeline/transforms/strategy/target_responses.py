@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
-from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.card_rules import Endpoint, RedirectToSource
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path, _qualifies
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.fragments import compile_fragment
@@ -139,6 +139,8 @@ def evaluate(
         return ResponseResult(True, roles.counterable, 'counterable')
     if replacement is None:
         return ResponseResult(True, None, 'missing-replacement')
+    if isinstance(rule, RedirectToSource) and replacement != response.position:
+        return ResponseResult(True, False, 'replacement-source')
     if replacement == target:
         return ResponseResult(True, False, 'unchanged')
     accepted, new_roles = _selection(graph, action, response, replacement, rules)

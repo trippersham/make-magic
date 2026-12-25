@@ -173,7 +173,7 @@ def test_verifier_detects_prose_only_requirement_and_wrong_controller(tmp_path):
 
 def test_prior_target_uses_the_same_perspective_and_cannot_start_a_relay(tmp_path):
     from pipeline.transforms.strategy.assets import load_assets
-    from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+    from pipeline.transforms.strategy.card_extraction import replay_card_edges
     from pipeline.transforms.strategy.conditional_edges import conditional_graph
 
     clause = 'if this creature became the target of a spell or ability an opponent controls this turn'
@@ -189,7 +189,7 @@ def test_prior_target_uses_the_same_perspective_and_cannot_start_a_relay(tmp_pat
         **history(end('became-target', 'self', actor='opponent'), clause),
     )
     spy = action(end('lifegain', 'player'), trigger=end('draw-a-card', 'player'))
-    records = materialize_card_edges(
+    records = replay_card_edges(
         cards, backend=Author(Aim=[aim], Reader=[reward], Spy=[spy]), model_id='test', store_dir=tmp_path
     )
     events = set(load_assets().events)

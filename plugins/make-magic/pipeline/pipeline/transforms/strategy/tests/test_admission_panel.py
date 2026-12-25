@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.tests.instruction_replay import verify_instruction_prompt
 
@@ -71,14 +71,14 @@ def test_replay_rejects_changed_text_for_the_same_card(tmp_path: Path):
     card = panel_card(next(iter(PANEL)))
     card['oracle_text'] += '\nDraw a card.'
     with pytest.raises(AssertionError, match='v7'):
-        materialize_card_edges([card], backend=Provider(), model_id='panel', store_dir=tmp_path)
+        replay_card_edges([card], backend=Provider(), model_id='panel', store_dir=tmp_path)
 
 
 def test_admission_through_graph_and_cache(tmp_path):
     cards = [panel_card(name) for name in PANEL]
     backend = Provider()
     for _ in range(2):
-        materialize_card_edges(cards, backend=backend, model_id='panel', store_dir=tmp_path)
+        replay_card_edges(cards, backend=backend, model_id='panel', store_dir=tmp_path)
     assert backend.calls == len(cards) == 38
     graph = identify_engines({'cards': cards}, store_dir=tmp_path).conditional
 

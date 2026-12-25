@@ -207,6 +207,29 @@ class StackResponse(_Record):
             raise ValueError('A restricted counter needs the matching stack output')
 
 
+class RedirectToSource(StackResponse):
+    """Compiled only from an explicit replacement participant and verified command."""
+
+    replacement: Literal['self'] = 'self'
+
+    def check_output(self, output: Endpoint | None) -> None:
+        if self.operation != 'change' or output != self.target():
+            raise ValueError('The original action must be able to target the responder')
+
+    def target(self) -> Endpoint:
+        facts: dict[str, str | bool] = {'redirected': True}
+        if self.kind != 'either':
+            facts['targeting_kind'] = self.kind
+        return Endpoint(
+            event='became-target',
+            subject='self',
+            actor='either',
+            fragment='',
+            origin='battlefield',
+            guards=[Guard.model_validate({'bind': facts})],
+        )
+
+
 class Branch(_Record):
     """One pairing on a numbered Oracle line. Parallel branches can share that line."""
 
@@ -423,7 +446,10 @@ class Branch(_Record):
         ):
             raise ValueError('An activation requires its own paid action')
         if not any((self.trigger, self.output, self.rule, self.activation, self.property_name, self.response)):
-            raise ValueError('A branch needs an input or an output')
+            from pipeline.transforms.strategy.ability_permissions import PermissionBranch
+
+            if not isinstance(self, PermissionBranch):
+                raise ValueError('A branch needs an input or an output')
         if self.trigger and self.trigger.subject in ('deck', 'created'):
             raise ValueError('A trigger filters an existing participant')
         if self.output and self.output.event == 'token-created' and self.output.subject != 'created':
@@ -489,9 +515,11 @@ def payment_bindings(price: str, cost: Cost | None, *, source_name: str | None =
     author still supplies object fragments and restrictions.
     """
     from pipeline.transforms.strategy.branch_coverage import self_discard_price
+    from pipeline.transforms.strategy.mechanic_grounding import activation_price
 
     if not cost:
         return None
+    price = activation_price(price)
     if price.startswith('Channel — ') or 'Discard this card' in price:
         return PaymentBindings() if self_discard_price(price, cost) else None
     if source_name and cost.remove_counter:
@@ -531,6 +559,12 @@ def payment_bindings(price: str, cost: Cost | None, *, source_name: str | None =
                     return None
                 remaining.remove('sacrifice')
         elif part.startswith('Sacrifice '):
+            if part.startswith('Sacrifice two '):
+                # A count alone cannot verify what both sacrifices must be.
+                pair = re.fullmatch(r'Sacrifice two ([\w-]+)s', part)
+                if not pair or cost.sacrifice_count != 2 or cost.sacrifice != f't:{pair[1].casefold()}':
+                    return None
+                remaining.remove('sacrifice_count')
             field = 'sacrifice'
         elif part.startswith('Discard '):
             if part.startswith(('Discard a ', 'Discard an ')) and cost.discard != 1:
@@ -671,7 +705,14 @@ class Extraction(_Record):
         def supported(b: Branch) -> bool:
             # The compiler verifies the scope for this particular trigger.
             # Its evidence cannot cover a sibling, unlinked bullet or row gap.
-            scoped = independent_effects and b.incomplete_alternatives and b.trigger is not None
+            scoped = (
+                independent_effects
+                and b.incomplete_alternatives
+                and (
+                    b.trigger is not None
+                    or (b.kind == 'spell' and b.mode is not None and b.ability_line in self.headers and not b.cost)
+                )
+            )
             if b.line in blocked_modes and not (scoped and b.ability_line == blocked_modes[b.line]):
                 return False
             if b.ability_line in gaps and not scoped:

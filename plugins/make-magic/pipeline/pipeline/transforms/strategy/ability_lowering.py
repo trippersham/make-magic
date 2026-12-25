@@ -1,0 +1,448 @@
+"""Translate resolved role assignments into the shared reader's instructions."""
+
+import re
+from typing import Any
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
+from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.ability_permissions import PermissionEffect, printed_permission
+from pipeline.transforms.strategy.ability_resolution import Scope, participant
+from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.card_rules import Endpoint, RedirectToSource
+from pipeline.transforms.strategy.corpus_rules import _printed
+from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.instructions import Effect
+from pipeline.transforms.strategy.token_rules import Mana, TokenSpec, definitions
+
+
+class DealerEndpoint(Endpoint):
+    """A selected damage source has its own receipt, distinct from the victim's."""
+
+    dealer_from: tuple[str, ...]
+
+
+def requirements(item: ev.Evidence) -> dict[str, Any]:
+    """The shared verifier checks the literal clause and its scope on expansion."""
+    if len(item.requires) > 1:
+        raise ValueError('Multiple prior Events at one scope require a conjunctive join')
+    req = item.requires[0].as_required() if item.requires else None
+    conditions = list(item.conditions)
+    if req and req.clause not in conditions:
+        conditions.append(req.clause)
+    return {'conditions': conditions, 'requires': req}
+
+
+def activation_guard(trigger: Endpoint, conditions: list[str], text: str) -> Endpoint:
+    """Preserve an explicit activation restriction even on an unavailable paid outcome."""
+    if trigger.event != 'ability-activated':
+        return trigger
+    printed = _printed(text).partition('"')[0].casefold()
+    for clause in ("if it isn't a mana ability", 'if it is not a mana ability'):
+        cited = clause in {condition.casefold().rstrip(',.') for condition in conditions}
+        if f', {clause},' not in printed:
+            if cited:
+                raise ValueError('Unverified mana ability restriction')
+            continue
+        checks = [g.bind['mana_ability'] for g in trigger.guards if 'mana_ability' in g.bind]
+        if checks:
+            if any(check is not False for check in checks):
+                raise ValueError('Contradictory activation guard')
+            return trigger
+        if not cited:
+            raise ValueError('Missing nonmana activation restriction')
+        return Endpoint.model_validate(
+            {**trigger.model_dump(), 'guards': [*trigger.guards, Guard(bind={'mana_ability': False})]}
+        )
+    return trigger
+
+
+def declined_payment(a: ac.Ability, text: str) -> str | None:
+    """CR 118.12a. Corroborate a declared cost against the exact negative condition.
+
+    Only a single named permanent type has an unambiguous match here. The
+    author supplies both the selector and the result on declining the cost.
+    """
+    if not isinstance(a, ac.TriggeredAbility) or len(a.payments) != 1 or len(a.effects) != 1 or a.targets or a.choices:
+        return None
+    payment, effect = a.payments[0], a.effects[0]
+    cost = payment.cost
+    if (
+        not payment.optional
+        or payment.line != a.line
+        or not cost.sacrifice
+        or cost.sacrifice_count not in (None, 1)
+        or cost.as_cost().model_dump(exclude_defaults=True, exclude={'sacrifice', 'sacrifice_count'})
+        or effect.payment
+        or effect.line not in (None, a.line)
+    ):
+        return None
+    noun = cost.sacrifice.removeprefix('t:')
+    if not cost.sacrifice.startswith('t:') or not noun.isalpha():
+        return None
+    printed = _printed(text).partition('"')[0].casefold()
+    for condition in effect.conditions:
+        clause = condition.casefold().removesuffix('.')
+        if clause in (f'unless you sacrifice a {noun}', f'unless you sacrifice an {noun}') and printed.endswith(
+            ' ' + clause + '.'
+        ):
+            return clause.removeprefix('unless ')
+    return None
+
+
+def _creation(value: ev.TokenResult, custom: dict[str, tuple[dict, TokenSpec]], extra: dict) -> dict:
+    if bool(value.definition) == bool(value.rule) or not isinstance(value.subject, p.Object):
+        raise ValueError('Identify one token rule or definition and its created object')
+    obj = value.subject
+    if (
+        obj.token is False
+        or obj.zone not in (None, 'battlefield')
+        or obj.destination not in (None, 'battlefield')
+        or obj.snapshot != 'objects'
+    ):
+        raise ValueError('Invalid created object selector')
+    if value.rule:
+        rule = definitions().get(value.rule)
+        if not rule or not rule.type_line:
+            raise ValueError('Unknown token rule or missing copy lineage')
+        fields = {'token_type': rule.type_line}
+        extra['rule'] = value.rule
+        template = rule
+    else:
+        if value.definition not in custom:
+            raise ValueError('Missing or incomplete custom token definition')
+        fields, extra['token_card'] = custom[value.definition]
+        template = extra['token_card']
+    characteristics = {
+        'type_line': fields['token_type'],
+        'colors': fields.get('token_colors', getattr(template, 'colors', None)),
+        'power': fields.get('token_power', getattr(template, 'power', None)),
+        'toughness': fields.get('token_toughness', getattr(template, 'toughness', None)),
+        'name': template.name,
+        'keywords': template.keywords,
+        'cmc': 0,
+    }
+    if compile_fragment(obj.fragment)(characteristics) is not True:
+        raise ValueError('The created definition cannot establish its selector')
+    extra.update(tapped=value.tapped, quantity=value.quantity)
+    return dict(
+        subject='created',
+        actor=obj.controller or 'you',
+        fragment=obj.fragment,
+        guards=[g.as_guard() for g in obj.guards],
+        **fields,
+    )
+
+
+def _search(value: ev.SearchResult, scope: Scope) -> dict:
+    actor = scope.single(value.subject, {'player'})
+    if value.library_owner and scope.single(value.library_owner, {'player'}).fields != actor.fields:
+        raise ValueError('Separate library owner requires its own assignment')
+    if not value.found:
+        return actor.fields.copy()
+    if actor.fields.get('guards') or actor.fields['actor'] == 'either':
+        raise ValueError('Unresolved searcher for the selected card')
+    obj = participant(value.found)
+    if value.found.zone != 'library' or value.found.controller not in (None, actor.fields['actor']):
+        raise ValueError('Search needs a library selection by the same actor')
+    # The search supplies the selection in the library. A later entry must
+    # have its own receipt and cite this found role.
+    if value.found.destination == 'battlefield':
+        if not value.result_id:
+            raise ValueError('A search with a battlefield destination needs a named selection')
+        obj.fields.pop('destination')
+    return {**obj.fields, 'actor': actor.fields['actor']}
+
+
+def _found_controller(actor: str, guards: list[Guard], text: str) -> str:
+    """An explicit entry assignment supersedes the putting player, never the search receipt."""
+    for guard in guards:
+        for fact, value in guard.bind.items():
+            if fact in ('actor', 'object_controller'):
+                if value in ('you', 'opponent'):
+                    return str(value)
+                if value in ('$owner', '$object_owner'):
+                    return 'either'  # The guard binds the entrant to its actual owner.
+            if fact in ('owner', 'object_owner') and value in ('$actor', '$object_controller'):
+                return 'either'
+    # A printed exception needs an executable guard. Control of a trigger
+    # participant on the same line says nothing about this placement.
+    printed = _printed(text).casefold()
+    if re.search(r'\bonto the battlefield [^.,]*?under [^.,]+? control\b', printed):
+        raise ValueError('Missing controller assignment for the found permanent')
+    other = 'an opponent' if actor == 'you' else 'you'
+    if re.search(
+        rf'\b(?:{other}|another player|another opponent) (?:may )?puts? [^.,]+ onto the battlefield\b', printed
+    ):
+        raise ValueError('A different putting player needs a separate assignment')
+    return actor
+
+
+def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, guards: list[Guard]) -> tuple[str, ...]:
+    role = 'dealer' if isinstance(value, ev.DamageResult) else 'attachment'
+    source = scope.single(value.source, {'object', 'spell'})
+    if source.fields['subject'] == 'self':
+        guards.append(Guard(bind={role: '$source'}))
+        return ()
+    if (
+        source.fields.get('guards')
+        or source.fields.get('token') is not None
+        or source.fields.get('origin') not in (None, 'battlefield')
+        or source.fields.get('destination')
+        or source.fields.get('snapshot', 'objects') != 'objects'
+        or not source.fields['fragment']
+        or (source.receipt and (not source.selection or role != 'dealer'))
+    ):
+        raise ValueError(f'Unsupported restriction on the {role} role')
+    actor = source.fields['actor']
+    guards.append(
+        Guard(
+            slot=role,
+            fragment=source.fields['fragment'],
+            bind={} if actor == 'either' else {role + '_controller': actor},
+        )
+    )
+    return (source.receipt,) if source.receipt else ()
+
+
+def _kinds(value: ev.EventResult) -> set[str]:
+    if isinstance(value, (ev.PlayerResult, ev.CountedResult, ev.VoteResult)):
+        return {'player'}
+    if isinstance(value, (ev.SpellResult, ev.CounterSpell)):
+        return {'spell'}
+    if isinstance(value, (ev.CounterAbility, ev.ActivationResult)):
+        return {'ability'}
+    if isinstance(value, ev.CounterEither):
+        return {'ability', 'spell'}
+    if isinstance(value, (ev.DamageResult, ev.AttachmentResult, ev.PlacementResult)):
+        return {'object', 'player'}
+    if isinstance(value, ev.GrantResult):
+        return {'object', 'player', 'spell'}
+    if isinstance(value, (ev.ManaResult, ev.TypeGrantResult)):
+        return {'spell', 'object'}
+    return {'object'}
+
+
+def _keyword(value: ev.KeywordEffect, scope: Scope, extra: dict) -> Effect:
+    if value.guards or value.result_id:
+        raise ValueError('A derived keyword cannot declare a separate result or guard')
+    if value.rule == 'earthbend':
+        land = scope.single(value.participant, {'object'})
+        if (
+            land.fields['fragment'] != 't:land'
+            or land.fields['actor'] != 'you'
+            or land.fields.get('guards')
+            or land.fields.get('origin') not in (None, 'battlefield')
+            or land.fields.get('destination')
+            or land.fields.get('snapshot', 'objects') != 'objects'
+            or land.fields.get('token') is not None
+        ):
+            raise ValueError('Earthbend selects a land you control')
+        return Effect(output=None, earthbend=True, **extra)
+    who = scope.single(value.participant, {'player'})
+    if who.fields.get('guards'):
+        raise ValueError('Unsupported Investigate player restriction')
+    return Effect(
+        output=Endpoint(
+            event='token-created',
+            subject='created',
+            actor=who.fields['actor'],
+            fragment='',
+            token_type=definitions()['clue'].type_line,
+        ),
+        rule='clue',
+        quantity=value.quantity,
+        investigate=True,
+        **extra,
+    )
+
+
+def _response(value: ev.ResponseOnly, scope: Scope, extra: dict) -> Effect:
+    response = value.response.as_response()
+    kinds = {'spell', 'ability'} if response.kind == 'either' else {response.kind}
+    slots = scope.resolve(value.action, kinds)
+    if (
+        value.guards
+        or value.result_id
+        or {s.kind for s in slots} != kinds
+        or any(
+            not s.selection
+            or s.fields['fragment']
+            or s.fields.get('guards')
+            or s.fields['actor'] != 'either'
+            or s.fields.get('origin') not in (None, 'stack')
+            for s in slots
+        )
+    ):
+        raise ValueError('Unsupported restriction on the selected stack action or replacement')
+    if value.replacement:
+        ref = value.replacement
+        if response.operation != 'change' or ref.origin != 'self' or ref.via or ref.role:
+            raise ValueError('Unresolved replacement participant')
+        directed = RedirectToSource.model_validate(response.model_dump())
+        return Effect(response=directed, output=directed.target(), **extra)
+    event = 'spell-or-ability-countered' if response.kind == 'either' else response.kind + '-countered'
+    port = (
+        Endpoint(event=event, subject='deck', origin='stack', actor='either', fragment='')
+        if response.operation == 'counter'
+        else None
+    )
+    return Effect(response=response, output=port, **extra)
+
+
+def lower(
+    value: ev.Effect,
+    scope: Scope,
+    extra: dict[str, Any],
+    custom: dict[str, tuple[dict, TokenSpec]],
+    grants: dict[str, Mana],
+    *,
+    text: str,
+    kind: str,
+) -> tuple[Effect, tuple[str, ...]]:
+    """Only alternatives of the primary role can enter the shared OR receipt list."""
+    if value.after:
+        subject = getattr(value, 'subject', None)
+        if (
+            not isinstance(subject, p.Ref)
+            or not isinstance(subject.origin, str)
+            or len(value.after) != 1
+            or value.after[0].origin != subject.origin
+            or value.after[0].via
+            or subject.via
+            or value.after[0].role not in (None, subject.role)
+            or any(not s.receipt or s.selection for s in scope.resolve(subject, {'object'}))
+        ):
+            raise ValueError('An ordered prerequisite needs an independent receipt')
+    if isinstance(value, ev.MissingResult):
+        raise ValueError(value.unavailable)
+    if isinstance(value, ev.StaticProperty):
+        if value.guards or value.result_id:
+            raise ValueError('Unsupported property restriction')
+        return Effect(output=None, property=value.property, **extra), ()
+    if isinstance(value, ev.KeywordEffect):
+        return _keyword(value, scope, extra), ()
+    if isinstance(value, ev.ResponseOnly):
+        return _response(value, scope, extra), ()
+    event = value.event
+    guards = [g.as_guard() for g in value.guards]
+    origins: tuple[str, ...] = ()
+    dealer: tuple[str, ...] = ()
+    if isinstance(value, ev.TokenResult):
+        if value.rule and (definition := definitions().get(value.rule)) and definition.selection:
+            # A selection copies the eligible token on the chosen route.
+            # No template or count can be attached to that selection.
+            obj = value.subject
+            if (
+                value.definition
+                or value.guards
+                or value.result_id
+                or value.tapped is not None
+                or value.quantity not in (None, 1)
+                or not isinstance(obj, p.Object)
+                or obj.token is False
+                or obj.fragment
+                or obj.zone not in (None, 'battlefield')
+                or obj.destination not in (None, 'battlefield')
+                or obj.snapshot != 'objects'
+                or obj.controller not in (None, definition.controller)
+                or obj.guards
+            ):
+                raise ValueError('Unsupported restriction on a token selection')
+            return Effect(rule=value.rule, output=None, **extra), ()
+        fields = _creation(value, custom, extra)
+    elif isinstance(value, ev.SearchResult):
+        fields = _search(value, scope)
+    elif isinstance(
+        value, (ev.Fight, ev.Exploit, ev.DetachmentResult, ev.CreatureCopy, ev.SpellCopy, ev.CombatDamageResult)
+    ):
+        raise ValueError(f'No joint assignment for {event}')
+    else:
+        if isinstance(value, (ev.DamageResult, ev.AttachmentResult)):
+            subject = value.recipient
+            dealer = _second_role(scope, value, guards)
+        else:
+            subject = value.subject
+        suppliers = scope.resolve(subject, _kinds(value))
+        fields = suppliers[0].transferred(event)
+        origins = tuple(s.receipt for s in suppliers if s.receipt)
+        # Each original selector must pass independently. Never pool their filters.
+        if len(suppliers) > 1 and (
+            len(origins) != len(suppliers) or any(s.transferred(event) != fields for s in suppliers)
+        ):
+            raise ValueError('Alternatives need compatible output roles and a receipt each')
+        if isinstance(subject, p.Ref) and subject.origin == 'trigger' and suppliers[0].event:
+            extra['relation'] = 'modify' if event == 'counter-modified' else 'same'
+        if isinstance(value, (ev.ReturnToPlay, ev.ReturnToZone)):
+            # The selection describes the object. Only this action moves it.
+            if fields.get('origin') not in (None, 'graveyard') or fields.get('destination') not in (
+                None,
+                value.destination,
+            ):
+                raise ValueError('Graveyard return conflicts with the selected route')
+            fields.update(origin='graveyard', destination=value.destination)
+            extra['tapped'] = value.tapped
+        if isinstance(value, ev.EntryResult):
+            extra['tapped'] = value.tapped
+            if isinstance(subject, p.Ref) and subject.role == 'found':
+                fields['actor'] = _found_controller(fields['actor'], guards, text)
+        if isinstance(value, ev.DamageResult):
+            if isinstance(value.amount, ev.PowerOf):
+                if value.amount.power_of != value.source:
+                    raise ValueError('Power reference requires a separate source assignment')
+                scope.single(value.amount.power_of, {'object'})
+            else:
+                fields['amount'] = value.amount
+        if isinstance(value, ev.GrantResult):
+            if (
+                sum(bool(t) for t in (value.granted_keyword, value.inherit, value.granted_ability)) != 1
+                or value.inherit
+            ):
+                raise ValueError('Grant needs one supported definition and holder')
+            if value.granted_ability:
+                if value.granted_ability not in grants:
+                    raise ValueError('Unverified granted activation')
+                extra['mana'] = grants[value.granted_ability]
+            fields.update(granted_keyword=value.granted_keyword, grant_amount=value.grant_amount)
+        if isinstance(value, ev.TypeGrantResult):
+            fields['granted_type'] = value.granted_type
+        if isinstance(value, ev.PlacementResult):
+            # The action already supplies its controller. A distinct, qualified
+            # or unknown placer needs an additional assignment on the graph.
+            if value.placer and value.placer not in (
+                p.Player(kind='player', player='you', guards=[]),
+                p.Ref.model_validate({'from': 'you', 'role': None, 'via': None}),
+            ):
+                raise ValueError('Separate counter placer needs its own assignment')
+            if value.counter_kind and event == 'counter-placed':
+                guards.append(Guard(bind={'counter_kind': value.counter_kind}))
+            if event == 'counter-placed':
+                extra['quantity'] = value.quantity
+        if isinstance(value, ev.ManaResult):
+            extra.update(symbol=value.symbol, spell_filter=value.spell_filter or '', quantity=value.quantity)
+        if isinstance(value, (ev.CountedResult, ev.DiscardResult)):
+            if isinstance(value.quantity, ev.PowerOf):
+                # The result retains its symbolic quantity on the declaration.
+                # Selecting a different permanent needs its own witness.
+                ref = value.quantity.power_of
+                if ref.origin != 'self' or ref.via or ref.role not in (None, 'subject'):
+                    raise ValueError('Quantity requires a linked power assignment')
+                scope.single(ref, {'object'})
+            elif event not in ('discard', 'scry'):
+                extra['quantity'] = value.quantity
+        if isinstance(value, (ev.PlayResult, ev.RevealResult)):
+            if permission := printed_permission(value, text, kind):
+                return PermissionEffect(output=None, permission=permission, **extra), ()
+            if isinstance(value, ev.PlayResult) and value.actor:
+                if fields['actor'] not in ('either', value.actor):
+                    raise ValueError('Conflicting play controller')
+                fields['actor'] = value.actor
+        if isinstance(value, ev.VoteResult) and value.choice is not None:
+            raise ValueError('Vote choice needs a separate assignment')
+        if isinstance(value, ev.CounterResult):
+            if any(s.fields.get('origin') not in (None, 'stack') for s in suppliers):
+                raise ValueError('A counter must select a stack object')
+            fields['origin'] = 'stack'
+    fields['guards'] = [*fields.get('guards', []), *guards]
+    output = DealerEndpoint(event=event, dealer_from=dealer, **fields) if dealer else Endpoint(event=event, **fields)
+    return Effect(output=output, **extra), origins

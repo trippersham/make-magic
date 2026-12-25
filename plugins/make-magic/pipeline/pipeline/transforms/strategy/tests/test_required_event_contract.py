@@ -2,6 +2,10 @@
 
 import pytest
 
+from pipeline.transforms.strategy import machine_vocab
+from pipeline.transforms.strategy.assets import load_assets
+from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
+from pipeline.transforms.strategy.conditional_edges import conditional_graph
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
 from pipeline.transforms.strategy.machine_vocab import load_store
@@ -218,3 +222,47 @@ def test_a_condition_alone_cannot_replace_a_structured_trigger():
     row = action(DRAW, conditions=[MADE], requires=receipt())
     with pytest.raises(ValueError):
         compile_row(row, f'Whenever this creature attacks, {MADE}, draw a card.')
+
+
+def test_continuous_grant_keeps_its_prior_event_alongside_enchant_and_buff():
+    """The whole Aura must retain its targeting, conditional grant and independent bonus."""
+    clause = 'As long as this Aura entered this turn'
+    source = card(
+        "Shardmage's Rescue",
+        'Enchantment — Aura',
+        f'Flash\nEnchant creature you control\n{clause}, enchanted creature has hexproof.\n'
+        'Enchanted creature gets +1/+1.',
+    )
+    attached = [{'bind': {'attached_to': '$object'}}]
+    grant = action(
+        end('ability-granted', 'deck', 't:creature', granted_keyword='hexproof', guards=attached),
+        line=3,
+        requires=receipt(clause, end('permanent-enters-battlefield', 'self', actor='either')),
+        conditions=[clause],
+    )
+    bonus = action(end('power-toughness-changed', 'deck', 't:creature', guards=attached), line=4)
+    rows = [{'line': 2, 'keyword': {'name': 'enchant', 'clause': 'Enchant creature you control'}}, grant, bonus]
+    packet = {'instructions': rows, 'unsupported': [], 'ignored': [1]}
+    raw = Instructions.model_validate(packet)
+    cached = CardRecord(
+        oracle_id=source['oracle_id'],
+        fingerprint=fingerprint(card_input(source)),
+        model_id='replay',
+        extraction_version=machine_vocab.EXTRACTION_VERSION,
+        source_name=source['name'],
+        lines=source['oracle_text'].splitlines(),
+        extraction=raw,
+    )
+    record = CardRecord.model_validate_json(cached.model_dump_json(by_alias=True))
+    graph = conditional_graph([source], {record.oracle_id: record}, set(load_assets().events))
+    results = {b.output.event: b for b in graph.abilities if b.output}
+    assert any(a.property_name == 'enchant' for a in graph.abilities)
+    assert not results['power-toughness-changed'].requires
+    ability = results['ability-granted']
+    assert ability.output and ability.output.granted_keyword == 'hexproof'
+    assert ability.requires[0].endpoint.subject == 'self' and ability.requires[0].clause == clause
+    short = 'Aura entered this turn'
+    grant['requires']['clause'] = short
+    grant['conditions'] = [short]
+    with pytest.raises(ValueError, match='printed prior Event'):
+        Instructions.model_validate(packet).compile(cached.lines)

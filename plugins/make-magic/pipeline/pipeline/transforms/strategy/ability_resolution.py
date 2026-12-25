@@ -1,0 +1,252 @@
+"""Resolve a reference against earlier, admitted declarations on this route.
+
+A supplier is a particular role, not an Event name. A selection contributes
+its own receipt. A move changes the zone of the next use, not the filters
+the previous receipt must satisfy.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, Endpoint
+from pipeline.transforms.strategy.fragments import compile_fragment
+
+
+def _require_token(fields: dict[str, Any]) -> None:
+    """Check the actual participant where the endpoint denotes a printed candidate."""
+    if fields.get('token') is True:
+        fields.pop('token')
+        fields['guards'] = [*fields.get('guards', []), Guard(bind={'token': True})]
+
+
+@dataclass(frozen=True)
+class Supply:
+    kind: str
+    fields: dict[str, Any]
+    role: str = 'subject'
+    mode: str | None = None
+    row: int | None = None
+    receipt: str | None = None
+    event: str | None = None
+    selection: bool = False
+
+    def transferred(self, event: str) -> dict[str, Any]:
+        """Check the previous object through its receipt before assigning a new controller."""
+        if not self.receipt or self.selection:
+            fields = self.fields.copy()
+            if self.selection and event not in ('ability-granted', 'permanent-sacrificed'):
+                _require_token(fields)
+            # Destination is a constraint on the operation, never on selecting the card.
+            implied = (
+                'exile' if event == 'card-exiled' else 'battlefield' if event in BATTLEFIELD_ENTRY_EVENTS else None
+            )
+            if implied and fields.pop('destination', None) not in (None, implied):
+                raise ValueError('The selected destination contradicts the operation')
+            return fields
+        origin = self.fields.get('destination') or self.fields.get('origin')
+        if self.event == 'card-exiled':
+            origin = 'exile'
+        elif self.event == 'permanent-returned':
+            origin = 'hand'
+        elif self.event == 'search-library':
+            if self.fields.get('destination') == 'battlefield' and event not in (
+                *BATTLEFIELD_ENTRY_EVENTS,
+                'card-revealed',
+            ):
+                raise ValueError('Use the found card on its declared battlefield route')
+            if self.fields.get('destination') == 'hand' and event in BATTLEFIELD_ENTRY_EVENTS:
+                raise ValueError('A transfer to hand does not place the found card')
+            origin = 'library'
+        elif self.event in ('permanent-dies', 'card-enters-graveyard', 'permanent-sacrificed'):
+            origin = 'graveyard'
+        elif self.event == 'token-created' or self.event in (
+            'creature-enters-battlefield',
+            'permanent-enters-battlefield',
+            'artifact-enters',
+            'land-enters-battlefield',
+        ):
+            origin = 'battlefield'
+        if event == 'recursion-from-graveyard' and origin != 'graveyard':
+            raise ValueError('Return requires a graveyard supplier')
+        # CR 110.2. For a direct placement the searcher puts the found
+        # card onto the battlefield. The receipt still selects it in the library.
+        placement = self.role == 'found' and event in BATTLEFIELD_ENTRY_EVENTS
+        return {
+            'subject': 'deck',
+            'actor': self.fields['actor'] if origin == 'battlefield' or placement else 'either',
+            'fragment': '',
+            'origin': origin,
+            'token': True if self.event == 'token-created' else None,
+        }
+
+
+_DAMAGE = {'combat-damage-dealt', 'damage-dealt'}
+
+
+def _controlled_by_attack_destination(slot: p.Slot | p.Participant) -> bool:
+    """Only a required battlefield target can constrain the whole attack route."""
+    return (
+        isinstance(slot, p.ObjectSelection)
+        and slot.zone == 'battlefield'
+        and slot.minimum > 0
+        and not slot.mode
+        and isinstance(slot.controller, p.Ref)
+        and slot.controller.origin == 'trigger'
+        and slot.controller.role == 'destination'
+        and not slot.controller.via
+    )
+
+
+def qualified_trigger(entry: ac.Trigger | ac.Step | None, ability: ac.Ability) -> Endpoint | None:
+    """Apply only restrictions carried by this input or its dependent selections."""
+    if not isinstance(entry, ac.Trigger):
+        return None
+    damage = entry.match.event in _DAMAGE
+    if entry.same_as or (entry.role not in (None, 'subject') and not (damage and entry.role == 'recipient')):
+        raise ValueError('Trigger requires a distinct role or earlier result')
+    port = entry.match.as_endpoint()
+    if damage:
+        # A third party can cause another object to deal damage. The graph
+        # reserves source for that third party and dealer for the object.
+        guards = [g.model_copy(update={'slot': 'dealer'}) if g.slot == 'source' else g for g in port.guards]
+    elif (
+        port.event == 'creature-attacks'
+        and port.actor == 'you'
+        and isinstance(ability, ac.TriggeredAbility)
+        and any(_controlled_by_attack_destination(slot) for slot in ability.targets)
+    ):
+        # CR 508.1b. A destination that controls a permanent must itself be
+        # a player. Defending a planeswalker or battle does not qualify.
+        guards = [*port.guards, Guard(bind={'attack_target_kind': 'player', 'attack_target': 'opponent'})]
+    else:
+        return port
+    return Endpoint.model_validate({**port.model_dump(), 'guards': guards})
+
+
+def participant(
+    value: p.Participant | p.ObjectSelection | p.PlayerSelection | p.SpellSelection | p.AbilitySelection,
+    *,
+    trigger: Endpoint | None = None,
+) -> Supply:
+    """Map a selector without confusing the actor with the targeting action's controller."""
+    guards = [g.as_guard() for g in value.guards]
+    if isinstance(value, (p.Player, p.PlayerSelection)):
+        return Supply('player', {'subject': 'player', 'actor': value.player, 'fragment': '', 'guards': guards})
+    compile_fragment(value.fragment)
+    controller = value.controller
+    if isinstance(controller, p.Ref):
+        if (
+            not _controlled_by_attack_destination(value)
+            or not trigger
+            or trigger.event != 'creature-attacks'
+            or trigger.actor != 'you'
+        ):
+            raise ValueError('A controller reference needs a separate player assignment')
+        # The side alone does not identify which opponent was attacked.
+        controller = 'opponent'
+        guards.append(Guard(bind={'object_controller': '$attack_target'}))
+    fields: dict[str, Any] = {
+        'subject': 'deck',
+        'actor': controller or 'either',
+        'fragment': value.fragment,
+        'guards': guards,
+    }
+    if isinstance(value, (p.Object, p.ObjectSelection)):
+        fields.update(origin=value.zone, destination=value.destination, token=value.token, snapshot=value.snapshot)
+    elif isinstance(value, (p.Spell, p.SpellSelection)):
+        fields.update(origin=value.zone)
+    return Supply(value.kind, fields)
+
+
+def selector(supply: Supply) -> Endpoint:
+    """The object controller constrains the chosen object. The actor makes the selection."""
+    fields = supply.fields.copy()
+    fields.pop('destination', None)
+    _require_token(fields)
+    guards = list(fields.get('guards', []))
+    if fields['actor'] != 'either':
+        guards.append(Guard(bind={'object_controller': fields['actor']}))
+    fields.update(actor='you', guards=guards)
+    return Endpoint(event='became-target', **fields)
+
+
+@dataclass
+class Scope:
+    """Mode and roll ownership are checked on every use, including auxiliary roles."""
+
+    names: dict[str, list[Supply]] = field(default_factory=dict)
+    mode: str | None = None
+    row: int | None = None
+
+    def put(self, name: str, values: list[Supply]) -> None:
+        if name in self.names:
+            raise ValueError(f'Duplicate declaration {name}')
+        self.names[name] = values
+
+    def resolve(self, value: p.Ref | p.Participant, kinds: set[str]) -> list[Supply]:
+        if not isinstance(value, p.Ref):
+            values = [participant(value)]
+        else:
+            values = []
+            for name in [value.origin] if isinstance(value.origin, str) else value.origin:
+                options = self.names.get(name)
+                if not options:
+                    raise ValueError(f'Unavailable earlier reference {name}')
+                for option in options:
+                    if (option.mode and option.mode != self.mode) or (option.row and option.row != self.row):
+                        raise ValueError('Reference crosses modes or roll outcomes')
+                    if (value.role or 'subject') != option.role:
+                        raise ValueError(f'Reference needs role {option.role} on {name}')
+                    if value.via:
+                        if name != 'self' or value.via not in ('enchanted', 'equipped'):
+                            raise ValueError(f'Unsupported relationship {value.via} on {name}')
+                        option = Supply(
+                            'object',
+                            {
+                                'subject': 'deck',
+                                'actor': 'either',
+                                'fragment': '',
+                                'origin': 'battlefield',
+                                'guards': [Guard(bind={'attached_to': '$object'})],
+                            },
+                        )
+                    values.append(option)
+        if any(v.kind not in kinds for v in values):
+            raise ValueError('Reference cannot supply the required participant kind')
+        return values
+
+    def single(self, value: p.Ref | p.Participant, kinds: set[str]) -> Supply:
+        values = self.resolve(value, kinds)
+        if len(values) != 1:
+            raise ValueError('Multiple participants cannot fill this single role')
+        return values[0]
+
+
+def route_scope(exported: dict[str, list[Supply]], kind: str, trigger: Endpoint | None) -> Scope:
+    scope = Scope(dict(exported))
+    scope.put('self', [Supply('object', {'subject': 'self', 'actor': 'you', 'fragment': ''})])
+    scope.put('you', [Supply('player', {'subject': 'player', 'actor': 'you', 'fragment': ''})])
+    if kind != 'static':
+        scope.put(
+            'action',
+            [Supply('spell' if kind == 'spell' else 'ability', {'subject': 'self', 'actor': 'you', 'fragment': ''})],
+        )
+    if trigger:
+        player = trigger.subject == 'player'
+        subject = 'player' if player else 'self' if trigger.subject == 'self' else 'deck'
+        participant_kind = (
+            'player'
+            if player
+            else 'spell'
+            if trigger.event in ('spell-cast', 'spell-copied', 'spell-on-stack')
+            else 'object'
+        )
+        # As on a named damage result, a use must identify the recipient.
+        # A generic reference could mean either the dealer or the victim.
+        role = 'recipient' if trigger.event in _DAMAGE else 'subject'
+        fields = {'subject': subject, 'actor': trigger.actor, 'fragment': ''}
+        scope.put('trigger', [Supply(participant_kind, fields, role=role, event=trigger.event)])
+    return scope

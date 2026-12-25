@@ -3,7 +3,7 @@
 import pytest
 
 from pipeline.transforms.strategy.assets import load_assets
-from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.conditional_edges import Ability, Observation, Path, _qualifies, conditional_graph
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end, read
@@ -75,7 +75,7 @@ def test_opposing_source_and_listener_read_one_card_from_their_own_sides(tmp_pat
         Aim=[cast],
         Body=[action(end('draw-a-card', 'player'), trigger=need)],
     )
-    records = materialize_card_edges(cards, backend=author, model_id='example', store_dir=tmp_path)
+    records = replay_card_edges(cards, backend=author, model_id='example', store_dir=tmp_path)
     graph = conditional_graph(cards, records, set(load_assets().events), opposing_targeters=frozenset({0}))
     assert not graph.incomplete and not graph.unresolved
     assert [p.position for p in graph.paths] == [1]
