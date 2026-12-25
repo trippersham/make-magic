@@ -20,7 +20,13 @@ from pipeline.transforms.strategy import (
 )
 from pipeline.transforms.strategy.ability_compiler import Receipt, Routes, continuation_lines, validate_citations
 from pipeline.transforms.strategy.ability_permissions import PermissionEffect
-from pipeline.transforms.strategy.ability_proof import activation_source, check_scope, payment_events, validate_effects
+from pipeline.transforms.strategy.ability_proof import (
+    activation_source,
+    check_scope,
+    payment_events,
+    qualify_participants,
+    validate_effects,
+)
 from pipeline.transforms.strategy.ability_selection import independent_mode, selection_base
 from pipeline.transforms.strategy.branch_coverage import qualify_branch, review_edges
 from pipeline.transforms.strategy.card_rules import Endpoint, payment_bindings
@@ -34,6 +40,7 @@ from pipeline.transforms.strategy.casting_costs import (
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword
+from pipeline.transforms.strategy.library_evidence import qualify_library
 from pipeline.transforms.strategy.mana_rules import ManaProduction, classify
 from pipeline.transforms.strategy.result_references import bind_result
 from pipeline.transforms.strategy.result_table import roll_ranges
@@ -253,6 +260,8 @@ def rule_edges(
 
 class _Graph(Routes):
     """Resolve references against admitted graph edges, scoped to one printed card."""
+
+    independent_prerequisites = True
 
     def __init__(
         self, doc: ac.Extraction, lines: list[str], card: dict, position: int, token_definition: bool, opposing: bool
@@ -480,6 +489,7 @@ class _Graph(Routes):
                 edge = replace(
                     edge,
                     result_index=receipt.effect,
+                    after=receipt.after,
                     selection_id=receipt.slot,
                     player_link=receipt.player_link,
                     from_results=receipt.player_link.selectors if receipt.player_link else edge.from_results,
@@ -533,9 +543,19 @@ class _Graph(Routes):
         valid = set()
         result = []
         for edge in kept:
+            try:
+                if edge.declaration:
+                    edge = qualify_participants(edge)
+                    if edge.counted_exile and not edge.after:
+                        gaps.add(edge.line)
+                edge = qualify_library(edge, result)
+            except ValueError:
+                gaps.add(edge.line)
+                continue
             if edge.payment_id and edge.payment_id in disputed:
                 edge = replace(edge, is_mana_ability=None)
-            if any(ref not in valid for ref in (*edge.from_results, *edge.trigger_from, *edge.dealer_from)):
+            refs = (*edge.from_results, *edge.trigger_from, *edge.dealer_from, *edge.after)
+            if any(ref not in valid for ref in refs):
                 gaps.add(edge.line)
                 continue
             if (

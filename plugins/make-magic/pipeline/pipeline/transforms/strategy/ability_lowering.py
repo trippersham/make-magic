@@ -294,6 +294,42 @@ def _response(value: ev.ResponseOnly, scope: Scope, extra: dict) -> Effect:
     return Effect(response=response, output=port, **extra)
 
 
+def prerequisite(value: ev.Effect, scope: Scope, *, independent: bool) -> tuple[str, ...]:
+    """Resolve success separately from assignment of the result's participant.
+
+    The reader can enforce only the case where the ordinary object receipt
+    already proves success. A direct edge can also require a distinct result.
+    """
+    if not value.after:
+        return ()
+    if len(value.after) != 1:
+        raise ValueError('Multiple ordered prerequisites require a conjunctive join')
+    ref = value.after[0]
+    if ref.via or not isinstance(ref.origin, str):
+        raise ValueError('An ordered prerequisite needs a single named result')
+    if not independent:
+        subject = getattr(value, 'subject', None)
+        if (
+            not isinstance(subject, p.Ref)
+            or ref.origin != subject.origin
+            or subject.via
+            or ref.role not in (None, subject.role)
+            or any(not s.receipt or s.selection for s in scope.resolve(subject, {'object'}))
+        ):
+            raise ValueError('An ordered prerequisite needs an independent receipt')
+        return ()
+
+    # Search names the found object on its primary port. Its subject is
+    # the searcher. A bare damage reference requires the operation itself.
+    options = scope.names.get(ref.origin)
+    if options and (ref.role is None or (ref.role == 'subject' and options[0].event == 'search-library')):
+        ref = ref.model_copy(update={'role': options[0].role})
+    prior = scope.single(ref, {'object'})
+    if not prior.receipt or prior.selection or not prior.event:
+        raise ValueError('Only an earlier result can satisfy an ordered prerequisite')
+    return (prior.receipt,)
+
+
 def lower(
     value: ev.Effect,
     scope: Scope,
@@ -306,19 +342,6 @@ def lower(
     player_link: PlayerLink | None = None,
 ) -> tuple[Effect, tuple[str, ...]]:
     """Only alternatives of the primary role can enter the shared OR receipt list."""
-    if value.after:
-        subject = getattr(value, 'subject', None)
-        if (
-            not isinstance(subject, p.Ref)
-            or not isinstance(subject.origin, str)
-            or len(value.after) != 1
-            or value.after[0].origin != subject.origin
-            or value.after[0].via
-            or subject.via
-            or value.after[0].role not in (None, subject.role)
-            or any(not s.receipt or s.selection for s in scope.resolve(subject, {'object'}))
-        ):
-            raise ValueError('An ordered prerequisite needs an independent receipt')
     if isinstance(value, ev.MissingResult):
         raise ValueError(value.unavailable)
     if isinstance(value, ev.StaticProperty):
@@ -424,7 +447,7 @@ def lower(
                 raise ValueError('Separate counter placer needs its own assignment')
             if value.counter_kind and event == 'counter-placed':
                 guards.append(Guard(bind={'counter_kind': value.counter_kind}))
-            if event == 'counter-placed':
+            if event in ('counter-placed', 'counter-modified'):
                 extra['quantity'] = value.quantity
         if isinstance(value, ev.ManaResult):
             extra.update(symbol=value.symbol, spell_filter=value.spell_filter or '', quantity=value.quantity)

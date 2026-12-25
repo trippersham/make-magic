@@ -412,6 +412,7 @@ def _check_instruction(edge: Branch | Ability) -> None:
         'discover',
         'amass-orcs',
         'counter-placed',
+        'counter-modified',
         'permanent-returned',
         'draw-a-card',
         'lifegain',

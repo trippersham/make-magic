@@ -83,14 +83,17 @@ for _term in ('Banding', 'Fear', 'Hexproof', 'Intimidate', 'Landwalk', 'Protecti
 
 # CR 702.5a. A creature card in a graveyard is a different participant
 # from a creature on the battlefield. A player has no card characteristics.
-_ENCHANT = {
-    'creature': Guard(fragment='t:creature'),
+CONTROLLED_OBJECTS = {
     'creature you control': Guard(fragment='t:creature', bind={'actor': 'you'}),
+    'basic land you control': Guard(fragment='t:basic t:land', bind={'actor': 'you'}),
+    'artifact you control': Guard(fragment='t:artifact', bind={'actor': 'you'}),
+}
+_ENCHANT = {
+    **CONTROLLED_OBJECTS,
+    'creature': Guard(fragment='t:creature'),
     'creature or vehicle': Guard(fragment='t:creature or t:vehicle'),
     'creature with another aura attached to it': Guard(fragment='t:creature', bind={'another_aura': True}),
     'creature card in a graveyard': Guard(fragment='t:creature', bind={'origin': 'graveyard', 'token': False}),
-    'basic land you control': Guard(fragment='t:basic t:land', bind={'actor': 'you'}),
-    'artifact you control': Guard(fragment='t:artifact', bind={'actor': 'you'}),
     'player': None,
 }
 _COLORS = {'white': 'c:w', 'blue': 'c:u', 'black': 'c:b', 'red': 'c:r', 'green': 'c:g'}

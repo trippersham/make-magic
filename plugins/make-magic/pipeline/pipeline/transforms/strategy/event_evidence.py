@@ -96,6 +96,9 @@ class Ability:
     route_index: int | None = None
     # An intrinsic operation can be known without a witness for the affected player.
     unresolved_actor: bool = False
+    # Success of an earlier operation need not select this operation's participant.
+    after: tuple[str, ...] = ()
+    counted_exile: str | None = None
 
     @property
     def printed_result(self) -> ability_events.Effect | None:

@@ -22,6 +22,7 @@ from pipeline.transforms.strategy.ability_lowering import (
     activation_guard,
     declined_payment,
     lower,
+    prerequisite,
     requirements,
 )
 from pipeline.transforms.strategy.ability_resolution import (
@@ -71,6 +72,7 @@ class Receipt(p.Closed):
     on_payment: str | None = None
     trigger_checks: tuple[Guard, ...] = ()
     created_from: tuple[str, ...] = ()
+    after: tuple[str, ...] = ()
     trigger_from: tuple[str, ...] = ()
     player_link: PlayerLink | None = None
     dealer_from: tuple[str, ...] = ()
@@ -429,6 +431,8 @@ def _assignments(scope: Scope, values: list[tuple[int, ev.Effect]]) -> Iterator[
 class Routes(ABC):
     """Keep provisional declarations private until their entire action passes source checks."""
 
+    independent_prerequisites = False
+
     def __init__(self, doc: ac.Extraction, lines: list[str], name: str, *, token_definition: bool):
         self.token_definition = token_definition
         self.doc = doc
@@ -690,6 +694,16 @@ class Routes(ABC):
                 assignment.mode = value.mode
                 assignment.row = n if n in rolls else None
                 extras = {**citation(n, value.mode), **requirements(value)}
+                after = prerequisite(value, assignment, independent=self.independent_prerequisites)
+                # Exported results belong to another action or payment group.
+                # Only the local route owns the ordered effects of this action.
+                for key in after:
+                    prior = receipts.get(key)
+                    if not prior or prior.effect is None:
+                        raise ValueError('Ordered prerequisite crosses action or payment scopes')
+                    supplier = self.doc.abilities[prior.ability].effects[prior.effect]
+                    if supplier.payment and supplier.payment != value.payment:
+                        raise ValueError('Ordered prerequisite needs its original payment')
                 player_link = assignment.player_link(value, moved)
                 checks = _checks(value, a, extras)
                 if checks and not base['trigger']:
@@ -725,6 +739,8 @@ class Routes(ABC):
                         player_link=player_link,
                     )
                 output = effect.output
+                if after and not output:
+                    raise ValueError('An ordered prerequisite requires an executable output')
                 dealer = output.dealer_from if isinstance(output, DealerEndpoint) else ()
                 self.check(selection_base(a, value.mode, base), effect, number)
                 owner, source_ordinal = self.owners.get((index, ordinal), (index, ordinal))
@@ -736,6 +752,7 @@ class Routes(ABC):
                         effect=source_ordinal,
                         trigger_checks=checks,
                         created_from=links,
+                        after=after,
                         player_link=player_link,
                         dealer_from=dealer,
                     ),

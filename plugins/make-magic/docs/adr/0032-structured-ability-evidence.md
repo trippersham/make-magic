@@ -73,9 +73,34 @@ Resolve dependent creation routes until no new controller is supported.
 An isolated cycle supplies no starting evidence. Deck order has no bearing
 on the outcome.
 
+### Result dependencies in direct construction
+
+Use a named reference when the later result selects the same card. Use
+`after` when a later result requires an earlier operation to succeed but
+can apply to another object. A route can require one earlier named object
+result in the same action, mode and payment scope. Several alternatives
+for the same object still use the existing selection mechanism. Leave
+ambiguous or unsupported dependencies unresolved.
+
+An exile can move any card while only creatures exiled by that action
+count toward a subsequent benefit. Apply the printed type restriction
+to the witness for the benefit. Keep the broader exile available to other
+listeners. A missing reference cannot authorize that benefit. Do not
+compute how many cards moved or how much excess damage was dealt.
+
+Keep a library owner's identity separate from control after a move.
+A verified top-library operation can constrain the owner and the acting
+player. A permission restricted to cards exiled by this source requires
+its own named selection or a unique admitted exile on the same source.
+
+A player receiving rad, experience or energy counters can supply both
+a named Event and a generic placement. Both ports retain one Ability
+identity, the same restrictions and the declared quantity when present.
+Neither an object counter nor a poison counter establishes a player loss.
+
 ## Migration limits
 
-The persisted input is the typed declaration. Derivation version 19
+The persisted input is the typed declaration. Derivation version 20
 reuses extraction version 17. Choose the builder once per process
 with `MAKE_MAGIC_GRAPH_BUILDER`. An unknown value is an error.
 

@@ -44,6 +44,7 @@ from pipeline.transforms.strategy.event_evidence import Observation as Observati
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
+from pipeline.transforms.strategy.named_counters import PLAYER_COUNTERS, declared_counter_kind, placement_alias
 from pipeline.transforms.strategy.selected_face import select_face
 from pipeline.transforms.strategy.targeting import (
     Targeting,
@@ -367,6 +368,8 @@ def _qualifies(
 ) -> bool | None:
     """Use one witness for both ends. Either denotes a domain of possible actors."""
     out, need = path.producer, path.listener
+    if not receipts and any(a.after or a.counted_exile for a in (path.source, path.target)):
+        return None
     if path.source.trigger_from and (not receipts or not receipts.triggers.allows(path.source, path.participant)):
         return False
     if receipts and any(
@@ -463,6 +466,9 @@ def _qualifies(
                 facts['cast'] = compile_fragment('-t:land')(subject)
             elif out.subject == 'created' or out.is_battlefield_entry or out.event in _FACE_DOWN:
                 facts['cast'] = False
+        # A typed placement constrains the producer as well as the listener.
+        if path.source.declaration and (out.event == 'counter-placed' or out.event in PLAYER_COUNTERS):
+            facts['counter_kind'] = path.source.counter_kind
         if 'tapped' in occurrence:
             facts['tapped'] = occurrence['tapped']
         if linked:
@@ -645,6 +651,8 @@ def _qualifies(
                 None if path.targeting and path.target.unqualified_target else True,
                 None if path.source.unresolved_actor and out is path.source.output else True,
                 selected,
+                receipts.prerequisite(path.source, cards) if receipts else True,
+                receipts.prerequisite(path.target, cards) if receipts else True,
                 trigger_target,
                 support,
                 before,
@@ -696,6 +704,9 @@ def _self_entry(trigger: Endpoint | None, card: dict) -> Endpoint | None:
 def _counter_kind(branch: Branch | Ability, card: dict, evidence: str) -> str | None:
     from pipeline.transforms.strategy import corpus_actions, corpus_properties, corpus_spells, corpus_triggers
 
+    declared = declared_counter_kind(branch) if isinstance(branch, Ability) else None
+    if isinstance(branch, Ability) and branch.declaration and branch.output and branch.output.subject == 'player':
+        return declared
     counter = None
     if branch.output and branch.output.event == 'counter-placed':
         counter = (
@@ -708,7 +719,9 @@ def _counter_kind(branch: Branch | Ability, card: dict, evidence: str) -> str | 
             or corpus_properties.COUNTER_KINDS.get(branch.keyword_rule or '')
             or counter
         )
-    return counter
+    # Keep deterministic object evidence authoritative. A conflicting declaration
+    # still has to pass its own kind guard on the producer.
+    return counter or declared
 
 
 def _extend_direct(
@@ -1009,6 +1022,8 @@ class CompiledGraph:
             if result.player_link:
                 primary = result.player_link.role
             roles[primary] = tuple(self._results.get(_result_key(result, ref)) for ref in result.from_results)
+        if result.after:
+            roles['after'] = tuple(self._results.get(_result_key(result, ref)) for ref in result.after)
         if refs := result.dealer_from:
             selectors = (self._results.get(_result_key(result, ref)) for ref in refs)
             roles['dealer'] = tuple(a if a and _dealer_target(result, a) else None for a in selectors)
@@ -1192,6 +1207,8 @@ def compile_graph(
         if ref.output and ref.keyword_rule != 'ward' and not ref.response:
             supplies.append((ref, ref.output))
             # Secondary ports describe the same action and retain its object and price.
+            if direct and (alias := placement_alias(ref)):
+                supplies.append((ref, alias))
             if ref.output.event == 'search-library' and ref.output.subject == 'deck' and ref.output.origin == 'library':
                 supplies.append((ref, _searcher(ref.output)))
             if ref.output.event == 'mana-doubled':
@@ -1379,9 +1396,11 @@ def _traverse(
     ]
     # A later action can consume a token even if no card listens for its
     # creation. Prove those routes first, independent of deck ordering.
-    pending: dict[AbilityKey, set[str]] = {k: set() for k, a in makers.items() if a.trigger_from or a.player_link}
+    pending: dict[AbilityKey, set[str]] = {
+        k: set() for k, a in makers.items() if a.trigger_from or a.player_link or a.after
+    }
     selections: dict[_ResultKey, _Receipt | None] = {
-        _result_key(a, branch): None for a in abilities for branch in (*a.from_results, *a.dealer_from)
+        _result_key(a, branch): None for a in abilities for branch in (*a.from_results, *a.dealer_from, *a.after)
     }
     if pending:
         linked = {e: [(a, p) for a, p in pairs if a.trigger_from] for e, pairs in consumers.items()}
@@ -1397,6 +1416,11 @@ def _traverse(
             if count == sum(map(len, pending.values())):
                 break
     receipts = _Receipts(selections, creators=pending)
+    if any(a.after for a in abilities):
+        # A native input can precede the listener's prerequisite in deck order.
+        # Prove local results without requiring a listener for each supplier.
+        for _ in _joins(deck, rules, {}, receipts, None):
+            pass
     deferred_grants = any(grant.from_results for grant in grants)
     pending_entries = []
     for bound, subject, result, evidence in _joins(deck, rules, consumers, receipts, player):
@@ -1565,6 +1589,32 @@ class _Receipts:
     selections: dict[_ResultKey, _Receipt | None]
     triggers: TriggerWitnesses = field(default_factory=TriggerWitnesses)
     creators: dict[AbilityKey, set[str]] = field(default_factory=dict)
+
+    def prerequisite(self, ability: Ability, cards: list[dict]) -> bool | None:
+        """Require a successful earlier operation without reusing its participant."""
+        if not ability.after:
+            return None if ability.counted_exile else True
+        receipt = self.selections.get(_result_key(ability, ability.after[0]))
+        if receipt is None:
+            return None
+        if ability.action_id is None or receipt.source.action_id != ability.action_id:
+            return False
+        condition = ability.counted_exile
+        if condition and (not receipt.source.output or receipt.source.output.event != 'card-exiled'):
+            return False
+        unknown = False
+        for participant, matches in receipt.matches.items():
+            if condition:
+                if participant[0] != 'printed':
+                    continue
+                eligible = compile_fragment(condition)(cards[participant[1]])
+                if eligible is not True:
+                    unknown |= eligible is None
+                    continue
+            if any(m.eligible for m in matches):
+                return True
+            unknown |= any(m.eligible is None for m in matches)
+        return None if unknown else False
 
 
 def _direct_selection(path: Path) -> bool | None:

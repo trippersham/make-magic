@@ -77,7 +77,7 @@ EXTRACTION_VERSION: int = 17
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 19
+DERIVATION_VERSION: int = 20
 
 
 @dataclass(frozen=True)

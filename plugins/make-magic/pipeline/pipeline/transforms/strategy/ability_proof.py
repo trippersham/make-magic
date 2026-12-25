@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy.bindings import Guard
@@ -16,10 +17,12 @@ from pipeline.transforms.strategy.card_rules import (
 )
 from pipeline.transforms.strategy.casting_costs import CastingKind
 from pipeline.transforms.strategy.corpus_rules import _printed
+from pipeline.transforms.strategy.fragments import _CARD_TYPES, _tokens
 from pipeline.transforms.strategy.mana_rules import SourceKind
 from pipeline.transforms.strategy.token_rules import Cost
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.event_evidence import Ability
     from pipeline.transforms.strategy.instructions import Effect
 
 
@@ -164,6 +167,70 @@ def check_targets(
             continue
         if responds and effect.output.event == 'became-target':
             raise ValueError('The responder selects the stack object, not its target')
+
+
+def qualify_participants(edge: Ability) -> Ability:
+    """Check the precise source clause of a resolved declaration, including reflexive triggers."""
+    body = _printed(edge.source_clause or edge.evidence).partition('"')[0].casefold()
+    _check_participants(body, edge.trigger, edge.output)
+    if (
+        edge.output
+        and edge.output.event == 'token-created'
+        and 'its controller creates ' in body
+        and (not edge.player_link or edge.player_link.role not in ('controller', 'controller-before-move'))
+    ):
+        raise ValueError('Creator must refer to the earlier controller')
+    if fragment := _counted_exile(body, edge.output):
+        return replace(edge, counted_exile=fragment)
+    return edge
+
+
+def _check_participants(body: str, trigger: Endpoint | None, result: Endpoint | None) -> None:
+    """Veto widened declarations for unambiguous printed slots. Never synthesize a target."""
+    from pipeline.transforms.strategy.corpus_properties import CONTROLLED_OBJECTS
+
+    header = body.partition(',')[0]
+    if trigger and trigger.event == 'spell-cast':
+        for suffix, zone in (
+            (' from your hand', 'hand'),
+            (' from your graveyard', 'graveyard'),
+            (' from exile', 'exile'),
+        ):
+            if header.endswith(suffix) and trigger.origin != zone:
+                raise ValueError('The observed spell must be cast from the cited zone')
+    if not result:
+        return
+    if trigger and trigger.event == 'counter-placed' and result.event == 'counter-modified':
+        subject = trigger
+        descriptor = header.partition(' would be put on a ')[2]
+    elif result.event == 'counter-placed' and body.count('target ') == 1:
+        subject = result
+        descriptor = body.removesuffix('.').partition(' on target ')[2]
+    else:
+        return
+    required = CONTROLLED_OBJECTS.get(descriptor)
+    if required:
+        # Compare simple type conjunctions using the graph's fragment vocabulary.
+        terms = {t.replace('type:', 't:') for t in _tokens(subject.fragment) if t not in ('(', ')')}
+        if subject.actor != required.bind['actor'] or terms != set(required.fragment.split()):
+            raise ValueError('Counter recipient must preserve the printed controller and card type')
+
+
+def _counted_exile(body: str, output: Endpoint | None) -> str | None:
+    """Restrict a placement witness, never the exile itself or the number of counters.
+
+    This check can only withhold a path. The author must supply both the
+    action and the relationship. A citation alone cannot bind a result.
+    """
+    if not output or output.event != 'counter-placed':
+        return None
+    noun, marker, _ = body.partition(' cards exiled this way')
+    if not marker or 'equal to the number of ' not in noun:
+        return None
+    kind = noun.rpartition('equal to the number of ')[2]
+    if kind not in _CARD_TYPES:
+        raise ValueError('Unsupported restriction on the counted cards')
+    return 't:' + kind
 
 
 def check_response(
