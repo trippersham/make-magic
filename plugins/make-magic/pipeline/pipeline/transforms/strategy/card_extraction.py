@@ -20,6 +20,7 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Extraction
 from pipeline.transforms.strategy.corpus_rules import event_kinds
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
+from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.instruction_recovery import Envelope, recover, review
 from pipeline.transforms.strategy.instruction_schema import validate_response, validator
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
@@ -176,6 +177,7 @@ def _materialize(
     replay_branches: bool,
     archived: bool,
 ) -> CardRecord:
+    direct = direct_enabled() and not archived
     incompatible = False
     try:
         record = machine_vocab.read_card(path) if path.exists() else None
@@ -193,7 +195,10 @@ def _materialize(
         if record.lines and structured == archived:
             raise ValueError('Use an isolated store for archived instructions')
         if not force and fresh(record, data) and record.replayed_branches == replay_branches:
-            record.extraction.validate_source(data['lines'], set(load_assets().events) | EXTRA_EVENTS)
+            if direct:
+                record.direct_evidence()
+            else:
+                record.extraction.validate_source(data['lines'], set(load_assets().events) | EXTRA_EVENTS)
             return record
 
     lines = data['lines']
@@ -227,13 +232,15 @@ def _materialize(
         replayed_branches=replay_branches,
     )
     if isinstance(result, ability_contract.Extraction):
-        validated = record.extraction
-        validated.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
-        if (
-            previous is not None
-            and fresh(previous, data)
-            and (validated.unsupported or (not record.has_results and previous.has_results))
-        ):
+        if direct:
+            edges, gaps = record.direct_evidence()
+            has_results = bool(edges)
+        else:
+            validated = record.extraction
+            validated.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
+            gaps = set(validated.unsupported)
+            has_results = bool(validated.branches)
+        if previous is not None and fresh(previous, data) and (gaps or (not has_results and previous.has_results)):
             raise ValueError('Incomplete evidence cannot replace the current record')
 
     # Publish all branches together, including removal of obsolete branches. A

@@ -75,12 +75,22 @@ on the outcome.
 
 ## Migration limits
 
-The persisted input is the typed declaration. The reader resolves local
-references before expanding shared rules. Archived instructions resolve
-their own names separately. Both paths use the same action validators and
-intermediate Branch rows. Custom token definitions still serialize local
-instructions for the holder catalog. An unrepresentable dependency must
-leave a gap, including on a token.
+The persisted input is the typed declaration. Derivation version 19
+reuses extraction version 17. Choose the builder once per process
+with `MAKE_MAGIC_GRAPH_BUILDER`. An unknown value is an error.
+
+- `reader` (default) projects declarations through the instruction reader.
+  Use this setting for archived instruction records as well.
+- `direct` binds typed declarations to graph edges. It skips the intermediate
+  Action and Branch records, including during token expansion. A legacy
+  instruction record has no typed declaration and cannot use this path.
+  Unset the variable to replay the same typed cache through the reader.
+
+Both paths resolve references, check source evidence and apply shared
+mechanical rules. A result can still use the common Effect and Endpoint
+values during binding. The direct path retains the source declaration on
+the graph. An unrepresentable dependency must leave a gap, including on a
+token. An unresolved edge cannot authorize a downstream interaction.
 
 Replay identical answers to detect reader losses. A wider schema cannot
 recover a missing reference from prose. Test edited declarations separately

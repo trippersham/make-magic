@@ -1,0 +1,578 @@
+"""Bind a typed declaration directly to final, position-specific graph evidence.
+
+Participant assignments are shared with the archived projection. A route publishes
+its edges together, so a missing payment cannot leave behind a free outcome.
+Only intrinsic source evidence belongs in the persistent card store.
+"""
+
+from dataclasses import replace
+
+from pipeline.transforms.strategy import (
+    ability_contract as ac,
+)
+from pipeline.transforms.strategy import (
+    ability_events as ev,
+)
+from pipeline.transforms.strategy import (
+    card_rules,
+    corpus_rules,
+    earthbend,
+)
+from pipeline.transforms.strategy.ability_compiler import Receipt, Routes, continuation_lines, validate_citations
+from pipeline.transforms.strategy.ability_permissions import PermissionEffect
+from pipeline.transforms.strategy.ability_proof import activation_source, check_scope, payment_events, validate_effects
+from pipeline.transforms.strategy.ability_selection import independent_mode, selection_base
+from pipeline.transforms.strategy.branch_coverage import qualify_branch, review_edges
+from pipeline.transforms.strategy.card_rules import Endpoint, payment_bindings
+from pipeline.transforms.strategy.casting_costs import (
+    CastingCost,
+    ModeCost,
+    casting_scope,
+    mana_symbols,
+    symbolic_payment,
+)
+from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.instructions import Effect
+from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword
+from pipeline.transforms.strategy.mana_rules import ManaProduction, classify
+from pipeline.transforms.strategy.result_references import bind_result
+from pipeline.transforms.strategy.result_table import roll_ranges
+from pipeline.transforms.strategy.targeting import relative
+from pipeline.transforms.strategy.token_rules import Cost, TokenSpec
+
+
+def _price(base: dict, effects: list[Effect], lines: list[str], name: str, keyword: str | None, *, declared: bool):
+    """Corroborate the price at its own source before projecting any result."""
+    cost: Cost | None = base.get('cost')
+    bindings = None
+    header = base['line']
+    if cost and cost.mana:
+        mana_symbols(cost.mana)
+    if base.get('kind') == 'activated' and declared:
+        clause = activation_source(header, base.get('source_clause'), cost, lines)
+        text = clause or lines[header - 1].rpartition(' | ')[2]
+        bindings = payment_bindings(text.partition(':')[0], cost, source_name=name)
+        if not bindings:
+            raise ValueError('Unverified activation payment')
+    if cost and cost.additional and base.get('sacrifice_token') is None and not base.get('sacrifice_guards'):
+        ports = [symbolic_payment(cost, base.get('casting'), effects, base.get('targets'))]
+    else:
+        ports = payment_events(
+            cost,
+            keyword,
+            bindings=bindings,
+            sacrifice_token=base.get('sacrifice_token'),
+            sacrifice_guards=base.get('sacrifice_guards', ()),
+        )
+    if cost and base.get('sacrifice_token') is not None:
+        cost = cost.model_copy(update={'sacrifice_token': base['sacrifice_token']})
+    casting = None
+    if kind := base.get('casting'):
+        scope = casting_scope(lines)
+        if any(not e.line or e.line <= header or scope.get(e.line) != header for e in effects):
+            raise ValueError('Result outside this casting payment')
+        modes = tuple(
+            dict.fromkeys(
+                ModeCost(mode=e.mode, line=e.line, cost=e.mode_cost)
+                for e in effects
+                if e.mode and e.line and e.mode_cost
+            )
+        )
+        casting = CastingCost(kind=kind, line=header, cost=cost, modes=modes)
+        casting.validate_source(lines, scope)
+    return cost, casting, ports, bindings
+
+
+def _mana(base: dict, effects: list[Effect]) -> bool | None:
+    trigger = base.get('trigger')
+    event = trigger.event if trigger else None
+    produces = any(e.output and e.output.event == 'mana-produced' for e in effects)
+    if produces and event == 'spell-on-stack':
+        raise ValueError('A selected spell cannot supply a mana trigger')
+    return classify(
+        base.get('kind'),
+        produces=produces,
+        targets=base.get('targets'),
+        moves_library=base.get('moves_library'),
+        trigger_event=event,
+        from_mana_activation=bool(
+            trigger and event == 'ability-activated' and any(g.bind.get('mana_ability') is True for g in trigger.guards)
+        ),
+    )
+
+
+def _emit(
+    base: dict,
+    effects: list[Effect],
+    lines: list[str],
+    card: dict,
+    position: int,
+    number: int,
+    *,
+    keyword: str | None = None,
+    occurrence: int = 1,
+    declaration: ac.Ability | None = None,
+) -> list[Ability]:
+    """Materialize payment and result Events on the same holder and source identity."""
+    if not effects:
+        raise ValueError('No verified result')
+    line = base['line']
+    kind = base.get('kind')
+    trigger = base.get('trigger')
+    cost, casting, ports, bindings = _price(
+        base, effects, lines, card['name'], keyword, declared=declaration is not None
+    )
+    prefix = f'instruction-{number}'
+    rows = roll_ranges(lines, line)
+    conditions = tuple(base.get('conditions', ()))
+    required = (base['requires'],) if base.get('requires') else ()
+    unspecified = bool(
+        trigger
+        and trigger.event == 'became-target'
+        and not keyword
+        and not any('targeting_kind' in g.bind for g in trigger.guards)
+    )
+    shared = Ability(
+        card['name'],
+        position,
+        line,
+        prefix,
+        lines[line - 1],
+        card.get('oracle_id'),
+        trigger=trigger,
+        conditions=conditions,
+        cost=cost,
+        payment_id=(position, number) if cost else None,
+        action_id=(position, number),
+        keyword_rule=keyword,
+        kind=kind,
+        occurrence=occurrence,
+        is_mana_ability=_mana(base, effects),
+        source_clause=base.get('source_clause'),
+        casting=casting,
+        base_mana=card.get('mana_cost') if casting else None,
+        requires=required,
+        unqualified_target=unspecified and bool(conditions),
+    )
+    only_payment = ports and not trigger and effects == [Effect(output=None, conditions=effects[0].conditions)]
+    pay_conditions = conditions + (tuple(effects[0].conditions) if only_payment else ())
+    if cost and cost.additional:
+        pay_conditions += (cost.additional.condition,)
+    edges = [
+        replace(
+            shared,
+            branch=f'{prefix}-pay-{i}',
+            output=port,
+            conditions=pay_conditions,
+            quantity=bindings.return_count if bindings and port.event == 'permanent-returned' else None,
+        )
+        for i, port in enumerate(ports, 1)
+    ]
+    if only_payment:
+        return edges
+    for i, e in enumerate(effects, 1):
+        local = selection_base(declaration, e.mode, base) if declaration else base
+        n = e.line or line
+        payment = e.mode_cost or cost
+        if e.sacrifice_filter:
+            if not payment or payment.sacrifice is None:
+                raise ValueError('A conditional result needs a sacrifice')
+            fragment = f'({payment.sacrifice}) ({e.sacrifice_filter})' if payment.sacrifice else e.sacrifice_filter
+            payment = Cost.model_validate({**payment.model_dump(), 'sacrifice': fragment})
+        if e.symbol == 'produced-type' and (not trigger or trigger.event != 'mana-produced'):
+            raise ValueError('A dependent mana type needs the original mana Event')
+        marker = (
+            e.output
+            if (
+                not keyword
+                and kind in ('activated', 'loyalty')
+                and e.output
+                and e.output.event == 'ability-activated'
+                and e.output.subject == 'self'
+            )
+            else None
+        )
+        edge = replace(
+            shared,
+            line=n,
+            evidence=lines[n - 1],
+            branch=f'{prefix}-effect-{i}',
+            ability_line=line if n != line and (e.mode or casting or rows) else None,
+            roll_range=rows.get(n),
+            activation=marker,
+            output=earthbend.selector() if e.earthbend else None if marker else e.output,
+            payment_id=(position, number) if payment else None,
+            cost=payment,
+            conditions=(*conditions, *e.conditions),
+            targets=local.get('targets'),
+            single_target=local.get('single_target'),
+            target_player=local.get('target_player'),
+            response=e.response,
+            mode=e.mode,
+            relation=e.relation if isinstance(e.relation, str) else None,
+            property_name=e.property,
+            investigate=e.investigate,
+            rule=e.rule,
+            token_card=e.token_card,
+            permission=e.permission if isinstance(e, PermissionEffect) else None,
+            added_ability=e.added_ability,
+            requires=(*required, e.requires) if e.requires else required,
+            unqualified_target=shared.unqualified_target
+            or bool(unspecified and e.conditions and trigger and not trigger.guards),
+            mana=e.mana,
+            production=ManaProduction(symbol=e.symbol, spell_filter=e.spell_filter) if e.symbol else None,
+            quantity=e.quantity,
+            tapped=e.tapped,
+        )
+        edges.extend(earthbend.expand(edge) if e.earthbend else [edge])
+    return edges
+
+
+def rule_edges(
+    row: dict,
+    lines: list[str],
+    card: dict,
+    position: int,
+    number: int,
+    *,
+    keyword: str | None = None,
+    occurrence: int = 1,
+) -> list[Ability]:
+    """Shared, source-verified rule templates provide literal ports and prices."""
+    base = dict(row)
+    effects = [Effect.model_validate(e) for e in base.pop('effects')]
+    if base.get('cost'):
+        base['cost'] = Cost.model_validate(base['cost'])
+    if base.get('trigger'):
+        base['trigger'] = Endpoint.model_validate(base['trigger'])
+    edges = _emit(base, effects, lines, card, position, number, keyword=keyword, occurrence=occurrence)
+    for edge in edges:
+        card_rules.validate_edge(edge, lines)
+    return edges
+
+
+class _Graph(Routes):
+    """Resolve references against admitted graph edges, scoped to one printed card."""
+
+    def __init__(
+        self, doc: ac.Extraction, lines: list[str], card: dict, position: int, token_definition: bool, opposing: bool
+    ):
+        super().__init__(doc, lines, card['name'], token_definition=token_definition)
+        self.card = card
+        self.position = position
+        self.opposing = opposing
+        self.edges: list[Ability] = []
+        self.actions: dict[tuple[int, int], int] = {}
+        self.verified_offer: ac.StaticAbility | None = None
+        self.headers: set[int] = set()
+        self.commands: dict[int, list[Endpoint | None]] = {}
+        self.keywords: dict[int, set[str]] = {}
+        self.rolls = {row: header for header in range(1, len(lines) + 1) for row in roll_ranges(lines, header)}
+
+    def prepare(self, a: ac.Ability) -> ac.Ability:
+        from pipeline.transforms.strategy import direct_cost
+        from pipeline.transforms.strategy.direct_participants import participants
+
+        self.verified_offer = direct_cost.validate(a, self.lines[a.line - 1])
+        return self.verified_offer or participants(a)
+
+    def check_price(self, a: ac.Ability, paid: ac.Payment, cost: Cost) -> None:
+        # Only the exact offer that supplied this selector owns its verified price.
+        if a is not self.verified_offer:
+            super().check_price(a, paid, cost)
+
+    def custom(self, token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
+        from pipeline.transforms.strategy.direct_tokens import custom
+
+        return custom(token)
+
+    def creator(self, a: ac.TriggeredAbility) -> str:
+        ref = a.created_by
+        if not ref or not isinstance(ref.origin, str) or ref.via or ref.role not in (None, 'action'):
+            raise ValueError('Missing creator for a delayed trigger')
+        candidates = [
+            b.branch
+            for b in self.edges
+            if b.line == a.line
+            and b.output
+            and b.result_index is not None
+            and isinstance(b.declaration, ac.SpellAbility)
+            and b.declaration.id == ref.origin
+            and b.declaration.line == a.line
+            and not (
+                b.cost or b.mode or b.conditions or b.requires or b.declaration.choices or b.declaration.additional
+            )
+        ]
+        if len(candidates) != 1:
+            raise ValueError('No unique admitted spell result for this delayed trigger')
+        return candidates[0]
+
+    def keyword(self, line: int, use: KeywordUse) -> None:
+        cited = self.keywords.setdefault(line, set())
+        clause = (use.clause or '').casefold()
+        if clause in cited or any(e.line == line and not e.keyword_rule for e in self.edges):
+            raise ValueError('Duplicate or conflicting keyword citation')
+        if use.clause:
+            rows = corpus_rules.resolve(use.name, use.clause, line, self.lines[line - 1])
+        else:
+            rows = [(1, use.resolve(line, self.lines))]
+        edges = []
+        for ordinal, (occurrence, row) in enumerate(rows):
+            if row['line'] != line or row.get('keyword'):
+                raise ValueError('Invalid keyword expansion')
+            edges.extend(
+                rule_edges(
+                    {**row, 'source_clause': use.clause},
+                    self.lines,
+                    self.card,
+                    self.position,
+                    self.number + 1 + 128 * ordinal,
+                    keyword=use.name,
+                    occurrence=occurrence,
+                )
+            )
+        self.edges.extend(edges)
+        cited.add(clause)
+
+    def check(self, base: dict, effect: Effect, number: int) -> None:
+        n = effect.line or base['line']
+        if base['line'] in self.rolls or self.rolls.get(n, base['line']) != base['line']:
+            raise ValueError('A roll outcome needs its own header')
+        if (
+            n != base['line']
+            and not (effect.mode or base.get('casting') or n in self.rolls)
+            and n not in continuation_lines(base['line'], base.get('kind'), bool(base.get('cost')), {n}, self.lines)
+        ):
+            raise ValueError('Separate ability cannot supply this effect')
+        if effect.property and not (effect.conditions and corpus_rules.replacement(self.lines[n - 1], effect.property)):
+            raise ValueError('Unverified damage replacement')
+        if effect.investigate and not corpus_rules.investigate_command(self.lines[n - 1]):
+            raise ValueError('Missing printed Investigate command')
+        if effect.token_card:
+            effect.token_card.validate_source(self.lines[n - 1], unsupported=False)
+        validate_effects(base, [effect], self.lines)
+
+    def commit(self, base: dict, effects: list[Effect], receipts: dict[str, Receipt]) -> None:
+        from pipeline.transforms.strategy import ability_proof
+
+        line = base['line']
+        kind = base.get('kind')
+        cost = base.get('cost')
+        refs = {e.line for e in effects if e.line}
+        ability_proof.validate_payment(
+            line,
+            kind,
+            cost,
+            base.get('casting'),
+            base.get('trigger'),
+            base.get('conditions', ()),
+            base.get('targets'),
+            base.get('single_target'),
+            base.get('target_player'),
+            effects,
+        )
+        ability_proof.validate_citations(
+            line,
+            effects,
+            self.lines,
+            base.get('casting'),
+            roll_ranges(self.lines, line),
+            continuation_lines(line, kind, bool(cost or base.get('casting')), refs, self.lines),
+        )
+        if (
+            not base.get('casting')
+            and not base.get('trigger')
+            and kind in (None, 'spell')
+            and self.casts.keys() & {line, *refs}
+        ):
+            raise ValueError('Missing casting payment')
+        owner = next(iter(receipts.values()))
+        source = self.doc.abilities[owner.ability]
+        number = self.number + 1
+        key = (owner.ability, owner.route)
+        action = self.actions.get(key, number)
+        check_scope(
+            base['line'],
+            base.get('kind'),
+            base.get('source_clause'),
+            base.get('missing_trigger'),
+            base.get('trigger'),
+            base.get('cost'),
+            effects,
+            self.lines,
+            [g.line for g in self.gaps],
+        )
+        validate_effects(base, effects, self.lines)
+        commands = (
+            set()
+            if base.get('source_clause')
+            else earthbend.check_command(line, effects, base.get('trigger'), self.lines, self.commands)
+        )
+        if any(e.earthbend for e in effects):
+            earthbend.validate_effects(
+                base['line'],
+                base.get('kind'),
+                base.get('cost'),
+                effects,
+                self.lines,
+                source_clause=base.get('source_clause'),
+                trigger=base.get('trigger'),
+                conditions=base.get('conditions', ()),
+            )
+        if base.get('kind') in ('activated', 'loyalty') and any(
+            b.line == base['line']
+            and b.source_clause == base.get('source_clause')
+            and b.kind in ('activated', 'loyalty')
+            for b in self.edges
+        ):
+            raise ValueError('An activation must share its payment')
+        edges = _emit(base, effects, self.lines, self.card, self.position, number, declaration=source)
+        pending = []
+        inherited = set()
+        for edge in edges:
+            receipt = receipts.get(edge.branch)
+            origin = receipt or owner
+            ability = self.doc.abilities[origin.ability]
+            edge = replace(
+                edge,
+                declaration=ability,
+                route_index=origin.route,
+                trigger_from=origin.trigger_from,
+                occurrence=ability.occurrence,
+                action_id=(self.position, action),
+                source_clause=ability.source_clause or edge.source_clause,
+            )
+            if owner.on_payment:
+                if receipt:
+                    edge = replace(edge, cost=None, payment_id=None)
+                else:
+                    edge = replace(edge, conditions=(*edge.conditions, owner.on_payment))
+            if receipt:
+                if (
+                    isinstance(ability, ac.SpellAbility)
+                    and ability.additional
+                    and ability.additional.optional
+                    and (receipt.effect is None or not ability.effects[receipt.effect].payment)
+                ):
+                    edge = replace(edge, cost=None, payment_id=None)
+                if receipt.trigger_checks:
+                    assert edge.trigger
+                    trigger = Endpoint.model_validate(
+                        {**edge.trigger.model_dump(), 'guards': [*edge.trigger.guards, *receipt.trigger_checks]}
+                    )
+                    edge = replace(edge, trigger=trigger)
+                if (
+                    edge.relation == 'same'
+                    and edge.output
+                    and edge.output.event == 'permanent-returned'
+                    and not edge.output.origin
+                    and edge.trigger
+                    and edge.trigger.event in ('creature-becomes-blocked', 'creature-attacks', 'became-tapped', 'untap')
+                ):
+                    # A return of this very permanent starts on the battlefield.
+                    edge = replace(
+                        edge, output=edge.output.model_copy(update={'origin': 'battlefield', 'destination': 'hand'})
+                    )
+                if links := receipt.created_from:
+                    edge = bind_result(edge, links, all(k in inherited for k in links), self.lines)
+                if edge.relation == 'same':
+                    inherited.add(edge.branch)
+                edge = replace(
+                    edge,
+                    result_index=receipt.effect,
+                    selection_id=receipt.slot,
+                    player_link=receipt.player_link,
+                    from_results=receipt.player_link.selectors if receipt.player_link else edge.from_results,
+                )
+            card_rules.validate_edge(edge, self.lines)
+            pending.append(qualify_branch(edge, edge.evidence))
+        card_rules.validate_sources(
+            pending, self.lines, self.events, {line}, set(self.doc.ignored), {g.line for g in self.gaps}
+        )
+        if any(e.line != base['line'] for e in pending):
+            self.headers.add(base['line'])
+        for n in commands:
+            self.commands.setdefault(n, []).append(base.get('trigger'))
+        self.actions[key] = action
+        self.edges.extend(pending)
+
+    def finish(self) -> tuple[list[Ability], set[int]]:
+        """A surviving result can only refer to other surviving results, in source order."""
+        gaps = {g.line for g in self.gaps}
+        ignored = set(self.doc.ignored)
+        gaps.update(earthbend.commands(self.lines) - self.commands.keys())
+        for n in ignored | self.keywords.keys():
+            if (n in ignored and missed_keyword(self.lines[n - 1])) or corpus_rules.printed_members(
+                self.lines[n - 1]
+            ) - self.keywords.get(n, set()):
+                gaps.add(n)
+        covered = ignored | self.headers | {b.line for b in self.edges}
+        gaps.update(set(range(1, len(self.lines) + 1)) - covered)
+        if ignored.intersection(b.line for b in self.edges):
+            raise ValueError('An ignored line cannot supply an Event')
+        edges, gaps = review_edges(self.edges, self.lines, gaps)
+        entries = {key for e in edges if e.output and e.output.is_battlefield_entry for key in e.from_results}
+        partial = set()
+        for e in edges:
+            if (
+                isinstance(search := e.printed_result, ev.SearchResult)
+                and search.found
+                and search.found.destination == 'battlefield'
+                and e.branch not in entries
+            ):
+                gaps.add(e.line)
+            receipt = self.evidence.get(e.branch)
+            if receipt and e.declaration:
+                triggers = self.partial_triggers.get(receipt.ability)
+                if (triggers and all(g in triggers for g in self.gaps if g.line == e.declaration.line)) or (
+                    e.mode and e.ability_line == e.declaration.line and independent_mode(e.declaration, self.lines)
+                ):
+                    partial.add(e.branch)
+        disputed = {e.payment_id for e in edges if e.kind == 'activated' and (e.line in gaps or e.ability_line in gaps)}
+        kept = card_rules.supported_edges(edges, self.lines, gaps, partial=partial)
+        valid = set()
+        result = []
+        for edge in kept:
+            if edge.payment_id and edge.payment_id in disputed:
+                edge = replace(edge, is_mana_ability=None)
+            if any(ref not in valid for ref in (*edge.from_results, *edge.trigger_from, *edge.dealer_from)):
+                gaps.add(edge.line)
+                continue
+            if (
+                self.opposing
+                and edge.output
+                and edge.output.actor != 'either'
+                and any((r := self.evidence.get(ref)) and r.slot for ref in edge.from_results)
+            ):
+                edge = replace(edge, output=edge.output.model_copy(update={'actor': relative(edge.output.actor, True)}))
+            if (
+                edge.targets
+                and edge.output
+                and edge.output.origin == 'library'
+                and edge.output.event == 'card-manifested'
+                and not edge.player_link
+            ):
+                # A controller label cannot prove a dependency on the
+                # selected target or identify its controller. Keep the Event.
+                edge = replace(edge, unresolved_actor=True)
+                gaps.add(edge.line)
+            else:
+                valid.add(edge.branch)
+            result.append(edge)
+        return result, gaps
+
+
+def build_card(
+    packet: ac.Extraction,
+    lines: list[str],
+    card: dict,
+    position: int,
+    *,
+    token_definition: bool = False,
+    opposing: bool = False,
+) -> tuple[list[Ability], set[int]]:
+    """The only input carrying mechanical claims is the provider's typed declaration."""
+    validate_citations(packet, lines)
+    builder = _Graph(packet, lines, card, position, token_definition, opposing)
+    builder.visit()
+    return builder.finish()

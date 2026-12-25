@@ -11,10 +11,12 @@ import re
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.casting_costs import mana_symbols
+from pipeline.transforms.strategy.corpus_actions import derive
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import Branch
+    from pipeline.transforms.strategy.event_evidence import Ability
 
 
 _ATTACK = 'creature-attacks'
@@ -460,7 +462,7 @@ def resolve(term: str, clause: str, line: int) -> dict:
     return {'line': line, **body}
 
 
-def counter_kind(branch: Branch, card: dict) -> str | None:
+def counter_kind(branch: Branch | Ability, card: dict) -> str | None:
     """A reminder is optional. Sunburst uses printed creature status (CR 702.44a)."""
     if branch.keyword_rule == 'sunburst':
         creature = compile_fragment('t:creature')(card)
@@ -488,7 +490,7 @@ TOKEN_RESULTS = {
 }
 
 
-def bind_holder(branch: Branch, card: dict) -> Branch:
+def bind_holder[T: Branch | Ability](branch: T, card: dict) -> T:
     """Bind after face selection. Keep the cached instruction independent of deck facts."""
     from pipeline.transforms.strategy.bindings import Guard
 
@@ -504,9 +506,7 @@ def bind_holder(branch: Branch, card: dict) -> Branch:
             if spell
             else 'Check continuously while this permanent is on the battlefield.'
         )
-        return branch.model_copy(
-            update={'kind': 'spell' if spell else None, 'conditions': [*branch.conditions, timing]}
-        )
+        return derive(branch, kind='spell' if spell else None, condition=timing)
     if name in ('eternalize', 'myriad') and out.event == _TOKEN:
         types = card.get('type_line')
         if not types or '//' in types:
@@ -524,11 +524,11 @@ def bind_holder(branch: Branch, card: dict) -> Branch:
                     'token_colors': card.get('colors'),
                 }
             )
-        return branch.model_copy(update={'output': result})
+        return derive(branch, output=result)
     if name == 'scavenge' and out.event == _COUNTER:
         power = _number(card.get('power'))
         if power is not None and power > 0:
-            return branch.model_copy(update={'quantity': power})
+            return derive(branch, quantity=power)
     if name == 'evolve' and branch.trigger:
         power, toughness = _number(card.get('power')), _number(card.get('toughness'))
         trigger = branch.trigger
@@ -536,7 +536,7 @@ def bind_holder(branch: Branch, card: dict) -> Branch:
             trigger = trigger.model_copy(update={'guards': [Guard(bind={'greater_power_or_toughness': True})]})
         else:
             trigger = trigger.model_copy(update={'fragment': f'pow>{power} or tou>{toughness}'})
-        return branch.model_copy(update={'trigger': trigger})
+        return derive(branch, trigger=trigger)
     if name == 'mentor':
         power = _number(card.get('power'))
         restriction = f'pow<{power}' if power is not None else None
@@ -551,4 +551,4 @@ def bind_holder(branch: Branch, card: dict) -> Branch:
         # Unknown relative thresholds cannot establish a positive path.
         guard = Guard(bind={'lower_power' if name == 'mentor' else 'lower_mana_value': True})
         out = out.model_copy(update={'guards': [*out.guards, guard]})
-    return branch.model_copy(update={'output': out})
+    return derive(branch, output=out)

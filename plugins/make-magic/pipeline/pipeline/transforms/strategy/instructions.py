@@ -32,7 +32,6 @@ from pipeline.transforms.strategy.casting_costs import (
     ModeCost,
     additional_payment,
     casting_scope,
-    mana_symbols,
 )
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, cycling_receipt, missed_keyword
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind, Symbol, classify
@@ -159,298 +158,83 @@ class Action(_Input):
 
     @model_validator(mode='after')
     def validate_payment(self) -> Self:
-        if self.kind in ('activated', 'loyalty') and (not self.cost or self.trigger):
-            raise ValueError('An activation needs its payment and cannot be a trigger')
-        if bool(self.cost and self.cost.loyalty is not None) != (self.kind == 'loyalty'):
-            raise ValueError('A loyalty activation must identify its loyalty cost')
-        if self.kind in ('triggered', 'delayed', 'upkeep-payment') and not (self.trigger or self.conditions):
-            raise ValueError('Identify the trigger or its phase')
-        if self.cost and self.cost.mana:
-            mana_symbols(self.cost.mana)
-        if self.cost and self.cost.sacrifice_token is not None:
-            raise ValueError('Put sacrifice_token on the instruction, alongside cost')
-        if self.casting and (self.kind != 'spell' or self.trigger):
-            raise ValueError('An additional casting cost requires a spell without a trigger')
-        if (self.single_target is not None or self.target_player) and (
-            self.targets is not True or not self.kind or (self.kind == 'spell' and self.trigger)
-        ):
-            raise ValueError('Target details need a targeting spell or ability')
-        for effect in self.effects:
-            if (
-                effect.output
-                and effect.output.event == 'became-target'
-                and (self.targets is False or (self.kind == 'spell' and self.trigger))
-            ):
-                raise ValueError('A permanent target needs a consistent targeting action')
-            if self.casting:
-                if (effect.line or 0) <= self.line and (effect.output or effect.rule or effect.response or effect.line):
-                    raise ValueError('Cite the effect line after the casting cost')
-                if bool(effect.mode) != (self.casting == 'spree'):
-                    raise ValueError('Only Spree takes a mode on a priced cast')
-            if bool(effect.mode_cost) != (self.casting == 'spree'):
-                raise ValueError('Supply a mode cost for every Spree result and only for Spree')
+        from pipeline.transforms.strategy.ability_proof import validate_payment
+
+        validate_payment(
+            self.line,
+            self.kind,
+            self.cost,
+            self.casting,
+            self.trigger,
+            self.conditions,
+            self.targets,
+            self.single_target,
+            self.target_player,
+            self.effects,
+        )
         return self
 
     def activation_source(self, lines: list[str]) -> str | None:
-        """Bind a granted activation only with evidence of its distinct printed price.
+        from pipeline.transforms.strategy.ability_proof import activation_source
 
-        Historical receipts can omit the quotation. Recover it only when a
-        single quoted price fits and the enclosing activation cannot match.
-        """
-        if self.line > len(lines):
-            return None
-        text = lines[self.line - 1].rpartition(' | ')[2]
-        outer, *parts = text.split('"')
-
-        def priced(body: str) -> bool:
-            price, colon, _ = body.partition(':')
-            return bool(colon) and _price_corroborated(price, self.cost)
-
-        candidates = [clause for clause in parts[::2] if priced(clause)]
-        if self.source_clause:
-            if self.source_clause not in candidates:
-                raise ValueError('The quoted activation must support its own price')
-            return self.source_clause
-        if len(candidates) == 1 and not priced(outer):
-            return candidates[0]
-        return None
+        return activation_source(self.line, self.source_clause, self.cost, lines)
 
     def check_scope(self, lines: list[str], unsupported: list[int]) -> None:
         """A cited alternative may be missing while a separate trigger remains usable."""
-        if not (self.missing_trigger or self.source_clause):
-            return
-        if self.line > len(lines):
-            raise ValueError('Missing source for the ability')
-        body = lines[self.line - 1].rpartition(' | ')[2]
-        if self.source_clause and (self.kind != 'activated' or f'"{self.source_clause}"' not in body):
-            raise ValueError('Cite the complete quoted ability')
-        if self.missing_trigger:
-            header, comma, command = body.partition(', ')
-            # Only isolate an alternative in a modal trigger with no intervening
-            # requirement. An unresolved payment or condition still blocks the list.
-            if not (
-                self.kind == 'triggered'
-                and self.trigger
-                and not self.cost
-                and not self.source_clause
-                and self.line in unsupported
-                and comma
-                and command.casefold().startswith('choose ')
-                and header.startswith(('When ', 'Whenever '))
-                and header.endswith(' or ' + self.missing_trigger)
-                and all(
-                    e.mode and e.line and e.line > self.line and e.line <= len(lines) and mode_line(lines[e.line - 1])
-                    for e in self.effects
-                )
-            ):
-                raise ValueError('A missing trigger must cite a separate alternative on a partial modal header')
+        from pipeline.transforms.strategy.ability_proof import check_scope
+
+        check_scope(
+            self.line,
+            self.kind,
+            self.source_clause,
+            self.missing_trigger,
+            self.trigger,
+            self.cost,
+            self.effects,
+            lines,
+            unsupported,
+        )
 
     def _check_targets(self, lines: list[str]) -> None:
-        """An affected participant or a quoted target cannot attest to the action's selection."""
-        from pipeline.transforms.strategy.corpus_rules import _printed
+        from pipeline.transforms.strategy.ability_proof import check_targets
 
-        refs = {self.line, *(effect.line for effect in self.effects if effect.line)}
-        if max(refs) > len(lines):
-            raise ValueError('Target details need a numbered source')
-        sources = [self.source_clause] if self.source_clause else [lines[n - 1] for n in refs]
-        text = ' '.join(_printed(s).split('"')[0].casefold() for s in sources)
-        if 'target' not in text and not any(e.earthbend for e in self.effects):
-            raise ValueError('Target details need a printed selection')
-        if self.target_player and not any(
-            term in text for term in ('target player', 'any target', f'target {self.target_player}')
-        ):
-            raise ValueError('Cite the player target of this action')
-        responds = any(e.response for e in self.effects)
-        for effect in self.effects:
-            if not effect.output or effect.response:
-                continue
-            if responds and effect.output.event == 'became-target':
-                raise ValueError('The responder selects the stack object, not its target')
+        check_targets(self.line, self.source_clause, self.target_player, self.effects, lines)
 
     def _check_response(self, effect: Effect, lines: list[str]) -> None:
-        """Check the author's citation against its own command, outside reminders and grants."""
-        from pipeline.transforms.strategy.corpus_rules import _printed
+        from pipeline.transforms.strategy.ability_proof import check_response
 
-        response = effect.response
-        assert response
-        n = effect.line or self.line
-        if max(n, self.line) > len(lines) or (self.source_clause and n != self.line):
-            raise ValueError('A response needs its owning source line')
-        header = _printed(self.source_clause or lines[self.line - 1])
-        price, colon, command = header.partition(':')
-        if self.kind == 'activated':
-            if not colon or not _price_corroborated(price, self.cost):
-                raise ValueError('Cite the full activation price of the response')
-        elif colon or (self.cost and not self.casting):
-            raise ValueError('A spell cannot borrow an activation or its cost')
-        body = command.strip() if colon else header
-        if n != self.line:
-            body = _printed(lines[n - 1]).removeprefix('• ')
-        if response.clause != body or '"' in body:
-            raise ValueError('Cite the complete response command on its own line')
-
-        # The citation can veto contradictory fields. Only the author supplies
-        # the operation, stack kind, selection count and protected alternatives.
-        selector = 'target ' + ('spell or ability' if response.kind == 'either' else response.kind)
-        if response.operation == 'change':
-            command = body.casefold().removeprefix('you may ').removesuffix('.')
-            if response.single_only:
-                selector += ' with a single target'
-            if isinstance(response, RedirectToSource):
-                if self.kind != 'activated' or command != f'change a target of {selector} to this creature':
-                    raise ValueError('Cite the redirection and its specified replacement')
-                return
-            if not command.startswith(('change ', 'choose new targets ')) or not command.endswith(' ' + selector):
-                raise ValueError('Cite an unrestricted choice of new legal targets')
-        else:
-            start, separator, protected = body.removesuffix('.').partition(' that targets ')
-            if (
-                not separator
-                or start != f'Counter {selector}'
-                or protected.startswith('only ')
-                or response.protects_you != ('you' in protected.split(' or '))
-                or (response.controlled is not None) != ('you control' in protected)
-                or (response.controlled == '') != ('a permanent you control' in protected)
-            ):
-                raise ValueError('Cite the original action and its protected targets')
+        check_response(
+            self.line,
+            self.source_clause,
+            self.kind,
+            self.cost,
+            self.casting,
+            effect,
+            lines,
+            redirect_to_source=isinstance(effect.response, RedirectToSource),
+            price_matches=_price_corroborated,
+        )
 
     def _check_requirements(self, lines: list[str]) -> None:
-        """Verify literal evidence within its printed ability. Only the author selects the Event."""
-        from pipeline.transforms.strategy.corpus_rules import _printed
+        from pipeline.transforms.strategy.ability_proof import check_requirements
 
-        def body(line: int) -> str:
-            if line > len(lines):
-                raise ValueError('A prior Event needs a numbered source line')
-            if self.source_clause:
-                if line != self.line:
-                    raise ValueError('A quoted requirement cannot cross lines')
-                return _printed(self.source_clause).casefold()
-            # An enclosing action cannot borrow a grant or its reminder text.
-            return '"'.join(_printed(lines[line - 1]).split('"')[::2]).casefold()
-
-        def cite(required: RequiredEvent, conditions: list[str], source: str) -> None:
-            if required.window != 'this-turn':
-                raise ValueError('Only the shared counter-use rule can supply a holder requirement')
-            clause = required.clause.casefold().removesuffix('.')
-            # A complete leading clause already carries the participant and filters.
-            # Inside a sentence require the condition boundary to reject a clipped citation.
-            before, found, after = source.partition(clause)
-            if (
-                not found
-                or not clause.endswith(' this turn')
-                or (before and 'if ' not in clause and not before.endswith('if '))
-                or (after and after[0] not in ',.')
-                or clause not in {c.casefold().removesuffix('.') for c in conditions}
-            ):
-                raise ValueError('Cite the printed prior Event condition at its own scope')
-
-        header = body(self.line)
-        schedule = header.partition(', ')[0].rpartition(' — ')[2]
-        if schedule.startswith('at '):
-            if self.trigger or schedule not in {c.casefold() for c in self.conditions}:
-                raise ValueError('A prior Event cannot replace the printed schedule')
-        elif not self.trigger and (self.kind == 'triggered' or schedule.startswith(('when ', 'whenever '))):
-            raise ValueError('A prior Event cannot supply the trigger')
-        if self.requires:
-            cite(self.requires, self.conditions, header)
-        for effect in self.effects:
-            if not (self.requires or effect.requires):
-                continue
-            if not effect.earthbend and (not effect.output or effect.output.event == 'ability-activated'):
-                raise ValueError('A prior Event must qualify an outcome')
-            if effect.requires:
-                cite(effect.requires, effect.conditions, body(effect.line or self.line))
+        check_requirements(
+            self.line, self.source_clause, self.kind, self.trigger, self.conditions, self.requires, self.effects, lines
+        )
 
     def payments(self, keyword_rule: str | None = None, *, bindings: PaymentBindings | None = None) -> list[Endpoint]:
-        """CR 107.5, 118.3b, 701.9a and 701.21a. A cost can act on several objects."""
-        cost = self.cost
-        if (not cost or cost.sacrifice is None) and (self.sacrifice_token is not None or self.sacrifice_guards):
-            raise ValueError('A payment restriction requires a selected sacrifice')
-        if not cost:
-            return []
-        if cost.additional:
+        from pipeline.transforms.strategy.ability_proof import payment_events
+
+        # Only the complete cast can prove a symbolic cost's link to its result.
+        if self.cost and self.cost.additional and self.sacrifice_token is None and not self.sacrifice_guards:
             return [additional_payment(self)]
-        bindings = bindings or PaymentBindings()
-        ports = []
-        if cost.tap:
-            ports.append(Endpoint(event='became-tapped', subject='self', actor='you', fragment=''))
-        other = Guard(bind={'object': {'ne': '$source'}})
-        if cost.tap_permanent is not None:
-            guards = [other] if keyword_rule else []
-            ports.append(
-                Endpoint(event='became-tapped', subject='deck', actor='you', fragment=cost.tap_permanent, guards=guards)
-            )
-        if cost.exile_self_from_graveyard:
-            ports.append(Endpoint(event='card-exiled', subject='self', actor='you', fragment='', origin='graveyard'))
-        exiles: tuple[tuple[Literal['hand', 'graveyard'], str | None], ...] = (
-            ('hand', cost.exile_from_hand),
-            ('graveyard', cost.exile_from_graveyard),
+        return payment_events(
+            self.cost,
+            keyword_rule,
+            bindings=bindings,
+            sacrifice_token=self.sacrifice_token,
+            sacrifice_guards=self.sacrifice_guards,
         )
-        for zone, fragment in exiles:
-            if fragment is not None:
-                ports.append(
-                    Endpoint(
-                        event='card-exiled', subject='deck', actor='you', fragment=fragment, origin=zone, guards=[other]
-                    )
-                )
-        if cost.unattach is not None:
-            ports.append(
-                Endpoint(
-                    event='equipment-unattached',
-                    subject='deck',
-                    actor='you',
-                    fragment=cost.unattach,
-                    origin='battlefield',
-                )
-            )
-        if bindings.counter_on_self:
-            ports.append(
-                Endpoint(event='counter-removed', subject='self', actor='you', fragment='', origin='battlefield')
-            )
-        if cost.return_permanent is not None:
-            ports.append(
-                Endpoint(
-                    event='permanent-returned',
-                    subject='self' if bindings.returned == 'self' else 'deck',
-                    actor='you',
-                    fragment=cost.return_permanent,
-                    origin='battlefield',
-                    guards=[other] if keyword_rule or bindings.returned == 'other' else [],
-                )
-            )
-        if cost.exile_self_from_hand:
-            ports.append(Endpoint(event='card-exiled', subject='self', actor='you', fragment='', origin='hand'))
-        if cost.discard:
-            subject = 'self' if keyword_rule == 'cycling' else 'deck'
-            ports.append(
-                Endpoint(
-                    event='discard',
-                    subject=subject,
-                    actor='you',
-                    fragment='',
-                    origin='hand',
-                    guards=[other] if keyword_rule and subject == 'deck' else [],
-                )
-            )
-        if cost.life:
-            ports.append(Endpoint(event='life-loss-drain', subject='player', actor='you', fragment=''))
-        if cost.sacrifice_self:
-            ports.append(Endpoint(event='permanent-sacrificed', subject='self', actor='you', fragment=''))
-        if cost.sacrifice is not None:
-            guards = list(self.sacrifice_guards)
-            if cost.sacrifice_self or keyword_rule:
-                guards.append(Guard(bind={'object': {'ne': '$source'}}))
-            ports.append(
-                Endpoint(
-                    event='permanent-sacrificed',
-                    subject='deck',
-                    actor='you',
-                    fragment=cost.sacrifice,
-                    token=self.sacrifice_token,
-                    guards=guards,
-                )
-            )
-        return ports
 
     def _placeholders(self, lines: list[str], unsupported: list[int]) -> set[int]:
         """Only an explicitly unsupported outcome may leave a paid action without that Event."""
@@ -546,21 +330,9 @@ class Action(_Input):
                     raise ValueError('Missing printed Investigate command')
         skipped = self._placeholders(lines or [], unsupported) if unsupported else set()
         rows = roll_ranges(lines or [], self.line)
-        for effect in self.effects:
-            if not effect.line or effect.line == self.line:
-                continue
-            if effect.line in rows:
-                if effect.mode or self.casting:
-                    raise ValueError('A die result cannot be a mode or a separate cast')
-            elif effect.mode and not self.casting and lines:
-                if not self.line < effect.line <= len(lines) or any(
-                    not mode_line(body) for body in lines[self.line : effect.line]
-                ):
-                    raise ValueError('A mode must cite a bullet belonging to this header')
-            elif effect.line in continuations and not effect.mode and not self.casting:
-                continue
-            elif not (effect.mode or self.casting):
-                raise ValueError('A separate line needs a named mode or an additional casting cost or a die result')
+        from pipeline.transforms.strategy.ability_proof import validate_citations
+
+        validate_citations(self.line, self.effects, lines or [], self.casting, rows, continuations)
         # A complete line can also omit a counter or return payment. Check the
         # cited activation, never the result text or the author's conditions.
         bindings = None
@@ -972,7 +744,7 @@ class CardRecord(_Input):
     @model_validator(mode='after')
     def check_keyword_provenance(self) -> Self:
         """Only compilation of the original keyword can attest to a rule-derived branch."""
-        if isinstance(self.raw, Extraction) and any(
+        if isinstance(self.packet, Extraction) and any(
             b.keyword_rule
             or b.from_results
             or b.occurrence != 1
@@ -993,14 +765,38 @@ class CardRecord(_Input):
             or b.single_target is not None
             or b.target_player
             or b.response
-            for b in self.raw.branches
+            for b in self.packet.branches
         ):
             raise ValueError('Archived branches cannot supply keyword, casting, mana, prerequisite or targeting facts')
         return self
 
     @property
     def has_results(self) -> bool:
+        from pipeline.transforms.strategy.graph_builder import direct_enabled
+
+        if direct_enabled():
+            return bool(self.direct_evidence()[0])
         return bool(self.extraction.branches)
+
+    def direct_evidence(self, *, card: dict | None = None, position: int = 0, opposing: bool = False):
+        """Build position-specific facts without caching deck context on the intrinsic record."""
+        from pipeline.transforms.strategy.direct_graph import build_card
+
+        if (
+            not self.lines
+            and isinstance(self.packet, Extraction)
+            and not self.packet.branches
+            and not self.packet.unsupported
+            and not self.packet.ignored
+            and not self.packet.headers
+        ):
+            return [], set()
+        if not isinstance(self.packet, ability_contract.Extraction) or self.replayed_branches:
+            raise ValueError('Direct graph construction requires a structured declaration')
+        if not self.source_name:
+            raise ValueError('A typed ability must identify its source')
+        source = card or {'name': self.source_name, 'oracle_id': self.oracle_id}
+        return build_card(self.packet, self.lines, source, position, opposing=opposing)
 
     @cached_property
     def extraction(self) -> Extraction:

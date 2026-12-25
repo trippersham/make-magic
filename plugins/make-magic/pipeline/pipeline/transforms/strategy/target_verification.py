@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
@@ -105,9 +106,10 @@ def verify_target(
     # instruction and its results can attest to a negative on this pair.
     for a in sources + listeners:
         record = records.get(a.oracle_id or '')
-        if not record or not a.action_id or (a.declaration is None and not isinstance(record.raw, Instructions)):
+        if not record or not a.action_id or (a.declaration is None and not isinstance(record.packet, Instructions)):
             return 'missing'
-        if a.unqualified_target or {a.line, a.source_id.line}.intersection(record.extraction.unsupported):
+        disputed = {line for g in graph.source_gaps if g.position == a.position for line in g.lines}
+        if a.unqualified_target or {a.line, a.source_id.line}.intersection(disputed):
             return 'unknown'
     ports = [
         (a, port) for a in sources for port in (a.output, *selections(a)) if port and port.event == 'became-target'
@@ -124,20 +126,31 @@ def verify_target(
         return 'missing'
 
     pos, line = source
-    raw = records[sources[0].oracle_id or ''].raw
-    from pipeline.transforms.strategy.ability_compiler import ResolvedCard
-
-    if not isinstance(raw, (Instructions, ResolvedCard)):
+    packet = records[sources[0].oracle_id or ''].packet
+    if isinstance(packet, ac.Extraction):
+        declarations = [a for a in packet.abilities if a.line == line]
+        if len(declarations) != 1 or any(a.declaration != declarations[0] for a in sources):
+            return 'unknown'
+        owner = declarations[0]
+        targeting = bool(owner.targets) if isinstance(owner, ac.Selecting) else None
+        if targeting is not closed.targets or any(
+            a.targets is not targeting for a in sources if a.output and not a.cost
+        ):
+            return 'unknown'
+        identity = sources[0].action_id
+    elif isinstance(packet, Instructions):
+        instructions = [(i, ins) for i, ins in packet.numbered() if ins.line == line]
+        if len(instructions) != 1:
+            return 'unknown'
+        index, action = instructions[0]
+        if closed.targets is None and not action.keyword and (action.kind or action.trigger or action.cost):
+            return 'unknown'
+        if action.targets is not closed.targets:
+            return 'unknown'
+        identity = (pos, index)
+    else:
         return 'unknown'
-    instructions = [(i, ins) for i, ins in raw.numbered() if ins.line == line]
-    if len(instructions) != 1:
-        return 'unknown'
-    index, action = instructions[0]
-    if closed.targets is None and not action.keyword and (action.kind or action.trigger or action.cost):
-        return 'unknown'
-    if action.targets is not closed.targets or any(
-        a.action_id != (pos, index) or a.line != line or a.trigger != sources[0].trigger for a in sources
-    ):
+    if any(a.action_id != identity or a.line != line or a.trigger != sources[0].trigger for a in sources):
         return 'unknown'
     # A grant or a derived holder can reuse the same local line number.
     printed = replace(graph, abilities=tuple(sources))

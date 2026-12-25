@@ -9,12 +9,14 @@ does not perform that action.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.casting_costs import mana_symbols
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import Branch, Endpoint
+    from pipeline.transforms.strategy.event_evidence import Ability
 
 
 EVENTS: dict[str, str] = {
@@ -138,14 +140,27 @@ def resolve(term: str, clause: str, line: int) -> dict:
 _PLUS_ONE = ('adapt', 'became-monstrous', 'connive', 'explore', 'amass-orcs', 'earthbend')
 
 
-def counter_kind(branch: Branch) -> str | None:
+def counter_kind(branch: Branch | Ability) -> str | None:
     """Only a derived placement carries this receipt. A sibling on the same line does not."""
     if branch.branch.endswith(tuple(f'-{event}-counter-placed' for event in _PLUS_ONE)):
         return '+1/+1'
     return None
 
 
-def expand(branch: Branch) -> list[Branch]:
+def derive[T: Branch | Ability](source: T, *, condition: str | None = None, **changes: object) -> T:
+    """Keep graph evidence immutable and retain the list of conditions on a Branch."""
+    from pipeline.transforms.strategy.event_evidence import Ability
+
+    if isinstance(source, Ability):
+        if condition is not None:
+            changes['conditions'] = (*source.conditions, condition)
+        return replace(source, **changes)
+    if condition is not None:
+        changes['conditions'] = [*source.conditions, condition]
+    return source.model_copy(update=changes)
+
+
+def expand[T: Branch | Ability](branch: T) -> list[T]:
     """Preserve the paid action, source, trigger and mode across each distinct result.
 
     Reuse the exact endpoint for the same object. For a new participant
@@ -162,20 +177,18 @@ def expand(branch: Branch) -> list[Branch]:
     actor = root.actor
 
     def add(port: Endpoint, condition: str, *, same: bool = False, quantity: int | None = None) -> None:
-        conditions = [*branch.conditions, condition]
-        if len(conditions) > 16:
+        if len(branch.conditions) >= 16:
             # A full receipt has no space for another prerequisite.
             return
         results.append(
-            branch.model_copy(
-                update={
-                    'branch': f'{branch.branch}-{event}-{port.event}',
-                    'output': port,
-                    'quantity': quantity,
-                    'conditions': conditions,
-                    'relation': branch.relation if same else None,
-                    'from_results': branch.from_results if same else (),
-                }
+            derive(
+                branch,
+                condition=condition,
+                branch=f'{branch.branch}-{event}-{port.event}',
+                output=port,
+                quantity=quantity,
+                relation=branch.relation if same else None,
+                from_results=branch.from_results if same else (),
             )
         )
 

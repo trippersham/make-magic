@@ -42,6 +42,7 @@ from pipeline.transforms.strategy.event_evidence import Ability as Ability
 from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.selected_face import select_face
 from pipeline.transforms.strategy.targeting import (
@@ -201,6 +202,7 @@ class ConditionalGraph:
     # An on-demand check avoids enumerating every pair of possible targets.
     _cards: tuple[dict, ...] = field(default=(), repr=False)
     _opposing: frozenset[int] = field(default_factory=frozenset, repr=False)
+    source_gaps: tuple[Gap, ...] = ()
 
     def response(
         self,
@@ -641,6 +643,7 @@ def _qualifies(
             (
                 base,
                 None if path.targeting and path.target.unqualified_target else True,
+                None if path.source.unresolved_actor and out is path.source.output else True,
                 selected,
                 trigger_target,
                 support,
@@ -690,13 +693,9 @@ def _self_entry(trigger: Endpoint | None, card: dict) -> Endpoint | None:
     return trigger.model_copy(update={'event': kinds[0]}) if len(kinds) == 1 else trigger
 
 
-def _bind(
-    branch: Branch, pos: int, card: dict, evidence: str, trigger: Endpoint | None, maker: Ability | None = None
-) -> Ability:
-    """Bind one instruction to its printed position or to a particular token creation route."""
+def _counter_kind(branch: Branch | Ability, card: dict, evidence: str) -> str | None:
     from pipeline.transforms.strategy import corpus_actions, corpus_properties, corpus_spells, corpus_triggers
 
-    holder = maker.key if maker else None
     counter = None
     if branch.output and branch.output.event == 'counter-placed':
         counter = (
@@ -709,6 +708,49 @@ def _bind(
             or corpus_properties.COUNTER_KINDS.get(branch.keyword_rule or '')
             or counter
         )
+    return counter
+
+
+def _extend_direct(
+    edges: list[Ability],
+    lines: set[int],
+    events: set[str],
+    card: dict,
+    abilities: list[Ability],
+    causes: dict[AbilityKey, Ability],
+) -> None:
+    """Attach face-specific facts and deterministic consequences to already bound edges."""
+    from pipeline.transforms.strategy import corpus_actions, corpus_triggers
+
+    for edge in edges:
+        for port in (edge.trigger, edge.output, *(r.endpoint for r in edge.requires)):
+            if port and port.event not in events:
+                raise ValueError(f'Unknown Event {port.event!r}')
+        if edge.line not in lines or (edge.ability_line and edge.ability_line not in lines):
+            continue
+        if edge.keyword_rule:
+            edge = corpus_triggers.bind_holder(edge, card)
+        primary = replace(
+            edge, trigger=_self_entry(edge.trigger, card), counter_kind=_counter_kind(edge, card, edge.evidence)
+        )
+        if goal := counter_goal(primary):
+            primary = replace(primary, requires=(*primary.requires, goal))
+        abilities.append(primary)
+        for result in corpus_actions.expand(primary):
+            if result is primary:
+                continue
+            result = replace(result, counter_kind=_counter_kind(result, card, result.evidence))
+            causes[result.key] = primary
+            abilities.append(result)
+
+
+def _bind(
+    branch: Branch, pos: int, card: dict, evidence: str, trigger: Endpoint | None, maker: Ability | None = None
+) -> Ability:
+    """Bind one instruction to its printed position or to a particular token creation route."""
+
+    holder = maker.key if maker else None
+    counter = _counter_kind(branch, card, evidence)
     bound = Ability(
         card['name'],
         pos,
@@ -769,6 +811,22 @@ def _token_abilities(
             return port
         actor = token.actor if port.actor == 'you' else 'either'
         return port.model_copy(update={'actor': actor})
+
+    if direct_enabled():
+        from pipeline.transforms.strategy.direct_tokens import holder_edges
+
+        for edge in holder_edges(definition, maker, card):
+            trigger = edge.trigger
+            if trigger and edge.kind == 'triggered':
+                try:
+                    trigger = trigger.for_trigger_holder()
+                except ValueError:
+                    gaps.add(maker.position)
+                    continue
+            yield replace(
+                edge, trigger=relative(trigger), output=relative(edge.output), activation=relative(edge.activation)
+            )
+        return
 
     for branch in definition.branches():
         trigger = branch.trigger
@@ -839,8 +897,8 @@ def _payment_events(abilities: Sequence[Ability]) -> Iterator[Ability]:
     to locate each payment once, even if an effect supplies the same Event.
     A symbolic cast places its single payment on the casting header.
     """
+    from pipeline.transforms.strategy.ability_proof import payment_events
     from pipeline.transforms.strategy.card_rules import PaymentBindings
-    from pipeline.transforms.strategy.instructions import Instruction
 
     groups: dict[ActionId, list[Ability]] = defaultdict(list)
     for a in abilities:
@@ -856,8 +914,7 @@ def _payment_events(abilities: Sequence[Ability]) -> Iterator[Ability]:
         # Ask only for the cost projection of the admitted price. Return
         # and discard can acquire a narrower subject at source validation.
         bindings = PaymentBindings(counter_on_self=bool(cost.remove_counter))
-        price = Instruction.model_construct(cost=cost)
-        for port in price.payments(first.keyword_rule, bindings=bindings):
+        for port in payment_events(cost, first.keyword_rule, bindings=bindings):
             for a in group:
                 out = a.output
                 if not out or out.event != port.event or out.origin != port.origin:
@@ -987,6 +1044,7 @@ def compile_graph(
     """Bind cached instructions, native actions and shared rules before choosing any listener."""
     from pipeline.transforms.strategy.ability_compiler import ResolvedCard
 
+    direct = direct_enabled()
     cards = deepcopy(cards)
     supplies: list[tuple[Ability, Endpoint]] = []
     abilities = []
@@ -1004,8 +1062,6 @@ def compile_graph(
         if record is None or not fresh(record, card_input(card)):
             missing.append(Gap(pos, 'missing' if record is None else 'stale'))
             continue
-        extraction = record.extraction
-        extraction.validate_source(record.lines, events | EXTRA_EVENTS)
         lines = set(range(1, len(record.lines) + 1))
         if card.get('card_faces') or '//' in (card.get('type_line') or ''):
             selection = select_face(card, record.lines)
@@ -1016,7 +1072,16 @@ def compile_graph(
             cards[pos] = card
             supplies.extend(_native(card, pos))
         citations[pos] = Source(pos, record.oracle_id, record.fingerprint, card['name'], tuple(sorted(lines)))
-        if gaps := lines.intersection(extraction.unsupported):
+        if direct:
+            primary_edges, unsupported = record.direct_evidence(
+                card=card, position=pos, opposing=pos in opposing_targeters
+            )
+            _extend_direct(primary_edges, lines, events | EXTRA_EVENTS, card, abilities, causes)
+        else:
+            extraction = record.extraction
+            extraction.validate_source(record.lines, events | EXTRA_EVENTS)
+            unsupported = set(extraction.unsupported)
+        if gaps := lines.intersection(unsupported):
             from pipeline.transforms.strategy.corpus_rules import printed_members
 
             missing.append(Gap(pos, 'unsupported', tuple(sorted(gaps))))
@@ -1024,7 +1089,11 @@ def compile_graph(
             # cannot supply a property or remove an unrelated ability.
             if any(item.startswith('enchant ') for line in gaps for item in printed_members(record.lines[line - 1])):
                 missing_enchant.add(str(pos))
-        for branch in extraction.supported_branches(record.lines, independent_effects=not record.replayed_branches):
+        if direct:
+            continue
+        for branch in record.extraction.supported_branches(
+            record.lines, independent_effects=not record.replayed_branches
+        ):
             if branch.line not in lines or (branch.ability_line and branch.ability_line not in lines):
                 continue
             from pipeline.transforms.strategy import corpus_actions, corpus_triggers
@@ -1383,6 +1452,7 @@ def _traverse(
         _requirements(abilities, supplies, cards, subjects, makers, rules, opposing_targeters, receipts),
         tuple(deepcopy(cards)) if any(ref.response for ref in abilities) else (),
         opposing_targeters,
+        source_gaps=deck.gaps,
     )
 
 

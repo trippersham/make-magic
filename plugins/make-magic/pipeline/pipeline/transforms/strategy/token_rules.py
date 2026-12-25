@@ -17,6 +17,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.payment_expressions import AdditionalPayment
 
 _DATA = Path(__file__).parent / 'data'
@@ -152,11 +153,15 @@ class TokenSpec(_Fact):
             _ = self.compiled
         return self
 
+    @property
+    def has_actions(self) -> bool:
+        return bool(self.instructions)
+
     def validate_source(self, line: str, *, unsupported: bool) -> None:
         """A maker can cite text without an interpretation only on an explicit gap."""
         if any(not text.strip() or text not in line for text in self.lines):
             raise ValueError('Token text must appear on the cited maker line')
-        if self.lines and not self.instructions and not unsupported:
+        if self.lines and not self.has_actions and not unsupported:
             raise ValueError('Unresolved token text requires an unsupported maker line')
 
 
@@ -208,8 +213,24 @@ class Definition(_Fact):
             raise ValueError('A copy instruction cannot assert intrinsic characteristics')
         return self
 
-    @cached_property
+    @property
     def token_card(self) -> TokenSpec:
+        """Keep cached graph evidence separate from checked reader instructions."""
+        return self._direct if direct_enabled() else self._reader
+
+    @cached_property
+    def _direct(self) -> TokenSpec:
+        from pipeline.transforms.strategy.direct_tokens import DirectSpec
+
+        return DirectSpec(
+            name=self.name,
+            keywords=self.keywords,
+            lines=[self.text] if self.text else [],
+            rows=tuple(self._instructions(exclude_defaults=True)),
+        )
+
+    @cached_property
+    def _reader(self) -> TokenSpec:
         """Give the route and holder one source for a mana or life payment."""
         return TokenSpec(
             name=self.name,
@@ -218,14 +239,16 @@ class Definition(_Fact):
             instructions=self._instructions(),
         )
 
-    def _instructions(self) -> list[dict]:
+    def _instructions(self, *, exclude_defaults: bool = False) -> list[dict]:
         """Use the same cost and spell filter on each legacy route and its compiled branches."""
         if not (self.mana or self.life):
             return [self.instruction] if self.instruction is not None else []
         if self.mana:
             cost = self.mana.cost
             output = {'event': 'mana-produced', 'subject': 'self', 'actor': 'you', 'fragment': ''}
-            effect = {'output': output, 'symbol': self.mana.symbol, 'spell_filter': self.mana.spell_filter}
+            effect = {'output': output, 'symbol': self.mana.symbol}
+            if self.mana.spell_filter or not exclude_defaults:
+                effect['spell_filter'] = self.mana.spell_filter
         else:
             assert self.life
             cost = self.life.cost
@@ -243,7 +266,7 @@ class Definition(_Fact):
 
 
 @cache
-def definitions() -> Mapping[str, Definition]:
+def _definitions(direct: bool) -> Mapping[str, Definition]:
     """Load only definitions whose exact clauses are pinned in the offline source manifest."""
     sources = json.loads((_DATA / 'rule_sources.json').read_bytes())
     rows = json.loads((_DATA / 'token_rules.json').read_bytes())
@@ -255,8 +278,21 @@ def definitions() -> Mapping[str, Definition]:
         if approved[name] != verification(name, rows[name], sources):
             raise ValueError(f'Rule verification required for {name}')
         if definition.type_line:
-            _ = definition.token_card
+            _ = definition._direct if direct else definition._reader
     return MappingProxyType(rules)
+
+
+class _Catalog:
+    """Validate each builder's catalog on first use. Invalidate both on source changes."""
+
+    def __call__(self) -> Mapping[str, Definition]:
+        return _definitions(direct_enabled())
+
+    def cache_clear(self) -> None:
+        _definitions.cache_clear()
+
+
+definitions = _Catalog()
 
 
 def verification(name: str, row: dict, sources: dict) -> str:

@@ -4,11 +4,15 @@ This is a bounded omission check. Only the author supplies branches, participant
 and conditions. A missing output leaves the supported siblings usable.
 """
 
+from __future__ import annotations
+
 import re
 from collections import defaultdict
+from dataclasses import replace
 
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch, Extraction
+from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.token_rules import Cost
 
 # Match instructions, excluding event names in reminder text, trigger prefixes
@@ -57,21 +61,49 @@ def review_outputs(text: str, outputs: set[str]) -> tuple[bool, str | None]:
 
 def check_coverage(data: dict, result: Extraction) -> Extraction:
     """Flag missing effects without filling unclaimed lines or masking invalid claims."""
-    from pipeline.transforms.strategy.corpus_rules import investigate_command
-
-    by_line: dict[int, list[Branch]] = defaultdict(list)
-    for branch in result.branches:
-        by_line[branch.line].append(branch)
     ignored = set(result.ignored)
     unsupported = set(result.unsupported)
-    if ignored.intersection(by_line) or ignored.intersection(unsupported):
+    if ignored.intersection(b.line for b in result.branches) or ignored.intersection(unsupported):
         return result  # Leave conflicting claims for validate_source.
 
+    branches, gaps = _review(result.branches, data['lines'], unsupported, ignored=ignored)
+    if branches is result.branches:
+        return result
+    return Extraction(
+        headers=result.headers,
+        branches=branches,
+        unsupported=[*result.unsupported, *gaps],
+        ignored=[n for n in result.ignored if n not in gaps],
+    )
+
+
+def review_edges(edges: list[Ability], lines: list[str], unsupported: set[int]) -> tuple[list[Ability], set[int]]:
+    """Review the full source, including lines that produced no edge."""
+    reviewed, gaps = _review(edges, lines, unsupported)
+    return reviewed, unsupported.union(gaps)
+
+
+def _updated[T: (Branch, Ability)](edge: T, **changes: object) -> T:
+    """Preserve the original record and its source metadata while qualifying a port."""
+    if isinstance(edge, Branch):
+        return edge.model_copy(update=changes)
+    return replace(edge, **changes)
+
+
+def _review[T: (Branch, Ability)](
+    edges: list[T], lines: list[str], unsupported: set[int], *, ignored: set[int] | None = None
+) -> tuple[list[T], list[int]]:
+    """Return new gaps in line order so replay preserves the original claim order."""
+    from pipeline.transforms.strategy.corpus_rules import investigate_command
+
+    by_line: dict[int, list[T]] = defaultdict(list)
+    for branch in edges:
+        by_line[branch.line].append(branch)
     gaps = []
     conflicts = {}
     unbound = set()
-    for number, text in enumerate(data['lines'], 1):
-        if number not in by_line and number not in ignored:
+    for number, text in enumerate(lines, 1):
+        if ignored is not None and number not in by_line and number not in ignored:
             continue
         outputs = {b.output.event for b in by_line[number] if b.output}
         outputs.update(b.property_name for b in by_line[number] if b.property_name)
@@ -88,7 +120,7 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
             partial |= any(
                 b.kind != 'activated' or not self_discard_price(price, b.cost)
                 for b in by_line[number]
-                if b.action and not b.source_clause and not b.trigger and b.kind != 'delayed'
+                if _typed(b) and not b.source_clause and not b.trigger and b.kind != 'delayed'
             )
         # A type alone never supplies a Clue's activation. Require a receipt
         # for an Investigate command, even when there is no reminder text.
@@ -120,17 +152,18 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
             conflicts[number] = conflict
 
     if not gaps and not conflicts and not unbound:
-        return result
-    return Extraction(
-        headers=result.headers,
-        branches=[
-            b.model_copy(update={'output': None, 'relation': None}) if (b.line, b.branch) in unbound else b
-            for b in result.branches
-            if not b.output or b.output.event != conflicts.get(b.line)
-        ],
-        unsupported=[*result.unsupported, *gaps],
-        ignored=[n for n in result.ignored if n not in gaps],
-    )
+        return edges, gaps
+    reviewed = [
+        _updated(b, output=None, relation=None) if (b.line, b.branch) in unbound else b
+        for b in edges
+        if not b.output or b.output.event != conflicts.get(b.line)
+    ]
+    return reviewed, gaps
+
+
+def _typed(edge: Branch | Ability) -> bool:
+    """Only archived branches without an action can use legacy evidence."""
+    return not isinstance(edge, Branch) or edge.action is not None
 
 
 def counter_kind(text: str) -> str | None:
@@ -172,7 +205,7 @@ def _counted_action(text: str) -> tuple[str, str]:
     return action.removeprefix('you ').removesuffix(' once'), count.removeprefix('for each ')
 
 
-def conditional_investigate(branch: Branch, body: str) -> bool:
+def conditional_investigate(branch: Branch | Ability, body: str) -> bool:
     """Check the cited timing and variable restriction without computing a quantity.
 
     CR 701.16a specifies a new object. A created Clue with the rule receipt
@@ -213,18 +246,18 @@ def conditional_investigate(branch: Branch, body: str) -> bool:
     )
 
 
-def qualify_branch(branch: Branch, text: str) -> Branch:
+def qualify_branch[T: (Branch, Ability)](branch: T, text: str) -> T:
     """Retain explicit occurrence predicates even if an author put them only in prose."""
     output = branch.output
     if output and output.event == 'discard' and branch.kind == 'activated' and '-pay-' in branch.branch:
         price, colon, _ = (branch.source_clause or text.rpartition(' | ')[2]).partition(':')
         if colon and self_discard_price(price, branch.cost):
-            branch = branch.model_copy(update={'output': output.model_copy(update={'subject': 'self'})})
+            branch = _updated(branch, output=output.model_copy(update={'subject': 'self'}))
     text = text.lower()
     if output and output.is_battlefield_entry and (status := entry_status(text)) is not None:
         if branch.tapped is not None and branch.tapped != status:
             raise ValueError('Entry status conflicts with the printed destination')
-        branch = branch.model_copy(update={'tapped': status})
+        branch = _updated(branch, tapped=status)
     trigger = branch.trigger
     if not trigger:
         return branch
@@ -238,7 +271,7 @@ def qualify_branch(branch: Branch, text: str) -> Branch:
         # Archived branches expressed the holder of a self trigger as the
         # listener. On an output that role belongs to a downstream observer.
         exclude = {'ne': '$source'}
-        if branch.action is None:
+        if not _typed(branch):
             guards = [
                 g.model_copy(update={'bind': {**g.bind, 'object': exclude}})
                 if g.bind.get('object') == {'ne': '$listener'}
@@ -246,7 +279,7 @@ def qualify_branch(branch: Branch, text: str) -> Branch:
                 for g in output.guards
             ]
             output = output.model_copy(update={'guards': guards})
-            branch = branch.model_copy(update={'output': output})
+            branch = _updated(branch, output=output)
         if output.subject != 'deck' or not any(g.bind.get('object') == exclude for g in output.guards):
             raise ValueError('A sacrifice of another object must exclude the source')
     required = {}
@@ -255,7 +288,7 @@ def qualify_branch(branch: Branch, text: str) -> Branch:
     ):
         required['first_in_own_draw_step'] = False
     if trigger.is_battlefield_entry and (entry := re.search(r'\benters? (un)?tapped$', header)):
-        if branch.action and not any('tapped' in g.bind for g in trigger.guards):
+        if _typed(branch) and not any('tapped' in g.bind for g in trigger.guards):
             raise ValueError('Specify the tapped status on the entering object')
         required['tapped'] = not entry[1]
     if branch.relation == 'modify' and (kind := counter_kind(text)):
@@ -263,6 +296,7 @@ def qualify_branch(branch: Branch, text: str) -> Branch:
     if not required:
         return branch
     guard = Guard(bind=required)
-    if guard not in trigger.guards:
-        trigger = trigger.model_copy(update={'guards': [*trigger.guards, guard]})
-    return Branch.model_validate({**branch.model_dump(), 'trigger': trigger.model_dump()})
+    if guard in trigger.guards:
+        return branch
+    trigger = type(trigger).model_validate({**trigger.model_dump(), 'guards': [*trigger.guards, guard]})
+    return _updated(branch, trigger=trigger)

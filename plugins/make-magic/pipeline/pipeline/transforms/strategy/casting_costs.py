@@ -22,7 +22,7 @@ from pipeline.transforms.strategy.token_rules import Cost, RuleId
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import Endpoint
-    from pipeline.transforms.strategy.instructions import Action
+    from pipeline.transforms.strategy.instructions import Action, Effect
 
 type CastingKind = Literal['additional', 'optional', 'spree']
 _ADDITIONAL = 'As an additional cost to cast this spell, '
@@ -40,15 +40,21 @@ def mana_symbols(mana: str) -> list[str]:
 
 def additional_payment(instruction: 'Action') -> 'Endpoint':
     """Check the link on the whole instruction before projecting one conditional payment Event."""
+    return symbolic_payment(instruction.cost, instruction.casting, instruction.effects, instruction.targets)
+
+
+def symbolic_payment(
+    cost: Cost | None, casting: CastingKind | None, effects: list['Effect'], targets: bool | None
+) -> 'Endpoint':
+    """The cited outcome must consume the variable established by this particular cast."""
     from pipeline.transforms.strategy.card_rules import Endpoint
 
-    cost = instruction.cost
-    if not instruction.casting or not cost or not cost.additional:
+    if not casting or not cost or not cost.additional:
         raise ValueError('An additional payment belongs to a cast')
     payment = cost.additional
     if not isinstance(payment, PaymentChoice):
         use = payment.effect
-        linked = [e for e in instruction.effects if e.line == use.line]
+        linked = [e for e in effects if e.line == use.line]
         if len(linked) != 1 or linked[0].quantity is not None:
             raise ValueError('Cite one symbolic result on this cast without a fixed quantity')
         out = linked[0].output
@@ -56,7 +62,7 @@ def additional_payment(instruction: 'Action') -> 'Endpoint':
             if out:
                 raise ValueError('A stat change cannot establish a separate Event')
         elif (
-            instruction.targets is False
+            targets is False
             or not out
             or out.subject != 'deck'
             or not out.fragment.strip()

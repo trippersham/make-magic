@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
@@ -16,7 +17,7 @@ from pipeline.transforms.strategy.result_table import mode_line
 from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec, definitions
 
 if TYPE_CHECKING:
-    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
 TYPED_ENTRY_EVENTS = ('creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield')
 BATTLEFIELD_ENTRY_EVENTS = ('permanent-enters-battlefield', *TYPED_ENTRY_EVENTS)
@@ -302,198 +303,222 @@ class Branch(_Record):
     mode: RuleId | None = None
 
     def missing_response(self, lines: list[str]) -> bool:
-        """A literal target restriction can veto a plain counter but cannot supply a response."""
-        from pipeline.transforms.strategy.corpus_rules import _printed
-
-        if self.response or self.keyword_rule or not self.output or self.line > len(lines):
-            return False
-        if self.output.event not in _COUNTER_RESULTS:
-            return False
-        command = _printed(self.source_clause or lines[self.line - 1]).partition('"')[0]
-        return ' that targets ' in command.casefold()
+        return _missing_response(self, lines)
 
     @model_validator(mode='after')
     def check_instruction(self) -> Self:
-        out = self.output
-        if self.response:
-            self.response.check_output(out)
-            if (
-                self.targets is not True
-                or self.single_target is not True
-                or self.target_player
-                or self.kind not in ('spell', 'activated')
-                or self.trigger
-                or self.activation
-                or self.rule
-                or self.property_name
-            ):
-                raise ValueError('A response must target a single spell or ability')
-        if self.property_name and (
-            out
-            or self.trigger
-            or self.rule
-            or (not self.keyword_rule and self.property_name not in {'double-damage', 'triple-damage'})
-        ):
-            raise ValueError('A static property needs its own verified keyword')
-        if self.investigate and self.rule != 'clue':
-            raise ValueError('Investigate requires the predefined Clue')
-        if (self.cost and self.cost.additional and not self.casting) or (self.mana and self.mana.cost.additional):
-            raise ValueError('A symbolic additional payment requires a cast')
-        if self.trigger and self.trigger.granted_keyword:
-            raise ValueError('Keyword grants describe outputs')
-        if self.trigger and self.trigger.destination and self.trigger.event != 'card-moved-from-exile':
-            raise ValueError('Only a move from exile can specify a trigger destination')
-        if (
-            out
-            and out.granted_keyword == 'fabricate'
-            and (
-                self.trigger
-                or self.cost
-                or self.mana
-                or out.subject != 'deck'
-                or out.token is not False
-                or out.actor != 'you'
-                or out.origin not in (None, 'battlefield')
-            )
-        ):
-            raise ValueError('Only continuous Fabricate grants to nontoken creatures you control are supported')
-        created = out is not None and out.event == 'token-created'
-        if self.token_card and (not created or self.rule or self.added_ability):
-            raise ValueError('token_card requires a custom, non-copy token creation')
-        definition = definitions().get(self.rule) if self.rule else None
-        if self.ability_line and (self.ability_line > self.line or not (self.mode or self.casting or self.roll_range)):
-            raise ValueError('A mode must identify its common ability header')
-        if self.production and (not out or out.event != 'mana-produced' or self.mana):
-            raise ValueError('Production must belong to a single mana result')
-        if self.mana and (
-            self.cost
-            or not out
-            or not (
-                (out.event == 'ability-granted' and out.subject == 'deck')
-                or (out.event == 'mana-produced' and out.subject == 'self')
-            )
-        ):
-            raise ValueError('A mana activation must name the holder and carry its own cost')
-        if definition and definition.selection:
-            if out or self.added_ability or self.quantity or self.tapped is not None:
-                raise ValueError('A token selection derives the copy from its chosen participant')
-            return self
-        # A printed amount is evidence about this one result. Only a maker
-        # uses quantity for token multiplicity. Never unroll other Events.
-        amount = out and out.event in {
-            'mill',
-            'surveil',
-            'adapt',
-            'became-monstrous',
-            'connive',
-            'discover',
-            'amass-orcs',
-            'counter-placed',
-            'permanent-returned',
-            'draw-a-card',
-            'lifegain',
-            'life-loss-drain',
-            'mana-produced',
-        }
-        entry = out and out.is_battlefield_entry
-        if (
-            (self.rule or (self.quantity and not amount) or (self.tapped is not None and not entry))
-            and not created
-            and not (self.rule and not definition and not out)
-        ):
-            raise ValueError('Token parameters require a token instruction')
-        if definition:
-            if not out or out.subject != 'created':
-                raise ValueError('Expected a created token')
-            if definition.trigger and (not self.trigger or self.trigger.event != definition.trigger):
-                raise ValueError('Wrong trigger for the referenced instruction')
-            if definition.type_line:
-                if definition.trigger and self.trigger and self.trigger.subject != 'self':
-                    raise ValueError('The intrinsic entry ability belongs to this permanent')
-                if (
-                    out.token_type != definition.type_line
-                    or (out.token_colors is not None and set(out.token_colors) != set(definition.colors))
-                    or out.token_power not in (None, definition.power)
-                    or out.token_toughness not in (None, definition.toughness)
-                ):
-                    raise ValueError('Conflicting predefined token characteristics')
-            elif not self.trigger or self.trigger.subject not in ('other', 'any', 'self'):
-                raise ValueError('Object copy needs a trigger participant')
-        if self.trigger and self.trigger.event == 'permanent-dies':
-            for guard in self.trigger.guards:
-                if guard.slot == 'dealer' and guard.bind.get('damaged') != '$object':
-                    raise ValueError('Damage evidence must bind the victim of this death')
-        if self.added_ability:
-            if not self.rule or (definition and definition.type_line) or not out:
-                raise ValueError('Only a modified copy can acquire an explicit activation')
-            added = definitions().get(self.added_ability)
-            if added and (not added.life or added.type_line != out.token_type):
-                raise ValueError('Unsupported activation on a modified copy')
+        _check_instruction(self)
         return self
 
     @model_validator(mode='after')
     def check_direction(self) -> Self:
+        _check_direction(self)
+        return self
+
+
+def validate_edge(edge: Ability, lines: list[str]) -> None:
+    """Check a graph edge before coverage can remove a contradictory result."""
+    _check_instruction(edge)
+    _check_direction(edge)
+    if _missing_response(edge, lines):
+        raise ValueError('Counter omits its targeting restriction')
+
+
+def _missing_response(edge: Branch | Ability, lines: list[str]) -> bool:
+    """A literal target restriction can veto a plain counter but cannot supply a response."""
+    from pipeline.transforms.strategy.corpus_rules import _printed
+
+    if edge.response or edge.keyword_rule or not edge.output or edge.line > len(lines):
+        return False
+    if edge.output.event not in _COUNTER_RESULTS:
+        return False
+    command = _printed(edge.source_clause or lines[edge.line - 1]).partition('"')[0]
+    return ' that targets ' in command.casefold()
+
+
+def _check_instruction(edge: Branch | Ability) -> None:
+    out = edge.output
+    if edge.response:
+        edge.response.check_output(out)
         if (
-            self.relation == 'same'
-            and self.trigger
-            and (
-                self.trigger.subject == 'player'
-                or (self.trigger.event == 'became-target' and self.output and self.output.subject == 'player')
-            )
+            edge.targets is not True
+            or edge.single_target is not True
+            or edge.target_player
+            or edge.kind not in ('spell', 'activated')
+            or edge.trigger
+            or edge.activation
+            or edge.rule
+            or edge.property_name
         ):
-            # On a targeting Event the actor denotes the spell or ability's
-            # controller. A result on that player follows the actor, not the permanent.
-            if not self.output or self.output.subject != 'player' or self.trigger.actor != self.output.actor:
-                raise ValueError('The same player must have the same role at both endpoints')
-        elif self.relation in ('same', 'copy', 'modify'):
+            raise ValueError('A response must target a single spell or ability')
+    if edge.property_name and (
+        out
+        or edge.trigger
+        or edge.rule
+        or (not edge.keyword_rule and edge.property_name not in {'double-damage', 'triple-damage'})
+    ):
+        raise ValueError('A static property needs its own verified keyword')
+    if edge.investigate and edge.rule != 'clue':
+        raise ValueError('Investigate requires the predefined Clue')
+    if (edge.cost and edge.cost.additional and not edge.casting) or (edge.mana and edge.mana.cost.additional):
+        raise ValueError('A symbolic additional payment requires a cast')
+    if edge.trigger and edge.trigger.granted_keyword:
+        raise ValueError('Keyword grants describe outputs')
+    if edge.trigger and edge.trigger.destination and edge.trigger.event != 'card-moved-from-exile':
+        raise ValueError('Only a move from exile can specify a trigger destination')
+    if (
+        out
+        and out.granted_keyword == 'fabricate'
+        and (
+            edge.trigger
+            or edge.cost
+            or edge.mana
+            or out.subject != 'deck'
+            or out.token is not False
+            or out.actor != 'you'
+            or out.origin not in (None, 'battlefield')
+        )
+    ):
+        raise ValueError('Only continuous Fabricate grants to nontoken creatures you control are supported')
+    created = out is not None and out.event == 'token-created'
+    if edge.token_card and (not created or edge.rule or edge.added_ability):
+        raise ValueError('token_card requires a custom, non-copy token creation')
+    definition = definitions().get(edge.rule) if edge.rule else None
+    if edge.ability_line and (edge.ability_line > edge.line or not (edge.mode or edge.casting or edge.roll_range)):
+        raise ValueError('A mode must identify its common ability header')
+    if edge.production and (not out or out.event != 'mana-produced' or edge.mana):
+        raise ValueError('Production must belong to a single mana result')
+    if edge.mana and (
+        edge.cost
+        or not out
+        or not (
+            (out.event == 'ability-granted' and out.subject == 'deck')
+            or (out.event == 'mana-produced' and out.subject == 'self')
+        )
+    ):
+        raise ValueError('A mana activation must name the holder and carry its own cost')
+    if definition and definition.selection:
+        if out or edge.added_ability or edge.quantity or edge.tapped is not None:
+            raise ValueError('A token selection derives the copy from its chosen participant')
+        return
+    # A printed amount is evidence about this one result. Only a maker
+    # uses quantity for token multiplicity. Never unroll other Events.
+    amount = out and out.event in {
+        'mill',
+        'surveil',
+        'adapt',
+        'became-monstrous',
+        'connive',
+        'discover',
+        'amass-orcs',
+        'counter-placed',
+        'permanent-returned',
+        'draw-a-card',
+        'lifegain',
+        'life-loss-drain',
+        'mana-produced',
+    }
+    entry = out and out.is_battlefield_entry
+    if (
+        (edge.rule or (edge.quantity and not amount) or (edge.tapped is not None and not entry))
+        and not created
+        and not (edge.rule and not definition and not out)
+    ):
+        raise ValueError('Token parameters require a token instruction')
+    if definition:
+        if not out or out.subject != 'created':
+            raise ValueError('Expected a created token')
+        if definition.trigger and (not edge.trigger or edge.trigger.event != definition.trigger):
+            raise ValueError('Wrong trigger for the referenced instruction')
+        if definition.type_line:
+            if definition.trigger and edge.trigger and edge.trigger.subject != 'self':
+                raise ValueError('The intrinsic entry ability belongs to this permanent')
             if (
-                not self.trigger
-                or not self.output
-                or self.trigger.subject == 'player'
-                or self.output.subject not in ('deck', 'self')
+                out.token_type != definition.type_line
+                or (out.token_colors is not None and set(out.token_colors) != set(definition.colors))
+                or out.token_power not in (None, definition.power)
+                or out.token_toughness not in (None, definition.toughness)
             ):
-                raise ValueError('A dependent output needs an input object and an output object')
-            if self.relation == 'copy' and (
-                self.trigger.event not in ('spell-on-stack', 'spell-cast', 'spell-copied')
-                or self.output.event != 'spell-copied'
-                or self.output.subject != 'deck'
-            ):
-                raise ValueError('A spell copy must derive from a selected spell')
-            if self.relation == 'modify' and (self.trigger.event, self.output.event) != (
-                'counter-placed',
-                'counter-modified',
-            ):
-                raise ValueError('A modifier only changes an existing placement')
-        if self.output and self.output.event == 'counter-modified' and self.relation != 'modify':
-            raise ValueError('An independent output cannot modify an existing placement')
-        if self.activation and (
-            self.trigger
-            or self.output
-            or not self.payment
-            or self.kind not in ('activated', 'loyalty')
-            or self.activation.event != 'ability-activated'
-            or self.activation.subject != 'self'
+                raise ValueError('Conflicting predefined token characteristics')
+        elif not edge.trigger or edge.trigger.subject not in ('other', 'any', 'self'):
+            raise ValueError('Object copy needs a trigger participant')
+    if edge.trigger and edge.trigger.event == 'permanent-dies':
+        for guard in edge.trigger.guards:
+            if guard.slot == 'dealer' and guard.bind.get('damaged') != '$object':
+                raise ValueError('Damage evidence must bind the victim of this death')
+    if edge.added_ability:
+        if not edge.rule or (definition and definition.type_line) or not out:
+            raise ValueError('Only a modified copy can acquire an explicit activation')
+        added = definitions().get(edge.added_ability)
+        if added and (not added.life or added.type_line != out.token_type):
+            raise ValueError('Unsupported activation on a modified copy')
+
+
+def _check_direction(edge: Branch | Ability) -> None:
+    if (
+        edge.relation == 'same'
+        and edge.trigger
+        and (
+            edge.trigger.subject == 'player'
+            or (edge.trigger.event == 'became-target' and edge.output and edge.output.subject == 'player')
+        )
+    ):
+        # On a targeting Event the actor denotes the spell or ability's
+        # controller. A result on that player follows the actor, not the permanent.
+        if not edge.output or edge.output.subject != 'player' or edge.trigger.actor != edge.output.actor:
+            raise ValueError('The same player must have the same role at both endpoints')
+    elif edge.relation in ('same', 'copy', 'modify'):
+        if (
+            not edge.trigger
+            or not edge.output
+            or edge.trigger.subject == 'player'
+            or edge.output.subject not in ('deck', 'self')
         ):
-            raise ValueError('An activation requires its own paid action')
-        if not any((self.trigger, self.output, self.rule, self.activation, self.property_name, self.response)):
+            raise ValueError('A dependent output needs an input object and an output object')
+        if edge.relation == 'copy' and (
+            edge.trigger.event not in ('spell-on-stack', 'spell-cast', 'spell-copied')
+            or edge.output.event != 'spell-copied'
+            or edge.output.subject != 'deck'
+        ):
+            raise ValueError('A spell copy must derive from a selected spell')
+        if edge.relation == 'modify' and (edge.trigger.event, edge.output.event) != (
+            'counter-placed',
+            'counter-modified',
+        ):
+            raise ValueError('A modifier only changes an existing placement')
+    if edge.output and edge.output.event == 'counter-modified' and edge.relation != 'modify':
+        raise ValueError('An independent output cannot modify an existing placement')
+    if edge.activation and (
+        edge.trigger
+        or edge.output
+        or not (edge.payment if isinstance(edge, Branch) else edge.payment_id)
+        or edge.kind not in ('activated', 'loyalty')
+        or edge.activation.event != 'ability-activated'
+        or edge.activation.subject != 'self'
+    ):
+        raise ValueError('An activation requires its own paid action')
+    if not any((edge.trigger, edge.output, edge.rule, edge.activation, edge.property_name, edge.response)):
+        if isinstance(edge, Branch):
             from pipeline.transforms.strategy.ability_permissions import PermissionBranch
 
-            if not isinstance(self, PermissionBranch):
-                raise ValueError('A branch needs an input or an output')
-        if self.trigger and self.trigger.subject in ('deck', 'created'):
-            raise ValueError('A trigger filters an existing participant')
-        if self.output and self.output.event == 'token-created' and self.output.subject != 'created':
-            raise ValueError('A new token requires its effective characteristics')
-        if (
-            self.output
-            and self.output.subject in ('deck', 'self')
-            and self.output.token
-            and not (self.output.subject == 'deck' and self.output.event in ('permanent-sacrificed', 'ability-granted'))
-        ):
-            raise ValueError('A printed card cannot supply a token')
-        if self.output and self.output.subject in ('any', 'other'):
-            raise ValueError('Identify the actual output participant')
-        return self
+            permission = isinstance(edge, PermissionBranch)
+        else:
+            permission = edge.permission is not None
+        if not permission:
+            raise ValueError('A branch needs an input or an output')
+    if edge.trigger and edge.trigger.subject in ('deck', 'created'):
+        raise ValueError('A trigger filters an existing participant')
+    if edge.output and edge.output.event == 'token-created' and edge.output.subject != 'created':
+        raise ValueError('A new token requires its effective characteristics')
+    if (
+        edge.output
+        and edge.output.subject in ('deck', 'self')
+        and edge.output.token
+        and not (edge.output.subject == 'deck' and edge.output.event in ('permanent-sacrificed', 'ability-granted'))
+    ):
+        raise ValueError('A printed card cannot supply a token')
+    if edge.output and edge.output.subject in ('any', 'other'):
+        raise ValueError('Identify the actual output participant')
 
 
 class PaymentBindings(NamedTuple):
@@ -632,7 +657,7 @@ def payment_bindings(price: str, cost: Cost | None, *, source_name: str | None =
     return None if remaining else bindings
 
 
-def _independent_result(b: Branch, source: str, modern: bool) -> bool:
+def _independent_result(b: Branch | Ability, source: str, modern: bool) -> bool:
     """Decide whether a branch can survive a gap on its own line."""
     from pipeline.transforms.strategy.branch_coverage import conditional_investigate
 
@@ -693,6 +718,65 @@ def _independent_result(b: Branch, source: str, modern: bool) -> bool:
     return not b.rule and (b.trigger is not None or not body.startswith(('When ', 'Whenever ')))
 
 
+def supported_edges(
+    edges: list[Ability], lines: list[str], unsupported: set[int], *, partial: set[str]
+) -> list[Ability]:
+    """Only the source declaration can attest to a modal header on a direct edge."""
+    return _supported(
+        edges,
+        lines,
+        unsupported,
+        independent_effects=True,
+        partial=lambda edge: edge.branch in partial,
+        has_header=lambda edge: edge.declaration is not None and edge.ability_line == edge.declaration.line,
+    )
+
+
+def _supported[T: (Branch, Ability)](
+    edges: list[T],
+    lines: list[str],
+    gaps: set[int],
+    *,
+    independent_effects: bool,
+    partial: Callable[[T], bool],
+    has_header: Callable[[T], bool],
+) -> list[T]:
+    """A shared gap blocks every mode unless the compiler verified an independent alternative."""
+    if not gaps:
+        return edges
+    casts = casting_scope(lines)
+    blocked_modes: dict[int, int] = {}
+    missing_header = None
+    for number, line in enumerate(lines, 1):
+        # The face label and bullet are source delimiters. Their structure
+        # can veto a branch but can never supply a cost, trigger or output.
+        if mode_line(line):
+            if missing_header:
+                blocked_modes[number] = missing_header
+        else:
+            missing_header = number if number in gaps else None
+
+    def supported(b: T) -> bool:
+        # The compiler verifies the scope for this particular trigger.
+        # Its evidence cannot cover a sibling, unlinked bullet or row gap.
+        scoped = (
+            independent_effects
+            and partial(b)
+            and (b.trigger is not None or (b.kind == 'spell' and b.mode is not None and has_header(b) and not b.cost))
+        )
+        if b.line in blocked_modes and not (scoped and b.ability_line == blocked_modes[b.line]):
+            return False
+        if b.ability_line in gaps and not scoped:
+            return False
+        if casts.get(b.line) in gaps and not b.trigger and b.kind in (None, 'spell') and not b.keyword_rule:
+            return False
+        if b.line not in gaps or (scoped and not b.ability_line):
+            return True
+        return _independent_result(b, lines[b.line - 1], independent_effects)
+
+    return [b for b in edges if supported(b)]
+
+
 class Extraction(_Record):
     """A complete response includes explicit gaps. A failed request is never a negative cache entry."""
 
@@ -717,43 +801,14 @@ class Extraction(_Record):
 
     def supported_branches(self, lines: list[str], *, independent_effects: bool = False) -> list[Branch]:
         """A shared gap blocks every mode unless only another trigger is missing."""
-        if not self.unsupported:
-            return self.branches
-        gaps = set(self.unsupported)
-        casts = casting_scope(lines)
-        blocked_modes: dict[int, int] = {}
-        missing_header = None
-        for number, line in enumerate(lines, 1):
-            # The face label and bullet are source delimiters. Their structure
-            # can veto a branch but can never supply a cost, trigger or output.
-            if mode_line(line):
-                if missing_header:
-                    blocked_modes[number] = missing_header
-            else:
-                missing_header = number if number in gaps else None
-
-        def supported(b: Branch) -> bool:
-            # The compiler verifies the scope for this particular trigger.
-            # Its evidence cannot cover a sibling, unlinked bullet or row gap.
-            scoped = (
-                independent_effects
-                and b.incomplete_alternatives
-                and (
-                    b.trigger is not None
-                    or (b.kind == 'spell' and b.mode is not None and b.ability_line in self.headers and not b.cost)
-                )
-            )
-            if b.line in blocked_modes and not (scoped and b.ability_line == blocked_modes[b.line]):
-                return False
-            if b.ability_line in gaps and not scoped:
-                return False
-            if casts.get(b.line) in gaps and not b.trigger and b.kind in (None, 'spell') and not b.keyword_rule:
-                return False
-            if b.line not in gaps or (scoped and not b.ability_line):
-                return True
-            return _independent_result(b, lines[b.line - 1], independent_effects)
-
-        return [b for b in self.branches if supported(b)]
+        return _supported(
+            self.branches,
+            lines,
+            set(self.unsupported),
+            independent_effects=independent_effects,
+            partial=lambda branch: branch.incomplete_alternatives,
+            has_header=lambda branch: branch.ability_line in self.headers,
+        )
 
     def validate_source(self, lines: list[str], events: set[str]) -> None:
         claimed = {*self.headers, *self.unsupported, *(b.line for b in self.branches)}
@@ -765,51 +820,56 @@ class Extraction(_Record):
         for line in claimed.union(self.ignored):
             if not 1 <= line <= len(lines):
                 raise ValueError(f'Missing source line {line}')
-        modes: dict[int, Cost | None] = {}
-        labels: dict[tuple[int, str | None], int] = {}
-        sacrifices = {b.line for b in self.branches if b.output and b.output.event == 'permanent-sacrificed'}
-        for branch in self.branches:
-            if branch.token_card:
-                branch.token_card.validate_source(lines[branch.line - 1], unsupported=branch.line in self.unsupported)
-            row = definitions().get(branch.rule) if branch.rule else None
-            if row and row.selection:
-                # Inline alternatives share their line. Standalone modes must
-                # identify the header carrying their common payment.
-                if (
-                    branch.mode
-                    and not branch.ability_line
-                    and not any(b.line == branch.line and b.mode and b.mode != branch.mode for b in self.branches)
-                ):
-                    raise ValueError('Mode missing its header')
-                if branch.line in sacrifices and (
-                    not branch.cost or (branch.cost.sacrifice is None and not branch.cost.sacrifice_self)
-                ):
-                    raise ValueError('Selection lacks an explicit link to the sacrifice')
-            if branch.ability_line and not branch.casting:
-                header = branch.ability_line
-                if header in self.headers or branch.roll_range:
-                    body = branch.source_clause or lines[header - 1].rpartition(' | ')[2]
-                    prefix, colon, _ = body.partition('"')[0].partition(':')
-                    if colon and '{T}' in prefix and not (branch.cost and branch.cost.tap):
-                        raise ValueError('Ability header has an unaccounted tap payment')
-                    if branch.roll_range and colon and not _price_corroborated(prefix, branch.cost):
-                        raise ValueError('The results table requires the full printed activation price')
-            if branch.ability_line and not branch.casting and not branch.roll_range:
-                header = branch.ability_line
-                if labels.setdefault((header, branch.mode), branch.line) != branch.line:
-                    raise ValueError('Two different choices cannot share a mode identifier')
-                if '//' in lines[header - 1 : branch.line]:
-                    raise ValueError('Mode header cannot cross face boundaries')
-                if header in self.ignored or any(
-                    b.cost and b.cost != branch.cost for b in self.branches if b.line == header
-                ):
-                    raise ValueError('Missing or inconsistent modal payment')
-                if modes.setdefault(header, branch.cost) != branch.cost:
-                    raise ValueError('Inconsistent payment across modes')
-                if lines[header - 1].partition(' | ')[0] != lines[branch.line - 1].partition(' | ')[0] and any(
-                    ' | ' in lines[i - 1] for i in (header, branch.line)
-                ):
-                    raise ValueError('Mode header cannot belong to another face')
-            for endpoint in (branch.trigger, branch.output, *(r.endpoint for r in branch.requires)):
-                if endpoint and endpoint.event not in events:
-                    raise ValueError(f'Unknown Event {endpoint.event!r}')
+        validate_sources(self.branches, lines, events, set(self.headers), set(self.ignored), set(self.unsupported))
+
+
+def validate_sources[T: (Branch, Ability)](
+    edges: list[T], lines: list[str], events: set[str], headers: set[int], ignored: set[int], unsupported: set[int]
+) -> None:
+    """Check activation, roll, face and mode ownership across the same printed source."""
+    modes: dict[int, Cost | None] = {}
+    labels: dict[tuple[int, str | None], int] = {}
+    sacrifices = {b.line for b in edges if b.output and b.output.event == 'permanent-sacrificed'}
+    for branch in edges:
+        if branch.token_card:
+            branch.token_card.validate_source(lines[branch.line - 1], unsupported=branch.line in unsupported)
+        row = definitions().get(branch.rule) if branch.rule else None
+        if row and row.selection:
+            # Inline alternatives share their line. Standalone modes must
+            # identify the header carrying their common payment.
+            if (
+                branch.mode
+                and not branch.ability_line
+                and not any(b.line == branch.line and b.mode and b.mode != branch.mode for b in edges)
+            ):
+                raise ValueError('Mode missing its header')
+            if branch.line in sacrifices and (
+                not branch.cost or (branch.cost.sacrifice is None and not branch.cost.sacrifice_self)
+            ):
+                raise ValueError('Selection lacks an explicit link to the sacrifice')
+        if branch.ability_line and not branch.casting:
+            header = branch.ability_line
+            if header in headers or branch.roll_range:
+                body = branch.source_clause or lines[header - 1].rpartition(' | ')[2]
+                prefix, colon, _ = body.partition('"')[0].partition(':')
+                if colon and '{T}' in prefix and not (branch.cost and branch.cost.tap):
+                    raise ValueError('Ability header has an unaccounted tap payment')
+                if branch.roll_range and colon and not _price_corroborated(prefix, branch.cost):
+                    raise ValueError('The results table requires the full printed activation price')
+        if branch.ability_line and not branch.casting and not branch.roll_range:
+            header = branch.ability_line
+            if labels.setdefault((header, branch.mode), branch.line) != branch.line:
+                raise ValueError('Two different choices cannot share a mode identifier')
+            if '//' in lines[header - 1 : branch.line]:
+                raise ValueError('Mode header cannot cross face boundaries')
+            if header in ignored or any(b.cost and b.cost != branch.cost for b in edges if b.line == header):
+                raise ValueError('Missing or inconsistent modal payment')
+            if modes.setdefault(header, branch.cost) != branch.cost:
+                raise ValueError('Inconsistent payment across modes')
+            if lines[header - 1].partition(' | ')[0] != lines[branch.line - 1].partition(' | ')[0] and any(
+                ' | ' in lines[i - 1] for i in (header, branch.line)
+            ):
+                raise ValueError('Mode header cannot belong to another face')
+        for endpoint in (branch.trigger, branch.output, *(r.endpoint for r in branch.requires)):
+            if endpoint and endpoint.event not in events:
+                raise ValueError(f'Unknown Event {endpoint.event!r}')

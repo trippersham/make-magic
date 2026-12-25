@@ -1,0 +1,165 @@
+"""Keep token evidence local until a creation route supplies its holder (CR 111.3)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from pydantic import Field, InstanceOf, TypeAdapter
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy.ability_compiler import Receipt, validate_citations
+from pipeline.transforms.strategy.direct_graph import _Graph
+from pipeline.transforms.strategy.enablement import counter_goal
+from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.token_rules import TokenSpec
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.instructions import Effect
+    from pipeline.transforms.strategy.token_card import TokenCard
+
+
+class DirectSpec(TokenSpec):
+    """In-memory evidence. The wire format belongs to the maker's typed declaration."""
+
+    rows: tuple[dict, ...] = Field(default=(), max_length=128)
+    edges: tuple[InstanceOf[Ability], ...] = Field(default=(), exclude=True)
+
+    @property
+    def has_actions(self) -> bool:
+        return bool(self.rows)
+
+
+_FIELDS = TypeAdapter(dict[str, object])
+
+
+class _TokenGraph(_Graph):
+    """Save the canonical catalog data before a route splits into payment and result edges."""
+
+    def __init__(self, packet: ac.Extraction, lines: list[str], subject: dict):
+        validate_citations(packet, lines)
+        super().__init__(packet, lines, subject, 0, token_definition=True, opposing=False)
+        self.rows: list[dict] = []
+        self.names: dict[str, str] = {}
+
+    def commit(self, base: dict, effects: list[Effect], receipts: dict[str, Receipt]) -> None:
+        # Only continuous grants can stand alone on a newly created holder.
+        if (
+            not base.get('kind')
+            and not base.get('trigger')
+            and (
+                base.get('cost')
+                or any(not e.output or e.output.event not in ('ability-granted', 'type-granted') for e in effects)
+            )
+        ):
+            raise ValueError('Token effects require a trigger or an activation with payment')
+        row = _FIELDS.dump_python({k: v for k, v in base.items() if v is not None and v != []}, exclude_defaults=True)
+        # The persisted ID numbers actions from one and their results from zero.
+        # Local references must survive renaming a selection in the declaration.
+        number = self.number + 1
+        results = []
+        for index, (effect, (key, receipt)) in enumerate(zip(effects, receipts.items(), strict=True)):
+            source = self.doc.abilities[receipt.ability]
+            if (
+                receipt.trigger_from
+                or receipt.player_link
+                or receipt.trigger_checks
+                or receipt.dealer_from
+                or receipt.creator
+                or receipt.on_payment
+                or source.occurrence != 1
+            ):
+                raise ValueError('Unrepresentable dependency on this token holder')
+            data = effect.model_dump(exclude_defaults=True)
+            if receipt.slot:
+                self.names[key] = f's{number}_{index}'
+            elif (
+                receipt.effect is not None
+                and source.effects[receipt.effect].result_id
+                and effect.output
+                and effect.output.subject in ('self', 'deck')
+            ):
+                self.names[key] = f'r{number}_{index}'
+            if key in self.names:
+                data['result_id'] = self.names[key]
+            if receipt.created_from:
+                if not all(ref in self.names for ref in receipt.created_from):
+                    raise ValueError('Missing result on this token holder')
+                data['relation'] = {'from': [self.names[ref] for ref in receipt.created_from]}
+            results.append(data)
+        super().commit(base, effects, receipts)
+        self.rows.append({**row, 'effects': results})
+
+
+def custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
+    """Check the entire local declaration before admitting a reference to it."""
+    if token.captures:
+        raise ValueError('Token captures require an outer assignment')
+    fields = {
+        'token_type': token.type_line,
+        'token_colors': token.colors,
+        'token_power': token.power,
+        'token_toughness': token.toughness,
+    }
+    if not token.abilities:
+        return fields, TokenSpec(name=token.name, lines=token.lines, keywords=token.keywords)
+
+    if any(a.kind == 'spell' for a in token.abilities):
+        raise ValueError('A created token cannot supply a spell')
+    packet = ac.Extraction(abilities=token.abilities, keywords=[], tokens=[], unsupported=[], ignored=[])
+    subject = token.model_dump(exclude={'abilities', 'captures', 'lines'})
+    subject.update(name=token.name or token.type_line, cmc=0, oracle_text='\n'.join(token.lines))
+    # The local position is never a deck slot. Rebind it separately for every maker.
+    builder = _TokenGraph(packet, token.lines, subject)
+    builder.visit()
+    edges, gaps = builder.finish()
+    if gaps or not edges:
+        raise ValueError('Incomplete token action')
+    for edge in edges:
+        out = edge.output
+        if edge.rule or edge.token_card or (out and out.event == 'token-created'):
+            raise ValueError('Nested token creation is unsupported')
+        if (edge.cost and edge.cost.exile_self_from_hand) or (out and out.subject == 'self' and out.origin == 'hand'):
+            raise ValueError('A created token cannot pay from hand')
+    return fields, DirectSpec(
+        name=token.name,
+        lines=token.lines,
+        keywords=token.keywords,
+        rows=tuple(builder.rows),
+        edges=tuple(edges),
+    )
+
+
+def holder_edges(definition: TokenCard, maker: Ability, card: dict) -> Iterable[Ability]:
+    """Scope action and payment numbers to this route. The caller translates actors."""
+    from pipeline.transforms.strategy.conditional_edges import _counter_kind
+
+    spec = definition.direct
+    if not spec:
+        return
+    edges = spec.edges
+    if not edges:
+        from pipeline.transforms.strategy.direct_graph import rule_edges
+
+        edges = tuple(
+            edge
+            for number, row in enumerate(spec.rows, 1)
+            for edge in rule_edges(row, list(definition.lines), card, maker.position, number)
+        )
+    for edge in edges:
+        bound = replace(
+            edge,
+            card=card['name'],
+            oracle_id=card.get('oracle_id'),
+            position=maker.position,
+            holder=maker.key,
+            counter_kind=_counter_kind(edge, card, edge.evidence),
+            is_mana_ability=None if edge.line in definition.unsupported else edge.is_mana_ability,
+            rule=maker.rule,
+            action_id=(maker.key, edge.action_id[1]) if edge.action_id else None,
+            payment_id=(maker.key, edge.payment_id[1]) if edge.payment_id else None,
+        )
+        if goal := counter_goal(bound):
+            bound = replace(bound, requires=(*bound.requires, goal))
+        yield bound

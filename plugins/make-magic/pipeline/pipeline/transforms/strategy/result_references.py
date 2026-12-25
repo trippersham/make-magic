@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated
 
 from jsonschema import Draft202012Validator
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Set
 
     from pipeline.transforms.strategy.card_rules import Branch
+    from pipeline.transforms.strategy.event_evidence import Ability
     from pipeline.transforms.strategy.instructions import Action, Effect
 
 ResultName = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]{0,47}$')]
@@ -82,7 +84,7 @@ def resolve_sources(instructions: Iterable[tuple[int, Action]], roll_rows: Set[i
     return links
 
 
-def bind_result(branch: Branch, origins: tuple[str, ...], same: bool, lines: list[str] | None) -> Branch:
+def bind_result[T: (Branch, Ability)](branch: T, origins: tuple[str, ...], same: bool, lines: list[str] | None) -> T:
     """Preserve the controller restriction on the linked return, independent of who exiled it.
 
     An explicit owner clause on the cited return is a constraint on
@@ -106,4 +108,8 @@ def bind_result(branch: Branch, origins: tuple[str, ...], same: bool, lines: lis
             and owner not in out.guards
         ):
             out = type(out).model_validate({**out.model_dump(), 'guards': [*out.guards, owner]})
+    from pipeline.transforms.strategy.event_evidence import Ability
+
+    if isinstance(branch, Ability):
+        return replace(branch, from_results=origins, relation='same' if same else None, output=out)
     return branch.model_copy(update={'from_results': origins, 'relation': 'same' if same else None, 'output': out})

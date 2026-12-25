@@ -5,6 +5,7 @@ projection adds only the joins that the shared reader and graph can enforce.
 Keep a diagnostic for each unavailable result, even on a supported line.
 """
 
+from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import replace
@@ -15,6 +16,7 @@ from pydantic import ValidationError
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy import keyword_rules
 from pipeline.transforms.strategy.ability_lowering import (
     DealerEndpoint,
     activation_guard,
@@ -185,13 +187,18 @@ class ResolvedCard(p.Closed):
 def _continuations(action: Action, lines: list[str]) -> frozenset[int]:
     """Only typed effects can cite a later paragraph of this same action."""
     cited = {e.line for e in action.effects if e.line and e.line > action.line and not e.mode}
-    if not cited or action.kind != 'spell' or action.cost or action.casting or roll_ranges(lines, action.line):
+    return continuation_lines(action.line, action.kind, bool(action.cost or action.casting), cited, lines)
+
+
+def continuation_lines(line: int, kind: str | None, priced: bool, cited: set[int], lines: list[str]) -> frozenset[int]:
+    """Stop at an independent printed ability, selection, or payment."""
+    if not cited or kind != 'spell' or priced or roll_ranges(lines, line):
         return frozenset()
     # Stop at the first independent action. A later paragraph cannot
     # cross a new trigger or borrow an activation without its payment.
     casts = casting_scope(lines)
     allowed = set()
-    for n in range(action.line + 1, min(max(cited), len(lines)) + 1):
+    for n in range(line + 1, min(max(cited), len(lines)) + 1):
         text = _printed(lines[n - 1]).partition('"')[0]
         if n in casts or mode_line(text) or ':' in text or text.startswith(('When ', 'Whenever ', 'At ')):
             break
@@ -315,16 +322,9 @@ def _grant(row: ac.Ability, lines: list[str]) -> Mana:
         or e.quantity not in (None, 1)
     ):
         raise ValueError('Unsupported granted result')
-    activation = Action(
-        line=row.line,
-        kind='activated',
-        source_clause=row.source_clause,
-        effects=[
-            Effect(output=Endpoint(event='mana-produced', subject='self', actor='you', fragment=''), symbol=e.symbol)
-        ],
-        **_cost(row),
-    )
-    if not activation.activation_source(lines):
+    from pipeline.transforms.strategy.ability_proof import activation_source
+
+    if not activation_source(row.line, row.source_clause, row.cost.as_cost(), lines):
         raise ValueError('Missing quoted grant price')
     return Mana.model_validate({'symbol': e.symbol, 'cost': row.cost.as_cost(), 'spell_filter': e.spell_filter or ''})
 
@@ -426,7 +426,7 @@ def _assignments(scope: Scope, values: list[tuple[int, ev.Effect]]) -> Iterator[
         yield i, e, scope
 
 
-class _Compiler:
+class Routes(ABC):
     """Keep provisional declarations private until their entire action passes source checks."""
 
     def __init__(self, doc: ac.Extraction, lines: list[str], name: str, *, token_definition: bool):
@@ -437,10 +437,10 @@ class _Compiler:
         self.events = set(load_assets().events) | EXTRA_EVENTS
         self.gaps = list(doc.unsupported)
         self.partial_triggers: dict[int, set[ac.Gap]] = {}
-        self.rows: list[Action] = []
+        self.number = 0
         self.evidence: dict[str, Receipt] = {}
         self.exports: dict[str, list[Supply]] = {}
-        self.custom: dict[str, tuple[dict, TokenSpec]] = {}
+        self.tokens: dict[str, tuple[dict, TokenSpec]] = {}
         self.grants: dict[str, Mana] = {}
         self.casts = casting_scope(lines)
         self.owners: dict[tuple[int, int], tuple[int, int]] = {}
@@ -451,59 +451,32 @@ class _Compiler:
         if gap not in self.gaps:
             self.gaps.append(gap)
 
-    def snapshot(self) -> ResolvedCard:
-        return ResolvedCard(
-            instructions=self.rows,
-            unsupported=sorted({g.line for g in self.gaps}),
-            ignored=[n for n in self.doc.ignored if not any(g.line == n for g in self.gaps)],
-            diagnostics=self.gaps,
-            # Only the unavailable trigger can be isolated. A second gap on
-            # the same line can affect shared payments or a result.
-            partial_triggers=frozenset(
-                index
-                for index, gaps in self.partial_triggers.items()
-                if all(g in gaps for g in self.gaps if g.line == self.doc.abilities[index].line)
-            ),
-            declaration=self.doc,
-            evidence=self.evidence,
-            source_name=self.name,
-            source_lines=tuple(self.lines),
-        )
-
-    def admit(self, row: Action, receipts: dict[str, Receipt]) -> None:
-        self.rows.append(row)
-        self.evidence.update(receipts)
-        try:
-            raw = self.snapshot()
-            review(raw.compile(), self.lines, self.events)
-        except ValueError:
-            self.rows.pop()
-            for key in receipts:
-                self.evidence.pop(key)
-            raise
-
+    @abstractmethod
     def creator(self, a: ac.TriggeredAbility) -> str:
-        """A later step can depend on the earlier action without reusing its selected object."""
-        ref = a.created_by
-        if not ref or not isinstance(ref.origin, str) or ref.via or ref.role not in (None, 'action'):
-            raise ValueError('Missing or ambiguous creator for a delayed trigger')
-        raw, _ = review(self.snapshot().compile(), self.lines, self.events)
-        keys = []
-        for b in raw.supported_branches(self.lines, independent_effects=True):
-            receipt = self.evidence.get(b.branch)
-            if not receipt or receipt.effect is None or b.line != a.line or not b.output:
-                continue
-            source = self.doc.abilities[receipt.ability]
-            if (
-                isinstance(source, ac.SpellAbility)
-                and source.id == ref.origin
-                and source.line == a.line
-                and not (b.cost or b.mode or b.conditions or b.requires or source.choices or source.additional)
-            ):
-                keys.append(b.branch)
-        if len(keys) != 1:
-            raise ValueError('No unique admitted spell result for this delayed trigger')
-        return keys[0]
+        """Resolve the unique earlier action that establishes a delayed result."""
+
+    @abstractmethod
+    def custom(self, token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
+        """Resolve a token definition independently of its maker."""
+
+    @abstractmethod
+    def check(self, base: dict, effect: Effect, number: int) -> None:
+        """Reject an unrepresentable effect before it can supply another participant."""
+
+    @abstractmethod
+    def commit(self, base: dict, effects: list[Effect], receipts: dict[str, Receipt]) -> None:
+        """Publish the entire route only after shared prerequisites have passed."""
+
+    @abstractmethod
+    def keyword(self, line: int, use: keyword_rules.KeywordUse) -> None:
+        """Expand a verified keyword in the same numbering scope as the other routes."""
+
+    def prepare(self, a: ac.Ability) -> ac.Ability:
+        """Retain the declaration as evidence even when binding an equivalent participant spelling."""
+        return a
+
+    def check_price(self, a: ac.Ability, paid: ac.Payment, cost) -> None:
+        verify_price(a, paid, cost, self.lines[a.line - 1], self.name)
 
     def base(self, a: ac.Ability, entry: ac.Trigger | ac.Step | None, modes: dict[str, ac.Mode]) -> dict:
         base: dict[str, Any] = dict(
@@ -521,11 +494,25 @@ class _Compiler:
             raise _TriggerGap(_reason(exc)) from exc
         if base['trigger']:
             base['trigger'] = activation_guard(base['trigger'], base['conditions'], self.lines[a.line - 1])
+        # A provider can misclassify an activation as a free spell. Check
+        # the printed header independently of that classification. Quoted
+        # grants and reminder text do not price the enclosing action.
+        header = a.source_clause or self.lines[a.line - 1]
+        if not isinstance(a, ac.ActivatedAbility) and ':' in header and ':' in _printed(header).partition('"')[0]:
+            raise ValueError('A printed activation needs its own price')
         if isinstance(a, ac.ActivatedAbility):
             base.update(_cost(a))
             body = a.source_clause or self.lines[a.line - 1].rpartition(' | ')[2]
             price, colon, _ = body.partition(':')
             if a.cost.loyalty is not None:
+                value = a.cost.loyalty
+                expected = f'{value:+d}' if value else '0'
+                if (
+                    not colon
+                    or price.replace('\u2212', '-') != expected
+                    or base['cost'].model_dump(exclude_defaults=True) != {'loyalty': value}
+                ):
+                    raise ValueError('Loyalty price does not match its source')
                 base['kind'] = 'loyalty'
             elif not colon or not payment_bindings(price, base['cost'], source_name=self.name):
                 raise ValueError('Activation price does not match its source')
@@ -610,7 +597,7 @@ class _Compiler:
             if paid.line != a.line or base.get('cost') or base.get('casting'):
                 raise ValueError('Cannot bind a second price to this action')
             base.update(_cost(paid))
-            verify_price(a, paid, base['cost'], self.lines[a.line - 1], self.name)
+            self.check_price(a, paid, base['cost'])
         rolls = roll_ranges(self.lines, a.line)
         face = self.lines[a.line - 1].rpartition(' | ')[0]
         visible = {
@@ -633,7 +620,7 @@ class _Compiler:
         receipts: dict[str, Receipt] = {}
         effects: list[Effect] = []
         exports: dict[str, list[Supply]] = {}
-        number = len(self.rows) + 1
+        number = self.number + 1
 
         moved: set[str] = set()
         roots: dict[str, tuple[str, ...]] = {}
@@ -731,7 +718,7 @@ class _Compiler:
                         value,
                         assignment,
                         extras,
-                        self.custom,
+                        self.tokens,
                         self.grants,
                         text=self.lines[n - 1],
                         kind=a.kind,
@@ -739,19 +726,7 @@ class _Compiler:
                     )
                 output = effect.output
                 dealer = output.dealer_from if isinstance(output, DealerEndpoint) else ()
-                updates: dict[str, Any] = {}
-                if dealer and output:
-                    updates['output'] = Endpoint.model_validate(output.model_dump(exclude={'dealer_from'}))
-                if updates:
-                    effect = Effect.model_validate({**effect.model_dump(by_alias=True), **updates})
-                if not effect.earthbend and not base.get('casting') and not base.get('missing_trigger'):
-                    trial = Action(effects=[effect], **selection_base(a, value.mode, base))
-                    for branch in trial.expand(
-                        number, self.lines, source_name=self.name, continuations=_continuations(trial, self.lines)
-                    ):
-                        qualify_branch(branch, self.lines[branch.line - 1])
-                        if branch.missing_response(self.lines):
-                            raise ValueError('Counter omits its targeting restriction')
+                self.check(selection_base(a, value.mode, base), effect, number)
                 owner, source_ordinal = self.owners.get((index, ordinal), (index, ordinal))
                 key = append(
                     effect,
@@ -793,8 +768,9 @@ class _Compiler:
             except ValueError as error:
                 self.gap(n if n <= len(self.lines) else a.line, f'Effect {ordinal + 1}: {_reason(error)}')
         if effects:
-            row = Action(effects=effects, **base)
-            self.admit(row, receipts)
+            self.commit(base, effects, receipts)
+            self.evidence.update(receipts)
+            self.number += 1
         return exports
 
     def _admit_spell(self, index: int, a: ac.SpellAbility, values: list[tuple[int, ev.Effect]]) -> None:
@@ -848,13 +824,14 @@ class _Compiler:
                     )
             yield i, group[0][1].model_copy(update={'effects': effects, 'conditions': [], 'additional': prices[0]})
 
-    def run(self) -> ResolvedCard:
+    def visit(self) -> None:
+        """Resolve source identity and participant scope once, in declaration order."""
         identities = Counter((a.line, a.source_clause, a.occurrence) for a in self.doc.abilities)
         token_names = Counter(t.definition for t in self.doc.tokens)
         for t in self.doc.tokens:
             if token_names[t.definition] == 1:
                 try:
-                    self.custom[t.definition] = _custom(t.token)
+                    self.tokens[t.definition] = self.custom(t.token)
                 except ValueError:
                     # The using result will report a missing token on its maker's line.
                     continue
@@ -896,6 +873,11 @@ class _Compiler:
                 continue
             if identities[a.line, a.source_clause, a.occurrence] != 1:
                 self.gap(a.line, 'Ambiguous ability citation')
+                continue
+            try:
+                a = self.prepare(a)
+            except ValueError as error:
+                self.gap(a.line, _reason(error))
                 continue
             routes: list[ac.Trigger | ac.Step | None] = (
                 list(a.triggers)
@@ -985,9 +967,102 @@ class _Compiler:
                     printed = _printed(self.lines[keyword.line - 1])
                     if printed.partition('—')[2] == use.clause:
                         use = use.model_copy(update={'clause': printed})
-                self.admit(Action(line=keyword.line, keyword=use), {})
+                self.keyword(keyword.line, use)
+                self.number += 1
             except ValueError as error:
                 self.gap(keyword.line, _reason(error))
+
+
+class _Compiler(Routes):
+    """Project the verified assignments into the instruction reader."""
+
+    def __init__(self, doc: ac.Extraction, lines: list[str], name: str, *, token_definition: bool):
+        super().__init__(doc, lines, name, token_definition=token_definition)
+        self.rows: list[Action] = []
+
+    def custom(self, token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
+        return _custom(token)
+
+    def keyword(self, line: int, use: keyword_rules.KeywordUse) -> None:
+        self.admit(Action(line=line, keyword=use), {})
+
+    @staticmethod
+    def _project(effect: Effect) -> Effect:
+        output = effect.output
+        if isinstance(output, DealerEndpoint):
+            port = Endpoint.model_validate(output.model_dump(exclude={'dealer_from'}))
+            return Effect.model_validate({**effect.model_dump(by_alias=True), 'output': port})
+        return effect
+
+    def check(self, base: dict, effect: Effect, number: int) -> None:
+        if not effect.earthbend and not base.get('casting') and not base.get('missing_trigger'):
+            trial = Action(effects=[self._project(effect)], **base)
+            for branch in trial.expand(
+                number, self.lines, source_name=self.name, continuations=_continuations(trial, self.lines)
+            ):
+                qualify_branch(branch, self.lines[branch.line - 1])
+                if branch.missing_response(self.lines):
+                    raise ValueError('Counter omits its targeting restriction')
+
+    def commit(self, base: dict, effects: list[Effect], receipts: dict[str, Receipt]) -> None:
+        self.admit(Action(effects=[self._project(e) for e in effects], **base), receipts)
+
+    def snapshot(self) -> ResolvedCard:
+        return ResolvedCard(
+            instructions=self.rows,
+            unsupported=sorted({g.line for g in self.gaps}),
+            ignored=[n for n in self.doc.ignored if not any(g.line == n for g in self.gaps)],
+            diagnostics=self.gaps,
+            # Only the unavailable trigger can be isolated. A second gap on
+            # the same line can affect shared payments or a result.
+            partial_triggers=frozenset(
+                index
+                for index, gaps in self.partial_triggers.items()
+                if all(g in gaps for g in self.gaps if g.line == self.doc.abilities[index].line)
+            ),
+            declaration=self.doc,
+            evidence=self.evidence,
+            source_name=self.name,
+            source_lines=tuple(self.lines),
+        )
+
+    def admit(self, row: Action, receipts: dict[str, Receipt]) -> None:
+        self.rows.append(row)
+        self.evidence.update(receipts)
+        try:
+            raw = self.snapshot()
+            review(raw.compile(), self.lines, self.events)
+        except ValueError:
+            self.rows.pop()
+            for key in receipts:
+                self.evidence.pop(key)
+            raise
+
+    def creator(self, a: ac.TriggeredAbility) -> str:
+        """A later step can depend on the earlier action without reusing its selected object."""
+        ref = a.created_by
+        if not ref or not isinstance(ref.origin, str) or ref.via or ref.role not in (None, 'action'):
+            raise ValueError('Missing or ambiguous creator for a delayed trigger')
+        raw, _ = review(self.snapshot().compile(), self.lines, self.events)
+        keys = []
+        for b in raw.supported_branches(self.lines, independent_effects=True):
+            receipt = self.evidence.get(b.branch)
+            if not receipt or receipt.effect is None or b.line != a.line or not b.output:
+                continue
+            source = self.doc.abilities[receipt.ability]
+            if (
+                isinstance(source, ac.SpellAbility)
+                and source.id == ref.origin
+                and source.line == a.line
+                and not (b.cost or b.mode or b.conditions or b.requires or source.choices or source.additional)
+            ):
+                keys.append(b.branch)
+        if len(keys) != 1:
+            raise ValueError('No unique admitted spell result for this delayed trigger')
+        return keys[0]
+
+    def run(self) -> ResolvedCard:
+        self.visit()
         checked, _ = review(self.snapshot().compile(), self.lines, self.events)
         # The shared search endpoint denotes a selection in the library. The
         # declared move must survive separately, on this exact found card.
@@ -1008,14 +1083,19 @@ class _Compiler:
         return self.snapshot()
 
 
-def resolve_card(
-    extraction: ac.Extraction, lines: list[str], *, source_name: str, token_definition: bool = False
-) -> ResolvedCard:
-    """Compile a structurally valid response against its exact numbered face lines."""
+def validate_citations(extraction: ac.Extraction, lines: list[str]) -> None:
+    """An ignored line cannot supply an ability or be counted twice."""
     cited = {a.line for a in [*extraction.abilities, *extraction.keywords, *extraction.unsupported]}
     ignored = set(extraction.ignored)
     if any(n > len(lines) for n in cited | ignored) or len(ignored) != len(extraction.ignored) or cited & ignored:
         raise ValueError('Invalid or conflicting numbered source lines')
+
+
+def resolve_card(
+    extraction: ac.Extraction, lines: list[str], *, source_name: str, token_definition: bool = False
+) -> ResolvedCard:
+    """Compile a structurally valid response against its exact numbered face lines."""
+    validate_citations(extraction, lines)
     return _Compiler(extraction, lines, source_name, token_definition=token_definition).run()
 
 

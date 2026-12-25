@@ -94,6 +94,8 @@ class Ability:
     result_index: int | None = None
     selection_id: str | None = None
     route_index: int | None = None
+    # An intrinsic operation can be known without a witness for the affected player.
+    unresolved_actor: bool = False
 
     @property
     def printed_result(self) -> ability_events.Effect | None:

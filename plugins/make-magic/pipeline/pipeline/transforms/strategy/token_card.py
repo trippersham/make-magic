@@ -13,6 +13,7 @@ from hashlib import sha256
 
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Branch, Endpoint
+from pipeline.transforms.strategy.direct_tokens import DirectSpec
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.instruction_recovery import review
 from pipeline.transforms.strategy.instructions import Instruction, Instructions, project
@@ -62,6 +63,7 @@ class TokenCard:
     mana_value: int = 0
     # Catalog membership depends on the deck reader configuration, outside the identity hash.
     attributes: tuple[str, ...] = ()
+    direct: DirectSpec | None = None
     card_id: str = field(init=False)
 
     @classmethod
@@ -81,7 +83,8 @@ class TokenCard:
             lines=tuple(spec.lines),
             instructions=instructions,
             rules=rules,
-            unsupported=tuple(range(1, len(spec.lines) + 1)) if partial or not instructions else (),
+            direct=spec if isinstance(spec, DirectSpec) and spec.has_actions else None,
+            unsupported=tuple(range(1, len(spec.lines) + 1)) if partial or not spec.has_actions else (),
         )
 
     def __post_init__(self) -> None:
@@ -89,7 +92,7 @@ class TokenCard:
         payload = [
             self.subject(),
             self.unsupported,
-            [ins.model_dump(exclude_defaults=True) for ins in self.instructions],
+            self.direct.rows if self.direct else [ins.model_dump(exclude_defaults=True) for ins in self.instructions],
         ]
         key = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
         object.__setattr__(self, 'card_id', 'token-' + sha256(key).hexdigest())
