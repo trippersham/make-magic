@@ -302,11 +302,7 @@ def prerequisite(value: ev.Effect, scope: Scope, *, independent: bool) -> tuple[
     """
     if not value.after:
         return ()
-    if len(value.after) != 1:
-        raise ValueError('Multiple ordered prerequisites require a conjunctive join')
     ref = value.after[0]
-    if ref.via or not isinstance(ref.origin, str):
-        raise ValueError('An ordered prerequisite needs a single named result')
     if not independent:
         subject = getattr(value, 'subject', None)
         if (
@@ -322,9 +318,14 @@ def prerequisite(value: ev.Effect, scope: Scope, *, independent: bool) -> tuple[
     # Search names the found object on its primary port. Its subject is
     # the searcher. A bare damage reference requires the operation itself.
     options = scope.names.get(ref.origin)
-    if options and (ref.role is None or (ref.role == 'subject' and options[0].event == 'search-library')):
-        ref = ref.model_copy(update={'role': options[0].role})
-    prior = scope.single(ref, {'object'})
+    role = ref.role
+    if options and (role is None or (role == 'subject' and options[0].event == 'search-library')):
+        role = options[0].role
+    # Success belongs to the operation. A draw can authorize a discard
+    # without making the drawing player the card that gets discarded.
+    prior = scope.single(
+        p.DirectRef.model_validate({'from': ref.origin, 'role': role, 'via': None}), {'object', 'player'}
+    )
     if not prior.receipt or prior.selection or not prior.event:
         raise ValueError('Only an earlier result can satisfy an ordered prerequisite')
     return (prior.receipt,)

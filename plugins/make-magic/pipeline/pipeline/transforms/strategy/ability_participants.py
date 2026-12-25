@@ -52,18 +52,40 @@ class Closed(BaseModel):
 type Fragment = str
 
 
-class Ref(Closed):
+type Attachment = Literal['enchanted', 'equipped']
+type Ownership = Literal['controller', 'owner', 'controller-before-move']
+type Relationship = Attachment | Ownership
+
+
+class Ref[Via: Relationship | None](Closed):
     """Several suppliers are alternatives for one role, never separate required roles."""
 
     origin: ResultName | Annotated[list[ResultName], Field(min_length=2)] = Field(alias='from')
     role: Role | None
-    via: Literal['controller', 'owner', 'controller-before-move', 'enchanted', 'equipped'] | None
+    via: Via
 
     @model_validator(mode='after')
     def distinct_suppliers(self) -> Self:
         if isinstance(self.origin, list) and len(set(self.origin)) != len(self.origin):
             raise ValueError('Each alternative must name a distinct supplier')
         return self
+
+
+# Narrow the wire contract at the point of use. A compound participant can
+# still name a role. Its existence and scope require the actual supplier.
+DirectRef = Ref[None]
+ObjectRef = Ref[Attachment | None]
+# Auras can enchant players. Keep this relationship explicit even when
+# a particular graph has no witness for the enchanted player.
+PlayerRef = Ref[Ownership | Literal['enchanted'] | None]
+
+
+class Operation[Name: Role](Closed):
+    """One action or result must succeed. No participant transformation applies."""
+
+    origin: ResultName = Field(alias='from')
+    role: Name | None
+    via: None
 
 
 # A list of typed comparisons closes the wire schema even though production
@@ -129,7 +151,7 @@ class Object[Origin: Zone | None, Destination: Zone | None](_Object[Origin, Dest
 class LinkedToken(_Object):
     """The controller depends on another participant. The created object has its own identity."""
 
-    controller: Ref
+    controller: PlayerRef
 
 
 class Player(Closed):
@@ -166,7 +188,7 @@ class Selection(Closed):
 
 
 class _ControlledSelection(Selection):
-    controller: Side | Ref | None
+    controller: Side | PlayerRef | None
 
 
 class ObjectSelection(_Object, _ControlledSelection):

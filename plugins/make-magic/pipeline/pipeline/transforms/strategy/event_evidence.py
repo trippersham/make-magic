@@ -105,6 +105,7 @@ class Ability:
     unresolved_actor: bool = False
     # Success of an earlier operation need not select this operation's participant.
     after: tuple[str, ...] = ()
+    after_filters: tuple[str, ...] = ()
     counted_exile: str | None = None
     # Populated only by the activation verifier. A condition string or an
     # arbitrary observed discard cannot establish a whole-hand payment.

@@ -12,6 +12,7 @@ from pipeline.transforms.strategy import card_rules
 from pipeline.transforms.strategy.ability_participants import (
     AbilityParticipant,
     Closed,
+    DirectRef,
     DiscardDestination,
     DiscardOrigin,
     Fragment,
@@ -20,9 +21,13 @@ from pipeline.transforms.strategy.ability_participants import (
     Line,
     LinkedToken,
     Object,
+    ObjectRef,
+    Operation,
     Participant,
     Player,
+    PlayerRef,
     Ref,
+    Role,
     Side,
     Snapshot,
     Spell,
@@ -134,6 +139,16 @@ type Color = Literal['W', 'U', 'B', 'R', 'G']
 type Duration = Literal['end-of-turn', 'next-turn', 'next-end-step', 'while-source-applies']
 
 
+class _Event[E](Closed):
+    """Place the operation before shared evidence on every provider and runtime shape.
+
+    Pydantic collects fields in reverse base order. The rightmost base
+    introduces the discriminator without a separate wire-schema rewrite.
+    """
+
+    event: E
+
+
 class _Selector[Origin: Zone | None](Closed):
     actor: Side
     fragment: Fragment
@@ -141,31 +156,35 @@ class _Selector[Origin: Zone | None](Closed):
     token: bool | None
 
 
-class PriorEndpoint(_Selector[Zone | None]):
+class PriorEndpoint(
+    _Selector[Zone | None], _Event[Literal[ObjectObservation, Return, 'recursion-from-graveyard', 'type-granted']]
+):
     """A prerequisite points to one earlier participant, without a count or output fields."""
 
-    event: Literal[ObjectObservation, Return, 'recursion-from-graveyard', 'type-granted']
     subject: Literal['self', 'other', 'any']
 
 
-class FlexiblePrior(_Selector[Zone | None]):
-    event: Literal[FlexibleEvent, 'search-library', 'ability-granted', 'damage-dealt']
+class FlexiblePrior(
+    _Selector[Zone | None], _Event[Literal[FlexibleEvent, 'search-library', 'ability-granted', 'damage-dealt']]
+):
     subject: Literal['self', 'other', 'any', 'player']
 
 
-class DiscardPrior(_Selector[DiscardOrigin]):
-    event: Literal['discard']
+class DiscardPrior(_Selector[DiscardOrigin], _Event[Literal['discard']]):
     subject: Literal['self', 'other', 'any', 'player']
 
 
-class PlayerPrior(Closed):
-    """A player cannot be selected by a card fragment, zone or token constraint."""
-
+class _PlayerSelector(Closed):
     event: PlayerObservation
     actor: Side
     fragment: Literal['']
-    token: None
     origin: None
+    token: None
+
+
+class PlayerPrior(_PlayerSelector):
+    """A player cannot be selected by a card fragment, zone or token constraint."""
+
     subject: Literal['player']
 
 
@@ -173,10 +192,10 @@ class HolderEndpoint(Closed):
     """A counter kind on the holder has a different window from an Event this turn."""
 
     event: Literal['counter-placed']
-    subject: Literal['self']
     actor: Literal['either']
     fragment: Literal['']
     guards: list[Guard] = Field(min_length=1, max_length=1)
+    subject: Literal['self']
 
 
 class RequiredEvent(Closed):
@@ -203,7 +222,7 @@ class RequiredEvent(Closed):
         return self
 
 
-class _Match[Origin: Zone | None](_Selector[Origin]):
+class _Observation(Closed):
     """A trigger or replacement observes a filtered role supplied by the incoming Event."""
 
     snapshot: Snapshot
@@ -216,13 +235,15 @@ class _Match[Origin: Zone | None](_Selector[Origin]):
         )
 
 
-class EventMatch[E: ObjectObservation](_Match[Zone | None]):
-    event: E
+class _Match[Origin: Zone | None](_Observation, _Selector[Origin]):
+    pass
+
+
+class EventMatch[E: ObjectObservation](_Match[Zone | None], _Event[E]):
     subject: Literal['self', 'other', 'any', 'deck']
 
 
-class DiscardMatch(_Match[DiscardOrigin]):
-    event: Literal['discard']
+class DiscardMatch(_Match[DiscardOrigin], _Event[Literal['discard']]):
     subject: Literal['self', 'other', 'any', 'player', 'deck']
 
 
@@ -230,39 +251,28 @@ class _FlexibleMatch(_Match[Zone | None]):
     subject: Literal['self', 'other', 'any', 'player', 'deck']
 
 
-class FlexibleMatch[E: FlexibleEvent](_FlexibleMatch):
-    event: E
+class FlexibleMatch[E: FlexibleEvent](_FlexibleMatch, _Event[E]):
+    pass
 
 
-class PlayerMatch(PlayerPrior):
-    snapshot: Snapshot
-    guards: Guards
-    ordinal: Line | None
-
-    def as_endpoint(self) -> card_rules.Endpoint:
-        return card_rules.Endpoint.model_validate(
-            {**self.model_dump(exclude={'guards'}), 'guards': [g.as_guard() for g in self.guards]}
-        )
+class PlayerMatch(_Observation, _PlayerSelector):
+    subject: Literal['player']
 
 
-class MoveMatch(_FlexibleMatch):
-    event: MoveEvent
+class MoveMatch(_FlexibleMatch, _Event[MoveEvent]):
     destination: Literal['hand', 'battlefield', 'library', 'exile'] | None
 
 
-class DamageMatch(_FlexibleMatch):
-    event: Literal['damage-dealt']
+class DamageMatch(_FlexibleMatch, _Event[Literal['damage-dealt']]):
     amount: Line | None
 
 
-class AbilityGrantMatch(_FlexibleMatch):
-    event: Literal['ability-granted']
+class AbilityGrantMatch(_FlexibleMatch, _Event[Literal['ability-granted']]):
     granted_keyword: RuleId | None
     grant_amount: Line | None
 
 
-class TypeGrantMatch(_FlexibleMatch):
-    event: Literal['type-granted']
+class TypeGrantMatch(_FlexibleMatch, _Event[Literal['type-granted']]):
     granted_type: Text
 
 
@@ -296,12 +306,12 @@ class Outcome(Evidence):
     mode: RuleId | None
     payment: ResultName | None
     guards: Guards
-    after: list[Ref]
+    after: list[Operation[Role]] = Field(max_length=1)
     check: list[Test]
 
 
 class PowerOf(Closed):
-    power_of: Ref
+    power_of: ObjectRef
 
 
 class InheritedGrant(Closed):
@@ -310,19 +320,16 @@ class InheritedGrant(Closed):
     kind: Literal['activated', 'triggered', 'static']
 
 
-class ObjectResult(Outcome):
-    event: Literal[ObjectEvent, Return]
-    subject: Object | Ref
+class ObjectResult(Outcome, _Event[Literal[ObjectEvent, Return]]):
+    subject: Object | ObjectRef
 
 
-class PlayerResult(Outcome):
-    event: PlayerEvent
-    subject: Player | Ref
+class PlayerResult(Outcome, _Event[PlayerEvent]):
+    subject: Player | PlayerRef
 
 
-class CountedResult(Outcome):
-    event: CountedEvent
-    subject: Player | Ref
+class CountedResult(Outcome, _Event[CountedEvent]):
+    subject: Player | PlayerRef
     quantity: Line | PowerOf | None
 
 
@@ -330,20 +337,17 @@ class DiscardObject(Object[DiscardOrigin, DiscardDestination]):
     """CR 701.9a. A discard selects a card in hand even when the destination is implicit."""
 
 
-class DiscardResult(Outcome):
-    event: Literal['discard']
-    subject: DiscardObject | Ref
+class DiscardResult(Outcome, _Event[Literal['discard']]):
+    subject: DiscardObject | DirectRef
     quantity: Line | PowerOf | None
 
 
-class SpellResult(Outcome):
-    event: SpellEvent
-    subject: Spell | Ref
+class SpellResult(Outcome, _Event[SpellEvent]):
+    subject: Spell | DirectRef
 
 
-class ActivationResult(Outcome):
-    event: AbilityEvent
-    subject: AbilityParticipant | Ref
+class ActivationResult(Outcome, _Event[AbilityEvent]):
+    subject: AbilityParticipant | DirectRef
 
 
 def _boolean(value: object) -> object:
@@ -363,88 +367,78 @@ class CounterResult(Outcome):
     unrestricted: TrueFlag
 
 
-class CounterSpell(CounterResult):
-    event: Literal['spell-countered']
-    subject: Spell | Ref
+class CounterSpell(CounterResult, _Event[Literal['spell-countered']]):
+    subject: Spell | DirectRef
 
 
-class CounterAbility(CounterResult):
-    event: Literal['ability-countered']
-    subject: AbilityParticipant | Ref
+class CounterAbility(CounterResult, _Event[Literal['ability-countered']]):
+    subject: AbilityParticipant | DirectRef
 
 
-class CounterEither(CounterResult):
-    event: Literal['spell-or-ability-countered']
-    subject: Spell | AbilityParticipant | Ref
+class CounterEither(CounterResult, _Event[Literal['spell-or-ability-countered']]):
+    subject: Spell | AbilityParticipant | DirectRef
 
 
-class EntryResult(Outcome):
-    event: Entry
-    subject: Object | Ref
+class EntryResult(Outcome, _Event[Entry]):
+    subject: Object | ObjectRef
     tapped: bool | None
 
 
-class ReturnToPlay(Outcome):
-    event: Literal['recursion-from-graveyard']
-    subject: Object | Ref
+class ReturnToPlay(Outcome, _Event[Literal['recursion-from-graveyard']]):
+    subject: Object | ObjectRef
     destination: Literal['battlefield']
     tapped: bool | None
 
 
-class ReturnToZone(Outcome):
-    event: Literal['recursion-from-graveyard']
-    subject: Object | Ref
+class ReturnToZone(Outcome, _Event[Literal['recursion-from-graveyard']]):
+    subject: Object | ObjectRef
     destination: Literal['hand', 'library', 'exile']
     tapped: None
 
 
-class SearchResult(Outcome):
-    event: Literal['search-library']
-    subject: Player | Ref
+class SearchResult(Outcome, _Event[Literal['search-library']]):
+    subject: Player | PlayerRef
     found: Object | None
-    library_owner: Player | Ref | None
+    library_owner: Player | PlayerRef | None
     maximum: Line | None
 
 
-class VoteResult(Outcome):
-    event: Literal['vote']
-    subject: Player | Ref
+class VoteResult(Outcome, _Event[Literal['vote']]):
+    subject: Player | PlayerRef
     choice: Object | Player | Ref | Text | None
 
 
-class RevealResult(Outcome):
-    event: Literal['card-revealed']
-    subject: Object | Ref
+class RevealResult(Outcome, _Event[Literal['card-revealed']]):
+    subject: Object | ObjectRef
     from_top: TrueFlag | None
 
 
-class PlayResult(Outcome):
-    event: Literal['card-played']
-    subject: Object | Ref
+class _PlayEvent(_Event[Literal['card-played']]):
     actor: Side | None
+
+
+class PlayResult(Outcome, _PlayEvent):
+    subject: Object | ObjectRef
     attribute: Literal['play-additional-land'] | None
     additional_plays: Line | None
     until: Duration | None
     from_top: TrueFlag | None
 
 
-class TokenResult(Outcome):
-    event: Literal['token-created']
-    subject: Object | LinkedToken | Ref
+class TokenResult(Outcome, _Event[Literal['token-created']]):
+    subject: Object | LinkedToken | ObjectRef
     rule: RuleId | None
     definition: ResultName | None
     quantity: Line | None
     tapped: bool | None
 
 
-class TypeGrantResult(Outcome):
-    event: Literal['type-granted']
-    subject: Object | Spell | Ref
+class TypeGrantResult(Outcome, _Event[Literal['type-granted']]):
+    subject: Object | Spell | ObjectRef
     granted_type: Text | None
 
 
-class GrantResult(Outcome):
-    event: Literal['ability-granted']
+class GrantResult(Outcome, _Event[Literal['ability-granted']]):
     subject: Object | Player | Spell | Ref
     granted_keyword: RuleId | None
     grant_amount: Line | None
@@ -453,78 +447,67 @@ class GrantResult(Outcome):
     until: Duration | None
 
 
-class ManaResult(Outcome):
-    event: Literal['mana-produced']
-    subject: Object | Spell | Ref
+class ManaResult(Outcome, _Event[Literal['mana-produced']]):
+    subject: Object | Spell | ObjectRef
     symbol: Symbol
     spell_filter: Fragment | None
     quantity: Line | None
 
 
-class PlacementResult(Outcome):
-    event: Placement
+class PlacementResult(Outcome, _Event[Placement]):
     subject: Object | Player | Ref
     counter_kind: Text | None
     quantity: Line | None
-    placer: Player | Ref | None
+    placer: Player | PlayerRef | None
 
 
-class AttachmentResult(Outcome):
-    event: Literal['permanent-attached']
-    source: Object | Ref
+class AttachmentResult(Outcome, _Event[Literal['permanent-attached']]):
     recipient: Object | Player | Ref
+    source: Object | ObjectRef
 
 
-class DetachmentResult(Outcome):
-    event: Literal['equipment-unattached']
-    source: Object | Ref
-    recipient: Object | Ref
+class DetachmentResult(Outcome, _Event[Literal['equipment-unattached']]):
+    recipient: Object | ObjectRef
+    source: Object | ObjectRef
 
 
-class CombatDamageResult(Outcome):
-    event: Literal['combat-damage-dealt']
+class CombatDamageResult(Outcome, _Event[Literal['combat-damage-dealt']]):
     recipient: Object | Player | Ref
     amount: Line | PowerOf | None
-    source: Object | Ref
+    source: Object | ObjectRef
 
 
-class DamageResult(Outcome):
-    event: Literal['damage-dealt']
+class DamageResult(Outcome, _Event[Literal['damage-dealt']]):
     recipient: Object | Player | Ref
     amount: Line | PowerOf | None
-    source: Object | Spell | Ref
+    source: Object | Spell | ObjectRef
 
 
-class TargetObservation(Outcome):
+class TargetObservation(Outcome, _Event[Literal['became-target']]):
     """Derived from a selection. The author cannot assert a second targeting result."""
 
-    event: Literal['became-target']
     action: Spell | AbilityParticipant | Ref
     target: Participant | Ref
 
 
-class CreatureCopy(Outcome):
-    event: Literal['creature-copied']
-    original: Object | Ref
-    copy_result: Object | Ref = Field(alias='copy')
+class CreatureCopy(Outcome, _Event[Literal['creature-copied']]):
+    original: Object | ObjectRef
+    copy_result: Object | ObjectRef = Field(alias='copy')
 
 
-class SpellCopy(Outcome):
-    event: Literal['spell-copied']
-    original: Spell | Ref
-    copy_result: Spell | Ref = Field(alias='copy')
+class SpellCopy(Outcome, _Event[Literal['spell-copied']]):
+    original: Spell | DirectRef
+    copy_result: Spell | DirectRef = Field(alias='copy')
 
 
-class Fight(Outcome):
-    event: Literal['creature-fought']
-    first: Object | Ref
-    second: Object | Ref
+class Fight(Outcome, _Event[Literal['creature-fought']]):
+    first: Object | ObjectRef
+    second: Object | ObjectRef
 
 
-class Exploit(Outcome):
-    event: Literal['creature-exploited']
-    exploiter: Object | Ref
-    sacrificed: Object | Ref
+class Exploit(Outcome, _Event[Literal['creature-exploited']]):
+    exploiter: Object | ObjectRef
+    sacrificed: Object | ObjectRef
 
 
 type EventResult = (
@@ -596,8 +579,8 @@ class ProtectPlayer(_Counter):
 
 class ResponseOnly(Outcome):
     response: ChangeTargets | ProtectPermanent | ProtectPlayer
-    action: Ref
-    replacement: Ref | None
+    action: DirectRef
+    replacement: DirectRef | None
 
 
 class KeywordEffect(Outcome):

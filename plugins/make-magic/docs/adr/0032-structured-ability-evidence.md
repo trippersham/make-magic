@@ -27,6 +27,13 @@ requires structured generation. Reject malformed responses before writing
 a record. Keep archived instruction replay explicit and separate from
 live generation. A failed refresh must preserve the usable record.
 
+Put `kind` first on every ability and `event` first on each Event shape.
+Give shared fields a consistent relative order. Keep this order in the
+Pydantic models and include it in the author fingerprint. JSON objects
+compare equally across key orders, but a provider can generate them in
+different sequences. Verify the emitted wire order separately from the
+semantic result.
+
 Compilation checks the source, resolved references and executable filters.
 A missing shared payment invalidates every dependent effect. A missing
 result prevents using that result as a supplier. Keep independent verified
@@ -75,12 +82,26 @@ on the outcome.
 
 ### Result dependencies in direct construction
 
-Use a named reference when the later result selects the same card. Use
-`after` when a later result requires an earlier operation to succeed but
-can apply to another object. A route can require one earlier named object
-result in the same action, mode and payment scope. Several alternatives
-for the same object still use the existing selection mechanism. Leave
-ambiguous or unsupported dependencies unresolved.
+Use a participant reference when a later result selects the same object
+or player. Each player who shuffles and then draws must keep their own
+assignment. Use `after` when an earlier operation must succeed. A discard
+can depend on a draw without selecting the drawing player as the card
+to discard. A success dependency names one result in the same action,
+mode and payment scope. It accepts no owner or attachment transformation.
+Keep alternatives on the selection itself.
+
+A reference to an equipped or enchanted permanent can constrain a
+trigger as well as a result. When the attached creature deals damage,
+bind the source of damage. When it takes damage, bind the recipient.
+Retain the original declaration and check attachment legality in traversal.
+An unrelated participant, an unknown attachment and a verified assignment
+must remain distinguishable.
+
+Check an entry restriction on the earlier operation's own participant.
+For example, putting a land onto the battlefield can enable life gain
+if that land is a Cave. Keep the land entry available independently.
+A Cave elsewhere in the deck cannot satisfy a Forest's entry. Leave
+unsupported assignments and missing evidence unresolved.
 
 An exile can move any card while only creatures exiled by that action
 count toward a subsequent benefit. Apply the printed type restriction
@@ -171,3 +192,19 @@ recover a missing reference from prose. Test edited declarations separately
 and keep those results out of the scored replay. Require independent review
 of discrepancies and fresh paired corpus evidence before retiring the
 earlier path or relying on the results for Strategy work.
+
+
+## Early comparison before a full run
+
+Run `python -m tools.mechanical_panel inputs.json panel.json --round 1`
+from the pipeline package in the development environment. Record the
+round and the input fingerprint before opening either author's answers.
+Use the same ordered list of 256 unique Oracle IDs across both arms and
+repeats. Increment the round for a new experiment. Keep the targeted
+regression suite separate, even when a card also appears in the draw.
+
+Use `compare_panel` for each frozen set of expectations. Include native
+cards, partial answers and rejections. Report both gained and lost claims
+and the subset where both arms admitted an answer. A paired draw can
+detect a large regression early. It cannot replace full replay, held-out
+tests, fresh paired extraction and graph checks for adoption.

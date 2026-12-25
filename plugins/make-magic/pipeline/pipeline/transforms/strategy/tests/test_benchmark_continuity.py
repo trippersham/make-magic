@@ -307,3 +307,40 @@ def test_an_extra_sibling_cannot_claim_an_existing_witness_twice(tmp_path):
     assert report.paths.matched == ((0, 1),)
     assert report.assignments.gained == (0,)
     assert not report.changed_evidence
+
+
+def test_empty_result_filters_are_neutral_in_saved_graphs(tmp_path):
+    current = snapshot(lighthouse(tmp_path))
+    earlier = deepcopy(current)
+    for row in earlier['refs']:
+        del row['after_filters']
+    same = compare_graphs(earlier, current)
+    assert not same.changed_evidence and not same.abilities.lost
+    for row in current['refs']:
+        row['after_filters'] = ['t:cave']
+    assert compare_graphs(earlier, current).changed_evidence
+
+
+def test_an_attack_listener_cannot_rename_the_same_creatures_native_entry(tmp_path):
+    """A new supported attack can precede an existing entry in the traversal."""
+    creature = card('Flyer', 'Creature')
+    listener = card(
+        'Watcher', 'Enchantment', 'Whenever a permanent enters, draw a card.\nWhenever a creature attacks, draw a card.'
+    )
+
+    def make(n, event):
+        return action(end(DRAW, 'player'), kind='triggered', targets=False, trigger=end(event, 'any'), line=n)
+
+    def observed(tag, *events):
+        return read(tmp_path / tag, [creature, listener], Author(Watcher=[make(n, e) for n, e in events]))
+
+    entry = (1, 'permanent-enters-battlefield')
+    attack = (2, 'creature-attacks')
+    both = observed('both', entry, attack)
+    before = observed('one', entry)
+    # Exercise first-seen order independently of the traversal's current ordering.
+    reverse = replace(both, paths=tuple(sorted(both.paths, key=lambda p: p.event != 'creature-attacks')))
+    assert any(p.source.line == 0 and p.event == 'creature-attacks' for p in reverse.paths)
+    report = compare_graphs(before, reverse)
+    assert report.paths.gained
+    assert not report.changed_evidence and not report.paths.lost

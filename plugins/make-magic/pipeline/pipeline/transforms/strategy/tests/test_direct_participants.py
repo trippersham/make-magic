@@ -182,3 +182,48 @@ def test_standalone_earthbend_must_have_its_marker_and_cannot_supply_other_outpu
     assert omitted.gaps
     bad = inspect(source, dict(SPELL, effects=[DRAW]))
     assert bad.gaps and not bad.abilities
+
+
+@pytest.mark.parametrize('via', ['enchanted', 'equipped'])
+@pytest.mark.parametrize('role', [None, 'source', 'recipient'])
+def test_observed_attachment_keeps_the_event_participant(role, via):
+    text = 'Whenever attached creature dies, draw a card.'
+    entry = trigger('permanent-dies', actor='either', fragment='t:creature', origin='battlefield')
+    facts = {'object': 'a', 'actor': 'you', 'origin': 'battlefield'}
+    if role:
+        text = (
+            'Whenever attached creature deals damage to a player, draw a card.'
+            if role == 'source'
+            else 'Whenever attached creature is dealt damage, draw a card.'
+        )
+        recipient = dict(SOURCE, slot='recipient', fragment='', bind=[{'fact': 'kind', 'op': 'eq', 'value': 'player'}])
+        entry = trigger(
+            'damage-dealt',
+            actor='either',
+            amount=None,
+            fragment='t:creature',
+            guards=[recipient] if role == 'source' else [],
+        )
+        facts = {
+            'object': 'b',
+            'dealer': 'a',
+            'actor': 'you',
+            'victim_type': 'player' if role == 'source' else 'creature',
+        }
+    link = dict(entry, role=role, same_as=ref('self', via=via))
+    source = card(
+        'Link', 'Artifact — Equipment' if via == 'equipped' else 'Enchantment — Aura', text.replace('attached', via)
+    )
+
+    def linked(t):
+        return inspect(source, dict(TRIGGER, triggers=[t], effects=[DRAW])).select(Selector(0, 'draw-a-card'))
+
+    (draw,) = linked(link)
+    assert draw.trigger and draw.declaration and draw.declaration.model_dump()['triggers'][0]['same_as']['via'] == via
+    objects = {'a': card('First', 'Creature'), 'b': card('Second', 'Creature'), 'c': source}
+    for attachment, want in [('a', role != 'recipient'), ('b', role == 'recipient'), (None, None)]:
+        event = Observation(
+            draw.trigger.event, facts if attachment is None else dict(facts, attached_to=attachment), objects
+        )
+        assert event.check(draw.trigger, holder='c', producer=False) is want
+    assert not linked(dict(link, same_as=ref('missing', via=via)))

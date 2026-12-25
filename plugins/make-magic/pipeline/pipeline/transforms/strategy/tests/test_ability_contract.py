@@ -161,8 +161,8 @@ def test_rebuff_requires_qualified_counter_even_with_a_valid_sibling():
     accepted(response(dict(plain, unrestricted=True)))
 
 
-def test_catalog_coverage_and_role_layouts():
-    """Every installed name has an input and one role layout. Selection supplies targeting."""
+def catalog_results():
+    """One explicit role layout per installed operation, shared with the executable tests."""
     inventory = set(load_assets().events) | set(EXTRA_EVENTS)
     shapes = {
         ('source', 'recipient'): 'damage-dealt combat-damage-dealt permanent-attached equipment-unattached',
@@ -208,7 +208,14 @@ def test_catalog_coverage_and_role_layouts():
     for event in sorted(inventory):
         roles = next((keys for keys, names in shapes.items() if event in names.split()), ('subject',))
         details = next((data for names, data in extra.items() if event in names.split()), {})
-        result = dict(OUTCOME, event=event, **dict.fromkeys(roles, REF), **details)
+        result: dict = dict(OUTCOME, event=event, **dict.fromkeys(roles, REF), **details)
+        yield event, roles, result
+
+
+def test_catalog_coverage_and_role_layouts():
+    """Every installed name has an input and one role layout. Selection supplies targeting."""
+    inventory = set(load_assets().events) | set(EXTRA_EVENTS)
+    for event, roles, result in catalog_results():
         doc = dict(EMPTY, abilities=[dict(SPELL, effects=[result])])
         if event == 'became-target':
             assert events.TargetObservation.model_validate(result).target == events.Ref.model_validate(REF)

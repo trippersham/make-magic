@@ -126,10 +126,19 @@ class _Index:
     def _operation(self, i: int, a: dict) -> str:
         """Retain every bound restriction, replacing local references by their role and arity."""
         row = {k: v for k, v in a.items() if k not in _LOCAL}
+        # Native ports have no printed line or output. Their branch is
+        # the Event name itself, not a local instruction ordinal. Otherwise
+        # a newly observed attack can take the place of a creature's entry.
+        if a['line'] == 0 and not a['trigger'] and not a['output']:
+            row['native_event'] = a['branch']
         # Pre-receipt snapshots omit this field. The executable selectors
         # remain on the port. Preserve non-default bindings as extra proof.
         if tuple(row.get('payment_evidence') or ()) in ((), PaymentBindings()):
             row.pop('payment_evidence', None)
+        # Absent and empty restrictions are the same proof. A new predicate
+        # changes the proof even if the printed interaction stays possible.
+        if not row.get('after_filters'):
+            row.pop('after_filters', None)
         # Controller binding requires an actual selection, regardless of its local name.
         row['selection_id'] = bool(a['selection_id'])
         # A token's source, grant and payment owner can all name the same local

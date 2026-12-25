@@ -487,6 +487,7 @@ class _Graph(Routes):
                     edge,
                     result_index=receipt.effect,
                     after=receipt.after,
+                    after_filters=receipt.after_filters,
                     selection_id=receipt.slot,
                     player_link=receipt.player_link,
                     from_results=receipt.player_link.selectors if receipt.player_link else edge.from_results,

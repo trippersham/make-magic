@@ -168,7 +168,7 @@ def test_exile_and_later_play_require_a_legal_damage_recipient():
             assert bool(result.witnesses) == eligible, event
 
 
-@pytest.mark.parametrize('bad', [ref('absent'), ref('self'), ref('search', 'recipient'), ref('search', via='owner')])
+@pytest.mark.parametrize('bad', [ref('absent'), ref('self'), ref('search', 'recipient')])
 def test_invalid_prerequisite_cannot_be_dropped(bad):
     graph = deck(search([bad]))
     assert graph.gaps
@@ -265,3 +265,100 @@ def test_a_paid_exile_cannot_authorize_an_unpriced_draw():
         assert graph.select(Selector(0, 'card-exiled'))
         result = observe(graph, Selector(0, 'draw-a-card'), Selector(2, 'draw-a-card'), participant='you')
         assert bool(result.witnesses) == paid
+
+
+def test_player_result_supplies_success_without_becoming_the_discarded_card():
+    from pipeline.transforms.strategy import benchmark_contract as grade
+
+    source = card(
+        'Riddlesmith',
+        'Creature — Human Artificer',
+        'Whenever you cast an artifact spell, you may draw a card. If you do, discard a card.',
+    )
+    draw = dict(DRAW, result_id='draw_1', conditions=['you may draw a card'])
+    discard = dict(
+        RESULT,
+        event='discard',
+        quantity=1,
+        subject=dict(OBJ, zone='hand', destination='graveyard', controller='you'),
+        after=[ref('draw_1')],
+        conditions=['If you do'],
+    )
+
+    def read(*effects):
+        action = dict(TRIGGER, triggers=[trigger('spell-cast', fragment='t:artifact')], effects=list(effects))
+        return deck((source, packet(action)), watcher('discard', actor='you'), (card('Other', 'Creature'), packet()))
+
+    graph = read(draw, discard)
+    result = Selector(0, 'discard')
+    prior = Selector(0, 'draw-a-card')
+    assert grade.dependency(graph, result, prior) == 'supported'
+    assert observe(graph, result, Selector(1, 'draw-a-card'), participant=2).witnesses
+    assert not read(discard).select(result)
+    assert not read(draw, dict(discard, after=[ref('draw_1', 'recipient')])).select(result)
+    assert grade.dependency(read(draw, dict(discard, after=[])), result, prior) == 'mismatch'
+
+
+def test_prerequisite_checks_the_land_that_entered_without_restricting_the_entry():
+    from pipeline.transforms.strategy import benchmark_contract as grade
+
+    source = card(
+        'Spelunking',
+        'Enchantment',
+        'When this enchantment enters, draw a card. '
+        'You may put a land card from your hand onto the battlefield. '
+        'If you put a Cave onto the battlefield this way, you gain 4 life.',
+    )
+    land: dict = dict(
+        RESULT,
+        result_id='land_entry',
+        event='land-enters-battlefield',
+        subject=dict(OBJ, fragment='t:land', zone='hand', destination='battlefield', controller='you'),
+        tapped=None,
+    )
+    guard = {'fragment': 't:cave', 'bind': [], 'slot': 'object', 'snapshot': 'resolution', 'mv_above': None}
+    gain = dict(RESULT, event='lifegain', quantity=4, subject=ref('you'), after=[ref('land_entry')])
+
+    def read(kind, check, entry=land):
+        act = dict(
+            TRIGGER,
+            triggers=[trigger('permanent-enters-battlefield', subject='self')],
+            effects=[DRAW, entry, dict(gain, check=check)],
+        )
+        return deck((source, packet(act)), watcher('lifegain', subject='player'), (card('Candidate', kind), packet()))
+
+    prior = Selector(0, 'land-enters-battlefield')
+    result = Selector(0, 'lifegain')
+    listener = Selector(1, 'draw-a-card')
+    checks = [{'participant': ref('land_entry'), 'guard': guard}]
+    for kind, expected in [('Land — Cave', True), ('Basic Land — Forest', False)]:
+        graph = read(kind, checks)
+        assert grade.dependency(graph, result, prior) == 'supported'
+        (entered,) = graph.select(prior)
+        assert entered.output and entered.output.fragment == 't:land'
+        assert bool(observe(graph, result, listener, participant='you').witnesses) == expected
+    assert not read('Land — Cave', [{'participant': ref('unknown'), 'guard': guard}]).select(result)
+    no_entry = read('Land — Cave', checks, dict(land, subject=dict(land['subject'], fragment='t:forest')))
+    assert not observe(no_entry, result, listener, participant='you').witnesses
+
+
+@pytest.mark.parametrize('side', ['you', 'opponent', 'either'])
+def test_same_player_reference_is_stronger_than_ordered_success(side):
+    """Winds of Change keeps each drawing player tied to their own shuffle."""
+    source = card(
+        'Wind',
+        'Sorcery',
+        'Each player shuffles the cards from their hand into their library, then draws that many cards.',
+    )
+    shuffle = dict(
+        RESULT, event='library-shuffled', result_id='mixed', subject={'kind': 'player', 'player': side, 'guards': []}
+    )
+    draw = dict(DRAW, subject=ref('mixed', 'subject'), quantity=None)
+    act = dict(SPELL, moves_library=True, effects=[shuffle, draw])
+    listener = watcher('draw-a-card', subject='player', actor='either')
+    graph = deck((source, packet(act)), listener)
+    (result,) = graph.select(Selector(0, 'draw-a-card'))
+    assert result.from_results and not result.after
+    for player in ('you', 'opponent'):
+        answer = observe(graph, Selector(0, 'draw-a-card'), Selector(1, 'draw-a-card'), participant=player)
+        assert bool(answer.witnesses) == (side in (player, 'either'))

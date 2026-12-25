@@ -73,11 +73,11 @@ from pipeline.transforms.strategy.structured_author import GenerationError, deco
 #: Bump when text-to-features extraction logic or prompt changes.
 #: This is the only layer that can trigger a haiku re-run (and then only for
 #: candidate cards whose text could carry a newly-added concept).
-EXTRACTION_VERSION: int = 18
+EXTRACTION_VERSION: int = 19
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 21
+DERIVATION_VERSION: int = 22
 
 
 @dataclass(frozen=True)
@@ -359,7 +359,7 @@ def card_record_path(store_dir: Path | str | None, oracle_id: str) -> Path:
 def author_contract() -> str:
     """Tie the wire format to the schema actually sent to the author."""
     schema = ability_contract.Extraction.model_json_schema()
-    return sha256(json.dumps(schema, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return sha256(json.dumps(schema, separators=(',', ':')).encode()).hexdigest()
 
 
 class IncompatibleRecord(ValueError):

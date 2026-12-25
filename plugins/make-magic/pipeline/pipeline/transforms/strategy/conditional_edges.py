@@ -368,7 +368,7 @@ def _qualifies(
 ) -> bool | None:
     """Use one witness for both ends. Either denotes a domain of possible actors."""
     out, need = path.producer, path.listener
-    if not receipts and any(a.after or a.counted_exile for a in (path.source, path.target)):
+    if not receipts and any(a.after or a.after_filters or a.counted_exile for a in (path.source, path.target)):
         return None
     if path.source.trigger_from and (not receipts or not receipts.triggers.allows(path.source, path.participant)):
         return False
@@ -1601,7 +1601,7 @@ class _Receipts:
     def prerequisite(self, ability: Ability, cards: list[dict]) -> bool | None:
         """Require a successful earlier operation without reusing its participant."""
         if not ability.after:
-            return None if ability.counted_exile else True
+            return None if ability.counted_exile or ability.after_filters else True
         receipt = self.selections.get(_result_key(ability, ability.after[0]))
         if receipt is None:
             return None
@@ -1610,12 +1610,14 @@ class _Receipts:
         condition = ability.counted_exile
         if condition and (not receipt.source.output or receipt.source.output.event != 'card-exiled'):
             return False
+        filters = (*ability.after_filters, condition) if condition else ability.after_filters
         unknown = False
         for participant, matches in receipt.matches.items():
-            if condition:
+            if filters:
                 if participant[0] != 'printed':
+                    unknown |= bool(ability.after_filters)
                     continue
-                eligible = compile_fragment(condition)(cards[participant[1]])
+                eligible = conjunction(compile_fragment(query)(cards[participant[1]]) for query in filters)
                 if eligible is not True:
                     unknown |= eligible is None
                     continue
@@ -1806,7 +1808,7 @@ def _receipt_port(out: Endpoint) -> Endpoint:
     """Check the original Event and zones without imposing another card's restrictions."""
     return Endpoint(
         event=out.event,
-        subject='deck',
+        subject='player' if out.subject == 'player' else 'deck',
         actor='either',
         fragment='',
         origin=out.origin,
@@ -1927,7 +1929,7 @@ def _controller_bindings(path: Path, receipts: _Receipts | None) -> Iterator[Pat
 def _player_bindings(path: Path) -> Iterator[Path]:
     """A continuing player must keep the same role across successive relays."""
     if path.producer.subject == path.listener.subject == 'player' and (
-        path.source.binds_input or path.target.binds_input
+        path.target is _RECEIPT or path.source.from_results or path.source.binds_input or path.target.binds_input
     ):
         for role in ('you', 'opponent'):
             yield replace(path, player_role=role)

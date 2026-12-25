@@ -50,6 +50,10 @@ class Supply:
             if implied and event not in ('discard', 'permanent-returned'):
                 fields.pop('destination', None)
             return fields
+        if self.kind == 'player':
+            # A later operation can select the same player. Their earlier
+            # restrictions are checked on that result's own receipt.
+            return {'subject': 'player', 'actor': self.fields['actor'], 'fragment': ''}
         origin = RESULT_ZONE.get(self.event or '') or self.fields.get('destination') or self.fields.get('origin')
         if self.event == 'search-library':
             if self.fields.get('destination') == 'battlefield' and event not in (
@@ -91,31 +95,34 @@ def _controlled_by_attack_destination(slot: p.Slot | p.Participant) -> bool:
     )
 
 
-def _damage_source(port: Endpoint) -> Endpoint:
+def _damage_source(port: Endpoint, *, attached: bool) -> Endpoint:
     """Route a damage predicate through its recipient while binding the actual dealer.
 
     The action may instruct a different permanent to deal the damage. Its
     source ID and controller cannot substitute for those of the dealer.
     """
     recipient = Guard(slot='recipient', bind={'kind': 'player'})
+    others = [g for g in port.guards if g.slot != 'source']
+    player = others == [recipient]
     if (
         port.subject not in ('self', 'any')
         or port.token is not None
         or port.origin
         or port.ordinal
         or port.amount is not None
-        or [g for g in port.guards if g.slot != 'source'] != [recipient]
+        or (not player and (others or not attached))
     ):
         raise ValueError('Damage source needs a separate player recipient and an assignable dealer')
     bindings: dict[str, Any] = {} if port.actor == 'either' else {'dealer_controller': port.actor}
+    if attached:
+        bindings['attached_to'] = '$dealer'
     if port.subject == 'self':
         bindings['dealer'] = '$listener'
-    guards = [
-        Guard(slot='dealer', fragment=port.fragment, snapshot=port.snapshot, bind=bindings),
-        Guard(bind={'victim_type': 'player'}),
-        *(g.model_copy(update={'slot': 'dealer'}) for g in port.guards if g.slot == 'source'),
-    ]
-    return Endpoint(event=port.event, actor='either', subject='player', fragment='', guards=guards)
+    guards = [Guard(slot='dealer', fragment=port.fragment, snapshot=port.snapshot, bind=bindings)]
+    if player:
+        guards.append(Guard(bind={'victim_type': 'player'}))
+    guards.extend(g.model_copy(update={'slot': 'dealer'}) for g in port.guards if g.slot == 'source')
+    return Endpoint(event=port.event, actor='either', subject='player' if player else 'any', fragment='', guards=guards)
 
 
 def _copy_predicate(port: Endpoint, ability: ac.Ability) -> None:
@@ -148,11 +155,29 @@ def qualified_trigger(
         return None
     damage = entry.match.event in _DAMAGE
     port = entry.match.as_endpoint()
+    ref = entry.same_as
+    attached = ref is not None and ref.via in ('equipped', 'enchanted')
+    if ref and attached:
+        # The attached object is a participant of this input, not a result
+        # exported by an earlier action. Preserve the original Event filters.
+        if (
+            ref.origin != 'self'
+            or ref.role not in (None, 'subject')
+            or not isinstance(ability, ac.TriggeredAbility)
+            or ability.created_by
+            or port.subject not in ('any', 'other', 'deck')
+            or entry.role not in (('source', 'recipient') if damage else (None, 'subject'))
+        ):
+            raise ValueError('Attachment needs an identifiable object on this trigger')
+        if entry.role != 'source':
+            port = Endpoint.model_validate(
+                {**port.model_dump(), 'guards': [*port.guards, Guard(bind={'attached_to': '$object'})]}
+            )
     if entry.role in ('source', 'copy', 'original'):
-        if entry.same_as or not isinstance(ability, ac.TriggeredAbility) or ability.created_by:
+        if (entry.same_as and not attached) or not isinstance(ability, ac.TriggeredAbility) or ability.created_by:
             raise ValueError('A secondary participant needs an independent creator assignment')
         if entry.role == 'source':
-            return _damage_source(port.for_trigger_holder(dealer=True))
+            return _damage_source(port.for_trigger_holder(dealer=True), attached=attached)
         _copy_predicate(port, ability)
     elif entry.role in ('blocker', 'placer'):
         # Neither the blocked attacker nor the counter holder identifies this participant.

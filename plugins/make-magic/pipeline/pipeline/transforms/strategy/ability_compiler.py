@@ -46,7 +46,13 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import qualify_branch
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS
-from pipeline.transforms.strategy.card_rules import Endpoint, Extraction, PaymentBindings, payment_bindings
+from pipeline.transforms.strategy.card_rules import (
+    BATTLEFIELD_ENTRY_EVENTS,
+    Endpoint,
+    Extraction,
+    PaymentBindings,
+    payment_bindings,
+)
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.contingent_payments import verify_link, verify_price
 from pipeline.transforms.strategy.corpus_rules import _printed, check_trigger_action
@@ -75,6 +81,7 @@ class Receipt(p.Closed):
     trigger_checks: tuple[Guard, ...] = ()
     created_from: tuple[str, ...] = ()
     after: tuple[str, ...] = ()
+    after_filters: tuple[str, ...] = ()
     trigger_from: tuple[str, ...] = ()
     player_link: PlayerLink | None = None
     dealer_from: tuple[str, ...] = ()
@@ -373,8 +380,16 @@ def _grant(row: ac.Ability, lines: list[str]) -> Mana:
     return Mana.model_validate({'symbol': e.symbol, 'cost': row.cost.as_cost(), 'spell_filter': e.spell_filter or ''})
 
 
-def _checks(value: ev.Outcome, ability: ac.Ability, base: dict) -> tuple[Guard, ...]:
+def _checks(
+    value: ev.Outcome, ability: ac.Ability, base: dict, scope: Scope, after: tuple[str, ...]
+) -> tuple[tuple[Guard, ...], tuple[str, ...]]:
+    """Keep restrictions on a prior result local to the dependent edge.
+
+    The permanent that entered can differ from both the trigger and this
+    result. Only its own receipt can witness a filter on that entry.
+    """
     checks = []
+    filters = []
     for test in value.check:
         ref = test.participant
         guard = test.guard.as_guard()
@@ -390,9 +405,20 @@ def _checks(value: ev.Outcome, ability: ac.Ability, base: dict) -> tuple[Guard, 
             and 'sacrifice_filter' not in base
         ):
             base['sacrifice_filter'] = guard.fragment
+        elif (
+            after
+            and ref.origin == value.after[0].origin
+            and not ref.via
+            and guard.fragment
+            and guard == Guard(fragment=guard.fragment, snapshot=guard.snapshot)
+        ):
+            prior = scope.single(ref, {'object'})
+            if prior.receipt != after[0] or prior.event not in BATTLEFIELD_ENTRY_EVENTS:
+                raise ValueError('Filter must apply to the previously admitted entry')
+            filters.append(guard.fragment)
         else:
             raise ValueError('Unsupported check on a separate participant')
-    return tuple(checks)
+    return tuple(checks), tuple(filters)
 
 
 def _modes(ability: ac.Ability, lines: list[str]) -> dict[str, ac.Mode]:
@@ -674,7 +700,7 @@ class Routes(ABC):
             )
         }
         try:
-            trigger_from = resolve_trigger(entry, index, self.doc, visible, self.evidence)
+            trigger_from = resolve_trigger(entry, index, self.doc, visible, self.evidence, port=base['trigger'])
         except ValueError as error:
             raise _TriggerGap(_reason(error)) from error
         # The cast/copy predicate establishes type compatibility only. Do not
@@ -767,7 +793,7 @@ class Routes(ABC):
                     if supplier.payment and supplier.payment != value.payment:
                         raise ValueError('Ordered prerequisite needs its original payment')
                 player_link = assignment.player_link(value, moved)
-                checks = _checks(value, a, extras)
+                checks, after_filters = _checks(value, a, extras, assignment, after)
                 if checks and not base['trigger']:
                     raise ValueError('No trigger for local restriction')
                 if isinstance(entry, ac.Step) and isinstance(value, ev.ManaResult) and value.symbol:
@@ -815,6 +841,7 @@ class Routes(ABC):
                         trigger_checks=checks,
                         created_from=links,
                         after=after,
+                        after_filters=after_filters,
                         player_link=player_link,
                         dealer_from=dealer,
                     ),

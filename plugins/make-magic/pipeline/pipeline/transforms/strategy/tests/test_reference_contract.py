@@ -1,0 +1,231 @@
+"""Exercise the generated author contract at the same boundary as the provider."""
+
+import json
+
+import pytest
+from jsonschema import Draft202012Validator
+from pydantic import ValidationError
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import machine_vocab
+from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, EMPTY, SPELL, TRIGGER, packet, ref, trigger
+
+
+def test_event_and_ability_discriminators_lead_every_provider_shape():
+    schema = ac.Extraction.model_json_schema()
+    shapes = {k: v for k, v in schema['$defs'].items() if 'event' in v.get('properties', {})}
+    assert {'DamageMatch', 'DamageResult', 'PlayerPrior', 'HolderEndpoint', 'MoveMatch'} <= shapes.keys()
+    for name, shape in shapes.items():
+        keys = list(shape['properties'])
+        assert keys[0] == 'event', name
+        assert shape['required'] == keys, name
+    for name in ('ActivatedAbility', 'TriggeredAbility', 'SpellAbility', 'StaticAbility'):
+        keys = list(schema['$defs'][name]['properties'])
+        assert keys[0] == 'kind' and keys[-1] == 'effects'
+    for a in shapes.values():
+        for b in shapes.values():
+            left, right = a['properties'], b['properties']
+            assert [k for k in left if k in right] == [k for k in right if k in left]
+
+
+def test_order_changes_invalidate_author_identity(monkeypatch):
+    before = machine_vocab.author_contract()
+    schema = ac.Extraction.model_json_schema()
+    fields = schema['$defs']['DamageMatch']['properties']
+    fields['event'] = fields.pop('event')
+    monkeypatch.setattr(ac.Extraction, 'model_json_schema', lambda: schema)
+    machine_vocab.author_contract.cache_clear()
+    try:
+        assert machine_vocab.author_contract() != before
+    finally:
+        machine_vocab.author_contract.cache_clear()
+
+
+@pytest.mark.parametrize(
+    'bad',
+    [
+        [ref('search', via='owner')],
+        [ref('search', via='equipped')],
+        [ref(['first', 'second'])],
+        [ref('first'), ref('second')],
+    ],
+)
+def test_prerequisite_has_one_operation_and_no_participant_transform(bad):
+    doc = dict(EMPTY, abilities=[dict(SPELL, effects=[dict(DRAW, after=bad)])])
+    assert not Draft202012Validator(ac.Extraction.model_json_schema()).is_valid(doc)
+    with pytest.raises(ValidationError):
+        ac.Extraction.model_validate_json(json.dumps(doc))
+
+
+def test_compiled_model_and_author_agree_on_key_order():
+    entry = trigger('creature-attacks')
+    document = packet(dict(TRIGGER, triggers=[entry], effects=[DRAW]))
+    ability = json.loads(ac.Extraction.model_validate(document).model_dump_json())['abilities'][0]
+    assert next(iter(ability)) == 'kind'
+    assert next(iter(ability['triggers'][0]['match'])) == next(iter(ability['effects'][0])) == 'event'
+
+
+def test_every_result_role_requires_an_available_compatible_supplier():
+    """Mutate one port at a time, keeping every other assignment valid.
+
+    This checks resolution before source verification. A valid reference
+    still needs a printed ability and a compatible deck witness.
+    """
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.ability_lowering import lower
+    from pipeline.transforms.strategy.ability_resolution import Supply, route_scope
+    from pipeline.transforms.strategy.tests.test_ability_contract import catalog_results
+
+    scope = route_scope({}, 'spell', None)
+    scope.put('skill', [Supply('ability', {'actor': 'you', 'subject': 'deck', 'fragment': ''})])
+    obj = {'actor': 'either', 'subject': 'deck', 'fragment': ''}
+    scope.put('pick', [Supply('object', obj)])
+    scope.put('exiled', [Supply('object', dict(obj, origin='exile', destination='hand'))])
+
+    # These declarations require independent joint assignments or a
+    # shared rule. A bare name must never stand in for that evidence.
+    gaps = {
+        'combat-damage-dealt',
+        'creature-copied',
+        'creature-exploited',
+        'creature-fought',
+        'equipment-unattached',
+        'spell-copied',
+        'token-created',
+        'investigate',
+        'card-cycled',
+    }
+
+    def bind(result):
+        value = packet(dict(SPELL, effects=[result])).abilities[0].effects[0]
+        return lower(value, scope, {}, {}, {}, text='', kind='spell')[0]
+
+    for event, _, result in catalog_results():
+        if event == 'became-target':
+            continue  # Produced only by selection, never authored.
+        value = packet(dict(SPELL, effects=[result])).abilities[0].effects[0]
+        subject = 'pick'
+        if isinstance(value, (ev.CountedResult, ev.PlayerResult, ev.SearchResult, ev.VoteResult)):
+            subject = 'you'
+        elif isinstance(value, (ev.ActivationResult, ev.CounterAbility)):
+            subject = 'skill'
+        elif isinstance(value, (ev.SpellResult, ev.CounterSpell, ev.CounterEither)):
+            subject = 'action'
+        elif event == 'card-moved-from-exile':
+            subject = 'exiled'
+        elif event == 'mana-produced':
+            subject = 'self'
+        if isinstance(value, ev.PlayResult):
+            result.update(attribute=None, additional_plays=None)
+        if isinstance(value, ev.RevealResult):
+            result.update(from_top=None)
+        if isinstance(value, ev.VoteResult):
+            result.update(choice=None)
+        names = {'source': 'self', 'placer': 'you', 'library_owner': 'you', 'subject': subject}
+        fields = {k: ref(names.get(k, 'pick')) for k, v in result.items() if isinstance(v, dict) and 'from' in v}
+        if event in gaps:
+            with pytest.raises(ValueError):
+                bind(result | fields)
+            continue
+        assert fields
+        output = bind(result | fields).output
+        assert output is not None and output.event == event
+        for position in fields:
+            for invalid in (ref('missing'), ref('self', 'destination')):
+                with pytest.raises(ValueError):
+                    bind(result | fields | {position: invalid})
+
+
+def test_each_reference_position_has_a_reviewed_relationship_domain():
+    """Discover reference sites by shape. New fields and transformations require a decision."""
+    schema = ac.Extraction.model_json_schema()
+    defs = schema['$defs']
+
+    def sites(node):
+        # Follow only inline alternatives. The referenced definition has
+        # its own properties and is counted once, even when used repeatedly.
+        if isinstance(node, list):
+            for child in node:
+                yield from sites(child)
+        elif isinstance(node, dict):
+            if '$ref' in node:
+                target = defs[node['$ref'].split('/')[-1]]
+                if 'from' in target.get('properties', {}):
+                    yield target
+            else:
+                for child in node.values():
+                    yield from sites(child)
+
+    direct = {None}
+    attached = direct | {'equipped', 'enchanted'}
+    player = direct | {'owner', 'controller', 'controller-before-move', 'enchanted'}
+    either = attached | player
+    # The role a field may receive is independent of a particular card's
+    # ability to supply it. For example, a player can be enchanted.
+    by_field = {
+        'after': direct,
+        'created_by': direct,
+        'action': direct,
+        'replacement': direct,
+        'controller': player,
+        'library_owner': player,
+        'placer': player,
+        'exploiter': attached,
+        'sacrificed': attached,
+        'first': attached,
+        'second': attached,
+        'same_as': attached,
+        'power_of': attached,
+        'binding': either,
+        'choice': either,
+        'participant': either,
+    }
+    by_owner = {
+        'copy': {'SpellCopy': direct, 'CreatureCopy': attached},
+        'original': {'SpellCopy': direct, 'CreatureCopy': attached},
+        'source': {
+            'InheritedGrant': either,
+            'DamageResult': attached,
+            'CombatDamageResult': attached,
+            'AttachmentResult': attached,
+            'DetachmentResult': attached,
+        },
+        'recipient': {
+            'DamageResult': either,
+            'CombatDamageResult': either,
+            'AttachmentResult': either,
+            'DetachmentResult': attached,
+        },
+        'subject': {
+            **dict.fromkeys(
+                ('ActivationResult', 'SpellResult', 'CounterAbility', 'CounterSpell', 'CounterEither', 'DiscardResult'),
+                direct,
+            ),
+            **dict.fromkeys(
+                (
+                    'EntryResult',
+                    'ManaResult',
+                    'ObjectResult',
+                    'PlayResult',
+                    'ReturnToPlay',
+                    'ReturnToZone',
+                    'RevealResult',
+                    'TokenResult',
+                    'TypeGrantResult',
+                ),
+                attached,
+            ),
+            **dict.fromkeys(('CountedResult', 'PlayerResult', 'SearchResult', 'VoteResult'), player),
+            **dict.fromkeys(('GrantResult', 'PlacementResult'), either),
+        },
+    }
+    observed = set()
+    validator = Draft202012Validator(schema)
+    for owner, shape in defs.items():
+        for field, node in shape.get('properties', {}).items():
+            for target in sites(node):
+                observed.add(field)
+                expected = by_field[field] if field in by_field else by_owner[field][owner]
+                via = validator.evolve(schema=target['properties']['via'])
+                assert {v for v in [*either, 'invalid'] if via.is_valid(v)} == expected, (owner, field)
+    assert observed == by_field.keys() | by_owner.keys()

@@ -17,6 +17,8 @@ from pipeline.transforms.strategy.ability_participants import (
     Fragment,
     Guards,
     Line,
+    ObjectRef,
+    Operation,
     Ref,
     Role,
     Side,
@@ -110,13 +112,13 @@ type KeywordUse = NumberedKeyword | Cycling | Populate | PrintedKeyword
 class SubjectTrigger(Closed):
     match: Endpoint
     role: Literal['subject'] | None
-    same_as: Ref | None
+    same_as: ObjectRef | None
 
 
 class _NamedTrigger[Match: Endpoint, Name: Role](Closed):
     match: Match
     role: Name
-    same_as: Ref | None
+    same_as: ObjectRef | None
 
 
 class Trigger(
@@ -222,33 +224,35 @@ class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
     targets: list[Slot]
 
 
-class SpellAbility(Selecting[bool | None]):
-    kind: Literal['spell']
+class _AbilityKind[K](Closed):
+    """Ask which kind of action this is before its price, participants or effects."""
+
+    kind: K
+
+
+class SpellAbility(Selecting[bool | None], _AbilityKind[Literal['spell']]):
     additional: Payment | None
     effects: Results
 
 
-class ActivatedAbility(Selecting[bool]):
+class ActivatedAbility(Selecting[bool], _AbilityKind[Literal['activated']]):
     # Activation classification (CR 605.1a) cannot use an unknown library
     # movement flag as evidence that no such movement occurs.
-    kind: Literal['activated']
     cost: Cost
     sacrifice_guards: Guards
     effects: Results
 
 
-class TriggeredAbility(Selecting[bool | None]):
+class TriggeredAbility(Selecting[bool | None], _AbilityKind[Literal['triggered']]):
     """Alternative inputs lead to the same action and shared payments."""
 
-    kind: Literal['triggered']
     triggers: list[Trigger | Step] = Field(min_length=1)
     missing_trigger: Text | None
-    created_by: Ref | None
+    created_by: Operation[Literal['action']] | None
     effects: Results
 
 
-class StaticAbility(Shared[bool | None]):
-    kind: Literal['static']
+class StaticAbility(Shared[bool | None], _AbilityKind[Literal['static']]):
     modifies: Trigger | None
     effects: Results
 

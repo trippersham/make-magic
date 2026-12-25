@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy.ability_resolution import Scope, Supply
+from pipeline.transforms.strategy.attachment_roles import attached_role
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_compiler import Receipt
@@ -25,6 +26,8 @@ def resolve_trigger(
     declaration: ac.Extraction,
     visible: dict[str, list[Supply]],
     evidence: Mapping[str, Receipt],
+    *,
+    port: Endpoint | None = None,
 ) -> tuple[str, ...]:
     """Resolve all alternatives from the current face before adding any local selections.
 
@@ -41,8 +44,11 @@ def resolve_trigger(
         if creator:
             raise ValueError('A reflexive trigger needs the exact creating result')
         return ()
-    if creator and (creator.via or creator.role not in (None, 'action') or not isinstance(creator.origin, str)):
-        raise ValueError('A reflexive trigger needs one creating action')
+    if ref.via in ('equipped', 'enchanted'):
+        expected = 'dealer' if entry.role == 'source' else 'object'
+        if creator or not port or attached_role(port) != expected:
+            raise ValueError('Missing attachment witness on the observed participant')
+        return ()
     role = 'recipient' if entry.match.event == 'damage-dealt' else 'subject'
     if (entry.role or 'subject') != role or entry.match.subject == 'player' or ref.via:
         raise ValueError('Trigger must observe the supplied object directly')
