@@ -11,7 +11,7 @@ from pipeline.transforms.strategy.card_rules import Branch, Endpoint, _price_cor
 from pipeline.transforms.strategy.corpus_rules import _printed
 
 if TYPE_CHECKING:
-    from pipeline.transforms.strategy.instructions import Instruction, Instructions
+    from pipeline.transforms.strategy.instructions import Action
 
 
 # A listener, grant, reminder or card name cannot supply the command. The number
@@ -24,13 +24,13 @@ def _body(text: str) -> str:
     return '"'.join(_printed(text).split('"')[::2])
 
 
-def omissions(receipts: Instructions, lines: list[str]) -> set[int]:
+def omissions(actions: list[tuple[int, Action]], lines: list[str], ignored: list[int]) -> set[int]:
     """Flag uncovered commands without creating a selection from the printed text."""
     if not any('earthbend' in line.casefold() for line in lines):
         return set()
-    claimed = set(receipts.ignored)
+    claimed = set(ignored)
     marked: dict[int, list[Endpoint | None]] = {}
-    for ins in receipts.instructions:
+    for _, ins in actions:
         claimed.add(ins.line)
         if ins.source_clause:
             continue
@@ -57,7 +57,7 @@ def omissions(receipts: Instructions, lines: list[str]) -> set[int]:
     }
 
 
-def validate(ins: Instruction, lines: list[str]) -> None:
+def validate(ins: Action, lines: list[str]) -> None:
     """Corroborate the marker on its own line, including an enclosing activation price."""
 
     def citation(n: int) -> str:

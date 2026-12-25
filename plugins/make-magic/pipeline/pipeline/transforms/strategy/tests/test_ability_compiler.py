@@ -7,7 +7,6 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
 from pipeline.transforms.strategy.conditional_edges import conditional_graph
 from pipeline.transforms.strategy.instructions import CardRecord
-from pipeline.transforms.strategy.tests.branch_fixtures import branches as branch_fixture
 from pipeline.transforms.strategy.tests.test_conditional_edges import card
 from pipeline.transforms.strategy.token_rules import Cost
 
@@ -397,7 +396,7 @@ def test_two_roles_survive_structured_store_replay(tmp_path):
 
     for _ in range(2):
         record = materialize_card_edges([source], backend=Saved(), model_id='offline', store_dir=tmp_path)['Host']
-        dealer, victim, result = branch_fixture(record.extraction).branches
+        dealer, victim, result = record.extraction.branches
         assert isinstance(result.output, DealerEndpoint)
         assert result.output.dealer_from == (dealer.branch,)
         assert result.from_results == (victim.branch,)
@@ -579,6 +578,8 @@ def test_any_target_is_one_slot_on_the_created_holder_with_two_eligible_roles():
     source = card('Maker', 'Sorcery', f'Create two artifacts with "{text}"')
     result = graph((source, doc))
     assert len(result.tokens) == 1 and not result.incomplete
+    # The v16 catalog key must keep resolving after a reader upgrade.
+    assert result.tokens[0].card_id == 'token-59b2c67f50285551d5d7cd0518c72435184048c0f8c499f02d58b6c638a461cd'
     effects = [a for a in result.abilities if a.holder and a.output and a.output.event == 'damage-dealt']
     assert {a.output.subject for a in effects if a.output} == {'player', 'deck'}
     assert len({a.action_id for a in effects}) == 1 and all(a.single_target for a in effects)

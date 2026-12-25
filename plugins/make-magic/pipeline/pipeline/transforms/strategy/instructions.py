@@ -7,7 +7,7 @@ citations independently of deck membership.
 
 from collections import Counter
 from functools import cached_property, partial
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -34,12 +34,14 @@ from pipeline.transforms.strategy.casting_costs import (
     casting_scope,
     mana_symbols,
 )
-from pipeline.transforms.strategy.direct_abilities import DirectEdges, direct_edges
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, cycling_receipt, missed_keyword
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind, Symbol, classify
 from pipeline.transforms.strategy.result_references import ResultName, ResultReference, bind_result, resolve_sources
 from pipeline.transforms.strategy.result_table import mode_line, roll_ranges
 from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_compiler import ResolvedCard
 
 
 class _Input(BaseModel):
@@ -124,8 +126,8 @@ class Effect(_Input):
         return self
 
 
-class Instruction(_Input):
-    """A single activated ability, triggered alternative, or standalone instruction."""
+class Action(_Input):
+    """Rule inputs for one route through an ability. A payment is shared by its outcomes."""
 
     line: int = Field(ge=1)
     trigger: Endpoint | None = None
@@ -483,6 +485,7 @@ class Instruction(_Input):
         *,
         unsupported: list[int] | None = None,
         source_name: str | None = None,
+        continuations: frozenset[int] = frozenset(),
     ) -> list[Branch]:
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
         if any(e.earthbend for e in self.effects):
@@ -554,6 +557,8 @@ class Instruction(_Input):
                     not mode_line(body) for body in lines[self.line : effect.line]
                 ):
                     raise ValueError('A mode must cite a bullet belonging to this header')
+            elif effect.line in continuations and not effect.mode and not self.casting:
+                continue
             elif not (effect.mode or self.casting):
                 raise ValueError('A separate line needs a named mode or an additional casting cost or a die result')
         # A complete line can also omit a counter or return payment. Check the
@@ -698,7 +703,7 @@ class Instruction(_Input):
             build = partial(PermissionBranch, permission=e.permission) if isinstance(e, PermissionEffect) else Branch
             branch = build(
                 line=e.line or self.line,
-                ability_line=self.line if e.line and e.line != self.line else None,
+                ability_line=self.line if e.line and e.line != self.line and (e.mode or self.casting or rows) else None,
                 branch=f'{prefix}-effect-{i}',
                 action=index,
                 source_clause=self.source_clause,
@@ -738,6 +743,10 @@ class Instruction(_Input):
             else:
                 branches.append(branch)
         return branches
+
+
+class Instruction(Action):
+    """Archived wire representation, including the original local reference names."""
 
 
 class RejectedGroup(_Input):
@@ -780,103 +789,129 @@ class Instructions(AuthorResponse):
     def compile(
         self, lines: list[str] | None = None, *, source_name: str | None = None, require_responses: bool = True
     ) -> Extraction:
-        # A keyword line cannot double as a handwritten effect or a mode on another header.
-        keywords = {ins.line for ins in self.instructions if ins.keyword or cycling_receipt(ins, lines)}
-        if keywords:
-            claims = Counter(ins.line for ins in self.instructions)
-            claims.update(e.line for ins in self.instructions for e in ins.effects if e.line is not None)
-            for line in keywords:
-                if claims[line] == 1:
-                    continue
-                cited = {
-                    ins.keyword.clause.casefold()
-                    for ins in self.instructions
-                    if ins.line == line and ins.keyword and ins.keyword.clause
-                }
-                if len(cited) != claims[line]:
-                    raise ValueError('Duplicate instruction on a keyword line')
-        omissions = {n for n in self.ignored if lines and 1 <= n <= len(lines) and missed_keyword(lines[n - 1])}
-        if omissions.intersection(self.unsupported) or any(ins.line in omissions for ins in self.instructions):
-            raise ValueError('An ignored line cannot also be claimed')
-        from pipeline.transforms.strategy.corpus_rules import printed_members
-
-        if lines:
-            for n in set(self.ignored) | keywords:
-                if not 1 <= n <= len(lines):
-                    continue
-                named = {
-                    ins.keyword.clause.casefold()
-                    for ins in self.instructions
-                    if ins.line == n and ins.keyword and ins.keyword.clause
-                }
-                if printed_members(lines[n - 1]) - named:
-                    omissions.add(n)
-        omissions.update(earthbend.omissions(self, lines or []))
-        scope = casting_scope(lines or [])
-        casts = set()
-        # Shared row references must not license an action divorced from its roll.
-        row_headers = {row: h for h in range(1, len(lines or []) + 1) for row in roll_ranges(lines or [], h)}
-        links = resolve_sources(self.numbered(), row_headers.keys())
-        activations = set()
-        branches = []
-        for index, ins in self.numbered():
-            ins.check_scope(lines or [], self.unsupported)
-            if ins.line in row_headers or any(
-                e.line and row_headers.get(e.line, ins.line) != ins.line for e in ins.effects
-            ):
-                raise ValueError('A result row must cite its roll header')
-            if ins.kind in ('activated', 'loyalty') or (ins.kind is None and ins.cost and not ins.trigger):
-                clause = ins.activation_source(lines or [])
-                if clause != ins.source_clause:
-                    ins = ins.model_copy(update={'source_clause': clause})
-                source = (ins.line, clause)
-                if source in activations:
-                    raise ValueError('Keep every result of a single activation under one payment')
-                activations.add(source)
-            expanded = ins.expand(index, lines, unsupported=self.unsupported, source_name=source_name)
-            refs = {ins.line, *(e.line for e in ins.effects if e.line)}
-            if not expanded:
-                omissions.update(refs)
-                continue
-            if ins.casting:
-                if not lines or scope.get(ins.line) != ins.line or ins.line in casts:
-                    raise ValueError('Cite a single printed header for each cast')
-                casts.add(ins.line)
-                if any(scope.get(n) != ins.line for n in refs):
-                    raise ValueError('A casting cost cannot cross a face or another casting header')
-                casting = expanded[0].casting
-                assert casting
-                casting.validate_source(lines, scope)
-            elif scope:
-                headers = {scope[n] for n in refs if n in scope}
-                # Preserve independently authored results as evidence behind
-                # an explicit gap. They cannot independently supply a payment.
-                direct = not ins.trigger and ins.kind in (None, 'spell') and not ins.keyword
-                if headers.intersection(refs) or (
-                    direct and headers and (ins.cost or not headers.issubset(self.unsupported))
-                ):
-                    raise ValueError('Keep the additional casting cost and spell effects in a single instruction')
-            inherited: set[str] = set()
-            for branch in expanded:
-                if origins := links.get(branch.branch):
-                    # An intermediate result may itself be the trigger's object.
-                    same = all(origin in inherited for origin in origins)
-                    branch = bind_result(branch, origins, same, lines)
-                if branch.relation == 'same':
-                    inherited.add(branch.branch)
-                if require_responses and lines and branch.missing_response(lines):
-                    if branch.line not in self.unsupported:
-                        raise ValueError('Keep the target restriction on the counter result')
-                    # Keep the partial citation and its payments for inspection.
-                    # The unqualified result cannot supply an unrestricted counter.
-                    branch = branch.model_copy(update={'unqualified_target': True})
-                branches.append(branch)
-        return Extraction(
-            branches=branches,
-            headers=[ins.line for ins in self.instructions if any(e.line and e.line != ins.line for e in ins.effects)],
-            unsupported=[*self.unsupported, *sorted(omissions.difference(self.unsupported))],
-            ignored=[n for n in self.ignored if n not in omissions],
+        return derive_events(
+            list(self.numbered()), self.unsupported, self.ignored, lines, source_name, require_responses
         )
+
+
+def derive_events(
+    actions: list[tuple[int, Action]],
+    unsupported: list[int],
+    ignored: list[int],
+    lines: list[str] | None,
+    source_name: str | None,
+    require_responses: bool,
+    *,
+    links: dict[str, tuple[str, ...]] | None = None,
+    continuations: dict[int, frozenset[int]] | None = None,
+) -> Extraction:
+    """Apply the same printed rules to live routes and archived instructions.
+
+    A typed route supplies verified object links directly. Only a replay
+    needs to reconstruct dependencies from the archived output names.
+    """
+    # A keyword line cannot double as a handwritten effect or a mode on another header.
+    keywords = {ins.line for _, ins in actions if ins.keyword or cycling_receipt(ins, lines)}
+    if keywords:
+        claims = Counter(ins.line for _, ins in actions)
+        claims.update(e.line for _, ins in actions for e in ins.effects if e.line is not None)
+        for line in keywords:
+            if claims[line] == 1:
+                continue
+            cited = {
+                ins.keyword.clause.casefold()
+                for _, ins in actions
+                if ins.line == line and ins.keyword and ins.keyword.clause
+            }
+            if len(cited) != claims[line]:
+                raise ValueError('Duplicate instruction on a keyword line')
+    omissions = {n for n in ignored if lines and 1 <= n <= len(lines) and missed_keyword(lines[n - 1])}
+    if omissions.intersection(unsupported) or any(ins.line in omissions for _, ins in actions):
+        raise ValueError('An ignored line cannot also be claimed')
+    from pipeline.transforms.strategy.corpus_rules import printed_members
+
+    if lines:
+        for n in set(ignored) | keywords:
+            if not 1 <= n <= len(lines):
+                continue
+            named = {
+                ins.keyword.clause.casefold()
+                for _, ins in actions
+                if ins.line == n and ins.keyword and ins.keyword.clause
+            }
+            if printed_members(lines[n - 1]) - named:
+                omissions.add(n)
+    omissions.update(earthbend.omissions(actions, lines or [], ignored))
+    scope = casting_scope(lines or [])
+    casts = set()
+    # Shared row references must not license an action divorced from its roll.
+    row_headers = {row: h for h in range(1, len(lines or []) + 1) for row in roll_ranges(lines or [], h)}
+    if links is None:
+        links = resolve_sources(actions, row_headers.keys())
+    activations = set()
+    branches = []
+    for index, ins in actions:
+        ins.check_scope(lines or [], unsupported)
+        if ins.line in row_headers or any(
+            e.line and row_headers.get(e.line, ins.line) != ins.line for e in ins.effects
+        ):
+            raise ValueError('A result row must cite its roll header')
+        if ins.kind in ('activated', 'loyalty') or (ins.kind is None and ins.cost and not ins.trigger):
+            clause = ins.activation_source(lines or [])
+            if clause != ins.source_clause:
+                ins = ins.model_copy(update={'source_clause': clause})
+            source = (ins.line, clause)
+            if source in activations:
+                raise ValueError('Keep every result of a single activation under one payment')
+            activations.add(source)
+        expanded = ins.expand(
+            index,
+            lines,
+            unsupported=unsupported,
+            source_name=source_name,
+            continuations=(continuations or {}).get(index, frozenset()),
+        )
+        refs = {ins.line, *(e.line for e in ins.effects if e.line)}
+        if not expanded:
+            omissions.update(refs)
+            continue
+        if ins.casting:
+            if not lines or scope.get(ins.line) != ins.line or ins.line in casts:
+                raise ValueError('Cite a single printed header for each cast')
+            casts.add(ins.line)
+            if any(scope.get(n) != ins.line for n in refs):
+                raise ValueError('A casting cost cannot cross a face or another casting header')
+            casting = expanded[0].casting
+            assert casting
+            casting.validate_source(lines, scope)
+        elif scope:
+            headers = {scope[n] for n in refs if n in scope}
+            # Preserve independently authored results as evidence behind
+            # an explicit gap. They cannot independently supply a payment.
+            direct = not ins.trigger and ins.kind in (None, 'spell') and not ins.keyword
+            if headers.intersection(refs) or (direct and headers and (ins.cost or not headers.issubset(unsupported))):
+                raise ValueError('Keep the additional casting cost and spell effects in a single instruction')
+        inherited: set[str] = set()
+        for branch in expanded:
+            if origins := links.get(branch.branch):
+                # An intermediate result may itself be the trigger's object.
+                same = all(origin in inherited for origin in origins)
+                branch = bind_result(branch, origins, same, lines)
+            if branch.relation == 'same':
+                inherited.add(branch.branch)
+            if require_responses and lines and branch.missing_response(lines):
+                if branch.line not in unsupported:
+                    raise ValueError('Keep the target restriction on the counter result')
+                # Keep the partial citation and its payments for inspection.
+                # The unqualified result cannot supply an unrestricted counter.
+                branch = branch.model_copy(update={'unqualified_target': True})
+            branches.append(branch)
+    return Extraction(
+        branches=branches,
+        headers=[ins.line for _, ins in actions if any(e.line and e.line != ins.line for e in ins.effects)],
+        unsupported=[*unsupported, *sorted(omissions.difference(unsupported))],
+        ignored=[n for n in ignored if n not in omissions],
+    )
 
 
 def project(
@@ -922,18 +957,15 @@ class CardRecord(_Input):
     packet: Instructions | Extraction | ability_contract.Extraction = Field(alias='extraction')
 
     @cached_property
-    def raw(self) -> Instructions | Extraction | DirectEdges:
+    def raw(self) -> 'Instructions | Extraction | ResolvedCard':
         """Rebuild scoped evidence from the single source declaration on every store load."""
         if not isinstance(self.packet, ability_contract.Extraction):
             return self.packet
-        from pipeline.transforms.strategy.ability_compiler import compile_abilities
+        from pipeline.transforms.strategy.ability_compiler import resolve_card
 
         if not self.source_name:
             raise ValueError('A typed ability must identify its source')
-        bound = direct_edges(self.packet, self.source_name, self.oracle_id, self.lines)
-        if bound is not None:
-            return bound
-        return compile_abilities(self.packet, self.lines, source_name=self.source_name)
+        return resolve_card(self.packet, self.lines, source_name=self.source_name)
 
     replayed_branches: bool = False
 
@@ -968,14 +1000,15 @@ class CardRecord(_Input):
 
     @property
     def has_results(self) -> bool:
-        current = self.extraction
-        return bool(current.edges if isinstance(current, DirectEdges) else current.branches)
+        return bool(self.extraction.branches)
 
     @cached_property
-    def extraction(self) -> Extraction | DirectEdges:
+    def extraction(self) -> Extraction:
         """Derive the graph from one saved declaration, including on cold cache reads."""
-        if isinstance(self.raw, DirectEdges):
-            return self.raw
+        from pipeline.transforms.strategy.ability_compiler import ResolvedCard
+
+        if isinstance(self.raw, ResolvedCard):
+            return qualify(self.raw.compile(), self.lines)
         return project(
             self.raw, self.lines, source_name=self.source_name, require_responses=self.extraction_version >= 14
         )

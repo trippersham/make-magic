@@ -9,7 +9,6 @@ from pipeline.transforms.strategy.conditional_edges import conditional_graph
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
 from pipeline.transforms.strategy.machine_vocab import load_store
-from pipeline.transforms.strategy.tests.branch_fixtures import branches as branch_fixture
 from pipeline.transforms.strategy.tests.test_instruction_recovery import admit
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end
 
@@ -57,7 +56,7 @@ def test_saved_requirement_keeps_the_schedule_and_input(tmp_path, clause, port):
     cached = load_store(tmp_path).cards['Source']
     assert isinstance(cached.raw, Instructions)
     assert cached.raw == stored.raw
-    (branch,) = branch_fixture(cached.extraction).branches
+    (branch,) = cached.extraction.branches
     assert branch == compile_row(row, line).branches[0]
     assert (branch.line, branch.action, branch.branch) == (1, 1, 'instruction-1-effect-1')
     assert branch.trigger is None and branch.conditions == [STEP, clause.capitalize()]
@@ -68,7 +67,7 @@ def test_saved_requirement_keeps_the_schedule_and_input(tmp_path, clause, port):
         cached.extraction.validate_source([line], {'draw-a-card'})
     # Remove other compiler evidence to isolate the archive bypass.
     archived = branch.model_copy(update={'action': None, 'kind': None})
-    raw = branch_fixture(cached.extraction).model_copy(update={'branches': [archived]})
+    raw = cached.extraction.model_copy(update={'branches': [archived]})
     with pytest.raises(ValueError, match='Archived branches'):
         CardRecord.model_validate({**stored.model_dump(by_alias=True), 'extraction': raw})
 
@@ -174,10 +173,7 @@ def test_failed_requirement_quarantines_dependents_and_preserves_independent_ids
     assert cached == saved and isinstance(cached.raw, Instructions)
     assert cached.raw.rejected[0].positions == [1, 2]
     assert cached.extraction.unsupported == [1]
-    assert [b.branch for b in branch_fixture(cached.extraction).branches] == [
-        'instruction-3-pay-1',
-        'instruction-3-effect-1',
-    ]
+    assert [b.branch for b in cached.extraction.branches] == ['instruction-3-pay-1', 'instruction-3-effect-1']
 
 
 def test_activation_clause_cannot_be_borrowed_by_the_enclosing_ability():

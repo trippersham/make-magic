@@ -8,7 +8,6 @@ import pytest
 from pipeline.transforms.strategy import card_extraction as author
 from pipeline.transforms.strategy.instruction_recovery import Envelope
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
-from pipeline.transforms.strategy.tests.branch_fixtures import branches as branch_fixture
 from pipeline.transforms.strategy.tests.test_conditional_edges import card, end
 
 SOURCE = card('Link', 'Enchantment', 'Exile target creature.\nReturn the exiled card to the battlefield.')
@@ -69,7 +68,7 @@ def test_named_sources_survive_cache_replay_and_new_siblings(tmp_path):
     store = author.replay_card_edges([SOURCE], store_dir=tmp_path, backend=Backend(), model_id='local')
     rec = store[SOURCE['oracle_id']]
     cached = CardRecord.model_validate_json(rec.model_dump_json(by_alias=True))
-    assert branch_fixture(cached.extraction).branches[-1].from_results == ('instruction-1-effect-1',)
+    assert cached.extraction.branches[-1].from_results == ('instruction-1-effect-1',)
     edited = packet(EXILE, RETURN)
     edited['instructions'][0]['effects'].insert(0, {'output': end('lifegain', 'player')})
     assert Instructions.model_validate(edited).compile().branches[-1].from_results == ('instruction-1-effect-2',)

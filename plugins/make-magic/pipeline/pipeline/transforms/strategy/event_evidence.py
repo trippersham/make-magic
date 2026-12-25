@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
 if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract, ability_events
     from pipeline.transforms.strategy.ability_permissions import Permission
+    from pipeline.transforms.strategy.ability_resolution import PlayerLink
 
 type AbilityKey = tuple[int, int, str]
 type ActionId = tuple[int | AbilityKey, int]
@@ -83,6 +84,8 @@ class Ability:
     target_player: TargetPlayer | None = None
     response: StackResponse | None = None
     from_results: tuple[str, ...] = ()
+    trigger_from: tuple[str, ...] = ()
+    player_link: PlayerLink | None = None
     permission: Permission | None = None
 
     # The declaration is source evidence. Only the qualified edge and its
@@ -99,19 +102,6 @@ class Ability:
         return self.declaration.effects[self.result_index]
 
     @property
-    def uses_controller(self) -> bool:
-        """Only the selected object's prior controller can supply this player role."""
-        from pipeline.transforms.strategy.ability_events import CountedResult
-        from pipeline.transforms.strategy.ability_participants import Ref
-
-        effect = self.printed_result
-        return (
-            isinstance(effect, CountedResult)
-            and isinstance(effect.subject, Ref)
-            and effect.subject.via == 'controller-before-move'
-        )
-
-    @property
     def dealer_from(self) -> tuple[str, ...]:
         """A damage source can require its own selection in addition to the victim's."""
         if not self.output or self.output.event != 'damage-dealt':
@@ -124,6 +114,8 @@ class Ability:
     def source_id(self) -> SourceAbilityId:
         """Alternatives share a source. A separate casting cost retains its own citation."""
         header = self.ability_line if self.mode or self.roll_range else None
+        if self.declaration and not self.casting:
+            header = self.declaration.line
         return SourceAbilityId(
             self.position, self.holder, self.granted_by, header or self.line, self.source_clause, self.occurrence
         )

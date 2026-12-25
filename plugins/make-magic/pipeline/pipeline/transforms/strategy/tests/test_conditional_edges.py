@@ -11,7 +11,6 @@ import pytest
 from pipeline.transforms.strategy.card_extraction import replay_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.machine_vocab import load_store
-from pipeline.transforms.strategy.tests.branch_fixtures import branches as branch_fixture
 
 LAND = 'land-enters-battlefield'
 ENTER = 'creature-enters-battlefield'
@@ -349,7 +348,7 @@ def test_omitting_an_ability_cannot_silently_clear_the_frontier(tmp_path: Path):
     cards[0]['oracle_text'] += '\nYou may play an additional land.'
     records = hydrate(tmp_path, cards, author())
     assert records['Hazezon'].extraction.unsupported == [2]
-    assert branch_fixture(records['Hazezon'].extraction).ignored == []
+    assert records['Hazezon'].extraction.ignored == []
     report = identify_engines({'cards': cards}, store_dir=tmp_path)
     assert report.dark_cards == ['Hazezon']
     assert report.conditional.incomplete == (0,)

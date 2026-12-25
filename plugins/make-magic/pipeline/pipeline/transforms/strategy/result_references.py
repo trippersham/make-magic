@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Set
 
     from pipeline.transforms.strategy.card_rules import Branch
-    from pipeline.transforms.strategy.instructions import Effect, Instruction
+    from pipeline.transforms.strategy.instructions import Action, Effect
 
 ResultName = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]{0,47}$')]
 
@@ -51,14 +51,14 @@ def _check_transfer(source: Effect, effect: Effect) -> None:
         raise ValueError('A linked result contradicts the previous destination')
 
 
-def resolve_sources(instructions: Iterable[tuple[int, Instruction]], roll_rows: Set[int]) -> dict[str, tuple[str, ...]]:
+def resolve_sources(instructions: Iterable[tuple[int, Action]], roll_rows: Set[int]) -> dict[str, tuple[str, ...]]:
     """Map references to the original numbered branches, never to a projected Event.
 
     Oracle lines may be cited out of order. Only declarations already encountered
     in this response are in scope. The scoped enum rules out self, forward and
     dangling references. A later extraction may safely use different names.
     """
-    seen: dict[str, tuple[str, Instruction, Effect]] = {}
+    seen: dict[str, tuple[str, Action, Effect]] = {}
     links: dict[str, tuple[str, ...]] = {}
     for index, action in instructions:
         for ordinal, effect in enumerate(action.effects, 1):

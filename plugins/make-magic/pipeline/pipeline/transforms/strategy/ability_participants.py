@@ -124,6 +124,12 @@ class Object(_Object):
     controller: Side | None
 
 
+class LinkedToken(_Object):
+    """The controller depends on another participant. The created object has its own identity."""
+
+    controller: Ref
+
+
 class Player(Closed):
     kind: Literal['player']
     player: Side

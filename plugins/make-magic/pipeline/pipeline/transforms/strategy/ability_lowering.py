@@ -7,7 +7,7 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_permissions import PermissionEffect, printed_permission
-from pipeline.transforms.strategy.ability_resolution import Scope, participant
+from pipeline.transforms.strategy.ability_resolution import PlayerLink, Scope, participant
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Endpoint, RedirectToSource
 from pipeline.transforms.strategy.corpus_rules import _printed
@@ -90,10 +90,14 @@ def declined_payment(a: ac.Ability, text: str) -> str | None:
     return None
 
 
-def _creation(value: ev.TokenResult, custom: dict[str, tuple[dict, TokenSpec]], extra: dict) -> dict:
-    if bool(value.definition) == bool(value.rule) or not isinstance(value.subject, p.Object):
+def _creation(
+    value: ev.TokenResult, custom: dict[str, tuple[dict, TokenSpec]], extra: dict, link: PlayerLink | None
+) -> dict:
+    if bool(value.definition) == bool(value.rule) or not isinstance(value.subject, (p.Object, p.LinkedToken)):
         raise ValueError('Identify one token rule or definition and its created object')
     obj = value.subject
+    if isinstance(obj, p.LinkedToken) and not link:
+        raise ValueError('Unresolved token creator')
     if (
         obj.token is False
         or obj.zone not in (None, 'battlefield')
@@ -127,7 +131,7 @@ def _creation(value: ev.TokenResult, custom: dict[str, tuple[dict, TokenSpec]], 
     extra.update(tapped=value.tapped, quantity=value.quantity)
     return dict(
         subject='created',
-        actor=obj.controller or 'you',
+        actor='either' if link else obj.controller or 'you',
         fragment=obj.fragment,
         guards=[g.as_guard() for g in obj.guards],
         **fields,
@@ -299,6 +303,7 @@ def lower(
     *,
     text: str,
     kind: str,
+    player_link: PlayerLink | None = None,
 ) -> tuple[Effect, tuple[str, ...]]:
     """Only alternatives of the primary role can enter the shared OR receipt list."""
     if value.after:
@@ -350,7 +355,7 @@ def lower(
             ):
                 raise ValueError('Unsupported restriction on a token selection')
             return Effect(rule=value.rule, output=None, **extra), ()
-        fields = _creation(value, custom, extra)
+        fields = _creation(value, custom, extra, player_link)
     elif isinstance(value, ev.SearchResult):
         fields = _search(value, scope)
     elif isinstance(
@@ -363,6 +368,9 @@ def lower(
             dealer = _second_role(scope, value, guards)
         else:
             subject = value.subject
+        if player_link:
+            # This port's actor is bound by the graph, never by a guessed side.
+            subject = p.Player(kind='player', player='either', guards=[])
         suppliers = scope.resolve(subject, _kinds(value))
         fields = suppliers[0].transferred(event)
         origins = tuple(s.receipt for s in suppliers if s.receipt)
@@ -421,7 +429,14 @@ def lower(
         if isinstance(value, ev.ManaResult):
             extra.update(symbol=value.symbol, spell_filter=value.spell_filter or '', quantity=value.quantity)
         if isinstance(value, (ev.CountedResult, ev.DiscardResult)):
-            if isinstance(value.quantity, ev.PowerOf):
+            if player_link and isinstance(value, ev.CountedResult):
+                from pipeline.transforms.strategy.contingent_payments import cites_quantity
+
+                if not cites_quantity(value, _printed(text).casefold(), third_person=True):
+                    raise ValueError('Missing evidence for the linked quantity')
+                if isinstance(value.quantity, int) and event != 'scry':
+                    extra['quantity'] = value.quantity
+            elif isinstance(value.quantity, ev.PowerOf):
                 # The result retains its symbolic quantity on the declaration.
                 # Selecting a different permanent needs its own witness.
                 ref = value.quantity.power_of

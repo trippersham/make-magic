@@ -6,9 +6,10 @@ the previous receipt must satisfy.
 """
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, Endpoint
@@ -32,6 +33,8 @@ class Supply:
     receipt: str | None = None
     event: str | None = None
     selection: bool = False
+    # A result alias changes the zone, never the identity of the original selection.
+    selected_by: tuple[str, ...] = ()
 
     def transferred(self, event: str) -> dict[str, Any]:
         """Check the previous object through its receipt before assigning a new controller."""
@@ -105,7 +108,7 @@ def qualified_trigger(entry: ac.Trigger | ac.Step | None, ability: ac.Ability) -
     if not isinstance(entry, ac.Trigger):
         return None
     damage = entry.match.event in _DAMAGE
-    if entry.same_as or (entry.role not in (None, 'subject') and not (damage and entry.role == 'recipient')):
+    if entry.role not in (None, 'subject') and not (damage and entry.role == 'recipient'):
         raise ValueError('Trigger requires a distinct role or earlier result')
     port = entry.match.as_endpoint()
     if damage:
@@ -173,6 +176,14 @@ def selector(supply: Supply) -> Endpoint:
     return Endpoint(event='became-target', **fields)
 
 
+class PlayerLink(p.Closed):
+    """A player derived from a witnessed object, distinct from the object of this result."""
+
+    role: Literal['controller', 'owner', 'controller-before-move']
+    selectors: tuple[str, ...]
+    moved: bool
+
+
 @dataclass
 class Scope:
     """Mode and roll ownership are checked on every use, including auxiliary roles."""
@@ -217,6 +228,37 @@ class Scope:
         if any(v.kind not in kinds for v in values):
             raise ValueError('Reference cannot supply the required participant kind')
         return values
+
+    def selectors(self, ref: p.Ref) -> tuple[str, ...]:
+        """Return the original selecting ports for each alternative, with mode and row checks."""
+        origins = self.resolve(ref, {'object'})
+        if not origins or any(not obj.selected_by for obj in origins):
+            raise ValueError('No selection witness for referenced object')
+        return tuple(dict.fromkeys(key for obj in origins for key in obj.selected_by))
+
+    def player_link(self, effect: ev.Effect, moved: set[str]) -> PlayerLink | None:
+        """Project the same selected participant for a player Event or a creation route."""
+        if isinstance(effect, ev.TokenResult) and isinstance(effect.subject, p.LinkedToken):
+            ref = effect.subject.controller
+        elif isinstance(effect, (ev.DamageResult, ev.AttachmentResult)):
+            ref = effect.recipient
+        elif isinstance(effect, (ev.PlayerResult, ev.CountedResult, ev.VoteResult, ev.PlacementResult, ev.GrantResult)):
+            ref = effect.subject
+        else:
+            return None
+        if not isinstance(ref, p.Ref) or ref.via not in ('controller', 'owner', 'controller-before-move'):
+            return None
+        selectors = self.selectors(ref.model_copy(update={'via': None}))
+        removed = [key in moved for key in selectors]
+        if any(removed) != all(removed) or (ref.via == 'controller-before-move' and not all(removed)):
+            raise ValueError('Missing or ambiguous participant before a move')
+        if (
+            isinstance(effect, ev.CountedResult)
+            and isinstance(effect.quantity, ev.PowerOf)
+            and self.selectors(effect.quantity.power_of) != selectors
+        ):
+            raise ValueError('Power and player require the same selected object')
+        return PlayerLink(role=ref.via, selectors=selectors, moved=all(removed))
 
     def single(self, value: p.Ref | p.Participant, kinds: set[str]) -> Supply:
         values = self.resolve(value, kinds)

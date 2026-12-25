@@ -217,12 +217,12 @@ def observe(
 ) -> Interaction:
     """Test all producer and listener alternatives for a particular object or player.
 
-    A player query can also name the object that supplies that player.
+    A player or token query can also name the object that determines its controller or owner.
     Retain only the requested negative evidence during the ordinary traversal.
     An unenumerated assignment is unresolved, never a negative witness.
     """
     positions = [source.position, listener.position]
-    if prior_object is not None and not isinstance(participant, str):
+    if prior_object is not None and not isinstance(participant, (str, tuple)):
         return Interaction('missing')
     for item in (participant, prior_object):
         if isinstance(item, int):

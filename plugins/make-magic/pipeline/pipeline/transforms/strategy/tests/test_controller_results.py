@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from pipeline.transforms.strategy import ability_compiler, conditional_edges, instructions, machine_vocab
+from pipeline.transforms.strategy import ability_compiler, instructions, machine_vocab
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_extraction import materialize_card_edges
 from pipeline.transforms.strategy.engine_report import identify_engines
@@ -88,8 +88,8 @@ def gains(snapshot):
     }
 
 
-def test_controller_round_trip_avoids_instruction_and_branch(tmp_path, monkeypatch):
-    """A guard on the old compiler distinguishes direct consumption from recovering a dropped result."""
+def test_controller_and_listener_round_trip_without_archived_instructions(tmp_path, monkeypatch):
+    """Both cards bypass archive decoding and name resolution. They share the rule expander."""
 
     def forbidden(*args, **kwargs):
         raise RuntimeError('Used the instruction compiler')
@@ -99,7 +99,8 @@ def test_controller_round_trip_avoids_instruction_and_branch(tmp_path, monkeypat
     with monkeypatch.context() as guard:
         guard.setattr(ability_compiler, 'compile_abilities', forbidden)
         guard.setattr(instructions.Instructions, 'compile', forbidden)
-        guard.setattr(conditional_edges, '_bind', forbidden)
+        guard.setattr(instructions.Instruction, 'expand', forbidden)
+        guard.setattr(instructions, 'resolve_sources', forbidden)
         for _ in range(2):
             materialize_card_edges([SWORDS], backend=backend, model_id='saved', store_dir=tmp_path)
             record = machine_vocab.load_store(tmp_path).cards[SWORDS['oracle_id']]
@@ -117,10 +118,15 @@ def test_controller_round_trip_avoids_instruction_and_branch(tmp_path, monkeypat
             assert snap.dependencies(gain) == (select,)
             assert snap.dependencies(exile) == (select,)
         assert backend.calls == 1
+        materialize_card_edges(
+            [YOU], backend=Saved({YOU['name']: listener('you')}), model_id='saved', store_dir=tmp_path
+        )
+        records = machine_vocab.load_store(tmp_path).cards
+        assert all(isinstance(value.raw, ability_compiler.ResolvedCard) for value in records.values())
+        graph = compile_graph([SWORDS, YOU, BODY], records, set(load_assets().events))
+        assert gains(graph) == {(1, 'you', ('printed', 2))}
         with pytest.raises(RuntimeError, match='instruction compiler'):
-            materialize_card_edges(
-                [YOU], backend=Saved({YOU['name']: listener('you')}), model_id='saved', store_dir=tmp_path
-            )
+            instructions.Instructions(instructions=[], unsupported=[]).compile([])
 
 
 @pytest.mark.parametrize('role', ['you', 'opponent', 'either'])

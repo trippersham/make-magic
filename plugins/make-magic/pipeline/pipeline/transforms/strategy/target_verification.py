@@ -125,7 +125,9 @@ def verify_target(
 
     pos, line = source
     raw = records[sources[0].oracle_id or ''].raw
-    if not isinstance(raw, Instructions):
+    from pipeline.transforms.strategy.ability_compiler import ResolvedCard
+
+    if not isinstance(raw, (Instructions, ResolvedCard)):
         return 'unknown'
     instructions = [(i, ins) for i, ins in raw.numbered() if ins.line == line]
     if len(instructions) != 1:

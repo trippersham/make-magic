@@ -8,7 +8,6 @@ import pytest
 from pipeline.transforms.strategy.card_rules import Extraction
 from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.machine_vocab import load_store
-from pipeline.transforms.strategy.tests.branch_fixtures import branches as branch_fixture
 from pipeline.transforms.strategy.tests.test_conditional_edges import Recorded, branch, card, end, hydrate
 
 DRAW = end('draw-a-card', 'player')
@@ -38,7 +37,7 @@ def test_saved_tyrant_response_keeps_independent_branches_and_reports_gap(tmp_pa
     records = hydrate(tmp_path, cards, author)
     assert hydrate(tmp_path, cards[::-1], author) == records
     assert author.calls == ['Vaultborn Tyrant']
-    result = branch_fixture(load_store(tmp_path).cards[tyrant['oracle_id']].extraction)
+    result = load_store(tmp_path).cards[tyrant['oracle_id']].extraction
     assert result.branches == original.branches and len(result.branches) == 5
     assert result.unsupported == [1] and result.ignored == []
     report = identify_engines({'cards': cards}, store_dir=tmp_path)
@@ -105,7 +104,7 @@ def test_explicit_correction_can_clear_a_gap_but_cache_reads_cannot(tmp_path: Pa
     hydrate(tmp_path, [source], corrected, force=True)
     record = hydrate(tmp_path, [source], corrected)['Sage']
     assert corrected.calls == ['Sage']
-    assert branch_fixture(record.extraction).ignored == [1] and not record.extraction.unsupported
+    assert record.extraction.ignored == [1] and not record.extraction.unsupported
     assert not identify_engines({'cards': [source]}, store_dir=tmp_path).conditional.incomplete
 
     # A stored record with missing accounting is corrupt. Recovery only applies

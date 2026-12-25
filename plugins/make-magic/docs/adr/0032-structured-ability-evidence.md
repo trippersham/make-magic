@@ -53,11 +53,37 @@ original evidence. An unrelated witness must never rescue the changed
 assignment. Keep Basic and Linked as historical comparisons. Neither
 projection alone establishes an executable relationship.
 
+## Participant evidence
+
+Resolve every typed card through the same path. A selection can supply a
+later object, its owner or its controller before a move. Renaming the
+result, changing the action kind or adding an independent ability must
+preserve that identity. The recipient of a benefit and the creature whose
+power determines its size must have compatible evidence.
+
+A trigger that refers to a particular earlier result must observe that
+result on a qualifying participant. Returning that card keeps its identity.
+Selecting another target after the trigger fires permits a new choice.
+An unrelated producer of the same Event cannot satisfy the dependency.
+
+Keep a token's definition separate from evidence that its maker can create
+it. Prove the maker's dependencies before allowing another action to use
+the token. Each creation route retains its own controller assignments.
+Resolve dependent creation routes until no new controller is supported.
+An isolated cycle supplies no starting evidence. Deck order has no bearing
+on the outcome.
+
 ## Migration limits
 
-The typed declaration is the persisted input for this candidate. It still
-lowers to the shared instruction and branch machinery. That adapter remains
-a compatibility boundary. A change to an adapter cannot justify changing a
-reference answer. Require independent review of discrepancies and a fresh
-paired corpus run before retiring the earlier path or relying on the results
-for Strategy work.
+The persisted input is the typed declaration. The reader resolves local
+references before expanding shared rules. Archived instructions resolve
+their own names separately. Both paths use the same action validators and
+intermediate Branch rows. Custom token definitions still serialize local
+instructions for the holder catalog. An unrepresentable dependency must
+leave a gap, including on a token.
+
+Replay identical answers to detect reader losses. A wider schema cannot
+recover a missing reference from prose. Test edited declarations separately
+and keep those results out of the scored replay. Require independent review
+of discrepancies and fresh paired corpus evidence before retiring the
+earlier path or relying on the results for Strategy work.

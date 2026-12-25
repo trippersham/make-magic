@@ -72,6 +72,11 @@ sibling. Never omit a restriction to make an operation representable.
   and destination, empty fragment and the correct controller. Put all
   intrinsic attributes on the definition. Link later uses of these tokens
   to the creation result. Never fabricate independent copies.
+- When a moved permanent's controller creates a token, put the reference
+  in the new token's subject.controller. For example, if the permanent
+  was target_1, use {"from":"target_1","role":null,"via":"controller-before-move"}.
+  Preserve the same link across alternative triggers. If you cannot identify
+  the controller, report the gap. Never substitute either for a missing link.
 - For a library search use maximum for the printed upper bound and found for
   the selection. A resulting entry uses the found role of that result.
   Include a separate shuffle when printed. Do not model the success rate.

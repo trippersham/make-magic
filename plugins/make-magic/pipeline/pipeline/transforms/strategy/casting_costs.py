@@ -22,7 +22,7 @@ from pipeline.transforms.strategy.token_rules import Cost, RuleId
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import Endpoint
-    from pipeline.transforms.strategy.instructions import Instruction
+    from pipeline.transforms.strategy.instructions import Action
 
 type CastingKind = Literal['additional', 'optional', 'spree']
 _ADDITIONAL = 'As an additional cost to cast this spell, '
@@ -38,7 +38,7 @@ def mana_symbols(mana: str) -> list[str]:
     return parts
 
 
-def additional_payment(instruction: 'Instruction') -> 'Endpoint':
+def additional_payment(instruction: 'Action') -> 'Endpoint':
     """Check the link on the whole instruction before projecting one conditional payment Event."""
     from pipeline.transforms.strategy.card_rules import Endpoint
 

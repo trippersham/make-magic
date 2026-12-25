@@ -16,6 +16,7 @@ from pipeline.transforms.strategy.ability_participants import (
     Guard,
     Guards,
     Line,
+    LinkedToken,
     Object,
     Participant,
     Player,
@@ -405,7 +406,7 @@ class PlayResult(Outcome):
 
 class TokenResult(Outcome):
     event: Literal['token-created']
-    subject: Object | Ref
+    subject: Object | LinkedToken | Ref
     rule: RuleId | None
     definition: ResultName | None
     quantity: Line | None

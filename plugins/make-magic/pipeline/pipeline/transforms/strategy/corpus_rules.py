@@ -120,6 +120,32 @@ def resolve(name: str, clause: str, line: int, source: str) -> list[tuple[int, d
     raise ValueError(f'Unsupported keyword receipt {name}')
 
 
+@cache
+def _named_player_actions() -> dict[str, str]:
+    """Only directly named actions. Derived Events never require the keyword."""
+    kinds = event_kinds()
+    return {
+        ports[0]: term.casefold()
+        for term, ports in (PORTS | corpus_actions.TERMS).items()
+        if kinds.get(ports[0]) == 'player' and ports[0].split('-')[0] == slug(term)
+    }
+
+
+def check_trigger_action(event: str, source: str) -> None:
+    """A named keyword action in the result cannot supply the trigger.
+
+    Check the author's proposed verb against its citation. Never infer a
+    trigger, a participant or a restriction from a word in the text.
+    """
+    if verb := _named_player_actions().get(event):
+        header = _printed(source).partition(',')[0].casefold()
+        if not any(
+            word.rstrip('.:') in (verb, verb + 's', verb.removesuffix('e') + 'ed', verb.removesuffix('e') + 'ing')
+            for word in header.split()
+        ):
+            raise ValueError(f'Missing source for the {event} trigger')
+
+
 def investigate_command(source: str) -> bool:
     """Require the printed instruction in addition to the explicit Clue receipt."""
     try:

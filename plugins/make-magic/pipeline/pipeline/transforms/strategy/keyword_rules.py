@@ -13,7 +13,7 @@ from pipeline.transforms.strategy.casting_costs import mana_symbols
 from pipeline.transforms.strategy.token_rules import Cost, RuleId, definitions, verification
 
 if TYPE_CHECKING:
-    from pipeline.transforms.strategy.instructions import Instruction
+    from pipeline.transforms.strategy.instructions import Action
 
 _DATA = Path(__file__).parent / 'data'
 
@@ -195,7 +195,7 @@ def cycling_cost(text: str, cost: Cost | None) -> bool:
     return receipt is not None and cost == Cost(mana=receipt.mana, **_numbered_rules()['cycling']['cost'])
 
 
-def cycling_receipt(ins: Instruction, lines: list[str] | None) -> KeywordUse | None:
+def cycling_receipt(ins: Action, lines: list[str] | None) -> KeywordUse | None:
     """Replay an exact typed activation. Never infer a keyword from a payment or setup prose."""
     if not lines or not 1 <= ins.line <= len(lines):
         return None

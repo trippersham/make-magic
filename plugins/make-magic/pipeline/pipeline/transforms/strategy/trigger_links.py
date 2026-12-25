@@ -1,0 +1,128 @@
+"""Resolve an observed object to the exact earlier result that produced its Event.
+
+The trigger and its effects can select different objects. Keep this dependency
+on the input so the graph checks the producer and listener on one participant.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
+from pipeline.transforms.strategy.ability_resolution import Scope, Supply
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_compiler import Receipt
+    from pipeline.transforms.strategy.card_rules import Endpoint
+    from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey
+
+
+def resolve_trigger(
+    entry: ac.Trigger | ac.Step | None,
+    index: int,
+    declaration: ac.Extraction,
+    visible: dict[str, list[Supply]],
+    evidence: Mapping[str, Receipt],
+) -> tuple[str, ...]:
+    """Resolve all alternatives from the current face before adding any local selections.
+
+    A schedule has a separate creator check. For a reflexive Event the named
+    action must own the very result being observed. A missing witness cannot
+    silently turn a restricted trigger into an ordinary one.
+    """
+    if not isinstance(entry, ac.Trigger):
+        return ()
+    action = declaration.abilities[index]
+    creator = action.created_by if isinstance(action, ac.TriggeredAbility) else None
+    ref = entry.same_as
+    if not ref:
+        if creator:
+            raise ValueError('A reflexive trigger needs the exact creating result')
+        return ()
+    if creator and (creator.via or creator.role not in (None, 'action') or not isinstance(creator.origin, str)):
+        raise ValueError('A reflexive trigger needs one creating action')
+    role = 'recipient' if entry.match.event == 'damage-dealt' else 'subject'
+    if (entry.role or 'subject') != role or entry.match.subject == 'player' or ref.via:
+        raise ValueError('Trigger must observe the supplied object directly')
+
+    scope = Scope(visible)
+    branches = []
+    for name in [ref.origin] if isinstance(ref.origin, str) else ref.origin:
+        # Keep each name paired with its own alternatives when checking receipts.
+        for result in scope.resolve(ref.model_copy(update={'origin': name}), {'object'}):
+            key = result.receipt
+            receipt = evidence.get(key) if key else None
+            if (
+                not key
+                or result.selection
+                or result.role != role
+                or result.event != entry.match.event
+                or not receipt
+                or receipt.slot is not None
+                or receipt.effect is None
+                or not 0 <= receipt.ability < index
+            ):
+                raise ValueError(f'Trigger needs an earlier {entry.match.event} result for {name}')
+            owner = declaration.abilities[receipt.ability]
+            count = len(owner.triggers) if isinstance(owner, ac.TriggeredAbility) else 1
+            if not 0 <= receipt.route < count:
+                raise ValueError(f'Missing trigger alternative for {name}')
+            if not 0 <= receipt.effect < len(owner.effects):
+                raise ValueError(f'Missing effect for {name}')
+            effect = owner.effects[receipt.effect]
+            # The adapter also projects stack actions onto deck positions.
+            # Their provenance cannot witness a physical object.
+            if isinstance(effect, (ev.SpellResult, ev.ActivationResult, ev.CounterResult)):
+                raise ValueError(f'Trigger needs an object result for {name}')
+            if effect.result_id != name or getattr(effect, 'event', None) != result.event:
+                raise ValueError(f'Trigger receipt does not identify {name}')
+            if creator and (owner.id != creator.origin or (effect.line or owner.line) != action.line):
+                raise ValueError(f'The creating action must supply {name} on the trigger line')
+            branches.append(key)
+    return tuple(branches)
+
+
+type ResultKey = tuple[int, AbilityKey | None, AbilityKey | None, str]
+
+
+def result_key(source: Ability, branch: str) -> ResultKey:
+    """An effect key is local to a printed position, token holder and grant."""
+    return source.position, source.holder, source.granted_by, branch
+
+
+def matches_trigger(source: Ability, target: Ability, producer: Endpoint, branches: tuple[str, ...]) -> bool:
+    """Only the original output can witness the link. The graph still checks both ports."""
+    if not branches:
+        return True
+    return (
+        producer is source.output
+        and target.trigger is not None
+        and producer.event == target.trigger.event
+        and any(result_key(source, source.branch) == result_key(target, branch) for branch in branches)
+    )
+
+
+class TriggerWitnesses:
+    """Keep eligible inputs local to one traversal and one linked branch.
+
+    Suppliers precede their dependent actions. A later choice can select
+    independently, but an effect on the trigger object must keep its identity.
+    """
+
+    def __init__(self) -> None:
+        self._inputs: dict[ResultKey, set[tuple]] = {}
+
+    def record(self, target: Ability, participant: tuple | None) -> None:
+        """Record only successful producer-listener joins with a known object."""
+        if target.trigger_from and participant is not None:
+            self._inputs.setdefault(result_key(target, target.branch), set()).add(participant)
+
+    def allows(self, source: Ability, participant: tuple | None) -> bool:
+        """A missing incoming witness cannot enable an outgoing result."""
+        if not source.trigger_from:
+            return True
+        inputs = self._inputs.get(result_key(source, source.branch))
+        same = source.binds_input or bool(source.from_results and set(source.from_results) <= set(source.trigger_from))
+        return bool(inputs) and (not same or participant in inputs)

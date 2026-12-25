@@ -103,10 +103,15 @@ def cites_quantity(effect: ev.CountedResult, text: str, *, third_person: bool = 
         return effect.event == 'lifegain' and 'life' in text and 'power' in text
     if not isinstance(n, int):
         return False
-    if effect.event == 'draw-a-card':
+    if effect.event == 'scry':
+        verb = 'scries' if third_person else 'scry'
+        return f'{verb} {n}' in text
+    if effect.event in ('draw-a-card', 'mill'):
         word = next((word for word, count in _COUNTS.items() if count == n), str(n))
         phrase = 'a card' if n == 1 else f'{word} cards'
-        verb = 'draws' if third_person else 'draw'
+        verb = 'draw' if effect.event == 'draw-a-card' else 'mill'
+        if third_person:
+            verb += 's'
         return f'{verb} {phrase}' in text
     if effect.event == 'lifegain':
         verb = 'gains' if third_person else 'gain'
