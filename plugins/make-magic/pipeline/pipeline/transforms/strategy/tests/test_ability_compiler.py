@@ -7,6 +7,7 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
 from pipeline.transforms.strategy.conditional_edges import conditional_graph
 from pipeline.transforms.strategy.instructions import CardRecord
+from pipeline.transforms.strategy.tests.branch_fixtures import branches as branch_fixture
 from pipeline.transforms.strategy.tests.test_conditional_edges import card
 from pipeline.transforms.strategy.token_rules import Cost
 
@@ -396,7 +397,7 @@ def test_two_roles_survive_structured_store_replay(tmp_path):
 
     for _ in range(2):
         record = materialize_card_edges([source], backend=Saved(), model_id='offline', store_dir=tmp_path)['Host']
-        dealer, victim, result = record.extraction.branches
+        dealer, victim, result = branch_fixture(record.extraction).branches
         assert isinstance(result.output, DealerEndpoint)
         assert result.output.dealer_from == (dealer.branch,)
         assert result.from_results == (victim.branch,)

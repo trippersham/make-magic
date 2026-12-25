@@ -105,7 +105,7 @@ def verify_target(
     # instruction and its results can attest to a negative on this pair.
     for a in sources + listeners:
         record = records.get(a.oracle_id or '')
-        if not record or not a.action_id or not isinstance(record.raw, Instructions):
+        if not record or not a.action_id or (a.declaration is None and not isinstance(record.raw, Instructions)):
             return 'missing'
         if a.unqualified_target or {a.line, a.source_id.line}.intersection(record.extraction.unsupported):
             return 'unknown'
@@ -125,7 +125,8 @@ def verify_target(
 
     pos, line = source
     raw = records[sources[0].oracle_id or ''].raw
-    assert isinstance(raw, Instructions)
+    if not isinstance(raw, Instructions):
+        return 'unknown'
     instructions = [(i, ins) for i, ins in raw.numbered() if ins.line == line]
     if len(instructions) != 1:
         return 'unknown'

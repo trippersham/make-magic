@@ -232,7 +232,7 @@ def _materialize(
         if (
             previous is not None
             and fresh(previous, data)
-            and (validated.unsupported or (not validated.branches and previous.extraction.branches))
+            and (validated.unsupported or (not record.has_results and previous.has_results))
         ):
             raise ValueError('Incomplete evidence cannot replace the current record')
 

@@ -37,6 +37,7 @@ from pipeline.transforms.strategy.card_rules import (
 )
 from pipeline.transforms.strategy.casting_costs import SelectedCost
 from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
+from pipeline.transforms.strategy.direct_abilities import DirectEdges
 from pipeline.transforms.strategy.enablement import Enablement, counter_goal, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
 from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId
@@ -112,6 +113,9 @@ class Path:
     targeting_action: AbilityKey | None = None
     prerequisite: RequiredEvent | None = None
     result_binds_input: bool = False
+    # A player can be identified by the last controller of a particular
+    # permanent. Keep that earlier participant distinct from the player.
+    prior_object: tuple[Literal['printed'], int] | tuple[Literal['token'], AbilityKey] | None = None
 
     @property
     def participant(self) -> tuple | None:
@@ -917,6 +921,8 @@ class CompiledGraph:
         roles: dict[str, tuple[Ability | None, ...]] = {}
         if result.from_results:
             primary = 'recipient' if result.output and result.output.event == 'damage-dealt' else 'subject'
+            if result.uses_controller:
+                primary = 'controller-before-move'
             roles[primary] = tuple(self._results.get(_result_key(result, ref)) for ref in result.from_results)
         if refs := result.dealer_from:
             selectors = (self._results.get(_result_key(result, ref)) for ref in refs)
@@ -990,6 +996,9 @@ def compile_graph(
             # cannot supply a property or remove an unrelated ability.
             if any(item.startswith('enchant ') for line in gaps for item in printed_members(record.lines[line - 1])):
                 missing_enchant.add(str(pos))
+        if isinstance(extraction, DirectEdges):
+            abilities.extend(extraction.at(pos))
+            continue
         for branch in extraction.supported_branches(record.lines, independent_effects=not record.replayed_branches):
             if branch.line not in lines or (branch.ability_line and branch.ability_line not in lines):
                 continue
@@ -1219,7 +1228,7 @@ def _traverse(
             continue
         controller = holders[source.holder].actor if source.holder else 'you'
         for bound, subject in _candidates(
-            source, out, controller, relevant, listeners, cards, subjects, makers, opposing_targeters
+            source, out, controller, relevant, listeners, cards, subjects, makers, opposing_targeters, receipts
         ):
             if player and not bound.player_role and out.subject == bound.listener.subject == 'player':
                 bound = replace(bound, player_role=player)
@@ -1356,6 +1365,7 @@ def _requirements(
                 subjects,
                 makers,
                 opposing_targeters,
+                receipts,
             ):
                 path = replace(path, prerequisite=requirement)
                 routes: list[Ability] = []
@@ -1510,6 +1520,23 @@ def _selection(
         prior = receipt.source.output
         selector = bool(prior and prior.event == 'became-target')
         graveyard_entry = out.origin == 'graveyard' and out.is_battlefield_entry
+        if source.uses_controller:
+            if not same_action or not selector or not path.prior_object:
+                continue
+            # A battlefield listener cannot observe a later result from exile.
+            # A token definition alone cannot establish two distinct instances.
+            if path.target.kind != 'delayed':
+                if path.target.holder and path.prior_object == ('token', path.target.holder):
+                    unknown = True
+                    continue
+                if not path.target.holder and path.prior_object == ('printed', path.target.position):
+                    continue
+            for match in receipt.matches.get(path.prior_object, ()):
+                if match.controller == facts['actor']:
+                    if match.eligible:
+                        return True, False
+                    unknown = True
+            continue
         for match in receipt.matches.get(path.participant, ()):
             selected = direct
             inherited = same_action and match.binds_input
@@ -1574,6 +1601,7 @@ def _candidates(
     subjects: dict[AbilityKey, dict],
     makers: dict[AbilityKey, Ability],
     opposing_targeters: frozenset[int] = frozenset(),
+    receipts: _Receipts | None = None,
 ) -> Iterator[tuple[Path, dict]]:
     """Expand a second role only for producers with a matching listener and an explicit selector."""
     for linked in participants(source, out, cards, controller if controller != 'either' else None):
@@ -1604,6 +1632,9 @@ def _candidates(
                             if owner and roles.object_controller != owner:
                                 continue
                             yield replace(path, targeting=roles), subject
+                    elif source.uses_controller and out is source.output:
+                        for bound in _controller_bindings(path, receipts):
+                            yield bound, subject
                     else:
                         for bound in _player_bindings(path):
                             yield bound, subject
@@ -1652,6 +1683,18 @@ def _with_routes(path: Path, routes: list[Ability]) -> Path:
     if not routes:
         return path
     return replace(path, attachment_routes=tuple({a.key: a for a in routes}.values()))
+
+
+def _controller_bindings(path: Path, receipts: _Receipts | None) -> Iterator[Path]:
+    """Keep the specific selected object, even if no card listens for targeting."""
+    source = path.source
+    for name in source.from_results:
+        receipt = (receipts or {}).get(_result_key(source, name))
+        if not receipt or receipt.source.action_id != source.action_id or not receipt.source.selection_id:
+            continue
+        for obj in receipt.matches:
+            for player in ('you', 'opponent'):
+                yield replace(path, prior_object=obj, player_role=player)
 
 
 def _player_bindings(path: Path) -> Iterator[Path]:

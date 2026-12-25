@@ -104,7 +104,8 @@ class Selector:
         )
 
 
-type Participant = int | tuple[Literal['token'], AbilityKey] | Literal['you', 'opponent']
+type SelectedObject = int | tuple[Literal['token'], AbilityKey]
+type Participant = SelectedObject | Literal['you', 'opponent']
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,7 @@ class _Assignment:
     source: Selector
     listener: Selector
     participant: Participant
+    prior_object: SelectedObject | None
 
 
 @dataclass(frozen=True)
@@ -137,7 +139,13 @@ class Interaction:
         """Replay the question on its own snapshot. A Path alone carries no verdict."""
         question = self._question
         if isinstance(question, _Assignment):
-            actual = observe(question.deck, question.source, question.listener, participant=question.participant)
+            actual = observe(
+                question.deck,
+                question.source,
+                question.listener,
+                participant=question.participant,
+                prior_object=question.prior_object,
+            )
         elif isinstance(question, _Search):
             actual = check_absence(question.deck, question.query, required=question.required)
         elif self.status in ('missing', 'unknown') and not self.witnesses:
@@ -205,20 +213,26 @@ def observe(
     listener: Selector,
     *,
     participant: Participant,
+    prior_object: SelectedObject | None = None,
 ) -> Interaction:
     """Test all producer and listener alternatives for a particular object or player.
 
+    A player query can also name the object that supplies that player.
     Retain only the requested negative evidence during the ordinary traversal.
     An unenumerated assignment is unresolved, never a negative witness.
     """
     positions = [source.position, listener.position]
-    if isinstance(participant, int):
-        positions.append(participant)
-    elif isinstance(participant, tuple):
-        if not any(participant == ('token', t.maker) for t in deck.tokens):
-            return Interaction('missing')
-    elif participant not in ('you', 'opponent'):
+    if prior_object is not None and not isinstance(participant, str):
         return Interaction('missing')
+    for item in (participant, prior_object):
+        if isinstance(item, int):
+            positions.append(item)
+        elif isinstance(item, tuple):
+            if not any(item == ('token', t.maker) for t in deck.tokens):
+                return Interaction('missing')
+        elif item not in ('you', 'opponent', None):
+            return Interaction('missing')
+    selected = ('printed', prior_object) if isinstance(prior_object, int) else prior_object
     if any(type(i) is not int or i < 0 or i >= len(deck.sources) or not deck.sources[i].fingerprint for i in positions):
         return Interaction('missing')
     producers = [(a, p) for a, p in deck.supplies if source.matches(a, p)]
@@ -228,6 +242,8 @@ def observe(
 
     def applies(path: Path) -> bool:
         if path.source.position != source.position or path.target.position != listener.position:
+            return False
+        if selected is not None and path.prior_object != selected:
             return False
         if isinstance(participant, int):
             if path.position != participant:
@@ -250,7 +266,7 @@ def observe(
     hits = tuple(p for p in graph.paths if applies(p))
     pending = tuple(uncertain) + tuple(p for p in graph.unresolved if applies(p))
     excluded = tuple(rejected)
-    question = _Assignment(deck, source, listener, participant)
+    question = _Assignment(deck, source, listener, participant, prior_object)
     if hits:
         return Interaction('supported', hits, pending, excluded, _question=question)
     if not producers:

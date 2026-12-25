@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.graph_observation import (
     inspect_card,
     observe,
 )
+from pipeline.transforms.strategy.tests.branch_fixtures import branches as branch_fixture
 from pipeline.transforms.strategy.tests.test_conditional_edges import Recorded, branch, hydrate
 from pipeline.transforms.strategy.tests.test_corpus_properties import keyword
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end
@@ -261,7 +262,7 @@ def test_payment_projection_does_not_depend_on_branch_order_or_names(tmp_path):
     tool = card('Tool', 'Artifact', '{T}: Tap target creature.')
     paid = action(end('became-tapped', 'deck', 't:creature'), kind='activated', cost={'tap': True})
     record = replay_card_edges([tool], backend=Author(Tool=[paid]), model_id='fixture', store_dir=tmp_path)['Tool']
-    branches = record.extraction.branches
+    branches = branch_fixture(record.extraction).branches
     branches[:] = [b.model_copy(update={'branch': f'local-{i}'}) for i, b in enumerate(reversed(branches))]
     snapshot = inspect_card(tool, record, set(load_assets().events))
     (payment,) = snapshot.payments

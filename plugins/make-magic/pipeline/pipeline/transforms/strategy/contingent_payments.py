@@ -96,6 +96,27 @@ def verify_price(ability: ac.Ability, payment: ac.Payment, cost: Cost, line: str
         raise ValueError('Incomplete or conflicting contingent payment')
 
 
+def cites_quantity(effect: ev.CountedResult, text: str, *, third_person: bool = False) -> bool:
+    """Check a proposed quantity against its citation. Never infer a missing result."""
+    n = effect.quantity
+    if isinstance(n, ev.PowerOf):
+        return effect.event == 'lifegain' and 'life' in text and 'power' in text
+    if not isinstance(n, int):
+        return False
+    if effect.event == 'draw-a-card':
+        word = next((word for word, count in _COUNTS.items() if count == n), str(n))
+        phrase = 'a card' if n == 1 else f'{word} cards'
+        verb = 'draws' if third_person else 'draw'
+        return f'{verb} {phrase}' in text
+    if effect.event == 'lifegain':
+        verb = 'gains' if third_person else 'gain'
+        return f'{verb} {n} life' in text
+    if effect.event == 'life-loss-drain':
+        verb = 'loses' if third_person else 'lose'
+        return f'{verb} {n} life' in text
+    return False
+
+
 def _cited(effect: ev.Effect, text: str) -> bool:
     """Disambiguate an independent result from the price and the paying trigger.
 
@@ -103,16 +124,12 @@ def _cited(effect: ev.Effect, text: str) -> bool:
     repeated instructions of the same kind on opposite sides of a choice.
     """
     text = text.casefold()
-    if isinstance(effect, ev.CountedResult) and isinstance(effect.quantity, int):
-        n = effect.quantity
-        if effect.event == 'draw-a-card':
-            word = next((word for word, count in _COUNTS.items() if count == n), str(n))
-            phrase = 'a card' if n == 1 else f'{word} cards'
-            return f'draw {phrase}' in text
-        if effect.event == 'lifegain':
-            return f'gain {n} life' in text
-        if effect.event == 'life-loss-drain':
-            return f'lose {n} life' in text
+    if (
+        isinstance(effect, ev.CountedResult)
+        and isinstance(effect.quantity, int)
+        and effect.event in ('draw-a-card', 'lifegain', 'life-loss-drain')
+    ):
+        return cites_quantity(effect, text)
     pattern = _EFFECTS.get(getattr(effect, 'event', ''))
     return bool(pattern and pattern.search(text))
 

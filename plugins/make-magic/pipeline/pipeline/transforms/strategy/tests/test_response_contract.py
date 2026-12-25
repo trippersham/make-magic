@@ -4,6 +4,7 @@ import pytest
 
 from pipeline.transforms.strategy.instructions import Instructions
 from pipeline.transforms.strategy.machine_vocab import load_store
+from pipeline.transforms.strategy.tests.branch_fixtures import branches as branch_fixture
 from pipeline.transforms.strategy.tests.test_instruction_recovery import admit
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end
 
@@ -41,7 +42,7 @@ def test_response_survives_admission_and_reload(tmp_path, row):
     cached = load_store(tmp_path).cards['Source']
     assert cached == stored and isinstance(cached.raw, Instructions)
     assert not cached.extraction.unsupported
-    (branch,) = cached.extraction.branches
+    (branch,) = branch_fixture(cached.extraction).branches
     assert branch.action == 1 and branch.targets and branch.single_target
     assert branch.response and branch.response.model_dump(exclude_defaults=True) == effect['response']
     assert (branch.output.model_dump(exclude_defaults=True) if branch.output else None) == effect['output']
@@ -51,7 +52,7 @@ def test_response_and_target_metadata_never_attach_to_sacrifice(tmp_path):
     row = response(BOTH, 'counter', 'either', 'spell-or-ability-countered', controlled='t:creature', protects_you=True)
     row.update(kind='activated', cost=COST, moves_library=False)
     admit(tmp_path, card('Source', 'Creature', PRICE + BOTH), Author(Source=[row]))
-    pay, counter = load_store(tmp_path).cards['Source'].extraction.branches
+    pay, counter = branch_fixture(load_store(tmp_path).cards['Source'].extraction).branches
     assert pay.output and pay.output.event == 'permanent-sacrificed'
     assert pay.response is pay.targets is pay.single_target is pay.target_player is None
     assert pay.action == counter.action == pay.payment == counter.payment == 1
@@ -63,7 +64,7 @@ def test_response_and_target_metadata_never_attach_to_sacrifice(tmp_path):
 def test_unrestricted_counter_still_loads(tmp_path):
     row = action(end('spell-countered', 'deck', actor='either', origin='stack'), kind='spell')
     admit(tmp_path, card('Source', 'Instant', 'Counter target spell.'), Author(Source=[row]))
-    (branch,) = load_store(tmp_path).cards['Source'].extraction.branches
+    (branch,) = branch_fixture(load_store(tmp_path).cards['Source'].extraction).branches
     assert branch.output and branch.output.event == 'spell-countered'
     assert branch.response is branch.single_target is branch.target_player is None
 
@@ -81,7 +82,7 @@ def test_unrestricted_counter_still_loads(tmp_path):
 def test_original_action_metadata_on_reload(tmp_path, line, port, targets, single, player):
     row = action(port, kind='spell', targets=targets, single_target=single, target_player=player)
     admit(tmp_path, card('Source', 'Sorcery', line), Author(Source=[row]))
-    (branch,) = load_store(tmp_path).cards['Source'].extraction.branches
+    (branch,) = branch_fixture(load_store(tmp_path).cards['Source'].extraction).branches
     assert (branch.targets, branch.single_target, branch.target_player) == (targets, single, player)
 
 
@@ -161,7 +162,7 @@ def test_bad_source_loses_its_group_only(tmp_path):
     admit(tmp_path, source, Author(Source=[row, dict(row, line=2), other]))
     cached = load_store(tmp_path).cards['Source']
     assert cached.extraction.unsupported == [1]
-    change, draw = cached.extraction.supported_branches(cached.lines, independent_effects=True)
+    change, draw = branch_fixture(cached.extraction).supported_branches(cached.lines, independent_effects=True)
     assert change.response and change.response.clause == CHOOSE and change.action == 2
     assert draw.output and draw.output.event == 'draw-a-card' and draw.action == 3
 
@@ -229,15 +230,15 @@ def test_partial_line_does_not_license_response(tmp_path, typed):
     admit(tmp_path, source, Partial(Source=[row, draw]))
     saved = load_store(tmp_path).cards['Source']
     assert saved.extraction.unsupported == [1]
-    selected = saved.extraction.branches[0]
+    selected = branch_fixture(saved.extraction).branches[0]
     if typed:
         assert selected.response and selected.response.clause == PROTECT
     else:
         assert selected.unqualified_target and not selected.response
         assert selected.output and selected.output.event == 'spell-countered'
         legacy = type(saved).model_validate({**saved.model_dump(by_alias=True), 'extraction_version': 13})
-        assert len(legacy.extraction.supported_branches(legacy.lines, independent_effects=True)) == 2
-    (good,) = saved.extraction.supported_branches(saved.lines, independent_effects=True)
+        assert len(branch_fixture(legacy.extraction).supported_branches(legacy.lines, independent_effects=True)) == 2
+    (good,) = branch_fixture(saved.extraction).supported_branches(saved.lines, independent_effects=True)
     assert good.action == 2 and good.output and good.output.event == 'draw-a-card'
 
 
@@ -247,7 +248,7 @@ def test_restricted_counter_cannot_drop_response_from_typed_action(tmp_path):
     with pytest.raises(ValueError):
         admit(tmp_path, card('Source', 'Instant', PROTECT), Author(Source=[row]))
     source = card('Source', 'Instant', 'Counter target spell.')
-    (branch,) = admit(tmp_path, source, Author(Source=[row])).extraction.branches
+    (branch,) = branch_fixture(admit(tmp_path, source, Author(Source=[row])).extraction).branches
     assert branch.response is None and branch.single_target and branch.targets
 
 
@@ -286,7 +287,7 @@ def test_omitting_both_fields_does_not_make_a_restricted_counter_free(tmp_path, 
         extraction_version=13,
         extraction=Instructions.model_validate({'instructions': [row], 'unsupported': []}),
     )
-    (old,) = historical.extraction.branches
+    (old,) = branch_fixture(historical.extraction).branches
     assert old.output and old.output.event == 'spell-countered' and old.response is None
     with pytest.raises(ValueError, match='target restriction'):
         admit(tmp_path, source, Author(Source=[row]))

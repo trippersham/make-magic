@@ -27,7 +27,7 @@ _EFFECTS = {
 }
 
 
-def _review(text: str, outputs: set[str]) -> tuple[bool, str | None]:
+def review_outputs(text: str, outputs: set[str]) -> tuple[bool, str | None]:
     """Return a gap flag and any output contradicted by a single explicit instruction."""
     if re.search(r'\bwould\b[^.]*\binstead\b', text):
         # Replacing an event is not listening for it. A counter modifier has
@@ -82,7 +82,7 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
             if branch.token_card:
                 for line in branch.token_card.lines:
                     body = body.replace(f'"{line.lower()}"', '')
-        partial, conflict = _review(body, outputs)
+        partial, conflict = review_outputs(body, outputs)
         price, colon, _ = text.rpartition(' | ')[2].partition(' (')[0].partition('"')[0].partition(':')
         if colon and 'Discard this card' in price:
             partial |= any(

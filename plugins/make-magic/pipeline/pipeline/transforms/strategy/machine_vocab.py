@@ -77,7 +77,7 @@ EXTRACTION_VERSION: int = 16
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 15
+DERIVATION_VERSION: int = 16
 
 
 @dataclass(frozen=True)
@@ -210,7 +210,7 @@ class ProvisionalAttributeStore:
         card reuses the stored edge with no haiku call.
         """
         if source_card_oracle_id in self.cards:
-            return bool(self.cards[source_card_oracle_id].extraction.branches)
+            return self.cards[source_card_oracle_id].has_results
         return any(a.provenance.source_card_oracle_id == source_card_oracle_id for a in self.attributes)
 
     def has_fresh_edge_for_card(
@@ -234,7 +234,7 @@ class ProvisionalAttributeStore:
         """
         if record := self.cards.get(source_card_oracle_id):
             # A record caches the extraction only. Derivation happens at read time.
-            return bool(record.extraction.branches) and record.extraction_version >= extraction_version
+            return record.has_results and record.extraction_version >= extraction_version
         matching = [a for a in self.attributes if a.provenance.source_card_oracle_id == source_card_oracle_id]
         if not matching:
             return False

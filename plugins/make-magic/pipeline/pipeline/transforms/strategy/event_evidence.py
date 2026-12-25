@@ -99,6 +99,19 @@ class Ability:
         return self.declaration.effects[self.result_index]
 
     @property
+    def uses_controller(self) -> bool:
+        """Only the selected object's prior controller can supply this player role."""
+        from pipeline.transforms.strategy.ability_events import CountedResult
+        from pipeline.transforms.strategy.ability_participants import Ref
+
+        effect = self.printed_result
+        return (
+            isinstance(effect, CountedResult)
+            and isinstance(effect.subject, Ref)
+            and effect.subject.via == 'controller-before-move'
+        )
+
+    @property
     def dealer_from(self) -> tuple[str, ...]:
         """A damage source can require its own selection in addition to the victim's."""
         if not self.output or self.output.event != 'damage-dealt':

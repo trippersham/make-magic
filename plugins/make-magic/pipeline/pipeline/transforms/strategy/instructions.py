@@ -34,6 +34,7 @@ from pipeline.transforms.strategy.casting_costs import (
     casting_scope,
     mana_symbols,
 )
+from pipeline.transforms.strategy.direct_abilities import DirectEdges, direct_edges
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, cycling_receipt, missed_keyword
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind, Symbol, classify
 from pipeline.transforms.strategy.result_references import ResultName, ResultReference, bind_result, resolve_sources
@@ -921,7 +922,7 @@ class CardRecord(_Input):
     packet: Instructions | Extraction | ability_contract.Extraction = Field(alias='extraction')
 
     @cached_property
-    def raw(self) -> Instructions | Extraction:
+    def raw(self) -> Instructions | Extraction | DirectEdges:
         """Rebuild scoped evidence from the single source declaration on every store load."""
         if not isinstance(self.packet, ability_contract.Extraction):
             return self.packet
@@ -929,6 +930,9 @@ class CardRecord(_Input):
 
         if not self.source_name:
             raise ValueError('A typed ability must identify its source')
+        bound = direct_edges(self.packet, self.source_name, self.oracle_id, self.lines)
+        if bound is not None:
+            return bound
         return compile_abilities(self.packet, self.lines, source_name=self.source_name)
 
     replayed_branches: bool = False
@@ -962,9 +966,16 @@ class CardRecord(_Input):
             raise ValueError('Archived branches cannot supply keyword, casting, mana, prerequisite or targeting facts')
         return self
 
+    @property
+    def has_results(self) -> bool:
+        current = self.extraction
+        return bool(current.edges if isinstance(current, DirectEdges) else current.branches)
+
     @cached_property
-    def extraction(self) -> Extraction:
-        """The cache has no second, independently editable set of payment Events."""
+    def extraction(self) -> Extraction | DirectEdges:
+        """Derive the graph from one saved declaration, including on cold cache reads."""
+        if isinstance(self.raw, DirectEdges):
+            return self.raw
         return project(
             self.raw, self.lines, source_name=self.source_name, require_responses=self.extraction_version >= 14
         )
