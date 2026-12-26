@@ -188,6 +188,27 @@ def _tokens(text: str) -> deque[str]:
     return tokens
 
 
+def covers_all_permanents(fragment: str | None) -> bool:
+    """Recognize the unrestricted response selector or its exact positive type union.
+
+    The stack response already constrains the target to a permanent. Keep
+    the original fragment for evaluation, including its explicit type tests.
+    """
+    if fragment is None:
+        return False
+    if fragment == '':
+        return True
+    terms = list(_tokens(fragment))
+    if terms and terms[0] == '(' and terms[-1] == ')':
+        terms = terms[1:-1]
+    required = set(PERMANENT[1:-1].split(' or '))
+    return (
+        len(terms) == 2 * len(required) - 1
+        and all(operator == 'or' for operator in terms[1::2])
+        and {term.replace('type:', 't:') for term in terms[::2]} == required
+    )
+
+
 def object_fragment(text: str) -> str:
     """Expand card-type shorthand on a selected object or an observed Event.
 

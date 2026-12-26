@@ -19,7 +19,7 @@ from pipeline.transforms.strategy.card_rules import (
 )
 from pipeline.transforms.strategy.casting_costs import CastingKind
 from pipeline.transforms.strategy.corpus_rules import _printed
-from pipeline.transforms.strategy.fragments import _CARD_TYPES, _tokens
+from pipeline.transforms.strategy.fragments import _CARD_TYPES, _tokens, covers_all_permanents
 from pipeline.transforms.strategy.mana_rules import SourceKind
 from pipeline.transforms.strategy.token_rules import Cost
 
@@ -360,7 +360,7 @@ def check_response(
             or protected.startswith('only ')
             or response.protects_you != ('you' in protected.split(' or '))
             or (response.controlled is not None) != ('you control' in protected)
-            or (response.controlled == '') != ('a permanent you control' in protected)
+            or covers_all_permanents(response.controlled) != ('a permanent you control' in protected)
         ):
             raise ValueError('Cite the original action and its protected targets')
 
