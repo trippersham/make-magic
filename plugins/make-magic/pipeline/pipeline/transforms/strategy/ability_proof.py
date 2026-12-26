@@ -244,10 +244,111 @@ def check_targets(
             raise ValueError('The responder selects the stack object, not its target')
 
 
+def _selection_fact(required: RequiredEvent) -> str | None:
+    """Corroborate the author's prior Event without deriving an Event from its citation."""
+    port = required.endpoint
+    if required.window != 'this-turn' or port.subject != 'any' or port.actor != 'either' or port.token is not None:
+        return None
+    return {
+        ('damage-dealt', None, 'that was dealt damage this turn'): 'damaged_this_turn',
+        ('card-milled', 'library', 'that was milled this turn'): 'milled_this_turn',
+    }.get((port.event, port.origin, required.clause.casefold()))
+
+
+def _target_clause(required: RequiredEvent, before: str, after: str) -> bool:
+    """Check the qualified noun at the citation boundary, independent of the action verb."""
+    port = required.endpoint
+    noun = port.fragment.removeprefix('t:')
+    if noun not in _CARD_TYPES or not _selection_fact(required):
+        return False
+    zone = ' card in a graveyard' if port.event == 'card-milled' else ''
+    # A destination can follow the selection. A further restriction such
+    # as "by a red source" would leave the quoted condition incomplete.
+    return f' {before}'.endswith(f' target {noun}{zone} ') and (
+        not after or after.startswith(('.', ',', ' to ', ' onto ', ' into '))
+    )
+
+
+def _prior_selection(edge: Ability, body: str, required: RequiredEvent, fact: str) -> Ability:
+    """A possible earlier Event cannot substitute for a guard on the actual target."""
+    from pipeline.transforms.strategy.ability_contract import Selecting
+    from pipeline.transforms.strategy.ability_events import ReturnToPlay
+    from pipeline.transforms.strategy.ability_participants import ObjectSelection, Ref
+
+    action, result, out = edge.declaration, edge.printed_result, edge.output
+    if not isinstance(action, Selecting) or len(action.targets) != 1 or not out:
+        raise ValueError('A prior selection needs one declared object')
+    target = action.targets[0]
+    if (
+        not isinstance(target, ObjectSelection)
+        or target.fragment != required.endpoint.fragment
+        or target.zone != ('graveyard' if required.endpoint.event == 'card-milled' else 'battlefield')
+        or target.controller != 'either'
+        or target.snapshot != 'objects'
+        or target.token is not None
+        or target.mode
+    ):
+        raise ValueError('The prior Event must qualify the selected object')
+    guards = [g.as_guard() for g in target.guards]
+    checks = [g for g in guards if fact in g.bind]
+    if not checks or any(g.slot != 'object' or g.snapshot != 'objects' or g.bind[fact] is not True for g in checks):
+        raise ValueError('The selected object needs its own prior Event guard')
+
+    def selects(effect: object, name: str | None) -> bool:
+        subject = getattr(effect, 'subject', None)
+        return (
+            isinstance(subject, Ref)
+            and subject.origin == name
+            and not subject.via
+            and subject.role in (None, 'subject')
+        )
+
+    # A shared requirement also travels on the payment. Only a reference
+    # to the selected slot can establish which result uses the guarded card.
+    uses = [e for e in action.effects if selects(e, target.id)]
+    if len(uses) != 1:
+        raise ValueError('Require one unambiguous use of the selected card')
+    use = uses[0]
+    shared = edge.payment_evidence is not None or edge.selection_id == target.id
+    if result is use:
+        if (
+            out.origin != target.zone
+            or out.fragment != target.fragment
+            or not all(g in out.guards for g in guards)
+            or (target.zone == 'battlefield' and not edge.from_results)
+        ):
+            raise ValueError('The result must retain the guarded selection')
+    elif not shared and not (
+        isinstance(use, ReturnToPlay)
+        and edge.from_results
+        and out.origin == 'battlefield'
+        and selects(result, use.result_id)
+    ):
+        raise ValueError('The result must refer to the selected object or its verified entry')
+    if not isinstance(use, ReturnToPlay):
+        return edge
+
+    # A selection from either graveyard does not assign control on entry.
+    # Check the declared assignment at this destination, before any sibling.
+    move = body.partition(required.clause.casefold())[2].partition('.')[0].partition(',')[0]
+    control = 'under your control'
+    placement = move.partition(f' the {use.destination} ')[2]
+    if control not in use.conditions or placement != ('tapped ' if use.tapped else '') + control:
+        raise ValueError('Verify the declared battlefield assignment on the selected card')
+    if shared:
+        return edge
+    if out.subject != 'deck' or out.actor == 'opponent':
+        raise ValueError('Contradictory controller of the returned card')
+    return replace(edge, output=out.model_copy(update={'actor': 'you'}))
+
+
 def qualify_participants(edge: Ability) -> Ability:
     """Check the precise source clause of a resolved declaration, including reflexive triggers."""
     body = _printed(edge.source_clause or edge.evidence).partition('"')[0].casefold()
     _check_participants(body, edge.trigger, edge.output)
+    for required in edge.requires:
+        if fact := _selection_fact(required):
+            edge = _prior_selection(edge, body, required, fact)
     if (
         edge.output
         and edge.output.event == 'token-created'
@@ -384,6 +485,8 @@ def check_requirements(
     requires: RequiredEvent | None,
     effects: list[Effect],
     lines: list[str],
+    *,
+    direct_target: bool = False,
 ) -> None:
     """Verify literal evidence within its printed ability. Only the author selects the Event."""
 
@@ -423,15 +526,18 @@ def check_requirements(
             ):
                 raise ValueError('Require one explicit counter condition on the static source')
             return
-        # A complete leading clause already carries the participant and filters.
-        # Inside a sentence require the condition boundary to reject a clipped citation.
+        # Only direct construction can check the original slot and its
+        # references in qualify_participants. Keep the archive boundary intact.
         before, found, after = source.partition(clause)
+        cited = clause in {c.casefold().removesuffix('.') for c in conditions}
+        if direct_target and found and cited and _target_clause(required, before, after):
+            return
         if (
             not found
             or not clause.endswith(' this turn')
             or (before and 'if ' not in clause and not before.endswith('if '))
             or (after and after[0] not in ',.')
-            or clause not in {c.casefold().removesuffix('.') for c in conditions}
+            or not cited
         ):
             raise ValueError('Cite the printed prior Event condition at its own scope')
 
@@ -469,6 +575,7 @@ def validate_effects(base: dict, effects: list[Effect], lines: list[str]) -> Non
             base.get('requires'),
             effects,
             lines,
+            direct_target=base.get('single_target') is True and not base.get('target_player'),
         )
     for effect in effects:
         if effect.response:

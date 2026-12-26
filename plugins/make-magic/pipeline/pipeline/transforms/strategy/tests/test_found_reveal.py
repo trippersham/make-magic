@@ -2,6 +2,7 @@
 
 import pytest
 
+from pipeline.transforms.strategy.fragments import PERMANENT
 from pipeline.transforms.strategy.graph_observation import Selector, observe
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
     OBJ,
@@ -17,7 +18,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 
 
-def _search(actor):
+def _search(actor) -> dict:
     player = {'kind': 'player', 'player': actor, 'guards': []}
     return dict(
         RESULT,
@@ -180,3 +181,50 @@ def test_search_must_belong_to_the_same_triggered_instruction(monkeypatch, route
     (shown,) = view.select(Selector(0, 'card-revealed'))
     assert view.dependencies(shown) == (search,)
     assert shown.output and shown.output.actor == ('you' if confirmed else 'either')
+
+
+SNOW = 'a snow permanent card, a legendary card, or a Saga card'
+
+
+def _list_selection(criteria, fragment):
+    text = f'Search your library for {criteria}, reveal it, put it into your hand, then shuffle.'
+    find = _search('you')
+    find['found']['fragment'] = fragment
+    return card('Find', 'Sorcery', text), packet(dict(SPELL, moves_library=True, effects=[find, REVEAL]))
+
+
+@pytest.mark.parametrize(
+    'criteria,fragment',
+    [
+        (SNOW, '((t:snow is:permanent) or t:legendary or t:saga)'),
+        (SNOW, f'((t:snow {PERMANENT}) or t:legendary or t:saga)'),
+        ('a land card, an artifact card, or a creature card', '(t:creature or t:land or t:artifact)'),
+    ],
+)
+def test_search_alternatives_still_identify_who_reveals(monkeypatch, criteria, fragment):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    pick = _list_selection(criteria, fragment)
+    for side in ('you', 'opponent'):
+        view = deck(
+            pick,
+            watcher('card-revealed', actor=side),
+            (card('Match', 'Snow Artifact'), packet()),
+            (card('Other', 'Snow Instant'), packet()),
+        )
+        reveal = Selector(0, 'card-revealed', actor='you')
+        draw = Selector(1, 'draw-a-card')
+        assert bool(observe(view, reveal, draw, participant=2).witnesses) == (side == 'you')
+        assert not observe(view, reveal, draw, participant=3).witnesses
+
+
+@pytest.mark.parametrize(
+    'fragment', ['', '(t:snow or t:legendary or t:saga)', f'((t:snow {PERMANENT}) or t:legendary or t:saga or t:land)']
+)
+def test_incomplete_library_criteria_cannot_supply_a_reveal(monkeypatch, fragment):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    view = deck(
+        _list_selection(SNOW, fragment),
+        watcher('card-revealed', actor='you'),
+        (card('Other', 'Snow Instant'), packet()),
+    )
+    assert view.gaps and not view.select(Selector(0, 'card-revealed'))

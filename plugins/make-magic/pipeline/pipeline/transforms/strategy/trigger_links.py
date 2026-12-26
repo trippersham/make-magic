@@ -11,13 +11,150 @@ from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
+from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import Scope, Supply
 from pipeline.transforms.strategy.attachment_roles import attached_role
+from pipeline.transforms.strategy.card_rules import Endpoint
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_compiler import Receipt
-    from pipeline.transforms.strategy.card_rules import Endpoint
     from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey
+
+
+def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: str) -> bool:
+    """Check a separate scheduled draw without inheriting a target's controller."""
+    from pipeline.transforms.strategy.payment_selectors import cards_match
+
+    timing = "at the beginning of the next turn's upkeep"
+    if (
+        not action.created_by
+        or action.triggers != [trigger]
+        or trigger.same_as
+        or trigger.role
+        or trigger.match.as_endpoint() != Endpoint(event='upkeep-begins', subject='player', actor='either', fragment='')
+        or action.source_clause != text
+        or action.conditions != [timing]
+        or action.occurrence != 1
+        or action.targets
+        or action.requires
+        or action.payments
+        or action.choices
+        or action.missing_trigger
+        or len(action.effects) != 1
+    ):
+        return False
+    result = action.effects[0]
+    command, suffix = 'You draw ', f' {timing}.'
+    return (
+        isinstance(result, ev.CountedResult)
+        and result.event == 'draw-a-card'
+        and result.subject == p.Player(kind='player', player='you', guards=[])
+        and result.line in (None, action.line)
+        and not (
+            result.conditions
+            or result.guards
+            or result.after
+            or result.payment
+            or result.check
+            or result.mode
+            or result.requires
+        )
+        and text.startswith(command)
+        and text.endswith(suffix)
+        and isinstance(result.quantity, int)
+        and cards_match(text[len(command) : -len(suffix)], result.quantity, '')
+    )
+
+
+def return_schedule(action: ac.TriggeredAbility) -> str | None:
+    """Corroborate a trailing step only on a declared return of the named cards."""
+    timing = 'at the beginning of the next end step'
+    if (
+        not action.created_by
+        or action.created_by.via
+        or action.created_by.role not in (None, 'action')
+        or action.triggers != [ac.Step(step='end-step', player='either')]
+        or action.conditions != [timing]
+        or action.targets
+        or len(action.effects) != 1
+    ):
+        return None
+    entry = action.effects[0]
+    if (
+        not isinstance(entry, ev.EntryResult)
+        or not isinstance(entry.subject, p.Ref)
+        or not isinstance(entry.subject.origin, str)
+        or entry.subject.via
+        or entry.line not in (None, action.line)
+    ):
+        return None
+    # Match the whole command. A separate selection or an intervening
+    # condition must not become a return of the original exile.
+    tapped = 'tapped ' if entry.tapped else ''
+    for subject, owner in (
+        ('that card', "under its owner's control"),
+        ('the exiled cards', "under their owners' control"),
+    ):
+        if entry.conditions == [owner] and action.source_clause == (
+            f'Return {subject} to the battlefield {tapped}{owner} {timing}.'
+        ):
+            return timing
+    return None
+
+
+def scheduled_transfer(
+    index: int,
+    declaration: ac.Extraction,
+    visible: dict[str, list[Supply]],
+    evidence: Mapping[str, Receipt],
+) -> str | None:
+    """Identify the creator by the transferred result, even if the spell has sibling effects."""
+    action = declaration.abilities[index]
+    if not isinstance(action, ac.TriggeredAbility) or not action.created_by or not return_schedule(action):
+        return None
+    entry = action.effects[0]
+    assert isinstance(entry, ev.EntryResult) and isinstance(entry.subject, p.Ref)
+    supply = Scope(visible).single(entry.subject, {'object'})
+    key = supply.receipt
+    receipt = evidence.get(key) if key else None
+    if (
+        not key
+        or not receipt
+        or receipt.effect is None
+        or not 0 <= receipt.ability < index
+        or supply.event != 'card-exiled'
+        or supply.fields.get('origin') != 'battlefield'
+        or len(supply.selected_by) != 1
+        or supply.selected_by != receipt.created_from
+    ):
+        raise ValueError('A scheduled return needs the selected exile result')
+    owner = declaration.abilities[receipt.ability]
+    if (
+        not isinstance(owner, ac.SpellAbility)
+        or owner.id != action.created_by.origin
+        or owner.line != action.line
+        or owner.additional
+        or owner.choices
+        or owner.payments
+        or owner.requires
+        or sum(isinstance(e, ev.ObjectResult) and e.event == 'card-exiled' for e in owner.effects) != 1
+        or not 0 <= receipt.effect < len(owner.effects)
+    ):
+        raise ValueError('A scheduled return needs its creating spell on the same line')
+    effect = owner.effects[receipt.effect]
+    target = evidence.get(supply.selected_by[0])
+    if (
+        not isinstance(effect, ev.ObjectResult)
+        or effect.event != 'card-exiled'
+        or effect.result_id != entry.subject.origin
+        or effect.line not in (None, owner.line)
+        or not isinstance(effect.subject, p.Ref)
+        or not target
+        or target.ability != receipt.ability
+        or target.slot != effect.subject.origin
+    ):
+        raise ValueError('The exile must use a target of the creating spell')
+    return key
 
 
 def resolve_trigger(

@@ -15,15 +15,23 @@ def _local_checks(effect: ev.Effect, targets: set[str]) -> ev.Effect:
     Sibling effects still see the original target. A reference to a different
     role or an earlier operation must pass the ordinary dependency checks.
     """
-    if not isinstance(effect, (ev.ObjectResult, ev.PlacementResult, ev.GrantResult, ev.TypeGrantResult)):
+    if not isinstance(
+        effect, (ev.ObjectResult, ev.PlacementResult, ev.GrantResult, ev.TypeGrantResult, ev.SpellResult)
+    ):
         return effect
     if not isinstance(effect.subject, p.Ref) or not effect.check:
         return effect
     recipient = effect.subject
-    attached = recipient.origin == 'self' and recipient.via in ('equipped', 'enchanted')
-    target = isinstance(recipient.origin, str) and recipient.origin in targets and recipient.via is None
-    if not attached and not target:
-        return effect
+    if isinstance(effect, ev.SpellResult):
+        # A restriction on the very card being cast belongs on that cast.
+        # The named move must still be independently admitted by the route.
+        if effect.event != 'spell-cast' or recipient.via or not isinstance(recipient.origin, str):
+            return effect
+    else:
+        attached = recipient.origin == 'self' and recipient.via in ('equipped', 'enchanted')
+        target = isinstance(recipient.origin, str) and recipient.origin in targets and recipient.via is None
+        if not attached and not target:
+            return effect
     local = [test for test in effect.check if test.participant == recipient and test.guard.slot == 'object']
     if not local:
         return effect

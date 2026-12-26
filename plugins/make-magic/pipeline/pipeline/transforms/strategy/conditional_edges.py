@@ -25,7 +25,7 @@ from pipeline.transforms.strategy.attachment_roles import (
     participants,
 )
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
-from pipeline.transforms.strategy.bindings import conjunction
+from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.branch_coverage import counter_kind, entry_status
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS, card_input, fresh
 from pipeline.transforms.strategy.card_rules import (
@@ -661,7 +661,7 @@ def _qualifies(
                 None if path.targeting and path.target.unqualified_target else True,
                 None if path.source.unresolved_actor and out is path.source.output else True,
                 selected,
-                receipts.prerequisite(path.source, cards) if receipts else True,
+                receipts.prerequisite(path.source, cards, path.participant) if receipts else True,
                 receipts.prerequisite(path.target, cards) if receipts else True,
                 trigger_target,
                 support,
@@ -1624,8 +1624,8 @@ class _Receipts:
     triggers: TriggerWitnesses = field(default_factory=TriggerWitnesses)
     creators: dict[AbilityKey, set[str]] = field(default_factory=dict)
 
-    def prerequisite(self, ability: Ability, cards: list[dict]) -> bool | None:
-        """Require a successful earlier operation without reusing its participant."""
+    def prerequisite(self, ability: Ability, cards: list[dict], selected: tuple | None = None) -> bool | None:
+        """Filter the actual earlier witness. A shared selection cannot borrow a sibling."""
         if not ability.after:
             return None if ability.counted_exile or ability.after_filters else True
         receipt = self.selections.get(_result_key(ability, ability.after[0]))
@@ -1636,14 +1636,22 @@ class _Receipts:
         condition = ability.counted_exile
         if condition and (not receipt.source.output or receipt.source.output.event != 'card-exiled'):
             return False
-        filters = (*ability.after_filters, condition) if condition else ability.after_filters
+        filters = (*ability.after_filters, Guard(fragment=condition)) if condition else ability.after_filters
         unknown = False
+        shared = ability.after[0] in ability.from_results
         for participant, matches in receipt.matches.items():
             if filters:
+                if shared and selected is not None and selected != participant:
+                    continue
                 if participant[0] != 'printed':
                     unknown |= bool(ability.after_filters)
                     continue
-                eligible = conjunction(compile_fragment(query)(cards[participant[1]]) for query in filters)
+                # This walk can establish printed characteristics and identity,
+                # never dynamic modifications or a particular board state.
+                key = str(participant[1])
+                printed = {key: cards[participant[1]]}
+                facts = {'object': key, 'source': ability.object_id}
+                eligible = conjunction(g.check(facts, printed, printed) for g in filters)
                 if eligible is not True:
                     unknown |= eligible is None
                     continue

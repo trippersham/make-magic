@@ -355,19 +355,19 @@ class _Graph(Routes):
 
         return custom(token)
 
-    def creator(self, a: ac.TriggeredAbility) -> str:
+    def creator(self, a: ac.TriggeredAbility, line: int) -> str:
         ref = a.created_by
         if not ref or not isinstance(ref.origin, str) or ref.via or ref.role not in (None, 'action'):
             raise ValueError('Missing creator for a delayed trigger')
         candidates = [
             b.branch
             for b in self.edges
-            if b.line == a.line
+            if b.line == line
             and b.output
             and b.result_index is not None
             and isinstance(b.declaration, ac.SpellAbility)
             and b.declaration.id == ref.origin
-            and b.declaration.line == a.line
+            and b.declaration.line == line
             and not (
                 b.cost or b.mode or b.conditions or b.requires or b.declaration.choices or b.declaration.additional
             )

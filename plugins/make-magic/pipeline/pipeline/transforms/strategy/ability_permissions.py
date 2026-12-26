@@ -9,7 +9,10 @@ from pipeline.transforms.strategy.ability_participants import Object, Ref
 from pipeline.transforms.strategy.card_rules import Branch
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
+from pipeline.transforms.strategy.fragments import covers_all_permanents, object_fragment
+from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.instructions import Effect
+from pipeline.transforms.strategy.payment_selectors import cards_match
 
 type Permission = PlayResult | RevealResult
 
@@ -76,6 +79,14 @@ def _check_play(play: PlayResult, obj: Object, body: str, kind: str) -> None:
         raise ValueError('The land selector must retain every printed restriction')
 
 
+def _top_cards(selection: str) -> bool:
+    """Check the same plural position for a look and a direct reveal."""
+    count = selection.removeprefix('the top ').removesuffix(' cards of your library')
+    return selection == f'the top {count} cards of your library' and (
+        count == 'x' or _COUNTS.get(count, 0) > 1 or (count.isdecimal() and int(count) > 1)
+    )
+
+
 def _check_named_reveal(value: RevealResult, body: str, kind: str) -> None:
     """Corroborate the declared position without choosing a card or evaluating X."""
     if kind == 'triggered':
@@ -100,11 +111,80 @@ def _check_named_reveal(value: RevealResult, body: str, kind: str) -> None:
             raise ValueError('Missing or conflicting reveal count evidence')
         return
 
-    count = command.removeprefix('reveal the top ').removesuffix(' cards of your library')
-    if command != f'reveal the top {count} cards of your library' or not (
-        count == 'x' or _COUNTS.get(count, 0) > 1 or (count.isdecimal() and int(count) > 1)
-    ):
+    if not command.startswith('reveal ') or not _top_cards(command.removeprefix('reveal ')):
         raise ValueError('Unverified top-library reveal command')
+
+
+def _among_them(fragment: str, offer: str) -> bool:
+    """Match one declared selection to a whole cited option. Never union the alternatives."""
+    if not fragment or not offer.startswith('you may reveal '):
+        return False
+    choices, marker, tail = offer.removeprefix('you may reveal ').partition(' from among them')
+    if not marker or tail not in ('', ' and put it into your hand', ' and put those cards into your hand'):
+        return False
+    if choices == 'a permanent card':
+        return covers_all_permanents(object_fragment(fragment))
+    first, conjunction, last = choices.rpartition(', and/or ')
+    options = [*first.split(', '), last] if conjunction else [choices]
+    return any(cards_match(item, 1, fragment) for item in options)
+
+
+def cites_look(value: RevealResult) -> bool:
+    """A choice among the cards looked at can cite its position on the look itself."""
+    return any(c.casefold().startswith('look at the top ') for c in value.conditions)
+
+
+def _cited_reveal(value: RevealResult, obj: Object, body: str) -> bool:
+    """Check a complete local citation, independent of other commands on the line.
+
+    The declaration supplies the side, position and restrictions. A choice
+    filters the selected card. A stopping condition applies to the sequence,
+    so it must remain a citation and cannot filter every revealed card.
+    """
+    header, _, commands = body.partition(', ')
+    if (
+        '"' in body
+        or not header.rpartition(' — ')[2].startswith(('when ', 'whenever ', 'at '))
+        or obj.zone != 'library'
+        or obj.controller not in ('you', 'opponent')
+        or len(value.conditions) != 2
+        or not (value.from_top or value.result_id)
+    ):
+        return False
+    scope, restriction = (c.casefold().removesuffix('.') for c in value.conditions)
+    if obj.fragment:
+        if (
+            obj.controller != 'you'
+            or not scope.startswith('look at ')
+            or not _top_cards(scope.removeprefix('look at '))
+            or not _among_them(obj.fragment, restriction)
+        ):
+            return False
+        citation = f'{scope}. {restriction}'
+    elif not value.from_top or value.payment or not restriction.endswith(' card'):
+        return False
+    elif obj.controller == 'opponent':
+        if not value.result_id or scope != 'each opponent' or not restriction.startswith('until they reveal '):
+            return False
+        citation = f'{scope} reveals cards from the top of their library {restriction}'
+    else:
+        # A reference to an earlier choice needs its own receipt.
+        if not scope.startswith('if ') or scope == 'if you do' or not restriction.startswith('until you reveal '):
+            return False
+        citation = f'{scope}, reveal cards from the top of your library {restriction}'
+
+    before, found, after = commands.partition(citation)
+    if not found or citation in after:
+        return False
+    # The shared price verifier checks the offer, its ID and its scope.
+    if value.payment:
+        if not before.endswith('. if you do, '):
+            return False
+    elif before and not before.endswith(('. ', '. then ')):
+        return False
+    if obj.fragment and restriction.endswith(' from among them'):
+        after = after.removeprefix(' and put those cards into your hand')
+    return not after or after.startswith(('. ', ', then '))
 
 
 def printed_permission(value: Permission, text: str, kind: str, *, from_library: bool = False) -> Permission | None:
@@ -112,7 +192,19 @@ def printed_permission(value: Permission, text: str, kind: str, *, from_library:
     body = _printed(text).casefold().removesuffix('.')
     obj = value.subject
     allowance = isinstance(value, PlayResult) and (value.attribute or value.additional_plays)
-    if not (allowance or value.from_top):
+    cited = False
+    if (
+        kind == 'triggered'
+        and isinstance(value, RevealResult)
+        and isinstance(obj, Object)
+        and (value.from_top or cites_look(value))
+        and obj.controller is not None
+        and direct_enabled()
+    ):
+        if not _cited_reveal(value, obj, body):
+            raise ValueError('Unverified library selection or reveal restriction')
+        cited = True
+    if not (allowance or value.from_top or cited):
         words = body.split()
         if isinstance(value, PlayResult) and 'additional' in words and ' land' in body:
             raise ValueError('Missing additional play evidence')
@@ -129,7 +221,7 @@ def printed_permission(value: Permission, text: str, kind: str, *, from_library:
 
     if (
         not isinstance(obj, Object)
-        or obj.controller is not None
+        or (obj.controller is not None and not cited)
         or obj.guards
         or obj.destination
         or obj.snapshot != 'objects'
@@ -137,12 +229,14 @@ def printed_permission(value: Permission, text: str, kind: str, *, from_library:
         or value.guards
         or value.check
         or value.after
-        or value.payment
+        or (value.payment and not cited)
         or value.mode
         or value.requires
     ):
         raise ValueError('Unsupported restriction on a permission or top-library selection')
     if isinstance(value, RevealResult) and kind in ('spell', 'activated', 'triggered'):
+        if cited:
+            return None
         if not value.result_id or obj.zone != 'library' or obj.fragment:
             raise ValueError('A top reveal needs a named, unrestricted library selection')
         _check_named_reveal(value, body, kind)

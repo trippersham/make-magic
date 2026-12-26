@@ -19,6 +19,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy import keyword_rules
 from pipeline.transforms.strategy.ability_lowering import (
     DealerEndpoint,
+    _commands,
     activation_guard,
     declined_payment,
     lower,
@@ -61,7 +62,12 @@ from pipeline.transforms.strategy.instruction_recovery import review
 from pipeline.transforms.strategy.instructions import Action, Effect, derive_events
 from pipeline.transforms.strategy.result_table import mode_line, roll_ranges
 from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
-from pipeline.transforms.strategy.trigger_links import resolve_trigger
+from pipeline.transforms.strategy.trigger_links import (
+    resolve_trigger,
+    return_schedule,
+    scheduled_transfer,
+    upkeep_continuation,
+)
 
 
 class _TriggerGap(ValueError):
@@ -81,7 +87,7 @@ class Receipt(p.Closed):
     trigger_checks: tuple[Guard, ...] = ()
     created_from: tuple[str, ...] = ()
     after: tuple[str, ...] = ()
-    after_filters: tuple[str, ...] = ()
+    after_filters: tuple[Guard, ...] = ()
     trigger_from: tuple[str, ...] = ()
     player_link: PlayerLink | None = None
     dealer_from: tuple[str, ...] = ()
@@ -427,16 +433,61 @@ def _grant(row: ac.Ability, lines: list[str]) -> Mana:
     return Mana.model_validate({'symbol': e.symbol, 'cost': row.cost.as_cost(), 'spell_filter': e.spell_filter or ''})
 
 
+def _movement_conditions(value: ev.Outcome, source: str) -> list[str]:
+    """Only corroborate a local restriction. Never generate a movement or filter from text."""
+    if value.conditions:
+        return value.conditions
+    if not value.after:
+        return []
+    # A typed check and an unambiguous printed condition can stand on
+    # their own. A bare "after" cannot replace that check.
+    sentences = _printed(source).partition('"')[0].split('. ')
+    return [s.partition(',')[0] for s in sentences if s.startswith('If ')]
+
+
+def _movement_guard(clause: str, guard: Guard, source: str, *, enters: bool) -> Guard:
+    """Corroborate the declared type and distinctness on this return alone."""
+    if not guard.fragment.startswith('t:') or not guard.fragment[2:].isalpha():
+        raise ValueError('A filtered return requires a single declared type')
+    noun = guard.fragment[2:].casefold()
+    if clause + ',' not in _printed(source).partition('"')[0]:
+        raise ValueError('Missing movement condition in source')
+    for article in ('a', 'an', 'another'):
+        subject = f'{article} {noun}'
+        forms = (
+            (f'if {subject} enters this way',)
+            if enters
+            else (f'if {subject} was returned this way', f'if you returned {subject} this way')
+        )
+        if clause.casefold() in forms:
+            verified = Guard(
+                fragment=guard.fragment,
+                bind={'object': {'ne': '$source'}} if article == 'another' else {},
+                snapshot=guard.snapshot,
+            )
+            if guard == verified or guard == Guard(fragment=guard.fragment, snapshot=guard.snapshot):
+                return verified
+    raise ValueError('Unverified type or identity on the returned object')
+
+
 def _checks(
-    value: ev.Outcome, ability: ac.Ability, base: dict, scope: Scope, after: tuple[str, ...]
-) -> tuple[tuple[Guard, ...], tuple[str, ...]]:
+    value: ev.Outcome, ability: ac.Ability, base: dict, scope: Scope, after: tuple[str, ...], text: str
+) -> tuple[tuple[Guard, ...], tuple[Guard, ...]]:
     """Keep restrictions on a prior result local to the dependent edge.
 
-    The permanent that entered can differ from both the trigger and this
-    result. Only its own receipt can witness a filter on that entry.
+    An earlier movement may supply this result's object or only permit
+    the result. Apply identity restrictions to the moving object in either case.
     """
     checks = []
     filters = []
+    source = ability.source_clause or text
+    clauses = [
+        c
+        for c in _movement_conditions(value, source)
+        if c.casefold().startswith('if ')
+        and c.casefold().endswith(' this way')
+        and {'returned', 'enters'}.intersection(c.casefold().split())
+    ]
     for test in value.check:
         ref = test.participant
         guard = test.guard.as_guard()
@@ -452,20 +503,82 @@ def _checks(
             and 'sacrifice_filter' not in base
         ):
             base['sacrifice_filter'] = guard.fragment
-        elif (
-            after
-            and ref.origin == value.after[0].origin
-            and not ref.via
-            and guard.fragment
-            and guard == Guard(fragment=guard.fragment, snapshot=guard.snapshot)
-        ):
+        elif after and ref.origin == value.after[0].origin and not ref.via and guard.fragment:
             prior = scope.single(ref, {'object'})
-            if prior.receipt != after[0] or prior.event not in BATTLEFIELD_ENTRY_EVENTS:
-                raise ValueError('Filter must apply to the previously admitted entry')
-            filters.append(guard.fragment)
+            entry = prior.event in BATTLEFIELD_ENTRY_EVENTS or (
+                prior.event == 'recursion-from-graveyard' and prior.fields.get('destination') == 'battlefield'
+            )
+            returned = prior.event == 'permanent-returned' and prior.fields.get('destination') == 'hand'
+            if prior.receipt != after[0] or not (entry or returned):
+                raise ValueError('Filter must apply to the previously admitted movement')
+            if prior.event == 'recursion-from-graveyard':
+                subject = getattr(value, 'subject', None)
+                if not isinstance(subject, p.Ref) or subject.origin != ref.origin or subject.via:
+                    raise ValueError('The entry bonus must refer to the same returned permanent')
+            if returned or prior.event == 'recursion-from-graveyard':
+                if len(clauses) != 1:
+                    raise ValueError('A filtered movement needs one local condition')
+                guard = _movement_guard(clauses[0], guard, source, enters=entry)
+            elif guard != Guard(fragment=guard.fragment, snapshot=guard.snapshot):
+                raise ValueError('Unsupported check on entry')
+            filters.append(guard)
         else:
             raise ValueError('Unsupported check on a separate participant')
+    if clauses and not filters:
+        raise ValueError('A conditional return needs an executable check')
     return tuple(checks), tuple(filters)
+
+
+def _inline_alternatives(ability: ac.Ability, modes: dict[str, ac.Mode], text: str) -> bool:
+    """Verify both sides of a single printed choice without inferring modes from prose.
+
+    Inline alternatives share their citation. A distinct option must account for
+    each result. Keep paid modes on their individually cited lines.
+    """
+    choice = ability.choices
+    if (
+        not choice
+        or len(modes) != len(choice.options)
+        or len(modes) != 2
+        or choice.repeatable
+        or choice.minimum != 1
+        or choice.maximum != 1
+        or ability.source_clause
+        or ability.payments
+        or any(m.line != ability.line or m.cost for m in modes.values())
+        or len(ability.effects) != 2
+        or {e.mode for e in ability.effects} != modes.keys()
+    ):
+        return False
+    if isinstance(ability, ac.TriggeredAbility):
+        if len(ability.triggers) != 1 or not isinstance(ability.triggers[0], ac.Trigger):
+            return False
+        match = ability.triggers[0].match
+        header = _printed(text).partition(', ')[0].rpartition(' — ')[2].casefold()
+        noun = match.event.partition('-')[0]
+        if (
+            match.event not in BATTLEFIELD_ENTRY_EVENTS
+            or match.actor != 'you'
+            or match.subject != 'any'
+            or match.fragment != f't:{noun}'
+            or header not in {f'whenever {article} {noun} you control enters' for article in ('a', 'an')}
+        ):
+            return False
+    declarations = []
+    for effect in ability.effects:
+        if (
+            not isinstance(effect, ev.TokenResult)
+            or not effect.rule
+            or effect.definition
+            or effect.quantity != 1
+            or effect.tapped
+            or effect.line not in (None, ability.line)
+            or not isinstance(effect.subject, p.Object)
+            or effect.subject.controller not in (None, 'you')
+        ):
+            return False
+        declarations.append(f'a {effect.rule} token')
+    return _commands(text, ability.kind) == 'create ' + ' or '.join(declarations)
 
 
 def _modes(ability: ac.Ability, lines: list[str]) -> dict[str, ac.Mode]:
@@ -473,6 +586,8 @@ def _modes(ability: ac.Ability, lines: list[str]) -> dict[str, ac.Mode]:
     if not choices:
         return {}
     modes = {m.id: m for m in choices.options}
+    if ability.line <= len(lines) and _inline_alternatives(ability, modes, lines[ability.line - 1]):
+        return modes
     if (
         len(modes) != len(choices.options)
         or len({m.line for m in modes.values()}) != len(modes)
@@ -498,6 +613,8 @@ def _schedule(a: ac.TriggeredAbility, text: str) -> str:
     elif clause != printed:
         raise ValueError('An embedded schedule needs its creating action')
     schedule, comma, _ = clause.partition(', ')
+    if not comma and a.created_by and (timing := return_schedule(a)):
+        return timing
     schedule = schedule.rpartition(' — ')[2]
     steps = [t for t in a.triggers if isinstance(t, ac.Step)]
     if not comma or not schedule.casefold().startswith('at ') or len(steps) != len(a.triggers):
@@ -575,7 +692,7 @@ class Routes(ABC):
             self.gaps.append(gap)
 
     @abstractmethod
-    def creator(self, a: ac.TriggeredAbility) -> str:
+    def creator(self, a: ac.TriggeredAbility, line: int) -> str:
         """Resolve the unique earlier action that establishes a delayed result."""
 
     @abstractmethod
@@ -708,11 +825,6 @@ class Routes(ABC):
     ) -> dict[str, list[Supply]]:
         modes = _modes(a, self.lines)
         base, bindings = self.base(a, entry, modes)
-        creator = (
-            self.creator(a)
-            if isinstance(a, ac.TriggeredAbility) and a.created_by and isinstance(entry, ac.Step)
-            else None
-        )
         if isinstance(a, ac.SpellAbility) and a.additional and a.additional.optional:
             try:
                 CastingCost(kind='optional', line=a.additional.line, cost=base['cost']).validate_source(
@@ -754,8 +866,26 @@ class Routes(ABC):
                 for item in options
             )
         }
+        creator = None
+        if isinstance(a, ac.TriggeredAbility) and a.created_by:
+            if isinstance(entry, ac.Step):
+                creator = scheduled_transfer(index, self.doc, visible, self.evidence) or self.creator(a, a.line)
+            elif isinstance(entry, ac.Trigger) and upkeep_continuation(a, entry, _printed(self.lines[a.line - 1])):
+                # A continuation is a separate delayed action. Its creator
+                # must already have a verified result on this same face.
+                previous = a.line - 1
+                if (
+                    not previous
+                    or self.lines[previous - 1].rpartition(' | ')[0] != face
+                    or a.line not in continuation_lines(previous, 'spell', False, {a.line}, self.lines)
+                ):
+                    raise ValueError('The schedule must continue the creating spell')
+                creator = self.creator(a, previous)
+                base.update(kind='delayed', source_clause=None)
         try:
-            trigger_from = resolve_trigger(entry, index, self.doc, visible, self.evidence, port=base['trigger'])
+            trigger_from = (
+                () if creator else resolve_trigger(entry, index, self.doc, visible, self.evidence, port=base['trigger'])
+            )
         except ValueError as error:
             raise _TriggerGap(_reason(error)) from error
         # The cast/copy predicate establishes type compatibility only. Do not
@@ -851,7 +981,7 @@ class Routes(ABC):
                     if supplier.payment and supplier.payment != value.payment:
                         raise ValueError('Ordered prerequisite needs its original payment')
                 player_link = assignment.player_link(value, moved)
-                checks, after_filters = _checks(value, a, extras, assignment, after)
+                checks, after_filters = _checks(value, a, extras, assignment, after, self.lines[n - 1])
                 if checks and not base['trigger']:
                     raise ValueError('No trigger for local restriction')
                 if isinstance(entry, ac.Step) and isinstance(value, ev.ManaResult) and value.symbol:
@@ -1264,7 +1394,7 @@ class _Compiler(Routes):
                 self.evidence.pop(key)
             raise
 
-    def creator(self, a: ac.TriggeredAbility) -> str:
+    def creator(self, a: ac.TriggeredAbility, line: int) -> str:
         """A later step can depend on the earlier action without reusing its selected object."""
         ref = a.created_by
         if not ref or not isinstance(ref.origin, str) or ref.via or ref.role not in (None, 'action'):
@@ -1273,13 +1403,13 @@ class _Compiler(Routes):
         keys = []
         for b in raw.supported_branches(self.lines, independent_effects=True, verified=self.snapshot().prices()):
             receipt = self.evidence.get(b.branch)
-            if not receipt or receipt.effect is None or b.line != a.line or not b.output:
+            if not receipt or receipt.effect is None or b.line != line or not b.output:
                 continue
             source = self.doc.abilities[receipt.ability]
             if (
                 isinstance(source, ac.SpellAbility)
                 and source.id == ref.origin
-                and source.line == a.line
+                and source.line == line
                 and not (b.cost or b.mode or b.conditions or b.requires or source.choices or source.additional)
             ):
                 keys.append(b.branch)

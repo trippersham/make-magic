@@ -7,13 +7,14 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_permissions import PermissionEffect, printed_permission
-from pipeline.transforms.strategy.ability_resolution import PlayerLink, Scope, participant
+from pipeline.transforms.strategy.ability_resolution import PlayerLink, Scope, Supply, participant
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, Endpoint, RedirectToSource
 from pipeline.transforms.strategy.corpus_actions import discover_limit
 from pipeline.transforms.strategy.corpus_rules import _printed
-from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.fragments import compile_fragment, covers_all_permanents, object_fragment
 from pipeline.transforms.strategy.instructions import Effect
+from pipeline.transforms.strategy.payment_selectors import cards_match
 from pipeline.transforms.strategy.token_rules import Mana, TokenSpec, definitions
 
 
@@ -139,7 +140,37 @@ def _creation(
     )
 
 
-def _search(value: ev.SearchResult, scope: Scope, link: PlayerLink | None) -> dict:
+_CARD_LIST = r'(?:an? [^.,:;]+ card, )+or an? [^.,:;]+ card'
+
+
+def _verify_search_list(text: str, fragment: str) -> None:
+    """A list of alternatives cannot lose a qualifier on an individual arm."""
+    body = _printed(text).casefold()
+    match = re.search(rf'library for ({_CARD_LIST})(?:, | and )reveals? ', body)
+    if not match:
+        return
+
+    # Collapse a complete permanent-type union for comparison only. Keep
+    # the submitted fragment unchanged for traversal.
+    def condense(group: re.Match[str]) -> str:
+        return 't:permanent' if covers_all_permanents(group[0]) else group[0]
+
+    terms = re.sub(r'\([^()]*\)', condense, object_fragment(fragment.casefold()))
+    if terms.startswith('(') and terms.endswith(')'):
+        terms = terms[1:-1].strip()
+    arms = [arm[1:-1] if arm.startswith('(') and arm.endswith(')') else arm for arm in terms.split(' or ')]
+    for phrase in match[1].split(', '):
+        for arm in arms:
+            if cards_match(phrase.removeprefix('or '), 1, arm):
+                arms.remove(arm)
+                break
+        else:
+            raise ValueError('Unverified library selection')
+    if arms:
+        raise ValueError('Additional library selection')
+
+
+def _search(value: ev.SearchResult, scope: Scope, link: PlayerLink | None, text: str) -> dict:
     if link:
         # The target establishes who searches. Its filters belong only to the
         # original selection, never to the card that player finds.
@@ -160,6 +191,7 @@ def _search(value: ev.SearchResult, scope: Scope, link: PlayerLink | None) -> di
         return actor.fields.copy()
     if actor.fields.get('guards') or actor.fields['actor'] == 'either':
         raise ValueError('Unresolved searcher for the selected card')
+    _verify_search_list(text, value.found.fragment)
     obj = participant(value.found)
     if value.found.zone != 'library' or value.found.controller not in (None, actor.fields['actor']):
         raise ValueError('Search needs a library selection by the same actor')
@@ -227,7 +259,9 @@ def _searcher_reveals(actor: str, text: str, scope: Scope, kind: str) -> bool:
         search, reveal = r'(?:an|target) opponent searches their library', 'reveals'
     else:
         return False
-    command = rf'{search} for ([^.,:;]+)(?:, | and ){reveal} (?:it|them|those cards)'
+    # Commas can separate alternative card descriptions. Do not carry
+    # the searcher's identity across an intervening instruction.
+    command = rf'{search} for ([^.,:;]+|{_CARD_LIST})(?:, | and ){reveal} (?:it|them|those cards)'
     if kind == 'triggered':
         # Use the resolved route, independent of the wording of its header.
         triggers = scope.names.get('trigger', [])
@@ -305,6 +339,10 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
 def _kinds(value: ev.EventResult) -> set[str]:
     if isinstance(value, (ev.PlayerResult, ev.CountedResult, ev.VoteResult)):
         return {'player'}
+    if isinstance(value, ev.SpellResult) and value.event == 'spell-cast' and isinstance(value.subject, p.Ref):
+        # Only a cast can put a selected card on the stack. Check the
+        # actual selection and permission before accepting an object here.
+        return {'spell', 'object'}
     if isinstance(value, (ev.SpellResult, ev.CounterSpell)):
         return {'spell'}
     if isinstance(value, (ev.CounterAbility, ev.ActivationResult)):
@@ -318,6 +356,126 @@ def _kinds(value: ev.EventResult) -> set[str]:
     if isinstance(value, (ev.ManaResult, ev.TypeGrantResult)):
         return {'spell', 'object'}
     return {'object'}
+
+
+def _cast_types(fragment: str) -> str:
+    """Render a declared card type or pair for comparison with the printed selection."""
+    from pipeline.transforms.strategy.fragments import _CARD_TYPES
+
+    if fragment.startswith('(') and fragment.endswith(')'):
+        fragment = fragment[1:-1]
+    terms = fragment.split(' or ')
+    if len(terms) > 2 or any(not t.startswith('t:') or t[2:] not in _CARD_TYPES or t == 't:land' for t in terms):
+        raise ValueError('Unverified card type for a cast')
+    return ' or '.join(t[2:] for t in terms)
+
+
+def _cast_from_group(
+    value: ev.SpellResult, source: Supply, scope: Scope, commands: list[str], conditions: list[str]
+) -> None:
+    """Check the stopping condition on the cast, leaving the rest of the exile unfiltered."""
+    target = [s for options in scope.names.values() for s in options if s.selection]
+    if (
+        len(target) != 1
+        or not target[0].single_target
+        or target[0].kind != 'player'
+        or target[0].fields['actor'] != 'opponent'
+        or source.event != 'card-exiled'
+        or source.fields.get('origin') != 'library'
+        or source.fields['actor'] != 'opponent'
+        or len(value.guards) != 1
+    ):
+        raise ValueError('Require the selected library, the local exile and a cast restriction')
+    guard = value.guards[0].as_guard()
+    noun = _cast_types(guard.fragment)
+    article = 'an' if noun[0] in 'aeiou' else 'a'
+    permission = 'you may cast that card without paying its mana cost'
+    if (
+        guard != Guard(fragment=guard.fragment)
+        or conditions != [permission]
+        or commands[:2]
+        != [
+            f'target opponent exiles cards from the top of their library until they exile {article} {noun} card',
+            permission,
+        ]
+    ):
+        raise ValueError('The cast must select the card that ends the exile')
+
+
+def _cast_card(value: ev.SpellResult, scope: Scope, text: str, kind: str) -> None:
+    """Corroborate a cast by the ability controller, independently of the card's owner."""
+    ref = value.subject
+    if (
+        not isinstance(ref, p.Ref)
+        or not isinstance(ref.origin, str)
+        or not (kind == 'activated' or (kind == 'triggered' and 'trigger' in scope.names))
+        or value.mode
+    ):
+        raise ValueError('A cast needs one card on the same route')
+    source = scope.single(ref, {'object'})
+    commands = _commands(text, kind).split('. ')
+    conditions = [c.casefold().removesuffix('.') for c in value.conditions]
+    if kind == 'triggered' and source.selection:
+        # A graveyard target has no separate battlefield targeting port.
+        # Its full selector remains on the cast itself.
+        fields = source.fields
+        noun = _cast_types(fields['fragment'])
+        command = f'you may cast target {noun} card from your graveyard this turn'
+        if (
+            not source.single_target
+            or fields['origin'] != 'graveyard'
+            or fields['actor'] != 'you'
+            or fields['destination']
+            or fields['token']
+            or fields['snapshot'] != 'objects'
+            or commands != [command]
+            or conditions not in (['you may', 'this turn'], [command])
+        ):
+            raise ValueError('Unverified graveyard cast selection')
+        return
+
+    # The earlier operation must be admitted. Its local input alone
+    # cannot prove success, nor can an exile on a different action.
+    selected = scope.spell_inputs.get(ref.origin)
+    if not source.receipt or not selected or selected.kind != 'object' or source.fields['subject'] != 'deck':
+        raise ValueError('Missing local exile for the cast')
+    fields = selected.fields
+    if fields.get('token') or fields.get('snapshot') != 'objects':
+        raise ValueError('Missing eligible card selection for the cast')
+    if kind == 'activated':
+        if fields.get('fragment') or fields.get('guards') or source.selection:
+            raise ValueError('The original exile cannot narrow its selection to the stopping card')
+        _cast_from_group(value, source, scope, commands, conditions)
+        return
+    noun = _cast_types(fields['fragment'])
+    citation = ', and '.join(conditions)
+    if commands.count(citation) != 1:
+        raise ValueError('The cast must cite the complete permission')
+    before = commands[: commands.index(citation)]
+    article = 'an' if noun[0] in 'aeiou' else 'a'
+    if (
+        source.event == 'card-exiled'
+        and fields['origin'] == 'library'
+        and fields['actor'] == 'you'
+        and citation == 'for as long as that card remains exiled, you may cast it'
+        and before
+        and before[0].endswith(' of your library')
+        and before.count(f'you may exile {article} {noun} card from among them') == 1
+    ):
+        return
+    if source.event == 'recursion-from-graveyard' and source.fields.get('destination') == 'exile':
+        zone = {'you': 'your graveyard', 'opponent': "an opponent's graveyard"}.get(fields['actor'])
+        permission = 'you may cast it this turn'
+        spending = 'mana of any type can be spent to cast that spell'
+        if (
+            selected.single_target
+            and fields['origin'] == 'graveyard'
+            and zone
+            and before == [f'exile target {noun} card from {zone}']
+            and citation in (permission, f'{permission}, and {spending}')
+        ):
+            return
+    raise ValueError('Cast needs a verified move to exile and its own permission')
 
 
 def _keyword(value: ev.KeywordEffect, scope: Scope, extra: dict) -> Effect:
@@ -488,7 +646,7 @@ def lower(
             fields['destination'] = 'hand'
         guards.append(Guard(bind={'object': '$dealer'}))
     elif isinstance(value, ev.SearchResult):
-        fields = _search(value, scope, player_link)
+        fields = _search(value, scope, player_link, text)
     elif isinstance(
         value, (ev.Fight, ev.Exploit, ev.DetachmentResult, ev.CreatureCopy, ev.SpellCopy, ev.CombatDamageResult)
     ):
@@ -504,6 +662,34 @@ def lower(
         suppliers = scope.resolve(subject, _kinds(value))
         fields = suppliers[0].transferred(event)
         origins = tuple(s.receipt for s in suppliers if s.receipt)
+        if isinstance(value, ev.SpellResult) and any(s.kind == 'object' for s in suppliers):
+            _cast_card(value, scope, text, kind)
+            fields['actor'] = 'you'
+        if any(
+            s.event == 'spell-cast' and s.receipt and s.fields.get('origin') in ('graveyard', 'exile')
+            for s in suppliers
+        ):
+            # The cast supplies the spell on the stack. It cannot establish
+            # a later zone change, replacement or permanent on the battlefield.
+            if (
+                not isinstance(value, ev.GrantResult)
+                or not isinstance(subject, p.Ref)
+                or not isinstance(subject.origin, str)
+                or subject.origin not in scope.spell_inputs
+                or suppliers[0].fields['actor'] == 'either'
+                or not value.granted_keyword
+            ):
+                raise ValueError('Only a grant on the same cast spell has a verified participant')
+            keyword = value.granted_keyword.replace('-', ' ')
+            if f'that spell has {keyword}' not in _commands(text, kind).split('. '):
+                raise ValueError('Missing grant on the named spell')
+            fields.update(origin='stack', actor=suppliers[0].fields['actor'])
+        if (
+            value.result_id
+            and len(suppliers) == 1
+            and event in ('card-exiled', 'recursion-from-graveyard', 'spell-cast')
+        ):
+            scope.spell_inputs[value.result_id] = suppliers[0]
         # Each original selector must pass independently. Never pool their filters.
         if len(suppliers) > 1 and (
             len(origins) != len(suppliers) or any(s.transferred(event) != fields for s in suppliers)

@@ -35,6 +35,7 @@ class Supply:
     selection: bool = False
     # A result alias changes the zone, never the identity of the original selection.
     selected_by: tuple[str, ...] = ()
+    single_target: bool = False
 
     def transferred(self, event: str) -> dict[str, Any]:
         """Check the previous object through its receipt before assigning a new controller."""
@@ -69,8 +70,11 @@ class Supply:
         # CR 110.2. For a direct placement the searcher puts the found
         # card onto the battlefield. The receipt still selects it in the library.
         placement = self.role == 'found' and event in BATTLEFIELD_ENTRY_EVENTS
+        # A named entry of the holder still denotes the holder on the
+        # battlefield. Retain its receipt as well as that identity.
+        self_entry = self.event in BATTLEFIELD_ENTRY_EVENTS and self.fields.get('subject') == 'self'
         return {
-            'subject': 'deck',
+            'subject': 'self' if self_entry else 'deck',
             'actor': self.fields['actor'] if origin == 'battlefield' or placement else 'either',
             'fragment': '',
             'origin': origin,
@@ -231,8 +235,13 @@ def participant(
 ) -> Supply:
     """Map a selector without confusing the actor with the targeting action's controller."""
     guards = [g.as_guard() for g in value.guards]
+    single = isinstance(value, (p.ObjectSelection, p.PlayerSelection)) and value.minimum == value.maximum == 1
     if isinstance(value, (p.Player, p.PlayerSelection)):
-        return Supply('player', {'subject': 'player', 'actor': value.player, 'fragment': '', 'guards': guards})
+        return Supply(
+            'player',
+            {'subject': 'player', 'actor': value.player, 'fragment': '', 'guards': guards},
+            single_target=single,
+        )
     fragment = object_fragment(value.fragment) if isinstance(value, (p.Object, p.ObjectSelection)) else value.fragment
     compile_fragment(fragment)
     controller = value.controller
@@ -257,7 +266,7 @@ def participant(
         fields.update(origin=value.zone, destination=value.destination, token=value.token, snapshot=value.snapshot)
     elif isinstance(value, (p.Spell, p.SpellSelection)):
         fields.update(origin=value.zone)
-    return Supply(value.kind, fields)
+    return Supply(value.kind, fields, single_target=single)
 
 
 def selector(supply: Supply) -> Endpoint:
@@ -280,6 +289,19 @@ class PlayerLink(p.Closed):
     moved: bool
 
 
+def _entry_owner(trigger: Endpoint) -> Supply | None:
+    """Use a literal owner of the entering object. Its controller can be different."""
+    if trigger.event not in BATTLEFIELD_ENTRY_EVENTS or trigger.subject not in ('any', 'other', 'deck'):
+        return None
+    owners = [(g, side) for g in trigger.guards for key, side in g.bind.items() if key in ('owner', 'object_owner')]
+    if len(owners) != 1:
+        return None
+    guard, side = owners[0]
+    if guard.slot != 'object' or guard.snapshot != 'objects' or side not in ('you', 'opponent'):
+        return None
+    return Supply('player', {'subject': 'player', 'actor': side, 'fragment': ''})
+
+
 @dataclass
 class Scope:
     """Mode and roll ownership are checked on every use, including auxiliary roles."""
@@ -287,6 +309,10 @@ class Scope:
     names: dict[str, list[Supply]] = field(default_factory=dict)
     mode: str | None = None
     row: int | None = None
+    entry_owner: Supply | None = None
+    # A receipt retains the move's zones but the original selector owns
+    # the filters. Keep that input local to the route which declared it.
+    spell_inputs: dict[str, Supply] = field(default_factory=dict)
 
     def put(self, name: str, values: list[Supply]) -> None:
         if name in self.names:
@@ -307,6 +333,9 @@ class Scope:
                         raise ValueError('Reference crosses modes or roll outcomes')
                     if (value.role or 'subject') != option.role:
                         raise ValueError(f'Reference needs role {option.role} on {name}')
+                    if value.origin == 'trigger' and value.via == 'owner' and self.entry_owner and kinds == {'player'}:
+                        values.append(self.entry_owner)
+                        continue
                     if value.via:
                         if name != 'self' or value.via not in ('enchanted', 'equipped'):
                             raise ValueError(f'Unsupported relationship {value.via} on {name}')
@@ -354,6 +383,16 @@ class Scope:
             return None
         if not isinstance(ref, p.Ref) or ref.via not in ('controller', 'owner', 'controller-before-move'):
             return None
+        if (
+            isinstance(effect, ev.CountedResult)
+            and ref.origin == 'trigger'
+            and ref.via == 'owner'
+            and self.entry_owner
+            and not isinstance(effect.quantity, ev.PowerOf)
+        ):
+            # The trigger checks ownership on the incoming permanent. There
+            # is no target receipt and the player is not that permanent.
+            return None
         selectors = self.selectors(ref.model_copy(update={'via': None}))
         removed = [key in moved for key in selectors]
         if any(removed) != all(removed) or (ref.via == 'controller-before-move' and not all(removed)):
@@ -399,6 +438,7 @@ def route_scope(exported: dict[str, list[Supply]], kind: str, trigger: Endpoint 
             [Supply('spell' if kind == 'spell' else 'ability', {'subject': 'self', 'actor': 'you', 'fragment': ''})],
         )
     if trigger:
+        scope.entry_owner = _entry_owner(trigger)
         player = trigger.subject == 'player'
         subject = 'player' if player else 'self' if trigger.subject == 'self' else 'deck'
         participant_kind = (

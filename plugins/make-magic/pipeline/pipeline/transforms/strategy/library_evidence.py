@@ -7,18 +7,16 @@ for the selection and keep the acting player separate.
 
 from dataclasses import replace
 
-from pipeline.transforms.strategy.ability_events import RevealResult
+from pipeline.transforms.strategy.ability_events import ObjectResult, RevealResult
+from pipeline.transforms.strategy.ability_participants import Object, Ref
+from pipeline.transforms.strategy.ability_permissions import cites_look
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.event_evidence import Ability
 
 
-def _own_top(edge: Ability) -> bool:
+def _own_exile(edge: Ability) -> bool:
     """Corroborate a declared operation on one's own top cards, never add a new operation."""
-    result = edge.printed_result
-    if isinstance(result, RevealResult):
-        # printed_permission has verified the full named top-reveal command.
-        return bool(result.from_top)
     if not edge.output or edge.output.event != 'card-exiled':
         return False
     body = _printed(edge.source_clause or edge.evidence).casefold()
@@ -42,22 +40,92 @@ def _own_top(edge: Ability) -> bool:
     return False
 
 
+def _library_actor(edge: Ability, earlier: list[Ability]) -> str | None:
+    """Keep the declared side only for the selection and its verified same-player move."""
+    result = edge.printed_result
+    out = edge.output
+    if not out:
+        return None
+    if out.subject == 'deck' and out.origin == 'library':
+        # printed_permission checked this selection. A search or an earlier
+        # move has its own receipt, never an independent top position.
+        if (
+            isinstance(result, RevealResult)
+            and isinstance(result.subject, Object)
+            and (result.from_top or cites_look(result))
+        ):
+            return result.subject.controller or 'you'
+        if _own_exile(edge):
+            return 'you'
+    if not isinstance(result, ObjectResult) or result.event != 'card-enters-graveyard':
+        return None
+
+    move = 'then puts those cards into their graveyard'
+    citations = [c.casefold().removesuffix('.') for c in result.conditions]
+    if not edge.from_results and move not in citations:
+        return None
+    body = _printed(edge.source_clause or edge.evidence).casefold().removesuffix('.') + '.'
+
+    def continues(selection: RevealResult) -> bool:
+        """Check only the join to this move. A separate look can also say "those cards"."""
+        if len(selection.conditions) != 2:
+            return False
+        stop = selection.conditions[1].casefold().removesuffix('.')
+        return f'{stop}, {move}.' in body
+
+    # Only inspect receipts this move actually names. Independent moves can
+    # share the action without using any of the revealed cards.
+    for prior in earlier:
+        if prior.branch not in edge.from_results:
+            continue
+        reveal = prior.printed_result
+        if (
+            not isinstance(reveal, RevealResult)
+            or not reveal.from_top
+            or not prior.output
+            or prior.output.actor != 'opponent'
+        ):
+            continue
+        if (
+            prior.action_id != edge.action_id
+            or prior.output.event != 'card-revealed'
+            or prior.output.origin != 'library'
+            or out.origin != 'library'
+            or edge.from_results != (prior.branch,)
+            or not isinstance(result.subject, Ref)
+            or result.subject.via
+            or result.subject.origin != reveal.result_id
+            or not continues(reveal)
+        ):
+            raise ValueError('A move of the revealed cards needs the same selection')
+        if citations != [reveal.conditions[0].casefold().removesuffix('.'), move]:
+            raise ValueError('The move must cite the same player and revealed cards')
+        return prior.output.actor
+    if (
+        move in citations
+        and edge.declaration
+        and any(isinstance(e, RevealResult) and e.from_top and continues(e) for e in edge.declaration.effects)
+    ):
+        raise ValueError('Missing selection for the revealed cards')
+    return None
+
+
 def qualify_library(edge: Ability, earlier: list[Ability]) -> Ability:
     """Check only typed selections. Resolve a source-bound play against admitted receipts."""
     out = edge.output
-    if not out or not edge.printed_result or out.subject != 'deck':
+    if not out or not edge.printed_result:
         return edge
-    if out.origin == 'library' and _own_top(edge):
-        if out.actor == 'opponent':
+    if actor := _library_actor(edge, earlier):
+        if out.actor not in ('either', actor):
             raise ValueError('Conflicting actor for the library operation')
-        owner = Guard(bind={'object_owner': 'you'})
+        owner = Guard(bind={'object_owner': actor})
         for guard in out.guards:
             for key in ('object_owner', 'owner'):
-                if key in guard.bind and guard.bind[key] != 'you':
+                if key in guard.bind and guard.bind[key] != actor:
                     raise ValueError('Conflicting owner for the library selection')
         guards = out.guards if owner in out.guards else [*out.guards, owner]
-        return replace(edge, output=type(out).model_validate({**out.model_dump(), 'actor': 'you', 'guards': guards}))
-    if out.origin != 'exile' or out.event not in ('card-played', 'spell-cast'):
+        return replace(edge, output=type(out).model_validate({**out.model_dump(), 'actor': actor, 'guards': guards}))
+    if out.subject != 'deck' or out.origin != 'exile' or out.event not in ('card-played', 'spell-cast'):
         return edge
     if 'cards exiled with this ' not in _printed(edge.evidence).casefold():
         return edge
