@@ -277,12 +277,49 @@ class _Graph(Routes):
         self.keywords: dict[int, set[str]] = {}
         self.rolls = {row: header for header in range(1, len(lines) + 1) for row in roll_ranges(lines, header)}
 
+    def independent_price(self, action: ac.Ability) -> bool:
+        """Retain a standalone tap or self-sacrifice even if its outcomes are unavailable.
+
+        A printed activation with a shared condition, choice, target or second
+        payment needs a complete route. Unavailable die rows cannot change
+        the price on their header, but the activation remains incomplete.
+        """
+        if not isinstance(action, ac.ActivatedAbility) or (
+            action.source_clause
+            or action.choices
+            or action.targets
+            or action.conditions
+            or action.requires
+            or action.payments
+            or action.sacrifice_guards
+        ):
+            return False
+        cost = action.cost.as_cost()
+        if not (cost.tap or cost.sacrifice_self) or cost != Cost(
+            mana=cost.mana, tap=cost.tap, sacrifice_self=cost.sacrifice_self
+        ):
+            return False
+        rows = roll_ranges(self.lines, action.line)
+        # Missing result evidence can also hide a prerequisite to activation.
+        # Veto these headers even when the declaration omitted the restriction.
+        source = ' '.join(self.lines[i - 1].casefold() for i in (action.line, *rows))
+        if any(
+            word in source for word in ('target', 'activate only', 'activate this ability only', 'activate it only')
+        ):
+            return False
+        return bool(action.effects) and all(
+            not (e.after or e.requires or e.mode or e.payment or e.check)
+            and (e.line or action.line) in {action.line, *rows}
+            and (isinstance(e, ev.MissingResult) or bool(rows))
+            for e in action.effects
+        )
+
     def prepare(self, a: ac.Ability) -> ac.Ability:
         from pipeline.transforms.strategy import direct_cost
         from pipeline.transforms.strategy.direct_participants import participants
 
         self.verified_offer = direct_cost.validate(a, self.lines[a.line - 1])
-        return self.verified_offer or participants(a)
+        return self.verified_offer or participants(a, self.lines[a.line - 1])
 
     def check_price(self, a: ac.Ability, paid: ac.Payment, cost: Cost) -> None:
         # Only the exact offer that supplied this selector owns its verified price.

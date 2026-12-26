@@ -24,6 +24,9 @@ sibling. Never omit a restriction to make an operation representable.
 
 - For "you and permanents you control", make two distinct assignments, a
   player and an object. For spells gaining abilities choose a spell subject.
+  For a target, read the noun immediately governed by "target". The trigger
+  and the target can be entirely different kinds of objects. Do not copy
+  the filter of a cost, trigger or previous slot to a new target.
   Preserve the exact keyword, lowercased with spaces replaced by hyphens.
   Check every repeated result for a distinct recipient, condition or effect.
 - Keep the relevant side explicit. A card in your graveyard or library
@@ -77,6 +80,19 @@ sibling. Never omit a restriction to make an operation representable.
   when a prior result must succeed, never for ordinary printed order.
   For "if you do", name the required result and use after with its ID,
   role action and via null. Select the affected participant separately.
+  If the amount is "that many" of an earlier result, use after to point
+  to that result even when its quantity is unknown. For a shuffle inside
+  an optional search use after with that search's result_id, even when
+  nothing is found. Distinct searches have separate IDs and dependencies.
+- "When you do" can create a separate trigger. Give the creating ability
+  an id and the observed result its own result_id. Use created_by on the
+  new ability and same_as on the matching trigger. For an ability named
+  entry whose sacrifice result is named paid, the new ability includes
+
+{"created_by":{"from":"entry","role":"action","via":null},"triggers":[{"match":{"event":"permanent-sacrificed","actor":"you","subject":"self","fragment":"","guards":[],"snapshot":"objects","origin":null,"ordinal":null,"token":null},"role":null,"same_as":{"from":"paid","role":null,"via":null}}]}
+
+  Use this only when that very result is observed. A scheduled upkeep
+  instead uses the corresponding step and the printed schedule.
 - Restrict an incoming Event at the trigger. For a result conditional on one
   of its participants use check on that participant. Keep the directed source
   and recipient of damage or attachment. A grant and use are distinct.

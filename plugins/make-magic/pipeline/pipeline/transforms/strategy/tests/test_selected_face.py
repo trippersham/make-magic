@@ -140,3 +140,27 @@ def test_only_explicit_face_mana_value_can_support_a_comparison() -> None:
     assert compile_fragment('mv=0')(face) is True
     assert face['oracle_id'] == 'card-id'
     assert 'card_faces' not in face
+
+
+@pytest.mark.parametrize('empty', [0, 1])
+def test_bulk_projection_keeps_a_known_empty_face_separate_from_a_missing_one(empty):
+    """A blank face owns zero lines. A missing text field cannot prove that."""
+    from pipeline.sources.scryfall_bulk import _project
+
+    source = structured()
+    faces = source['card_faces']
+    faces[empty]['oracle_text'] = ''
+    flat = _project(source)
+    lines = card_input(flat)['lines']
+    assert lines.count('//') == 1
+    for i, face in enumerate(faces):
+        selected = select_face(dict(flat, selected_face=face['name']), lines)
+        assert selected
+        owner, positions = selected
+        assert owner['name'] == face['name']
+        assert bool(positions) is (i != empty)
+        assert [lines[n - 1] for n in sorted(positions)] == [s for s in face['oracle_text'].splitlines() if s]
+
+    del faces[empty]['oracle_text']
+    missing = _project(source)
+    assert not select_face(dict(missing, selected_face=faces[0]['name']), card_input(missing)['lines'])

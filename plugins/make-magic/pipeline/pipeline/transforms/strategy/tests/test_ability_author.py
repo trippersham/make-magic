@@ -221,3 +221,72 @@ def test_prompt_cost_example_is_one_complete_executable_payment():
     cost = Cost.model_validate(example).as_cost()
     assert cost.mana and mana_symbols(cost.mana) == ['2', 'W/P']
     assert cost.tap and cost.additional is None
+
+
+def test_reflexive_prompt_names_both_the_action_and_its_result(monkeypatch):
+    """A creator alone must not authorize reactions to a different sacrifice."""
+    from pipeline.transforms.strategy.assets import load_assets
+    from pipeline.transforms.strategy.graph_observation import Selector, inspect_card
+    from pipeline.transforms.strategy.tests.test_ability_compiler import RESULT, TRIGGER, card, packet, ref, trigger
+    from pipeline.transforms.strategy.tests.test_trigger_links import record
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    clause = 'When you do, draw a card.'
+    land = card('Source', 'Land', f'When this land enters, sacrifice it. {clause}')
+    prompt = author.ability_prompt(author.card_input(land))
+    (links,) = [json.loads(row) for row in prompt.splitlines() if row.startswith('{"created_by":')]
+    sacrifice = dict(RESULT, event='permanent-sacrificed', subject=ref('self'), result_id='paid')
+    first = dict(
+        TRIGGER, id='entry', triggers=[trigger('land-enters-battlefield', subject='self')], effects=[sacrifice]
+    )
+    second = dict(TRIGGER, occurrence=2, source_clause=clause, effects=[EFFECT], **links)
+
+    def inspect(action):
+        return inspect_card(land, record(land, packet(first, action)), set(load_assets().events))
+
+    graph = inspect(second)
+    (prior,) = graph.select(Selector(0, 'permanent-sacrificed'))
+    (draw,) = graph.select(Selector(0, 'draw-a-card'))
+    assert graph.dependency_roles(draw) == {'trigger': (prior,)}
+    wrong = dict(second, triggers=[dict(links['triggers'][0], same_as=ref('entry'))])
+    assert not inspect(wrong).select(Selector(0, 'draw-a-card'))
+
+
+@pytest.mark.parametrize(
+    'price, selector',
+    [
+        ('{T}, Remove an age counter from this artifact and return it', 't:artifact'),
+        ('{2}, Return a land you control', 't:land'),
+        ('Return another creature you control', 't:creature'),
+        ('{T}, Return this Aura', 't:aura'),
+        ('Return this permanent', ''),
+        ('Return it', None),
+        ('Return two creatures you control', None),
+    ],
+)
+def test_return_price_grounding_is_the_filter_accepted_by_the_price_checker(price, selector):
+    from pipeline.transforms.strategy.card_rules import payment_bindings
+    from pipeline.transforms.strategy.token_rules import Cost
+
+    price += " to its owner's hand"
+    source = dict(SOURCE, oracle_text='Flying\n' + price + ': Draw a card.')
+    prompt = author.ability_prompt(author.card_input(source))
+    hints = [line for line in prompt.splitlines() if line.startswith('Return filters by activation line: ')]
+    if selector is None:
+        assert not hints
+        return
+    (line,) = hints
+    assert json.loads(line.split(': ', 1)[1]) == {'2': selector}
+    cost = Cost(
+        tap='{T}' in price,
+        mana='{2}' if '{2}' in price else None,
+        remove_counter='age' if 'Remove' in price else None,
+        return_permanent=selector,
+    )
+    assert payment_bindings(price, cost)
+    assert not payment_bindings(price, cost.model_copy(update={'return_permanent': 't:swamp'}))
+
+
+def test_return_effect_cannot_supply_grounding_for_an_activation_price():
+    data = author.card_input(dict(SOURCE, oracle_text="{T}: Return this creature to its owner's hand."))
+    assert 'Return filters by activation line' not in author.ability_prompt(data)

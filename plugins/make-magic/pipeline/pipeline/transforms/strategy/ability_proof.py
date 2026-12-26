@@ -365,6 +365,16 @@ def check_response(
             raise ValueError('Cite the original action and its protected targets')
 
 
+def _positive_counter_clause(quantity: str, label: str) -> bool:
+    """A named positive requirement can take a placement as supporting evidence."""
+    from pipeline.transforms.strategy.corpus_spells import _COUNTS
+
+    amount, _, rest = quantity.partition(' ')
+    if rest.removeprefix('or more ') not in (f'{label} counter on it', f'{label} counters on it'):
+        return False
+    return amount in ('a', 'an') or _COUNTS.get(amount, 0) > 0 or (amount.isdecimal() and bool(amount.strip('0')))
+
+
 def check_requirements(
     line: int,
     source_clause: str | None,
@@ -388,9 +398,31 @@ def check_requirements(
         return '"'.join(_printed(lines[n - 1]).split('"')[::2]).casefold()
 
     def cite(required: RequiredEvent, conditions: Sequence[str], source: str) -> None:
-        if required.window != 'this-turn':
-            raise ValueError('Only the shared counter-use rule can supply a holder requirement')
         clause = required.clause.casefold().removesuffix('.')
+        if required.window == 'on-holder':
+            # The endpoint denotes this source, never each beneficiary of
+            # a grant. Preserve the entire threshold as cited. A placement
+            # can contribute to it without proving any particular quantity.
+            from pipeline.transforms.strategy.fragments import _CARD_TYPES
+
+            (guard,) = required.endpoint.guards
+            label = guard.bind['counter_kind']
+            holder, _, quantity = clause.partition(' has ')
+            if (
+                required is not requires
+                or kind is not None
+                or trigger
+                or source_clause
+                or not source.startswith(clause + ', ')
+                or not holder.startswith('as long as this ')
+                or holder.removeprefix('as long as this ') not in _CARD_TYPES
+                or not isinstance(label, str)
+                or not label
+                or guard != Guard(bind={'counter_kind': label})
+                or not _positive_counter_clause(quantity, label)
+            ):
+                raise ValueError('Require one explicit counter condition on the static source')
+            return
         # A complete leading clause already carries the participant and filters.
         # Inside a sentence require the condition boundary to reject a clipped citation.
         before, found, after = source.partition(clause)

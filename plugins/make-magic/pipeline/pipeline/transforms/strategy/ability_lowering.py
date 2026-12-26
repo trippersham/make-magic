@@ -492,6 +492,16 @@ def lower(
                 value.destination,
             ):
                 raise ValueError('Graveyard return conflicts with the selected route')
+            if value.destination == 'exile':
+                # A price, quoted ability or unrelated exile cannot change
+                # the destination of a printed graveyard return.
+                commands = _commands(text, kind).replace(', ', '. ').split('. ')
+                if any('return ' in c and 'graveyard' in c for c in commands) or not any(
+                    {'exile', 'exiles'}.intersection(c.split())
+                    and ('graveyard' in c or 'exile that card' in c or 'exile it' in c)
+                    for c in commands
+                ):
+                    raise ValueError('An exit into exile needs a printed exile instruction')
             fields.update(origin='graveyard', destination=value.destination)
             extra['tapped'] = value.tapped
         if isinstance(value, ev.EntryResult):
@@ -551,7 +561,8 @@ def lower(
                 extra['quantity'] = value.quantity
         if isinstance(value, (ev.PlayResult, ev.RevealResult)):
             citation = _reveal_citation(value, kind, text) if isinstance(value, ev.RevealResult) else value
-            if permission := printed_permission(citation, text, kind):
+            library = all(s.receipt and s.fields.get('origin') == 'library' for s in suppliers)
+            if permission := printed_permission(citation, text, kind, from_library=library):
                 return PermissionEffect(output=None, permission=permission, **extra), ()
             if (
                 isinstance(value, ev.RevealResult)

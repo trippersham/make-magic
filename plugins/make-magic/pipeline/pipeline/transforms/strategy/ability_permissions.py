@@ -5,7 +5,7 @@ from typing import Self
 from pydantic import model_validator
 
 from pipeline.transforms.strategy.ability_events import PlayResult, RevealResult
-from pipeline.transforms.strategy.ability_participants import Object
+from pipeline.transforms.strategy.ability_participants import Object, Ref
 from pipeline.transforms.strategy.card_rules import Branch
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
@@ -107,18 +107,22 @@ def _check_named_reveal(value: RevealResult, body: str, kind: str) -> None:
         raise ValueError('Unverified top-library reveal command')
 
 
-def printed_permission(value: Permission, text: str, kind: str) -> Permission | None:
+def printed_permission(value: Permission, text: str, kind: str, *, from_library: bool = False) -> Permission | None:
     """CR 305.2. An allowance and a zone permission are separate from the actual play."""
     body = _printed(text).casefold().removesuffix('.')
     obj = value.subject
     allowance = isinstance(value, PlayResult) and (value.attribute or value.additional_plays)
     if not (allowance or value.from_top):
-        # A named card can already have moved from the library. A direct
-        # choice with missing evidence cannot stand in for a top card.
         words = body.split()
         if isinstance(value, PlayResult) and 'additional' in words and ' land' in body:
             raise ValueError('Missing additional play evidence')
-        direct_reveal = isinstance(value, RevealResult) and 'reveal the top ' in body
+        # An earlier selection can supply a card even after a move.
+        # Require a receipt for that library selection, even through a reference.
+        direct_reveal = isinstance(value, RevealResult) and (
+            'reveal the top ' in body
+            or 'from the top ' in body.partition('reveal ')[2].partition('.')[0]
+            or (isinstance(obj, Ref) and not from_library)
+        )
         if 'top' in words and 'library' in body and (kind == 'static' or isinstance(obj, Object) or direct_reveal):
             raise ValueError('Missing library position')
         return None

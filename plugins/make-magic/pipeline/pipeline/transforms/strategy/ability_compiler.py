@@ -244,7 +244,19 @@ def _cost(row: ac.Payment | ac.ActivatedAbility) -> dict[str, Any]:
         cost = cost.model_copy(update={'sacrifice_count': None})
     if cost.exile_count == 1:
         cost = cost.model_copy(update={'exile_count': None})
-    guards = [g.as_guard() for g in row.sacrifice_guards]
+    guards = []
+    for raw in row.sacrifice_guards:
+        guard = raw.as_guard()
+        # One fact must have the same spelling during price corroboration
+        # and traversal. Never collapse conflicting declarations.
+        aliases = {'of_chosen_type', 'has_chosen_type', 'chosen_type'}.intersection(guard.bind)
+        if aliases and guard.slot == 'object':
+            if len(aliases) != 1 or any(guard.bind[k] is not True for k in aliases):
+                raise ValueError('Conflicting chosen type on the sacrificed permanent')
+            terms = dict(guard.bind)
+            terms['chosen_type'] = terms.pop(aliases.pop())
+            guard = guard.model_copy(update={'bind': terms})
+        guards.append(guard)
     if cost.sacrifice_count == 2 and cost.sacrifice:
         # Both sacrifices must satisfy the selector with different objects.
         second = Guard(
@@ -255,6 +267,25 @@ def _cost(row: ac.Payment | ac.ActivatedAbility) -> dict[str, Any]:
         if second not in guards:
             guards.append(second)
     return {'cost': cost, 'sacrifice_guards': guards}
+
+
+def _outside_battlefield(body: str, conditions: list[str]) -> bool:
+    """An activated sacrifice must retain the source's own zone restriction."""
+    prefix = 'activate only if '
+    restriction = body.partition('"')[0].casefold().partition(prefix)[2].partition('.')[0]
+    if not restriction or ' or ' in restriction:
+        return False
+    locations = {
+        'this card is suspended',
+        'this card is in exile',
+        'this card is in your graveyard',
+        'this card is in your hand',
+    }
+    if locations.isdisjoint(restriction.split(' and ')):
+        return False
+    if not any(c.casefold().removesuffix('.') in (restriction, prefix + restriction) for c in conditions):
+        raise ValueError('Missing activation zone restriction')
+    return True
 
 
 def _instruction_cost(fields: dict[str, Any], bindings: PaymentBindings | None = None) -> dict[str, Any]:
@@ -522,6 +553,10 @@ class Routes(ABC):
         self.owners: dict[tuple[int, int], tuple[int, int]] = {}
         self.results = Counter(e.result_id for a in doc.abilities for e in a.effects if e.result_id)
 
+    def independent_price(self, action: ac.Ability) -> bool:
+        """Only a graph with independent payment ports can retain a resultless activation."""
+        return False
+
     def gap(self, line: int, reason: str) -> None:
         gap = ac.Gap(line=line, reason=reason)
         if gap not in self.gaps:
@@ -609,6 +644,10 @@ class Routes(ABC):
                     )
                 if bindings is None:
                     raise ValueError('Activation price does not match its source')
+            if bindings and cost.sacrifice and _outside_battlefield(body, a.conditions):
+                # An ability used from another zone cannot sacrifice its
+                # own source. Use the ordinary non-self assignment check.
+                bindings = bindings._replace(sacrifice_other=True)
             base.update(_instruction_cost(fields, bindings))
         if isinstance(a, ac.TriggeredAbility):
             if isinstance(entry, ac.Step):
@@ -877,6 +916,10 @@ class Routes(ABC):
                         exports[value.result_id] = [supply]
             except ValueError as error:
                 self.gap(n if n <= len(self.lines) else a.line, f'Effect {ordinal + 1}: {_reason(error)}')
+        if not effects and bindings is not None and self.independent_price(a):
+            # Route the verified header through normal payment checks. No
+            # result name, selection or derived outcome may escape this route.
+            append(Effect(output=None), Receipt(ability=index, route=route))
         if effects:
             self.commit(base, effects, receipts, bindings)
             self.evidence.update(receipts)

@@ -35,14 +35,49 @@ def _local_checks(effect: ev.Effect, targets: set[str]) -> ev.Effect:
     )
 
 
-def participants(ability: ac.Ability) -> ac.Ability:
+def _selected_creator(effect: ev.Effect, ability: ac.Ability, text: str) -> ev.Effect:
+    """Resolve a directly selected player without inventing a permanent or its controller."""
+    if not isinstance(effect, ev.TokenResult) or not isinstance(effect.subject, p.LinkedToken):
+        return effect
+    if not isinstance(ability, ac.Selecting) or len(ability.targets) != 1:
+        return effect
+    slot = ability.targets[0]
+    ref = effect.subject.controller
+    if (
+        not isinstance(slot, p.PlayerSelection)
+        or slot.id != ref.origin
+        or ref.role not in (None, 'subject')
+        or ref.via
+        or slot.minimum != 1
+        or slot.maximum != 1
+        or slot.distinct_from
+        or slot.guards
+        or slot.mode
+        or effect.mode
+        or effect.line not in (None, ability.line)
+    ):
+        return effect
+    # Corroborate the actor of creation itself. A different instruction
+    # targeting a player cannot assign control of a token to that player.
+    noun = {'opponent': 'opponent', 'either': 'player'}.get(slot.player)
+    source = (ability.source_clause or text).partition('"')[0].casefold().split()
+    if not noun or source.count('target') != 1 or source.count('creates') != 1:
+        return effect
+    start = source.index('target')
+    if source[start + 1 : start + 3] != [noun, 'creates']:
+        return effect
+    obj = p.Object.model_validate({**effect.subject.model_dump(), 'controller': slot.player})
+    return effect.model_copy(update={'subject': obj})
+
+
+def participants(ability: ac.Ability, text: str) -> ac.Ability:
     """Normalize only fully specified assignments. Retain source and result ordinals."""
     targets = (
         {s.id for s in ability.targets if isinstance(s, p.ObjectSelection) and s.zone == 'battlefield'}
         if isinstance(ability, ac.Selecting)
         else set()
     )
-    results = [_local_checks(e, targets) for e in ability.effects]
+    results = [_local_checks(_selected_creator(e, ability, text), targets) for e in ability.effects]
     updates: dict = {}
     if any(a is not b for a, b in zip(ability.effects, results, strict=True)):
         updates['effects'] = results

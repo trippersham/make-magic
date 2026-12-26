@@ -112,6 +112,21 @@ class Ability:
     payment_evidence: PaymentBindings | None = None
 
     @property
+    def exile_port(self) -> Endpoint | None:
+        """Observe a declared graveyard exit by destination without creating a second action."""
+        move = self.output
+        if (
+            not move
+            or move.event != 'recursion-from-graveyard'
+            or move.origin != 'graveyard'
+            or move.destination != 'exile'
+            or self.unresolved_actor
+        ):
+            return None
+        # Exile is implicit on this Event. Keep the source zone, object filter and actor.
+        return move.model_copy(update={'event': 'card-exiled', 'destination': None})
+
+    @property
     def printed_result(self) -> ability_events.Effect | None:
         if self.declaration is None or self.result_index is None:
             return None

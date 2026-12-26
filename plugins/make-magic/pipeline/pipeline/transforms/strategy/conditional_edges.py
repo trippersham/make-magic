@@ -1217,6 +1217,8 @@ def compile_graph(
             # Secondary ports describe the same action and retain its object and price.
             if direct and (alias := placement_alias(ref)):
                 supplies.append((ref, alias))
+            if direct and (exile := ref.exile_port):
+                supplies.append((ref, exile))
             if ref.output.event == 'search-library' and ref.output.subject == 'deck' and ref.output.origin == 'library':
                 supplies.append((ref, _searcher(ref.output)))
             if ref.output.event == 'mana-doubled':
@@ -1705,13 +1707,21 @@ def _selection(
 ) -> tuple[bool | None, bool]:
     """Return eligibility and whether every eligible alternative requires the trigger object."""
     source, out = path.source, path.producer
+    # A second Event for the same movement must re-use the original
+    # selection. Otherwise a named discard can exile an unrelated card.
+    if out.event == 'card-exiled' and out is not source.output and out == source.exile_port:
+        assert source.output
+        path = replace(path, producer=source.output)
+        out = source.output
     implicit = selected_result(rules, source, out, facts, objects) if rules and not path.targeting else True
     if (
         source.relation == 'same'
         and source.trigger
         and out == source.output
-        and receipts
-        and _result_key(source, source.branch) in receipts.selections
+        and (
+            (out.event == 'recursion-from-graveyard' and out.destination == 'exile')
+            or (receipts and _result_key(source, source.branch) in receipts.selections)
+        )
     ):
         # The receipt must also constrain direct paths when nobody supplies
         # the trigger in this deck. Later results inherit this same check.

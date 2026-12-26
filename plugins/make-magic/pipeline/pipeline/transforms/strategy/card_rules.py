@@ -558,16 +558,16 @@ class PaymentBindings(NamedTuple):
         return bool(self.discard_fragment or self.discard_hand or self.tap_count or self.variable_sacrifice)
 
 
-def _counter_holder(clause: str, name: str | None) -> str | None:
+def _counter_cost(clause: str) -> tuple[str, str] | None:
     """The typed cost removes one named counter from the holder (CR 122.1, 700.7)."""
     match = re.fullmatch(r'Remove an? ([\w+/\u2212-]+) counter from this ([\w-]+)', clause)
-    return match[2] if match and match[1] == name else None
+    return (match[1], match[2]) if match else None
 
 
-def _return_subject(clause: str, fragment: str | None, holder: str | None) -> Literal['self', 'deck', 'other'] | None:
+def _return_selection(clause: str, holder: str | None) -> tuple[str, Literal['self', 'deck', 'other']] | None:
     """Corroborate a typed return. Only a local antecedent can identify 'it'."""
     match = re.fullmatch(r"Return (.+) to its owner['\u2019]s hand", clause)
-    if not match or fragment is None:
+    if not match:
         return None
     obj = match[1]
     if obj == 'it':
@@ -580,11 +580,35 @@ def _return_subject(clause: str, fragment: str | None, holder: str | None) -> Li
     elif who != 'this':
         return None
     expected = '' if noun == 'permanent' else f't:{noun.casefold()}'
-    if not re.fullmatch(r'[\w-]+', noun) or fragment.casefold() != expected:
+    if not re.fullmatch(r'[\w-]+', noun):
         return None
-    if who == 'this':
-        return 'self'
-    return 'other' if who == 'another' else 'deck'
+    return expected, ('self' if who == 'this' else 'other' if who == 'another' else 'deck')
+
+
+def return_filters(lines: list[str]) -> dict[int, str]:
+    """Ground the wire selector with the same price parser that verifies the chosen holder.
+
+    This never supplies a payment. The author still has to identify the
+    activation and the verifier checks every component against the source.
+    """
+    from pipeline.transforms.strategy.fragments import _TYPES
+    from pipeline.transforms.strategy.mechanic_grounding import activation_price
+    from pipeline.transforms.strategy.payment_selectors import price_clauses
+
+    filters = {}
+    for number, line in enumerate(lines, 1):
+        price, colon, _ = line.rpartition(' | ')[2].partition('"')[0].partition(':')
+        if not colon or price.casefold().count('return ') != 1:
+            continue
+        for part in price_clauses(activation_price(price)):
+            first, joined, back = part.partition(' and return ')
+            prior = _counter_cost(first) if joined else None
+            if joined and not prior:
+                continue
+            choice = _return_selection('Return ' + back if joined else first, prior[1] if prior else None)
+            if choice and (not choice[0] or choice[0][2:] in _TYPES):
+                filters[number] = choice[0]
+    return filters
 
 
 def _price_corroborated(price: str, cost: Cost | None) -> bool:
@@ -610,6 +634,7 @@ def payment_bindings(
     from pipeline.transforms.strategy.payment_selectors import (
         cards_match,
         discard_selector,
+        price_clauses,
         sacrifice_matches,
         tap_matches,
         unattach_matches,
@@ -641,14 +666,15 @@ def payment_bindings(
         )
     remaining = set(cost.model_dump(exclude_defaults=True)) - {'sacrifice_token'}
     bindings = PaymentBindings()
-    for clause in price.split(', '):
+    for clause in price_clauses(price):
         # An antecedent cannot cross a comma or an intervening payment.
         part, joined, tail = clause.partition(' and return ')
         holder = None
         if part.startswith('Remove '):
-            holder = _counter_holder(part, cost.remove_counter)
-            if not holder or 'remove_counter' not in remaining:
+            counter = _counter_cost(part)
+            if not counter or counter[0] != cost.remove_counter or 'remove_counter' not in remaining:
                 return None
+            holder = counter[1]
             remaining.remove('remove_counter')
             bindings = bindings._replace(counter_on_self=True)
             if not joined:
@@ -728,10 +754,10 @@ def payment_bindings(
             if pair:
                 part = f"Return a {pair[1]} you control to its owner's hand"
                 bindings = bindings._replace(return_count=2)
-            subject = _return_subject(part, cost.return_permanent, holder)
-            if not subject:
+            selection = _return_selection(part, holder)
+            if not selection or cost.return_permanent is None or cost.return_permanent.casefold() != selection[0]:
                 return None
-            bindings = bindings._replace(returned=subject)
+            bindings = bindings._replace(returned=selection[1])
             field = 'return_permanent'
         else:
             return None

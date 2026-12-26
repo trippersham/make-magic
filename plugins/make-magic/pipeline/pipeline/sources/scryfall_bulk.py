@@ -115,8 +115,15 @@ def _dfc_oracle_text(card: dict[str, Any]) -> str | None:
     faces = card.get('card_faces')
     if not faces:
         return None
-    parts = [f.get('oracle_text', '') for f in faces if f.get('oracle_text')]
-    return '\n//\n'.join(parts) if parts else None
+    # Even an explicitly blank face owns its position. Omitting its
+    # separator loses the source of every line on the other face.
+    parts = [face.get('oracle_text') for face in faces]
+    if all(isinstance(part, str) for part in parts):
+        return '\n//\n'.join(parts)
+    # Preserve available text, but leave the boundary unresolved when
+    # any face is missing its text. No face may assume those lines.
+    known = [part for part in parts if part]
+    return '\n//\n'.join(known) if known else None
 
 
 def _project(card: dict[str, Any]) -> dict[str, Any]:

@@ -6,7 +6,19 @@ alternatives and quantities cannot silently broaden that fragment.
 
 import re
 
+from pipeline.transforms.strategy.fragments import _TYPES
 from pipeline.transforms.strategy.token_rules import Cost
+
+
+def price_clauses(price: str) -> list[str]:
+    """Keep bare type terms with their sacrifice until the selector checks the full list."""
+    clauses: list[str] = []
+    for part in price.split(', '):
+        if clauses and clauses[-1].startswith('Sacrifice ') and part.removeprefix('or ').casefold() in _TYPES:
+            clauses[-1] += ', ' + part
+        else:
+            clauses.append(part)
+    return clauses
 
 
 def _number(word: str) -> int | None:
@@ -66,14 +78,23 @@ def sacrifice_matches(phrase: str, cost: Cost) -> bool:
     if cost.sacrifice_count == 2 and (not cost.sacrifice or token is not None):
         return False
     if 'or' in words:
-        # One object may satisfy either arm. Do not reinterpret a conjunction,
+        # One object may satisfy any arm. Do not reinterpret a conjunction,
         # a token qualifier on just one arm, or a mixed pair as a union.
-        if len(words) != 3 or words[1] != 'or' or token is not None or cost.sacrifice_count not in (None, 1):
+        if token is not None or cost.sacrifice_count not in (None, 1):
+            return False
+        if ', or ' in noun:
+            first, _, last = noun.partition(', or ')
+            choices = [*first.split(', '), last]
+            if len(choices) < 3 or not all(term in _TYPES for term in choices):
+                return False
+        elif len(words) == 3 and words[1] == 'or':
+            choices = [words[0], words[2]]
+        else:
             return False
         fragment = cost.sacrifice.casefold()
         if fragment.startswith('(') and fragment.endswith(')'):
             fragment = fragment[1:-1]
-        return sorted(fragment.split(' or ')) == sorted(['t:' + words[0], 't:' + words[2]])
+        return sorted(fragment.split(' or ')) == sorted('t:' + word for word in choices)
     return _types(words, cost.sacrifice)
 
 
@@ -88,8 +109,6 @@ def cards_match(phrase: str, count: int | None, fragment: str | None) -> bool:
 
 def discard_selector(clause: str) -> str | None:
     """Translate a corroborated single-type declaration into an executable filter."""
-    from pipeline.transforms.strategy.fragments import _TYPES
-
     noun = _quantity(clause.removeprefix('Discard '), 1)
     if not noun or not noun.endswith(' card'):
         return None

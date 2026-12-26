@@ -106,6 +106,9 @@ def _review[T: (Branch, Ability)](
         if ignored is not None and number not in by_line and number not in ignored:
             continue
         outputs = {b.output.event for b in by_line[number] if b.output}
+        exits = sum(isinstance(b, Ability) and b.exile_port is not None for b in by_line[number])
+        if exits:
+            outputs.add('card-exiled')
         outputs.update(b.property_name for b in by_line[number] if b.property_name)
         body = re.sub(r'\([^()]*\)', '', text.lower()).strip()
         # A quoted token ability has its own coverage check. Do not demand
@@ -115,6 +118,10 @@ def _review[T: (Branch, Ability)](
                 for line in branch.token_card.lines:
                     body = body.replace(f'"{line.lower()}"', '')
         partial, conflict = review_outputs(body, outputs)
+        if exits:
+            # A second view of a move is still only one printed operation.
+            direct = sum(bool(b.output and b.output.event == 'card-exiled') for b in by_line[number])
+            partial |= len(re.findall(r'\bexiles? (?=\w)', body)) > direct + exits
         price, colon, _ = text.rpartition(' | ')[2].partition(' (')[0].partition('"')[0].partition(':')
         if colon and 'Discard this card' in price:
             partial |= any(

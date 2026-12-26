@@ -501,3 +501,22 @@ def test_variable_price_preserves_x_without_choosing_a_count():
             SAC, {'actor': 'you', 'object': 'one', **extra}, {'one': {'type_line': 'Artifact — Treasure'}}
         )
         assert obs.check(selected.output, holder=None, producer=True) is want
+
+
+@pytest.mark.parametrize('spelling', ['of_chosen_type', 'chosen_type', 'has_chosen_type'])
+def test_type_eligibility_uses_one_binding_name_and_needs_positive_evidence(spelling):
+    from pipeline.transforms.strategy.event_evidence import Observation
+
+    source = card('Offer', 'Enchantment', 'Sacrifice a creature of the chosen type: Draw a card.')
+
+    def read(*guards):
+        action = dict(activation(Cost(sacrifice='t:creature'), DRAW), sacrifice_guards=list(guards))
+        return deck((source, packet(action)))
+
+    explicit = selector_guard(spelling, True)
+    (paid,) = read(explicit).select(Selector(0, SAC))
+    assert paid.output
+    for facts, expected in [({}, None), ({'chosen_type': True}, True), ({'chosen_type': False}, False)]:
+        event = Observation(SAC, {'actor': 'you', 'object': 'body', **facts}, {'body': {'type_line': 'Creature'}})
+        assert event.check(paid.output, holder=None, producer=True) is expected
+    assert not read(explicit, selector_guard('chosen_type', False)).select(Selector(0, SAC))

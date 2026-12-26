@@ -17,7 +17,7 @@ from typing import Any
 
 from pipeline.transforms.strategy import ability_contract, machine_vocab
 from pipeline.transforms.strategy.assets import load_assets
-from pipeline.transforms.strategy.card_rules import Extraction
+from pipeline.transforms.strategy.card_rules import Extraction, return_filters
 from pipeline.transforms.strategy.corpus_rules import event_kinds
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
 from pipeline.transforms.strategy.graph_builder import direct_enabled
@@ -89,6 +89,12 @@ def fresh(record: CardRecord, data: dict) -> bool:
 def ability_prompt(data: dict[str, Any]) -> str:
     """Supply grounding separately from the provider-enforced response shape."""
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
+    if returns := return_filters(data['lines']):
+        rules += (
+            '\nFor return_permanent use the printed type filter below, including when returning this card. '
+            'The cost verifier binds the holder. Never use a role name as a filter.'
+            '\nReturn filters by activation line: ' + json.dumps(returns, separators=(',', ':'))
+        )
     scope = json.dumps(grounding(data), ensure_ascii=False, separators=(',', ':'))
     tokens = ', '.join(sorted(definitions()))
     source = json.dumps(data, ensure_ascii=False)
