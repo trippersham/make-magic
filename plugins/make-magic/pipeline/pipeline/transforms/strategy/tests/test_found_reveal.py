@@ -1,0 +1,182 @@
+"""A reveal during a search must use the selected card and the searching player."""
+
+import pytest
+
+from pipeline.transforms.strategy.graph_observation import Selector, observe
+from pipeline.transforms.strategy.tests.test_ability_compiler import (
+    OBJ,
+    RESULT,
+    SPELL,
+    TRIGGER,
+    card,
+    packet,
+    ref,
+    trigger,
+    watcher,
+)
+from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+
+def _search(actor):
+    player = {'kind': 'player', 'player': actor, 'guards': []}
+    return dict(
+        RESULT,
+        event='search-library',
+        subject=player,
+        library_owner=player,
+        found=dict(OBJ, zone='library', fragment='t:land', destination='hand'),
+        maximum=1,
+        result_id='pick',
+    )
+
+
+REVEAL = dict(RESULT, event='card-revealed', subject=ref('pick', 'found'), from_top=None)
+COMMAND = 'Search your library for a land card, reveal it, put it into your hand, then shuffle.'
+
+
+@pytest.mark.parametrize('builder', ['direct', 'reader'])
+@pytest.mark.parametrize(
+    'actor,text',
+    [
+        ('you', COMMAND),
+        ('you', 'You gain 1 life. ' + COMMAND),
+        (
+            'opponent',
+            'An opponent searches their library for a land card, reveals it, puts it into their hand, then shuffles.',
+        ),
+    ],
+)
+def test_only_the_searcher_reveals_the_found_card_before_it_moves(monkeypatch, builder, actor, text):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    find = _search(actor)
+    shuffle = dict(RESULT, event='library-shuffled', subject=find['subject'])
+    doc = packet(dict(SPELL, moves_library=True, effects=[find, REVEAL, shuffle]))
+    source = card('Seek', 'Sorcery', text)
+    for side in ('you', 'opponent'):
+        view = deck(
+            (source, doc),
+            watcher('card-revealed', actor=side, origin='library'),
+            (card('Field', 'Land'), packet()),
+            (card('Stone', 'Artifact'), packet()),
+        )
+        assert not view.gaps
+        (selection,) = view.select(Selector(0, 'search-library', subject='deck'))
+        reveal = Selector(0, 'card-revealed', origin='library')
+        (shown,) = view.select(reveal)
+        assert view.dependencies(shown) == (selection,)
+        draw = Selector(1, 'draw-a-card')
+        assert observe(view, reveal, draw, participant=3).status == 'incompatible'
+        expected = 'supported' if actor == side else 'incompatible'
+        assert observe(view, reveal, draw, participant=2).status == expected
+        assert shown.output and shown.output.actor == actor
+
+
+@pytest.mark.parametrize('subject', [ref('missing', 'found'), ref('pick'), ref('pick', 'action')])
+def test_reveal_needs_the_named_found_role(monkeypatch, subject):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    effects = [_search('you'), dict(REVEAL, subject=subject)]
+    view = deck((card('Seek', 'Sorcery', COMMAND), packet(dict(SPELL, moves_library=True, effects=effects))))
+    assert view.gaps and view.select(Selector(0, 'search-library'))
+    assert not view.select(Selector(0, 'card-revealed'))
+
+
+def test_an_independent_reveal_keeps_its_own_actor_and_the_search_filter(monkeypatch):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    text = 'Search your library for a land card. An opponent reveals it. Put it into your hand.'
+    guard = {
+        'slot': 'object',
+        'fragment': '',
+        'bind': [{'fact': 'actor', 'op': 'eq', 'value': 'opponent'}],
+        'snapshot': 'objects',
+        'mv_above': None,
+    }
+    effects = [_search('you'), dict(REVEAL, guards=[guard])]
+    source = card('Seek', 'Sorcery', text), packet(dict(SPELL, moves_library=True, effects=effects))
+    for side in ('you', 'opponent'):
+        view = deck(source, watcher('card-revealed', actor=side), (card('Field', 'Land'), packet()))
+        assert not view.gaps
+        result = observe(view, Selector(0, 'card-revealed'), Selector(1, 'draw-a-card'), participant=2)
+        assert result.status == ('supported' if side == 'opponent' else 'incompatible')
+
+
+@pytest.mark.parametrize(
+    'header',
+    [
+        'When this creature enters',
+        'Whenever this creature enters',
+        'When this creature enters the battlefield',
+        'When this artifact creature enters',
+        'When this creature enters or attacks',
+    ],
+)
+@pytest.mark.parametrize(
+    'event,subject,confirmed',
+    [
+        ('creature-enters-battlefield', 'self', True),
+        ('permanent-enters-battlefield', 'self', True),
+        ('permanent-returned', 'self', False),
+        ('creature-enters-battlefield', 'other', False),
+    ],
+)
+def test_entry_search_only_corroborates_the_revealer_on_its_own_route(monkeypatch, header, event, subject, confirmed):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    text = (
+        f'{header}, you may search your library for up to two land cards, '
+        'reveal them, put them into your hand, then shuffle.'
+    )
+    find = dict(_search('you'), maximum=2)
+    effects = [find, REVEAL, dict(RESULT, event='library-shuffled', subject=ref('you'))]
+    route = trigger(event, subject=subject)
+    if event == 'permanent-returned':
+        route['match']['destination'] = None
+    doc = packet(dict(TRIGGER, moves_library=True, triggers=[route], effects=effects))
+    view = deck((card('Guide', 'Creature', text), doc))
+    assert view.select(Selector(0, 'search-library'))
+    (shown,) = view.select(Selector(0, 'card-revealed'))
+    assert shown.output and shown.output.actor == ('you' if confirmed else 'either')
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        'Search your library for a land card and have an opponent look at it and reveal it.',
+        'Search your library for a land card. An opponent reveals it.',
+        'Search your library for a land card, reveal it, then reveal a card from your hand.',
+        'Creatures have "{T}: Search your library for a land card, reveal it, then shuffle."',
+    ],
+)
+def test_a_found_card_alone_does_not_establish_who_reveals_it(monkeypatch, text):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    source = card('Study', 'Sorcery', text)
+    doc = packet(dict(SPELL, moves_library=True, effects=[_search('you'), REVEAL]))
+    view = deck((source, doc))
+    assert not view.select(Selector(0, 'card-revealed', actor='you'))
+
+
+@pytest.mark.parametrize(
+    'route,header,confirmed',
+    [
+        (trigger('upkeep-begins', subject='player'), 'At the beginning of your upkeep, if you control a land', True),
+        (
+            trigger('upkeep-begins', subject='player', actor='opponent'),
+            'At the beginning of your upkeep, if you control a land',
+            False,
+        ),
+        (trigger('creature-enters-battlefield', subject='self'), 'When this creature enters, draw a card. Then', False),
+        (
+            trigger('creature-enters-battlefield', subject='self'),
+            'When this creature enters, draw a card. When it dies',
+            False,
+        ),
+    ],
+)
+def test_search_must_belong_to_the_same_triggered_instruction(monkeypatch, route, header, confirmed):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    text = f'{header}, you may {COMMAND.lower()}'
+    effects = [_search('you'), REVEAL, dict(RESULT, event='library-shuffled', subject=ref('you'))]
+    doc = packet(dict(TRIGGER, moves_library=True, triggers=[route], effects=effects))
+    view = deck((card('Guide', 'Creature', text), doc))
+    (search,) = view.select(Selector(0, 'search-library'))
+    (shown,) = view.select(Selector(0, 'card-revealed'))
+    assert view.dependencies(shown) == (search,)
+    assert shown.output and shown.output.actor == ('you' if confirmed else 'either')

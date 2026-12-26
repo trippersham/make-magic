@@ -227,3 +227,50 @@ def test_observed_attachment_keeps_the_event_participant(role, via):
         )
         assert event.check(draw.trigger, holder='c', producer=False) is want
     assert not linked(dict(link, same_as=ref('missing', via=via)))
+
+
+@pytest.mark.parametrize('event', ['power-toughness-changed', 'permanent-destroyed'])
+def test_target_condition_restricts_only_the_effect_that_cites_it(event):
+    text = "Tap target creature. If it's an artifact, " + (
+        'destroy it.' if event == 'permanent-destroyed' else 'it gets +1/+1 until end of turn.'
+    )
+    source = card('Test', 'Instant', text)
+
+    def read(name, *, slot='object'):
+        eff = dict(
+            RESULT,
+            event=event,
+            subject=ref('body'),
+            check=[
+                {
+                    'participant': ref(name),
+                    'guard': dict(SOURCE, slot=slot, fragment='t:artifact', snapshot='resolution'),
+                }
+            ],
+        )
+        tap = dict(RESULT, event='became-tapped', subject=ref('body'))
+        return inspect(source, dict(SPELL, targets=[CREATURE], effects=[tap, eff]))
+
+    snap = read('body')
+    (target,) = snap.select(Selector(0, 'became-target'))
+    (unconditional,) = snap.select(Selector(0, 'became-tapped'))
+    (dependent,) = snap.select(Selector(0, event))
+    assert snap.dependencies(dependent) == (target,)
+
+    def permitted(edge, kind: str | None):
+        port = edge.output
+        assert port
+        obs = Observation(
+            port.event,
+            {'object': 'body', 'origin': 'battlefield'},
+            {'body': {'type_line': 'Creature'}},
+            resolution={'body': {'type_line': kind}} if kind else None,
+        )
+        return obs.check(port, holder='spell', producer=True)
+
+    assert permitted(dependent, 'Artifact Creature')
+    assert permitted(dependent, 'Creature') is False
+    assert permitted(dependent, None) is None
+    assert permitted(unconditional, 'Creature')
+    assert not read('other').select(Selector(0, event))
+    assert not read('body', slot='player').select(Selector(0, event))

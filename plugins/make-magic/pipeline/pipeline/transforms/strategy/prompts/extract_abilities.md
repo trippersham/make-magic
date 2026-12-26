@@ -10,6 +10,31 @@ unsupported reason, or an ignored entry. Ignore flavor and reminder text with
 no separate operation. Preserve a supported result beside an unsupported
 sibling. Never omit a restriction to make an operation representable.
 
+## Read the complete instruction before producing any keys
+
+- Enumerate the alternatives in each trigger, including clauses separated
+  by commas or "or". Preserve every distinct Event. For example, "Whenever
+  an opponent attacks you or casts a spell" has two triggers on one ability,
+  creature-attacks and spell-cast. Tie each response to its actual cause.
+- Read the noun receiving each effect. "Each creature you control" receives
+  damage, counters or abilities as a creature. You control it. The receiving
+  subject or damage recipient is this object, narrowed further as printed.
+
+{"kind":"object","zone":"battlefield","destination":null,"controller":"you","token":null,"fragment":"t:creature","guards":[],"snapshot":"objects"}
+
+- For "you and permanents you control", make two distinct assignments, a
+  player and an object. For spells gaining abilities choose a spell subject.
+  Preserve the exact keyword, lowercased with spaces replaced by hyphens.
+  Check every repeated result for a distinct recipient, condition or effect.
+- Keep the relevant side explicit. A card in your graveyard or library
+  uses the selector for your side. An unrestricted graveyard uses either.
+  "This land enters tapped" modifies its own land-enters-battlefield
+  (subject self, actor you) and has the corresponding tapped entry result.
+- Keep all supported operations even when a sibling needs a separate
+  unavailable result. Mark that specific result unavailable, with its
+  source line. Do not declare an entire recognized instruction unsupported.
+  Never invent a different Event as a substitute for an unavailable one.
+
 ## Abilities
 
 - Group results of one ability. Use occurrence 1 unless there are several
@@ -20,7 +45,14 @@ sibling. Never omit a restriction to make an operation representable.
   alternative triggers together. A static property or replacement is static.
 - Costs have false for absent flags and null for absent optional values.
   Use an empty fragment for an unrestricted selection. Never invent a cost.
-  Use payments for contingent costs and refer to them on dependent results.
+  Preserve every printed mana symbol including hybrid and Phyrexian symbols
+  verbatim in mana. Tap, sacrifice and other parts of the same activation
+  share the same cost. The additional expression inside a cost is reserved
+  for a complete symbolic payment, never one component. For {2}{W/P}, {T}
+
+{"mana":"{2}{W/P}","tap":true,"tap_permanent":null,"remove_counter":null,"exile_self_from_hand":false,"exile_self_from_graveyard":false,"exile_from_graveyard":null,"exile_from_hand":null,"unattach":null,"return_permanent":null,"sacrifice_count":null,"exile_count":null,"loyalty":null,"crew_power":null,"sacrifice_self":false,"discard":false,"sacrifice_token":null,"sacrifice":null,"life":null,"additional":null}
+
+- Use payments for contingent costs and refer to them on dependent results.
   Keep modal choices separate from costs. Keep thresholds as conditions.
 - For prior Events cite the full condition verbatim in both conditions and
   requires. Preserve the actual trigger. Never turn an input into an output.
@@ -43,6 +75,8 @@ sibling. Never omit a restriction to make an operation representable.
   result. Use via only for an actual relationship such as the owner.
   Give a result a name only when another operation uses it. Use after only
   when a prior result must succeed, never for ordinary printed order.
+  For "if you do", name the required result and use after with its ID,
+  role action and via null. Select the affected participant separately.
 - Restrict an incoming Event at the trigger. For a result conditional on one
   of its participants use check on that participant. Keep the directed source
   and recipient of damage or attachment. A grant and use are distinct.
@@ -56,6 +90,8 @@ sibling. Never omit a restriction to make an operation representable.
 - Discard selects a card in hand. Graveyard is its implicit destination.
   Preserve a separately printed replacement as a separate operation.
 - Write intrinsic card filters as simple Scryfall fragments such as t:creature.
+  For any permanent use the complete union
+  (t:artifact or t:battle or t:creature or t:enchantment or t:land or t:planeswalker).
   Keep controller, zone, participant and token restrictions separate. Use
   snapshot objects unless the text checks at resolution. Never infer controller
   from ownership. Use either for an unrestricted actor.
@@ -105,9 +141,15 @@ sibling. Never omit a restriction to make an operation representable.
   Use subject {"from":"self","role":null,"via":null} for all intrinsic mana
   production, including triggers. A mana trigger using the type the triggering
   object produced uses produced-type. Put the observed producer in triggers.
+- For restricted mana include the complete spending sentence verbatim on
+  the mana result as well as its spell_filter. Preserve any separately
+  unsupported effect as unavailable.
 - A varying count, threshold, duration, or retained mana restriction goes in
   conditions verbatim. Leave unknown quantity null. A dynamic count alone does
-  not prevent recording a result. Set moves_library to true for movement to
+  not prevent recording a result. For an amount based on a payment such
+  as the sacrificed creature’s power, preserve the expression verbatim in
+  conditions and use null quantity. Never invent a result ID for a cost.
+  Set moves_library to true for movement to
   or from the library in the cost or result and false when there is none.
 - A positive prerequisite in requires describes a separate occurrence
   explicitly required earlier this turn. A scale ("for each"), quantity

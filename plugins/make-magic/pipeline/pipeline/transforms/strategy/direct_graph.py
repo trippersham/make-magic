@@ -18,7 +18,13 @@ from pipeline.transforms.strategy import (
     corpus_rules,
     earthbend,
 )
-from pipeline.transforms.strategy.ability_compiler import Receipt, Routes, continuation_lines, validate_citations
+from pipeline.transforms.strategy.ability_compiler import (
+    Receipt,
+    Routes,
+    continuation_lines,
+    simple_mana,
+    validate_citations,
+)
 from pipeline.transforms.strategy.ability_permissions import PermissionEffect
 from pipeline.transforms.strategy.ability_proof import (
     check_scope,
@@ -504,6 +510,48 @@ class _Graph(Routes):
         self.actions[key] = action
         self.edges.extend(pending)
 
+    def _independent_mana(self, edge: Ability) -> bool:
+        """Match one proven production and its citations. Never interpret the gap reason."""
+        from pipeline.transforms.strategy.branch_coverage import _EFFECTS
+        from pipeline.transforms.strategy.payment_selectors import _quantity, _types
+        from pipeline.transforms.strategy.result_table import _ROLL
+
+        a = edge.declaration
+        if not a or a.source_clause or a.line != edge.line or not (e := simple_mana(a, edge.printed_result)):
+            return False
+        if e.quantity != 1 or sum(isinstance(r, ev.ManaResult) for r in a.effects) != 1:
+            return False
+        command = corpus_rules._printed(edge.evidence).partition(': ')[2]
+        add = 'Add one mana of any color' if e.symbol == 'any-color' else f'Add {{{e.symbol}}}'
+        first, _, rest = command.partition('. ')
+        if not rest or '.' in rest.removesuffix('.'):
+            return False
+        if e.spell_filter:
+            # A printed filter must account for every type in the cited restriction.
+            prefix = 'Spend this mana only to cast '
+            if first != add or e.conditions != [rest] or not rest.startswith(prefix):
+                return False
+            scope = rest.removeprefix(prefix).removesuffix('.').partition(', and that spell ')[0]
+            noun = _quantity(scope, 1)
+            return bool(noun and noun.endswith(' spell') and _types(noun.split()[:-1], e.spell_filter))
+        # Quoting a scaling or replacement clause cannot establish that
+        # exactly one mana of the declared kind is available.
+        if e.conditions and not (e.symbol == 'any-color' and e.conditions == ["in your commander's color identity"]):
+            return False
+        if first != ' '.join([add, *e.conditions]):
+            return False
+        # Require a whole separate command or the exact citation of a dependent trigger.
+        if any(p.fullmatch(rest.removesuffix('.').casefold()) for p in (_ROLL, *_EFFECTS.values())):
+            return any(isinstance(r, ev.MissingResult) for r in a.effects)
+        return rest.startswith('When ') and any(
+            isinstance(other, ac.TriggeredAbility)
+            and other.line == a.line
+            and other.source_clause == rest
+            and other.created_by
+            and other.created_by.origin == a.id
+            for other in self.doc.abilities
+        )
+
     def finish(self) -> tuple[list[Ability], set[int]]:
         """A surviving result can only refer to other surviving results, in source order."""
         gaps = {g.line for g in self.gaps}
@@ -531,6 +579,8 @@ class _Graph(Routes):
                 gaps.add(e.line)
             receipt = self.evidence.get(e.branch)
             if receipt and e.declaration:
+                if e.line in gaps and e.production and self._independent_mana(e):
+                    partial.add(e.branch)
                 triggers = self.partial_triggers.get(receipt.ability)
                 if (triggers and all(g in triggers for g in self.gaps if g.line == e.declaration.line)) or (
                     e.mode and e.ability_line == e.declaration.line and independent_mode(e.declaration, self.lines)

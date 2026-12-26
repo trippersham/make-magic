@@ -9,6 +9,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy import bindings
+from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
 
@@ -125,19 +126,23 @@ class Guard(Closed):
         rules = {b.fact: b.value if b.op == 'eq' else {b.op: b.value} for b in self.bind}
         if len(rules) != len(self.bind):
             raise ValueError('Only one comparison per fact is allowed in a guard')
-        return bindings.Guard.model_validate({**self.model_dump(exclude={'bind'}), 'bind': rules})
+        return bindings.Guard.model_validate(
+            {**self.model_dump(exclude={'bind'}), 'fragment': object_fragment(self.fragment), 'bind': rules}
+        )
 
 
 Guards = Annotated[list[Guard], Field(max_length=8)]
 
 
-class Filter(Closed):
+class Filter[K](Closed):
+    """Choose the participant before describing which members qualify."""
+
+    kind: K
     fragment: Fragment
     guards: Guards
 
 
-class _Object[Origin: Zone | None, Destination: Zone | None](Filter):
-    kind: Literal['object']
+class _Object[Origin: Zone | None, Destination: Zone | None](Filter[Literal['object']]):
     zone: Origin
     destination: Destination
     token: bool | None
@@ -160,8 +165,7 @@ class Player(Closed):
     guards: Guards
 
 
-class _Spell(Filter):
-    kind: Literal['spell']
+class _Spell(Filter[Literal['spell']]):
     zone: Zone | None
 
 
@@ -169,8 +173,7 @@ class Spell(_Spell):
     controller: Side | None
 
 
-class AbilityParticipant(Filter):
-    kind: Literal['ability']
+class AbilityParticipant(Filter[Literal['ability']]):
     controller: Side | None
 
 
@@ -191,20 +194,20 @@ class _ControlledSelection(Selection):
     controller: Side | PlayerRef | None
 
 
-class ObjectSelection(_Object, _ControlledSelection):
+class ObjectSelection(_ControlledSelection, _Object):
     pass
 
 
-class PlayerSelection(Player, Selection):
+class PlayerSelection(Selection, Player):
     pass
 
 
-class SpellSelection(_Spell, _ControlledSelection):
+class SpellSelection(_ControlledSelection, _Spell):
     pass
 
 
-class AbilitySelection(Filter, _ControlledSelection):
-    kind: Literal['ability']
+class AbilitySelection(_ControlledSelection, Filter[Literal['ability']]):
+    pass
 
 
 class MixedTarget(Closed):

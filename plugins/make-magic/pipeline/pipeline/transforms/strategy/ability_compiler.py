@@ -344,7 +344,8 @@ def _custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
     return fields, TokenSpec(name=token.name, lines=token.lines, keywords=token.keywords, instructions=rows)
 
 
-def _grant(row: ac.Ability, lines: list[str]) -> Mana:
+def simple_mana(row: ac.Ability, e: ev.Effect | None) -> ev.ManaResult | None:
+    """Identify a self-contained mana result. The caller must verify its price and conditions."""
     if (
         not isinstance(row, ac.ActivatedAbility)
         or row.targets
@@ -353,12 +354,7 @@ def _grant(row: ac.Ability, lines: list[str]) -> Mana:
         or row.requires
         or row.conditions
         or row.sacrifice_guards
-        or len(row.effects) != 1
-    ):
-        raise ValueError('Unsupported granted action')
-    e = row.effects[0]
-    if (
-        not isinstance(e, ev.ManaResult)
+        or not isinstance(e, ev.ManaResult)
         or not isinstance(e.subject, p.Ref)
         or e.subject.origin != 'self'
         or e.subject.via
@@ -366,12 +362,20 @@ def _grant(row: ac.Ability, lines: list[str]) -> Mana:
         or e.guards
         or e.after
         or e.check
-        or e.conditions
         or e.requires
         or e.mode
         or e.payment
         or e.quantity not in (None, 1)
     ):
+        return None
+    return e
+
+
+def _grant(row: ac.Ability, lines: list[str]) -> Mana:
+    if not isinstance(row, ac.ActivatedAbility) or len(row.effects) != 1:
+        raise ValueError('Unsupported granted action')
+    e = simple_mana(row, row.effects[0])
+    if not e or e.conditions:
         raise ValueError('Unsupported granted result')
     from pipeline.transforms.strategy.ability_proof import activation_source
 
@@ -930,6 +934,44 @@ class Routes(ABC):
                     )
             yield i, group[0][1].model_copy(update={'effects': effects, 'conditions': [], 'additional': prices[0]})
 
+    def _custom_token(self, creation: ac.TokenCreation) -> tuple[dict, TokenSpec]:
+        """Check each maker citation before sharing a normalized definition."""
+        from pipeline.transforms.strategy.token_evidence import quoted, repeated_keyword, verify_identity
+
+        token = creation.token
+        if not token.lines:
+            return self.custom(token)
+        uses = {
+            e.line or a.line
+            for a in self.doc.abilities
+            for e in a.effects
+            if isinstance(e, ev.TokenResult) and e.definition == creation.definition
+        }
+        if any(n > len(self.lines) for n in uses):
+            return self.custom(token)
+        citations = {self.lines[n - 1] for n in uses}
+        if repeated_keyword(token, citations):
+            verify_identity(token, citations)
+            return self.custom(token.model_copy(update={'lines': []}))
+        try:
+            fields, spec = self.custom(token)
+        except ValueError:
+            # Keep the source declaration intact. A failed holder contributes
+            # no local edges, even if one payment or result compiled alone.
+            spec = quoted(token, citations)
+            fields, _ = self.custom(token.model_copy(update={'abilities': []}))
+        else:
+            if spec.has_actions:
+                return fields, spec
+            try:
+                spec = quoted(token, citations)
+            except ValueError:
+                return fields, spec
+        verify_identity(token, citations)
+        for n in sorted(uses):
+            self.gap(n, 'Unsupported action on the created token')
+        return fields, spec
+
     def visit(self) -> None:
         """Resolve source identity and participant scope once, in declaration order."""
         identities = Counter((a.line, a.source_clause, a.occurrence) for a in self.doc.abilities)
@@ -937,7 +979,7 @@ class Routes(ABC):
         for t in self.doc.tokens:
             if token_names[t.definition] == 1:
                 try:
-                    self.tokens[t.definition] = self.custom(t.token)
+                    self.tokens[t.definition] = self._custom_token(t)
                 except ValueError:
                     # The using result will report a missing token on its maker's line.
                     continue

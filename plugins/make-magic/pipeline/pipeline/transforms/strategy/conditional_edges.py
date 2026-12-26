@@ -41,6 +41,7 @@ from pipeline.transforms.strategy.enablement import Enablement, counter_goal, en
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
 from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
+from pipeline.transforms.strategy.fragments import PERMANENT as _PERMANENT
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
@@ -72,7 +73,6 @@ _NATIVE_EVENTS = {
     'creature-attacks': 't:creature',
     'spell-cast': '-t:land',
 }
-_PERMANENT = '(t:land or t:creature or t:artifact or t:enchantment or t:battle or t:planeswalker)'
 _FACE_DOWN = ('card-cloaked', 'card-manifested')
 _EVENT_TYPES = {
     **_NATIVE_EVENTS,

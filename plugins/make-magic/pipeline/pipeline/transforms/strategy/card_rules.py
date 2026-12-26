@@ -741,7 +741,9 @@ def payment_bindings(
     return None if remaining else bindings
 
 
-def _independent_result(b: Branch | Ability, source: str, modern: bool, *, paid: bool) -> bool:
+def _independent_result(
+    b: Branch | Ability, source: str, modern: bool, *, paid: bool, verified_mana: bool = False
+) -> bool:
     """Decide whether a branch can survive a gap on its own line."""
     from pipeline.transforms.strategy.branch_coverage import conditional_investigate
 
@@ -752,7 +754,12 @@ def _independent_result(b: Branch | Ability, source: str, modern: bool, *, paid:
         # Only the compiler can produce this receipt, after verifying the
         # entire standalone keyword, including any printed payment.
         return modern and (b.keyword_rule == 'cycling' or bool(b.source_clause))
-    if b.production and b.kind not in ('triggered', 'delayed', 'spell'):
+    # A corroborated direct result still needs the activation price check below.
+    if (
+        b.production
+        and b.kind not in ('triggered', 'delayed', 'spell')
+        and not (b.kind == 'activated' and verified_mana)
+    ):
         return False
     if b.mana:
         return False
@@ -864,7 +871,11 @@ def _supported[T: (Branch, Ability)](
         # before projection. Only an archive can lack the compiler receipt.
         price = b.payment if isinstance(b, Branch) else b.payment_id[1] if b.payment_id else None
         return _independent_result(
-            b, lines[b.line - 1], independent_effects, paid=price is not None and price in verified
+            b,
+            lines[b.line - 1],
+            independent_effects,
+            paid=price is not None and price in verified,
+            verified_mana=not isinstance(b, Branch) and partial(b),
         )
 
     return [b for b in edges if supported(b)]

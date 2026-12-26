@@ -175,3 +175,49 @@ def test_incompatible_contract_requires_explicit_refresh_and_preserves_rollback(
     assert backend.calls == 3
     assert [p.read_bytes() for p in (path.parent / 'superseded').iterdir()] == [saved]
     assert load_store(tmp_path).cards == current
+
+
+def test_prompt_exemplars_distinguish_the_recipient_from_its_controller():
+    """Every embedded participant example must remain executable by the current contract."""
+    from pipeline.transforms.strategy import ability_participants as participants
+    from pipeline.transforms.strategy.fragments import compile_fragment
+
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    examples = [json.loads(row) for row in prompt.splitlines() if row.startswith('{"kind":"object"')]
+    assert examples
+    subject = participants.Object.model_validate(examples[0])
+    assert subject.controller == 'you' and subject.zone == 'battlefield'
+    select = compile_fragment(subject.fragment)
+    assert select({'type_line': 'Artifact Creature — Construct'}) is True
+    assert select({'type_line': 'Artifact'}) is False
+
+
+def test_wire_selects_participant_kind_before_the_fields_specific_to_it():
+    from pipeline.transforms.strategy.ability_contract import Extraction
+
+    definitions = Extraction.model_json_schema()['$defs']
+    participants = {
+        name: list(spec['properties'])
+        for name, spec in definitions.items()
+        if spec.get('properties', {}).get('kind', {}).get('const') in {'player', 'object', 'spell', 'ability'}
+    }
+    assert {
+        'Player',
+        'Object',
+        'Spell',
+        'AbilityParticipant',
+        'ObjectSelection',
+        'DiscardObject',
+    } <= participants.keys()
+    assert all(keys[0] == 'kind' for keys in participants.values()), participants
+
+
+def test_prompt_cost_example_is_one_complete_executable_payment():
+    from pipeline.transforms.strategy.ability_contract import Cost
+    from pipeline.transforms.strategy.casting_costs import mana_symbols
+
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    (example,) = [json.loads(row) for row in prompt.splitlines() if row.startswith('{"mana":')]
+    cost = Cost.model_validate(example).as_cost()
+    assert cost.mana and mana_symbols(cost.mana) == ['2', 'W/P']
+    assert cost.tap and cost.additional is None

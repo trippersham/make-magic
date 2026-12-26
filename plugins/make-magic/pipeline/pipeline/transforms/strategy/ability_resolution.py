@@ -13,7 +13,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, RESULT_ZONE, Endpoint
-from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
 
 
 def _require_token(fields: dict[str, Any]) -> None:
@@ -222,7 +222,8 @@ def participant(
     guards = [g.as_guard() for g in value.guards]
     if isinstance(value, (p.Player, p.PlayerSelection)):
         return Supply('player', {'subject': 'player', 'actor': value.player, 'fragment': '', 'guards': guards})
-    compile_fragment(value.fragment)
+    fragment = object_fragment(value.fragment) if isinstance(value, (p.Object, p.ObjectSelection)) else value.fragment
+    compile_fragment(fragment)
     controller = value.controller
     if isinstance(controller, p.Ref):
         if (
@@ -238,7 +239,7 @@ def participant(
     fields: dict[str, Any] = {
         'subject': 'deck',
         'actor': controller or 'either',
-        'fragment': value.fragment,
+        'fragment': fragment,
         'guards': guards,
     }
     if isinstance(value, (p.Object, p.ObjectSelection)):

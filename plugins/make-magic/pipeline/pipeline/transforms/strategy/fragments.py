@@ -22,6 +22,7 @@ _Predicate = Callable[[_Subject], bool | None]
 
 # A typo in a negated term would admit every subject. Limit the vocabulary
 # to known type terms, including the same offline catalog as tribe resolution.
+PERMANENT = '(t:land or t:creature or t:artifact or t:enchantment or t:battle or t:planeswalker)'
 _CARD_TYPES = {
     'artifact',
     'battle',
@@ -185,6 +186,23 @@ def _tokens(text: str) -> deque[str]:
             raise ValueError('Missing space between fragment terms')
         tokens.append(match[0].lower())
     return tokens
+
+
+def object_fragment(text: str) -> str:
+    """Expand card-type shorthand on a selected object or an observed Event.
+
+    A permanent is a union of card types. Keep the printed declaration intact.
+    Parse terms with the same lexer so quoted names and negative filters cannot
+    turn into a different predicate. This covers permanent spell observations. Casting permissions verify
+    their own domain.
+    """
+    if 'permanent' not in text.lower() or len(text) > 400:
+        return text
+    terms = _tokens(text)
+    aliases = {'t:permanent', 'is:permanent'}
+    if aliases.isdisjoint(terms):
+        return text
+    return ' '.join(PERMANENT if term in aliases else term for term in terms)
 
 
 @lru_cache

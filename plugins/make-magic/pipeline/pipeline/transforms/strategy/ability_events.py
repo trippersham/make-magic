@@ -34,6 +34,7 @@ from pipeline.transforms.strategy.ability_participants import (
     Text,
     Zone,
 )
+from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.mana_rules import Symbol
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
@@ -230,9 +231,10 @@ class _Observation(Closed):
     ordinal: Line | None
 
     def as_endpoint(self) -> card_rules.Endpoint:
-        return card_rules.Endpoint.model_validate(
-            {**self.model_dump(exclude={'guards'}), 'guards': [g.as_guard() for g in self.guards]}
-        )
+        fields = self.model_dump(exclude={'guards'})
+        if 'fragment' in fields:
+            fields['fragment'] = object_fragment(fields['fragment'])
+        return card_rules.Endpoint.model_validate({**fields, 'guards': [g.as_guard() for g in self.guards]})
 
 
 class _Match[Origin: Zone | None](_Observation, _Selector[Origin]):

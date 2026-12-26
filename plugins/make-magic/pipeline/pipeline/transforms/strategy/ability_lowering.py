@@ -9,7 +9,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_permissions import PermissionEffect, printed_permission
 from pipeline.transforms.strategy.ability_resolution import PlayerLink, Scope, participant
 from pipeline.transforms.strategy.bindings import Guard
-from pipeline.transforms.strategy.card_rules import Endpoint, RedirectToSource
+from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, Endpoint, RedirectToSource
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.instructions import Effect
@@ -156,6 +156,85 @@ def _search(value: ev.SearchResult, scope: Scope) -> dict:
             raise ValueError('A search with a battlefield destination needs a named selection')
         obj.fields.pop('destination')
     return {**obj.fields, 'actor': actor.fields['actor']}
+
+
+def _commands(text: str, kind: str) -> str:
+    """Check the opening instructions of a single, unquoted ability."""
+    body = _printed(text).casefold().removesuffix('.')
+    if '"' in body:
+        return ''
+    if kind == 'triggered':
+        body = body.partition(', ')[2]
+    elif kind == 'activated':
+        body = body.partition(': ')[2]
+    return body
+
+
+def _reveal_citation(value: ev.RevealResult, kind: str, text: str) -> ev.RevealResult:
+    """Check equivalent citations without changing the declaration or its output.
+
+    A named top reveal must pass the complete own-library command check.
+    Its explicit actor stays on the output. Adjacent parts of a symbolic
+    quantity must reproduce the exact printed command together.
+    """
+    obj = value.subject
+    if not value.from_top or not value.result_id or not isinstance(obj, p.Object) or kind == 'static':
+        return value
+    conditions = value.conditions
+    command = 'reveal the top x cards of your library'
+    if (
+        len(conditions) == 2
+        and conditions[0].casefold() == command
+        and conditions[1].casefold().startswith('where x is ')
+    ):
+        conditions = [', '.join(conditions)]
+    if (
+        obj.controller == 'you'
+        and len(conditions) == 1
+        and conditions[0].casefold().startswith(command + ', where x is ')
+        and conditions[0].casefold().removesuffix('.') == _commands(text, kind).partition('. ')[0]
+    ):
+        obj = obj.model_copy(update={'controller': None})
+    return value.model_copy(update={'subject': obj, 'conditions': conditions})
+
+
+def _searcher_reveals(actor: str, text: str, scope: Scope, kind: str) -> bool:
+    """Corroborate a single reveal within the search command.
+
+    The found role identifies the card. A separate instruction to reveal
+    that card can have a different actor.
+    """
+    body = _printed(text).casefold()
+    if '"' in body or body.count('search') != 1 or body.count('reveal') != 1:
+        return False
+    if actor == 'you':
+        search, reveal = r'(?:you may )?search your library', 'reveal'
+    elif actor == 'opponent':
+        search, reveal = r'(?:an|target) opponent searches their library', 'reveals'
+    else:
+        return False
+    command = rf'{search} for ([^.,:;]+)(?:, | and ){reveal} (?:it|them|those cards)'
+    if kind == 'triggered':
+        # Use the resolved route, independent of the wording of its header.
+        triggers = scope.names.get('trigger', [])
+        if len(triggers) != 1:
+            return False
+        trigger = triggers[0]
+        header, _, body = body.partition(', ')
+        if not header or '.' in header:
+            return False
+        if trigger.event == 'upkeep-begins' and trigger.kind == 'player':
+            # The player must also be the explicitly named optional searcher.
+            if trigger.fields['actor'] != actor or actor != 'you':
+                return False
+            command = rf'if [^.,:;]+, (?=you may ){command}'
+        elif trigger.event not in BATTLEFIELD_ENTRY_EVENTS or trigger.fields['subject'] != 'self':
+            return False
+        match = re.fullmatch(rf'{command}(?:, [^.:;]+)?\.?', body)
+    else:
+        match = re.search(rf'(?:^|[.:] ){command}\b', body)
+    # Another coordinated command can introduce its own acting player.
+    return bool(match and ' and ' not in match[1])
 
 
 def _found_controller(actor: str, guards: list[Guard], text: str) -> str:
@@ -471,8 +550,17 @@ def lower(
             elif event not in ('discard', 'scry'):
                 extra['quantity'] = value.quantity
         if isinstance(value, (ev.PlayResult, ev.RevealResult)):
-            if permission := printed_permission(value, text, kind):
+            citation = _reveal_citation(value, kind, text) if isinstance(value, ev.RevealResult) else value
+            if permission := printed_permission(citation, text, kind):
                 return PermissionEffect(output=None, permission=permission, **extra), ()
+            if (
+                isinstance(value, ev.RevealResult)
+                and not guards
+                and len(suppliers) == 1
+                and suppliers[0].role == 'found'
+                and _searcher_reveals(suppliers[0].fields['actor'], text, scope, kind)
+            ):
+                fields['actor'] = suppliers[0].fields['actor']
             if isinstance(value, ev.PlayResult) and value.actor:
                 if fields['actor'] not in ('either', value.actor):
                     raise ValueError('Conflicting play controller')
