@@ -449,6 +449,7 @@ def lower(
         return _response(value, scope, extra), ()
     event = value.event
     guards = [g.as_guard() for g in value.guards]
+    fields: dict[str, Any]
     origins: tuple[str, ...] = ()
     dealer: tuple[str, ...] = ()
     if isinstance(value, ev.TokenResult):
@@ -474,6 +475,18 @@ def lower(
                 raise ValueError('Unsupported restriction on a token selection')
             return Effect(rule=value.rule, output=None, **extra), ()
         fields = _creation(value, custom, extra, player_link)
+    elif (
+        isinstance(value, ev.ObjectResult)
+        and event in ('permanent-returned', 'permanent-destroyed')
+        and isinstance(value.subject, p.Ref)
+        and scope.damage_source(value.subject)
+    ):
+        # The damage recipient stays on the trigger. Only an incoming damage
+        # witness can bind the permanent, including when a spell chose it.
+        fields = {'subject': 'deck', 'actor': 'either', 'fragment': '', 'origin': 'battlefield'}
+        if event == 'permanent-returned':
+            fields['destination'] = 'hand'
+        guards.append(Guard(bind={'object': '$dealer'}))
     elif isinstance(value, ev.SearchResult):
         fields = _search(value, scope, player_link)
     elif isinstance(

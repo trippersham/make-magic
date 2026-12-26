@@ -95,6 +95,15 @@ def _controlled_by_attack_destination(slot: p.Slot | p.Participant) -> bool:
     )
 
 
+def _damage_guard(guard: Guard) -> Guard:
+    """Keep the action's source distinct from the object dealing damage."""
+    if guard.slot == 'source':
+        return guard.model_copy(update={'slot': 'dealer'})
+    if guard == Guard(slot='recipient', bind={'kind': 'player'}):
+        return Guard(bind={'victim_type': 'player'})
+    return guard
+
+
 def _damage_source(port: Endpoint, *, attached: bool) -> Endpoint:
     """Route a damage predicate through its recipient while binding the actual dealer.
 
@@ -119,9 +128,11 @@ def _damage_source(port: Endpoint, *, attached: bool) -> Endpoint:
     if port.subject == 'self':
         bindings['dealer'] = '$listener'
     guards = [Guard(slot='dealer', fragment=port.fragment, snapshot=port.snapshot, bind=bindings)]
+    # Keep the recipient before source restrictions in published evidence,
+    # regardless of the order in which the author supplied the two roles.
     if player:
-        guards.append(Guard(bind={'victim_type': 'player'}))
-    guards.extend(g.model_copy(update={'slot': 'dealer'}) for g in port.guards if g.slot == 'source')
+        guards.append(_damage_guard(recipient))
+    guards.extend(_damage_guard(g) for g in port.guards if g.slot == 'source')
     return Endpoint(event=port.event, actor='either', subject='player' if player else 'any', fragment='', guards=guards)
 
 
@@ -198,7 +209,7 @@ def qualified_trigger(
     if damage:
         # A third party can cause another object to deal damage. The graph
         # reserves source for that third party and dealer for the object.
-        guards = [g.model_copy(update={'slot': 'dealer'}) if g.slot == 'source' else g for g in port.guards]
+        guards = [_damage_guard(g) for g in port.guards]
     elif (
         port.event == 'creature-attacks'
         and port.actor == 'you'
@@ -313,6 +324,13 @@ class Scope:
         if any(v.kind not in kinds for v in values):
             raise ValueError('Reference cannot supply the required participant kind')
         return values
+
+    def damage_source(self, ref: p.Ref) -> bool:
+        """Only a damage trigger can supply this secondary object."""
+        if ref.origin != 'trigger' or ref.role != 'source' or ref.via:
+            return False
+        options = self.names.get('trigger', [])
+        return len(options) == 1 and options[0].event in _DAMAGE and options[0].role == 'recipient'
 
     def selectors(self, ref: p.Ref) -> tuple[str, ...]:
         """Return the original selecting ports for each alternative, with mode and row checks."""
