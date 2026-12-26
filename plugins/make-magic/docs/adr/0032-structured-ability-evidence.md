@@ -97,11 +97,16 @@ unknown. Zero is a known quantity. One valid assignment proves possibility.
 Ruling out all options requires a complete pool. An absent match in a
 partial deck search cannot prove that a mandatory choice was impossible.
 
-Use native typed comparisons for relationships and supported query
-fragments for printed characteristics. An immediate cause comparison
-includes the ability and its holder. Removing the cause leaves its
-comparison unknown. Leave game frequency and likely choices to later
-analysis.
+Bind typed operands in the graph. Keep supported Scryfall fragments for
+printed characteristics. Evaluate relationships with [CEL predicates](../../pipeline/pipeline/transforms/strategy/cel_predicates.py)
+owned by the pipeline. Inference supplies structured declarations only.
+Traversal retains the witnesses and their provenance.
+
+An immediate cause comparison includes the ability and its holder.
+Removing the cause leaves its comparison unknown. Preserve exact numeric
+ordering and distinguish missing evidence from a failed evaluation.
+A CEL error must surface explicitly. Leave game frequency and likely
+choices to later analysis.
 
 ### Replacement on an occurrence
 

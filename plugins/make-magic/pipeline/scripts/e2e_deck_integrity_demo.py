@@ -7,6 +7,7 @@
 # ]
 # [tool.uv]
 # exclude-newer = "2026-06-08T00:00:00Z"
+# exclude-newer-package = { cel-expr-python = "2026-11-08T00:00:00Z" }
 # [tool.uv.sources]
 # make-magic-pipeline = { path = "..", editable = true }
 # ///

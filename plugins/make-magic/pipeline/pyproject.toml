@@ -17,6 +17,7 @@ classifiers = [
 ]
 dependencies = [
     "beautifulsoup4>=4.12",
+    "cel-expr-python==0.1.4",
     "duckdb>=1.1",
     "httpx>=0.27",
     "jsonschema>=4.23",
@@ -42,6 +43,8 @@ Issues = "https://github.com/trippersham/make-magic/issues"
 [tool.uv]
 # Match the existing plugin scripts' reproducibility pin.
 exclude-newer = "2026-06-08T00:00:00Z"
+# CEL is pinned separately so the existing dependency cutoff stays in force.
+exclude-newer-package = { cel-expr-python = "2026-11-08T00:00:00Z" }
 
 [build-system]
 requires = ["hatchling"]

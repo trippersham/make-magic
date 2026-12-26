@@ -212,6 +212,8 @@ def test_mixed_group_preserves_combined_count_and_each_result_alternative(monkey
     assert graph.participants(object_edge, assignment, uses={(0, 'recipient'): ('a',)}).possible is True
     assert graph.participants(player_edge, assignment, uses={(0, 'recipient'): ('p1',)}).possible is True
     assert graph.participants(object_edge, assignment, uses={(0, 'recipient'): ('p1',)}).possible is False
+    players = {'chosen': (Member('p1', 'player'), Member('p2', 'player'))}
+    assert graph.participants(object_edge, players, uses={(0, 'recipient'): ()}).possible is False
 
 
 def test_object_selector_cannot_observe_a_player_only_assignment(monkeypatch):
@@ -325,3 +327,30 @@ def test_invalid_named_controller_cannot_supply_a_result(monkeypatch, problem):
     )
     view = deck((card('Choice', 'Instant', 'Choose a player. Untap a creature they control.'), doc))
     assert view.gaps and not view.select(Selector(0, 'untap'))
+
+
+def test_partial_identities_retain_known_cardinality_and_result_kind(monkeypatch):
+    graph, edge = built(monkeypatch, named(count={'kind': 'each'}))
+    unknown = replace(A, identity=None)
+
+    def assign(group, pool):
+        return graph.participants(
+            edge, {'chosen': group}, pools={'chosen': CandidatePool(pool, complete=True)}
+        ).possible
+
+    assert assign((unknown,), (A, B)) is False
+    assert assign((unknown,), ()) is False
+    assert assign((unknown,), (A,)) is None
+    assert assign((), ()) is True
+    graph, edge = built(monkeypatch, named())
+    assert graph.participants(edge, {'chosen': (unknown,)}, uses={(0, 'subject'): ('a',)}).possible is None
+
+
+@pytest.mark.parametrize('limit', [2**53, 2**1024])
+def test_budget_never_rounds_or_overflows_before_comparison(monkeypatch, limit):
+    slot = named(count={'kind': 'total-mana-value', 'maximum': limit, 'snapshot': 'resolution'})
+    graph, edge = built(monkeypatch, slot)
+    a = replace(A, resolution={'cmc': limit})
+    b = replace(B, resolution={'cmc': 1.0})
+    assert graph.participants(edge, {'chosen': (a, b)}).possible is False
+    assert graph.participants(edge, {'chosen': (a, replace(b, resolution={'cmc': 0.0}))}).possible is True

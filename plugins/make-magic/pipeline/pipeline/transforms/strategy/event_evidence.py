@@ -237,7 +237,7 @@ class Observation:
         """Return True only when all predicates hold on the same subject."""
         if port.event != self.event:
             return False
-        from pipeline.transforms.strategy.native_predicates import compare_values
+        from pipeline.transforms.strategy.cel_predicates import compare_values
         from pipeline.transforms.strategy.typed_guards import PredicateContext
 
         facts = {**self.facts, 'listener': holder}
@@ -248,7 +248,11 @@ class Observation:
             player = facts.get('victim_type') == 'player'
             if facts.get('victim_type') and player != (port.subject == 'player'):
                 return False
-            if port.amount is not None and facts.get('amount', port.amount) != port.amount:
+            if (
+                port.amount is not None
+                and 'amount' in facts
+                and compare_values('eq', facts['amount'], port.amount, strict=True) is not True
+            ):
                 return False
         if origin := _ORIGIN.get(self.event):
             if facts.get('origin') not in (None, origin):
@@ -281,8 +285,11 @@ class Observation:
         results: list[bool | None] = []
         if port.subject in ('self', 'other'):
             owner = facts.get('source') if producer else holder
-            known = all(isinstance(v, str) and v.strip() for v in (obj, owner))
-            results.append((obj == owner) == (port.subject == 'self') if known else None)
+            results.append(
+                compare_values('eq' if port.subject == 'self' else 'ne', obj, owner)
+                if isinstance(obj, str) and isinstance(owner, str)
+                else None
+            )
         for key, required in (
             ('actor', port.actor),
             ('origin', port.origin),

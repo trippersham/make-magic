@@ -6,6 +6,7 @@ only that binding; it cannot search other cards, actions or snapshots for a valu
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from pipeline.transforms.strategy.native_predicates import Operator, compare_values, number
+from pipeline.transforms.strategy.cel_predicates import Operator, compare_values, number
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.event_evidence import SourceAbilityId
@@ -173,7 +174,7 @@ def evaluate(predicate: Predicate, context: PredicateContext) -> bool | None:
     if left is None or right is None:
         return None
     if isinstance(predicate, CauseComparison):
-        return left != right if predicate.op == 'ne' else left == right
+        return compare_values(predicate.op, json.dumps(left), json.dumps(right))
     return compare_values(predicate.op, left, right)
 
 

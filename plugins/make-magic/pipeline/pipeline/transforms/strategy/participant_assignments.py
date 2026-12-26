@@ -7,16 +7,19 @@ or turns the size of a deck search into an exhaustive set of game objects.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Literal
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
+from pipeline.transforms.strategy.cel_predicates import compare_values, covers, disjoint, if_possible, number
+from pipeline.transforms.strategy.cel_predicates import conjunction as _all
+from pipeline.transforms.strategy.cel_predicates import disjunction as _any
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
-from pipeline.transforms.strategy.native_predicates import compare_values, number
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 if TYPE_CHECKING:
@@ -61,20 +64,12 @@ class AssignmentResult:
     reasons: tuple[str, ...] = ()
 
 
-def _all(values: Sequence[bool | None]) -> bool | None:
-    return False if False in values else None if None in values else True
-
-
-def _any(values: Sequence[bool | None]) -> bool | None:
-    return True if True in values else None if None in values else False
-
-
 def _side(wanted: p.Side | None, actual: str | None, actor: str | None) -> bool | None:
     if wanted in (None, 'either'):
         return True
     if not actual or not actor or actual == 'either' or actor == 'either':
         return None
-    return (actual == actor) if wanted == 'you' else (actual != actor)
+    return compare_values('eq' if wanted == 'you' else 'ne', actual, actor)
 
 
 def _member_card(graph: CompiledGraph, member: Member) -> dict:
@@ -199,8 +194,9 @@ def _count(
             values.append(value if number(value) and value >= 0 else None)
         if limit is None:
             return None
-        known = sum(value for value in values if value is not None)
-        accepted = compare_values('lte', known, limit)
+        # Preserve the exact sum before comparing it with the integral budget.
+        known = sum((Fraction(value) for value in values if value is not None), Fraction())
+        accepted = compare_values('lte', known.numerator, limit * known.denominator)
         if accepted is False:
             return False
         return None if None in values else accepted
@@ -212,21 +208,15 @@ def _count(
             return None
         return compare_values('eq' if count.kind == 'exact' else 'lte', size, wanted)
     if isinstance(count, p.PossibleCount):
-        if size > count.amount:
-            return False
-        if size == count.amount:
-            return True
-        if pool and len(pool.members) > size:
-            return False
-        if not pool or not pool.complete:
-            return None
-        return size == min(count.amount, len(pool.members))
+        return if_possible(size, count.amount, len(pool.members) if pool else 0, complete=bool(pool and pool.complete))
     if count.kind == 'any':
         return True
     # Each known eligible member is required, even if the search is incomplete.
-    if pool and any(m.identity not in {s.identity for s in selected} for m in pool.members):
-        return False
-    return True if pool and pool.complete else None
+    if pool is None:
+        return None
+    return _all(
+        [covers((s.identity for s in selected), (m.identity for m in pool.members)), True if pool.complete else None]
+    )
 
 
 def named_participant(slot: p.Declaration) -> p.NamedParticipant:
@@ -441,8 +431,9 @@ def evaluate_participants(
             )
             if len({m.identity for m in pool.members}) != len(pool.members):
                 raise ValueError('Candidate pool repeats an occurrence identity')
-            if pool.complete and any(m.identity not in {c.identity for c in pool.members} for m in selected):
-                tests.append(False)
+            if pool.complete:
+                tests.append(compare_values('lte', len(selected), len(pool.members)))
+                tests.append(covers((c.identity for c in pool.members), ids))
         tests.append(_group_count(decl, selected, pool, scalars, graph, context, assignments))
         printed = edge.printed_result
         role = 'recipient' if isinstance(printed, (ev.DamageResult, ev.AttachmentResult)) else 'subject'
@@ -461,17 +452,15 @@ def evaluate_participants(
                 else 'object'
             )
             proposed = (uses or {}).get((edge.result_index, role)) if edge.result_index is not None else None
+            # An empty use cannot make a player-only group supply an object edge.
+            members = [m.identity for m in selected if m.kind == expected]
+            if selected:
+                tests.append(bool(members))
             if proposed is not None:
-                tests.append(
-                    all(any(m.identity == identity and m.kind == expected for m in selected) for identity in proposed)
-                )
-            elif selected:
-                # One projected result can operate on one domain of a mixed group.
-                # The count and shared identity still belong to the whole group.
-                tests.append(any(member.kind == expected for member in selected))
+                tests.append(covers(members, proposed))
         for other in decl.distinct_from:
             if other == 'self':
-                tests.extend(m.identity != edge.object_id if m.identity is not None else None for m in selected)
+                tests.extend(compare_values('ne', m.identity, edge.object_id) for m in selected)
             elif other == 'trigger' and edge.trigger:
                 observed = context.trigger.facts.get('object') if context and context.trigger else None
                 tests.extend(compare_values('ne', m.identity, observed) for m in selected)
@@ -481,7 +470,7 @@ def evaluate_participants(
                 tests.append(None)
             else:
                 excluded = [m.identity for m in assignments[other]]
-                tests.append(None if None in ids or None in excluded else not (set(ids) & set(excluded)))
+                tests.append(disjoint(ids, excluded))
         results[name] = _all(tests)
         if results[name] is not True:
             reasons.append(f'Participant {name} is {"incompatible" if results[name] is False else "unresolved"}')
@@ -499,11 +488,10 @@ def evaluate_participants(
             role_tests.append(None)
             continue
         selected = assignments.get(ref.origin)
-        if selected is None or any(m.identity is None for m in selected):
+        if selected is None:
             role_tests.append(None)
         else:
-            eligible_ids = {m.identity for m in selected}
-            role_tests.append(all(identity in eligible_ids for identity in proposed))
+            role_tests.append(covers((m.identity for m in selected), proposed))
     role_tests.extend(_attachment_uses(graph, action, slots, assignments, uses or {}, context))
     if _all(role_tests) is not True:
         reasons.append(

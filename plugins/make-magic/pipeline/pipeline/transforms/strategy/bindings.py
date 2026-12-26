@@ -1,31 +1,22 @@
 """Evaluate participant facts and card characteristics on one Event occurrence."""
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
+from pipeline.transforms.strategy.cel_predicates import Operator, compare_values, disjunction
+from pipeline.transforms.strategy.cel_predicates import conjunction as conjunction
+from pipeline.transforms.strategy.cel_predicates import number as _number
 from pipeline.transforms.strategy.fragments import compile_fragment
-from pipeline.transforms.strategy.native_predicates import compare_values
-from pipeline.transforms.strategy.native_predicates import number as _number
 from pipeline.transforms.strategy.typed_guards import Predicate, PredicateContext, evaluate
 
+_OPERATORS: dict[str, Operator] = {'eq': 'eq', 'ne': 'ne', 'min': 'gte', 'max': 'lte'}
 _NAME = r'[a-z][a-z0-9_]*'
 _Role = Annotated[str, Field(pattern=f'^{_NAME}$')]
 type _Scalar = str | bool | int | float
 type _Rule = _Scalar | dict[Literal['eq', 'ne', 'min', 'max', 'in'], _Scalar | list[_Scalar]]
-
-
-def conjunction(values: Iterable[bool | None]) -> bool | None:
-    """A contradiction blocks even if another condition lacks evidence."""
-    result: bool | None = True
-    for value in values:
-        if value is False:
-            return False
-        if value is None:
-            result = None
-    return result
 
 
 def _fact(facts: Mapping[str, Any], role: str) -> _Scalar | None:
@@ -65,25 +56,17 @@ def _validate_rule(rule: _Rule) -> _Rule:
     return rule
 
 
-def _compare(facts: Mapping[str, Any], role: str, rule: _Rule) -> bool | None:
-    """Only a positive match settles membership when an alternative is unknown."""
-    op, expected = _comparison(rule)
-    if op == 'in':
-        result: bool | None = False
-        for item in expected:
-            match = _compare(facts, role, item)
-            if match is True:
-                return True
-            if match is None:
-                result = None
-        return result
+def _bound_test(facts: Mapping[str, Any], role: str, rule: _Rule) -> bool | None:
+    """Resolve the wire references before passing their values to CEL."""
+
+    def resolve(value: _Scalar) -> _Scalar | None:
+        return _fact(facts, value[1:]) if isinstance(value, str) and value.startswith('$') else value
 
     actual = _fact(facts, role)
-    if isinstance(expected, str) and expected.startswith('$'):
-        expected = _fact(facts, expected[1:])
-    return compare_values(
-        'gte' if op == 'min' else 'lte' if op == 'max' else 'ne' if op == 'ne' else 'eq', actual, expected
-    )
+    op, expected = _comparison(rule)
+    if op == 'in':
+        return disjunction(compare_values('eq', actual, resolve(item)) for item in expected)
+    return compare_values(_OPERATORS[op], actual, resolve(expected))
 
 
 class Guard(BaseModel):
@@ -126,10 +109,11 @@ class Guard(BaseModel):
         results = [compile_fragment(self.fragment)(card)]
         if self.mv_above is not None:
             count = facts.get(self.mv_above)
-            # Bound the generated fragment before converting the counter to text.
+            # Retain the supported counter domain without synthesizing a search query.
             valid = type(count) is int and 0 <= count < 10**12
-            results.append(compile_fragment(f'mv>{count}')(card) if valid else None)
-        results.extend(_compare(facts, role, rule) for role, rule in self.bind.items())
+            value = card.get('cmc')
+            results.append(compare_values('gt', value, count) if valid and _number(value) and value >= 0 else None)
+        results.extend(_bound_test(facts, role, rule) for role, rule in self.bind.items())
         bound = context or PredicateContext(facts, objects, resolution)
         results.extend(evaluate(predicate, bound) for predicate in self.predicates)
         return conjunction(results)
