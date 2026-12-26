@@ -161,6 +161,21 @@ class Ability:
         return tokens[self.holder] if self.holder else cards[self.position]
 
     @property
+    def spends_holder(self) -> bool:
+        """A permanent consumed by the payment cannot be moved a second time."""
+        price = self.cost
+        return bool(price and (price.sacrifice_self or price.exile_self_from_graveyard or price.exile_self_from_hand))
+
+    @property
+    def binds_mana_source(self) -> bool:
+        return bool(self.trigger and self.trigger.tapped_for_mana and self.binds_input)
+
+    @property
+    def needs_trigger_witness(self) -> bool:
+        """Bind results on a tapped mana source to the actual producer of that Event."""
+        return bool(self.trigger_from or self.binds_mana_source)
+
+    @property
     def binds_input(self) -> bool:
         """A selected spell is the implicit original unless the branch selects independently."""
         if self.relation:

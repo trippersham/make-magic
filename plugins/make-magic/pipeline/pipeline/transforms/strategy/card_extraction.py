@@ -174,6 +174,23 @@ def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Ex
     return result
 
 
+def _trigger_inputs(packet: ability_contract.Extraction) -> set[tuple]:
+    """Compare declared inputs by printed action, independent of result and alternative order."""
+    return {
+        (
+            action.line,
+            action.source_clause,
+            action.occurrence,
+            (entry.step, entry.player)
+            if isinstance(entry, ability_contract.Step)
+            else (entry.match.event, entry.match.actor, entry.match.subject, entry.role),
+        )
+        for action in packet.abilities
+        if isinstance(action, ability_contract.TriggeredAbility)
+        for entry in action.triggers
+    }
+
+
 def _materialize(
     data: dict,
     path: Path,
@@ -246,8 +263,15 @@ def _materialize(
             validated.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
             gaps = set(validated.unsupported)
             has_results = bool(validated.branches)
-        if previous is not None and fresh(previous, data) and (gaps or (not has_results and previous.has_results)):
-            raise ValueError('Incomplete evidence cannot replace the current record')
+        if previous is not None and fresh(previous, data):
+            if gaps or (not has_results and previous.has_results):
+                raise ValueError('Incomplete evidence cannot replace the current record')
+            if (
+                direct
+                and isinstance(previous.packet, ability_contract.Extraction)
+                and _trigger_inputs(previous.packet) - _trigger_inputs(result)
+            ):
+                raise ValueError('Changed trigger on unchanged source. Review the new answer in an isolated store.')
 
     # Publish all branches together, including removal of obsolete branches. A
     # rejected correction cannot discard the last complete record.

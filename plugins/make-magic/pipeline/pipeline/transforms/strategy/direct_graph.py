@@ -23,8 +23,10 @@ from pipeline.transforms.strategy.ability_compiler import (
     Routes,
     continuation_lines,
     simple_mana,
+    target_relative,
     validate_citations,
 )
+from pipeline.transforms.strategy.ability_lowering import _commands
 from pipeline.transforms.strategy.ability_permissions import PermissionEffect
 from pipeline.transforms.strategy.ability_proof import (
     check_scope,
@@ -43,7 +45,7 @@ from pipeline.transforms.strategy.casting_costs import (
     mana_symbols,
     symbolic_payment,
 )
-from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.event_evidence import Ability, ActionId
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword
 from pipeline.transforms.strategy.library_evidence import qualify_library
@@ -52,6 +54,28 @@ from pipeline.transforms.strategy.result_references import bind_result
 from pipeline.transforms.strategy.result_table import roll_ranges
 from pipeline.transforms.strategy.targeting import relative
 from pipeline.transforms.strategy.token_rules import Cost, TokenSpec
+
+
+def _known_permanent(edge: Ability, card: dict) -> bool:
+    """Only fill in the origin when this particular holder or input establishes it."""
+    port = edge.trigger
+    if edge.relation == 'same' and port:
+        return port.tapped_for_mana or (
+            edge.output is not None
+            and edge.output.event == 'permanent-returned'
+            and port.origin in (None, 'battlefield')
+            and port.event in ('creature-becomes-blocked', 'creature-attacks', 'became-tapped', 'untap')
+        )
+    return bool(
+        not port
+        and not edge.source_clause
+        and edge.output
+        and edge.output.subject == 'self'
+        and edge.output.event == 'permanent-returned'
+        and not edge.spends_holder
+        and edge.kind in ('activated', 'triggered')
+        and card_rules.returns_holder(_commands(edge.evidence, edge.kind), card)
+    )
 
 
 def _price(base: dict, effects: list[Effect], lines: list[str], keyword: str | None, bindings: PaymentBindings | None):
@@ -511,16 +535,15 @@ class _Graph(Routes):
                     )
                     edge = replace(edge, trigger=trigger)
                 if (
-                    edge.relation == 'same'
-                    and edge.output
-                    and edge.output.event == 'permanent-returned'
+                    edge.output
+                    and edge.output.event in ('permanent-returned', 'permanent-destroyed')
                     and not edge.output.origin
-                    and edge.trigger
-                    and edge.trigger.event in ('creature-becomes-blocked', 'creature-attacks', 'became-tapped', 'untap')
+                    and _known_permanent(edge, self.card)
                 ):
-                    # A return of this very permanent starts on the battlefield.
+                    destination = 'hand' if edge.output.event == 'permanent-returned' else edge.output.destination
                     edge = replace(
-                        edge, output=edge.output.model_copy(update={'origin': 'battlefield', 'destination': 'hand'})
+                        edge,
+                        output=edge.output.model_copy(update={'origin': 'battlefield', 'destination': destination}),
                     )
                 if links := receipt.created_from:
                     edge = bind_result(edge, links, all(k in inherited for k in links), self.lines)
@@ -627,7 +650,16 @@ class _Graph(Routes):
         kept = card_rules.supported_edges(edges, self.lines, gaps, partial=partial)
         valid = set()
         result = []
+        exhaust: set[ActionId] = set()
         for edge in kept:
+            if edge.output and edge.output.event == 'exhaust-activated':
+                payment = exhaust_payment(edge)
+                if not payment or edge.output.subject != 'self' or edge.line in gaps:
+                    gaps.add(edge.line)
+                    continue
+                if payment in exhaust:
+                    continue
+                exhaust.add(payment)
             try:
                 if edge.declaration:
                     edge = qualify_participants(edge)
@@ -647,7 +679,7 @@ class _Graph(Routes):
                 self.opposing
                 and edge.output
                 and edge.output.actor != 'either'
-                and any((r := self.evidence.get(ref)) and r.slot for ref in edge.from_results)
+                and target_relative(self.evidence, edge.branch, edge.from_results)
             ):
                 edge = replace(edge, output=edge.output.model_copy(update={'actor': relative(edge.output.actor, True)}))
             if (
@@ -665,6 +697,25 @@ class _Graph(Routes):
                 valid.add(edge.branch)
             result.append(edge)
         return result, gaps
+
+
+def exhaust_payment(edge: Ability) -> ActionId | None:
+    """CR 702.177a. Only the heading on this verified activation can qualify its payment."""
+    if (
+        edge.kind == 'activated'
+        and edge.cost
+        and isinstance(edge.declaration, ac.ActivatedAbility)
+        and edge.line == edge.declaration.line
+        and not edge.source_clause
+        and edge.evidence.rpartition(' | ')[2].startswith('Exhaust — ')
+    ):
+        # Equal markers repeat a single activation. Different guards cannot be settled by result order.
+        claims = [
+            e for e in edge.declaration.effects if isinstance(e, ev.ActivationResult) and e.event == 'exhaust-activated'
+        ]
+        if all(e == claims[0] for e in claims[1:]):
+            return edge.payment_id
+    return None
 
 
 def build_card(

@@ -161,3 +161,34 @@ def test_switch_reuses_the_declaration_without_reusing_the_other_builders_edges(
                 assert leaves
             assert observed.setdefault(builder, leaves) == leaves
             assert author.calls == 1
+
+
+def test_forced_refresh_cannot_silently_replace_a_trigger_on_the_same_source(monkeypatch, tmp_path):
+    from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, TRIGGER, card, trigger
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    disable_reader(monkeypatch)
+    source = card('Scout', 'Creature', 'Whenever this creature attacks, draw a card.')
+
+    def answer(event):
+        return packet(dict(TRIGGER, triggers=[trigger(event, subject='self')], effects=[DRAW]))
+
+    class Author:
+        def generate(self, prompt, *, schema):
+            return reply.model_dump_json(by_alias=True)
+
+    def refresh(force=True):
+        return materialize_card_edges([source], backend=Author(), model_id='test', store_dir=tmp_path, force=force)[
+            'Scout'
+        ]
+
+    reply = answer('creature-attacks')
+    before = refresh(False)
+    assert refresh() == before
+    reply = answer('creature-becomes-blocked')
+    with pytest.raises(ValueError, match='trigger'):
+        refresh()
+    assert refresh(False) == before
+    source['oracle_text'] = 'Whenever this creature becomes tapped, draw a card.'
+    reply = answer('became-tapped')
+    assert refresh().packet == reply

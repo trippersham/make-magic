@@ -139,10 +139,23 @@ def _creation(
     )
 
 
-def _search(value: ev.SearchResult, scope: Scope) -> dict:
-    actor = scope.single(value.subject, {'player'})
-    if value.library_owner and scope.single(value.library_owner, {'player'}).fields != actor.fields:
-        raise ValueError('Separate library owner requires its own assignment')
+def _search(value: ev.SearchResult, scope: Scope, link: PlayerLink | None) -> dict:
+    if link:
+        # The target establishes who searches. Its filters belong only to the
+        # original selection, never to the card that player finds.
+        if (
+            not isinstance(value.subject, p.Ref)
+            or link.role != 'controller-before-move'
+            or value.library_owner != value.subject
+        ):
+            raise ValueError('Search requires the same selected controller and library owner')
+        actor = participant(scope.linked_player(link))
+        if actor.fields['actor'] == 'either':
+            raise ValueError('Search needs a known controller of the selected permanent')
+    else:
+        actor = scope.single(value.subject, {'player'})
+        if value.library_owner and scope.single(value.library_owner, {'player'}).fields != actor.fields:
+            raise ValueError('Separate library owner requires its own assignment')
     if not value.found:
         return actor.fields.copy()
     if actor.fields.get('guards') or actor.fields['actor'] == 'either':
@@ -462,7 +475,7 @@ def lower(
             return Effect(rule=value.rule, output=None, **extra), ()
         fields = _creation(value, custom, extra, player_link)
     elif isinstance(value, ev.SearchResult):
-        fields = _search(value, scope)
+        fields = _search(value, scope, player_link)
     elif isinstance(
         value, (ev.Fight, ev.Exploit, ev.DetachmentResult, ev.CreatureCopy, ev.SpellCopy, ev.CombatDamageResult)
     ):
@@ -474,8 +487,7 @@ def lower(
         else:
             subject = value.subject
         if player_link:
-            # This port's actor is bound by the graph, never by a guessed side.
-            subject = p.Player(kind='player', player='either', guards=[])
+            subject = scope.linked_player(player_link)
         suppliers = scope.resolve(subject, _kinds(value))
         fields = suppliers[0].transferred(event)
         origins = tuple(s.receipt for s in suppliers if s.receipt)

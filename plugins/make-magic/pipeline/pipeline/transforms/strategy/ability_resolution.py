@@ -327,7 +327,10 @@ class Scope:
             ref = effect.subject.controller
         elif isinstance(effect, (ev.DamageResult, ev.AttachmentResult)):
             ref = effect.recipient
-        elif isinstance(effect, (ev.PlayerResult, ev.CountedResult, ev.VoteResult, ev.PlacementResult, ev.GrantResult)):
+        elif isinstance(
+            effect,
+            (ev.PlayerResult, ev.CountedResult, ev.VoteResult, ev.PlacementResult, ev.GrantResult, ev.SearchResult),
+        ):
             ref = effect.subject
         else:
             return None
@@ -344,6 +347,22 @@ class Scope:
         ):
             raise ValueError('Power and player require the same selected object')
         return PlayerLink(role=ref.via, selectors=selectors, moved=all(removed))
+
+    def linked_player(self, link: PlayerLink) -> p.Player:
+        """Expose a fixed side only if every original selection proves it.
+
+        Traversal still verifies the exact object. Control never establishes ownership.
+        """
+        if link.role == 'controller-before-move':
+            sides = {
+                s.receipt: s.fields['actor']
+                for choices in self.names.values()
+                for s in choices
+                if s.selection and s.receipt in link.selectors and s.fields.get('origin') == 'battlefield'
+            }
+            if len(sides) == len(link.selectors) and len(set(sides.values())) == 1:
+                return p.Player(kind='player', player=next(iter(sides.values())), guards=[])
+        return p.Player(kind='player', player='either', guards=[])
 
     def single(self, value: p.Ref | p.Participant, kinds: set[str]) -> Supply:
         values = self.resolve(value, kinds)

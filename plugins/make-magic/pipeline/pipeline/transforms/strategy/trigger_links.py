@@ -120,15 +120,18 @@ class TriggerWitnesses:
     def __init__(self) -> None:
         self._inputs: dict[ResultKey, set[tuple]] = {}
 
-    def record(self, target: Ability, participant: tuple | None) -> None:
+    def record(self, target: Ability, participant: tuple | None, actor: str | None = None) -> None:
         """Record only successful producer-listener joins with a known object."""
-        if target.trigger_from and participant is not None:
-            self._inputs.setdefault(result_key(target, target.branch), set()).add(participant)
+        if target.needs_trigger_witness and participant is not None:
+            key = (participant, actor) if target.binds_mana_source else participant
+            self._inputs.setdefault(result_key(target, target.branch), set()).add(key)
 
-    def allows(self, source: Ability, participant: tuple | None) -> bool:
+    def allows(self, source: Ability, participant: tuple | None, actor: str | None = None) -> bool:
         """A missing incoming witness cannot enable an outgoing result."""
-        if not source.trigger_from:
+        if not source.needs_trigger_witness:
             return True
         inputs = self._inputs.get(result_key(source, source.branch))
+        if source.binds_mana_source:
+            return bool(inputs and (participant, actor) in inputs)
         same = source.binds_input or bool(source.from_results and set(source.from_results) <= set(source.trigger_from))
         return bool(inputs) and (not same or participant in inputs)

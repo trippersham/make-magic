@@ -370,7 +370,7 @@ def _qualifies(
     out, need = path.producer, path.listener
     if not receipts and any(a.after or a.after_filters or a.counted_exile for a in (path.source, path.target)):
         return None
-    if path.source.trigger_from and (not receipts or not receipts.triggers.allows(path.source, path.participant)):
+    if path.target.binds_mana_source and path.source.spends_holder:
         return False
     if receipts and any(
         a.holder in receipts.creators and not receipts.creators[a.holder]
@@ -438,6 +438,10 @@ def _qualifies(
         objects[linked.object_id] = cards[int(linked.object_id)]
 
     def witness(actor: str) -> bool | None:
+        if path.source.needs_trigger_witness and (
+            not receipts or not receipts.triggers.allows(path.source, participant, actor)
+        ):
+            return False
         if path.targeting and actor != path.targeting.controller:
             return False
         controlling = path.targeting.object_controller if path.targeting else actor
@@ -668,6 +672,8 @@ def _qualifies(
             )
         )
 
+        if result and receipts and path.target.needs_trigger_witness:
+            receipts.triggers.record(path.target, participant, actor)
         if result and evidence is not None:
             evidence.extend(routes)
         if matches is not None and result is not False:
@@ -1063,7 +1069,7 @@ def compile_graph(
     opposing_targeters: frozenset[int] = frozenset(),
 ) -> CompiledGraph:
     """Bind cached instructions, native actions and shared rules before choosing any listener."""
-    from pipeline.transforms.strategy.ability_compiler import ResolvedCard
+    from pipeline.transforms.strategy.ability_compiler import ResolvedCard, target_relative
 
     direct = direct_enabled()
     cards = deepcopy(cards)
@@ -1131,7 +1137,7 @@ def compile_graph(
                 and branch.output
                 and branch.output.actor != 'either'
                 and isinstance(record.raw, ResolvedCard)
-                and any((r := record.raw.evidence.get(ref)) and r.slot for ref in branch.from_results)
+                and target_relative(record.raw.evidence, branch.branch, branch.from_results)
             ):
                 port = branch.output.model_copy(update={'actor': relative(branch.output.actor, True)})
                 branch = branch.model_copy(update={'output': port})
@@ -1263,6 +1269,23 @@ def compile_graph(
         activation = Endpoint(event='ability-activated', subject='self', actor=actor, fragment='', origin=zone)
         supplies.append((ref, activation))
 
+    if direct:
+        from pipeline.transforms.strategy.direct_graph import exhaust_payment
+
+        # Project the single activation, never its individual results or an isolated payment on a partial line.
+        partial = {(gap.position, line) for gap in missing for line in gap.lines}
+        explicit = {a.payment_id for a, p in supplies if p.event == 'exhaust-activated'}
+        exhaust = [
+            (a, p.model_copy(update={'event': 'exhaust-activated'}))
+            for a, p in supplies
+            if p.event == 'ability-activated'
+            and p.subject == 'self'
+            and (a.position, a.line) not in partial
+            and (payment := exhaust_payment(a))
+            and payment not in explicit
+        ]
+        supplies.extend(exhaust)
+
     # Grants belong to an external ability, independent of the token's intrinsic instructions.
     for ref in token_mana_abilities(holders.values(), sources, grants_only=True):
         assert ref.output and ref.cost
@@ -1368,10 +1391,8 @@ def _joins(
                 if out.event != 'spell-copied' and bound.participant is not None and matches:
                     receipt.matches[bound.participant].extend(matches)
                 continue
-            if result is True:
-                receipts.triggers.record(bound.target, bound.participant)
-                if source.from_results and matches and all(m.binds_input for m in matches if m.eligible):
-                    bound = replace(bound, result_binds_input=True)
+            if result is True and source.from_results and matches and all(m.binds_input for m in matches if m.eligible):
+                bound = replace(bound, result_binds_input=True)
             if not preparing:
                 yield bound, subject, result, evidence
         if receipt:
@@ -1426,10 +1447,13 @@ def _traverse(
             if count == sum(map(len, pending.values())):
                 break
     receipts = _Receipts(selections, creators=pending)
-    if any(a.after for a in abilities):
+    mana_inputs = [(a, t) for a, t in consumers.get('mana-produced', ()) if t.tapped_for_mana and a.binds_input]
+    if mana_inputs or any(a.after for a in abilities):
         # A native input can precede the listener's prerequisite in deck order.
         # Prove local results without requiring a listener for each supplier.
-        for _ in _joins(deck, rules, {}, receipts, None):
+        # A target can be listed before its tap ability. Resolve the input
+        # even when there are no other listeners for the mana.
+        for _ in _joins(deck, rules, {'mana-produced': mana_inputs} if mana_inputs else {}, receipts, None):
             pass
     deferred_grants = any(grant.from_results for grant in grants)
     pending_entries = []
@@ -1728,7 +1752,7 @@ def _selection(
         implicit = conjunction((implicit, _trigger_participant(source, source.trigger, facts, objects)))
     direct = conjunction((_direct_selection(path), implicit))
     # A secondary player or activation port does not select the result's card.
-    if not source.from_results or out != source.output:
+    if not source.from_results or (out != source.output and not (source.player_link and out.event == 'search-library')):
         return conjunction((direct, _dealer_selection(path, receipts, None))), source.binds_input
     if not receipts or path.participant is None:
         return None, False
@@ -1868,7 +1892,7 @@ def _candidates(
                             if owner and roles.object_controller != owner:
                                 continue
                             yield replace(path, targeting=roles), subject
-                    elif source.player_link and out is source.output:
+                    elif source.player_link and (out is source.output or out.event == 'search-library'):
                         for bound in _controller_bindings(path, receipts):
                             yield bound, subject
                     else:

@@ -87,6 +87,18 @@ class Receipt(p.Closed):
     dealer_from: tuple[str, ...] = ()
 
 
+def target_relative(evidence: dict[str, Receipt], branch: str, references: tuple[str, ...]) -> bool:
+    """A side derived from a target is relative to the caster.
+
+    A search selects a second object. The found card still enters for
+    the searching player. Its own eligibility never comes from the target.
+    """
+    origin = evidence.get(branch)
+    if origin and origin.player_link:
+        return True
+    return any((prior := evidence.get(ref)) and (prior.slot or prior.player_link) for ref in references)
+
+
 class ResolvedCard(p.Closed):
     """A declaration with qualified routes and verified local participant assignments."""
 
@@ -821,6 +833,9 @@ class Routes(ABC):
             n = value.line or a.line
             try:
                 if value.result_id and (self.results[value.result_id] > 1 or value.result_id in scope.names):
+                    # A later reference would be ambiguous. It must not fall
+                    # back to a built-in participant or a previous result.
+                    scope.names.pop(value.result_id, None)
                     raise ValueError('Duplicate result name')
                 assignment.mode = value.mode
                 assignment.row = n if n in rolls else None

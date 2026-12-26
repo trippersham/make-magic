@@ -81,6 +81,15 @@ class Endpoint(_Record):
     token_colors: list[Literal['W', 'U', 'B', 'R', 'G']] | None = None
 
     @property
+    def tapped_for_mana(self) -> bool:
+        """CR 106.12. Producing mana alone does not identify a tapped permanent."""
+        return (
+            self.event == 'mana-produced'
+            and self.origin in (None, 'battlefield')
+            and any(g.slot == 'object' and g.bind.get('tapped_for_mana') is True for g in self.guards)
+        )
+
+    @property
     def is_battlefield_entry(self) -> bool:
         """Recognize an entry Event or a return to the battlefield."""
         return self.event in BATTLEFIELD_ENTRY_EVENTS or self.destination == 'battlefield'
@@ -583,6 +592,19 @@ def _return_selection(clause: str, holder: str | None) -> tuple[str, Literal['se
     if not re.fullmatch(r'[\w-]+', noun):
         return None
     return expected, ('self' if who == 'this' else 'other' if who == 'another' else 'deck')
+
+
+def returns_holder(command: str, card: dict) -> bool:
+    """Reuse the printed return selector for an effect referring to its own permanent."""
+    from pipeline.transforms.strategy.fragments import PERMANENT
+
+    choice = _return_selection(command.capitalize(), None)
+    if not choice or choice[1] != 'self':
+        return False
+    try:
+        return compile_fragment(PERMANENT)(card) is True and compile_fragment(choice[0])(card) is True
+    except ValueError:
+        return False
 
 
 def return_filters(lines: list[str]) -> dict[int, str]:
