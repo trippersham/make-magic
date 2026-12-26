@@ -734,6 +734,7 @@ class CardRecord(_Input):
 
     oracle_id: str = Field(min_length=1)
     source_name: str | None = None
+    source_type_line: str | None = None
     fingerprint: str
     extraction_version: int
     author_contract: str | None = None
@@ -808,7 +809,11 @@ class CardRecord(_Input):
             raise ValueError('Direct graph construction requires a structured declaration')
         if not self.source_name:
             raise ValueError('A typed ability must identify its source')
-        source = card or {'name': self.source_name, 'oracle_id': self.oracle_id}
+        source = card or {
+            'name': self.source_name,
+            'oracle_id': self.oracle_id,
+            'type_line': self.source_type_line,
+        }
         return build_card(self.packet, self.lines, source, position, opposing=opposing)
 
     @cached_property

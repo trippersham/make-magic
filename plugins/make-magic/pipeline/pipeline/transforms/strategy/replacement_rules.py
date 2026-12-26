@@ -284,13 +284,17 @@ def self_copy(
     if not template.output or template.output.event != 'token-created':
         raise ValueError('Copy alternative must replace a token creation')
 
+    type_line = card.get('type_line')
+    if not isinstance(type_line, str) or not type_line.strip():
+        raise ValueError('A replacement copy needs the intrinsic type of its source')
+
     def stat(name):
         raw = card.get(name)
         return int(raw) if isinstance(raw, (str, int)) and re.fullmatch(r'-?[0-9]+', str(raw)) else None
 
     output = template.output.model_copy(
         update={
-            'token_type': card['type_line'],
+            'token_type': type_line,
             'token_colors': card.get('colors'),
             'token_power': stat('power'),
             'token_toughness': stat('toughness'),

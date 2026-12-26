@@ -326,3 +326,51 @@ def test_other_than_trigger_uses_the_occurrence_identity():
     for candidate, want in [('one', False), ('two', True), (None, None)]:
         ctx = PredicateContext({}, {}, trigger=PredicateContext({'object': candidate}, {}))
         assert view.participants(untap, assignment, context=ctx).possible is want
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_self_copy_survives_cold_admission_and_reload(tmp_path, legacy):
+    from pipeline.transforms.strategy import machine_vocab
+    from pipeline.transforms.strategy.assets import load_assets
+    from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+    from pipeline.transforms.strategy.graph_observation import compile_graph
+    from pipeline.transforms.strategy.tests.test_ability_compiler import live_reply
+
+    source, doc = scute_pair()
+    source['type_line'] = 'Creature — Plant'
+    source['name'] = 'Sprout'
+
+    class Author:
+        calls = 0
+
+        def generate(self, prompt, *, schema):
+            self.calls += 1
+            return live_reply(doc)
+
+    author = Author()
+    for step in range(2):
+        records = materialize_card_edges([source], backend=author, model_id='offline', store_dir=tmp_path)
+        record = records[source['oracle_id']]
+        assert record.has_results
+        edges, gaps = record.direct_evidence()
+        assert not gaps
+        assert {e.output.token_type for e in edges if e.output and e.output.event == 'token-created'} == {
+            'Creature — Insect',
+            'Creature — Plant',
+        }
+        graph = compile_graph([source], records, set(load_assets().events))
+        assert {token.mana_value for token in graph.tokens} == {0, 3}
+        assert not graph.gaps and author.calls == 1
+        if step == 0:
+            path = machine_vocab.card_record_path(tmp_path, source['oracle_id'])
+            assert machine_vocab.read_card(path).source_type_line == source['type_line']
+            if legacy:
+                path.write_text(record.model_dump_json(by_alias=True, exclude={'source_type_line'}))
+
+
+def test_self_copy_cannot_inherit_the_default_tokens_type_if_the_source_type_is_unknown():
+    source, doc = scute_pair()
+    source.pop('type_line')
+    graph = deck((source, doc))
+    assert graph.gaps
+    assert not graph.select(Selector(0, 'token-created'))

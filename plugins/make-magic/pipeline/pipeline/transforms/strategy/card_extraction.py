@@ -81,6 +81,7 @@ def fresh(record: CardRecord, data: dict) -> bool:
         record.extraction_version == machine_vocab.EXTRACTION_VERSION
         and record.oracle_id == data['oracle_id']
         and record.source_name in (None, data['name'])
+        and record.source_type_line in (None, data.get('type_line'))
         and record.lines == data['lines']
         and record.fingerprint == fingerprint(data)
     )
@@ -219,6 +220,9 @@ def _materialize(
             raise ValueError('Use an isolated store for archived instructions')
         if not force and fresh(record, data) and record.replayed_branches == replay_branches:
             if direct:
+                # Older records can recover the intrinsic type from the fingerprinted input.
+                if record.source_type_line is None and data.get('type_line'):
+                    record = record.model_copy(update={'source_type_line': data['type_line']})
                 record.direct_evidence()
             else:
                 record.extraction.validate_source(data['lines'], set(load_assets().events) | EXTRA_EVENTS)
@@ -246,6 +250,7 @@ def _materialize(
     record = CardRecord(
         oracle_id=data['oracle_id'],
         source_name=data['name'],
+        source_type_line=data.get('type_line'),
         fingerprint=fingerprint(data),
         lines=lines,
         model_id=author,

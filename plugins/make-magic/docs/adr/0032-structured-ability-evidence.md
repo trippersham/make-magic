@@ -216,7 +216,9 @@ results. Derivation version 31 carries them into the direct graph.
 Version 32 also resolves controllers supplied by earlier players and
 exclusions tied to a triggering object. It binds an explicitly linked
 self-copy to its own token result and permits a replacement on a verified
-continuation of the same spell. Both derivations use the same author.
+continuation of the same spell. Version 33 retains the intrinsic type
+line for self-copy admission and cache reload. Missing source types must
+leave an evidence gap. All three derivations use the same author.
 The live contract admits only the new declaration shape. To compare
 old replies, verify their original bytes against the old schema and use
 [the offline migration](../../pipeline/pipeline/transforms/strategy/ability_migration.py)
