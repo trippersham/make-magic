@@ -1,0 +1,512 @@
+"""Evaluate one proposed participant assignment on its actual graph action.
+
+The caller supplies identities and known occurrence facts. This consumer checks
+static compatibility; it never searches subsets, supplies a board, pays a cost,
+or turns the size of a deck search into an exhaustive set of game objects.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
+from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.attachment_rules import AttachmentRules
+from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
+from pipeline.transforms.strategy.native_predicates import compare_values, number
+from pipeline.transforms.strategy.typed_guards import PredicateContext
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Ability
+
+
+@dataclass(frozen=True)
+class Member:
+    """One proposed occurrence; position supplies characteristics, never object identity."""
+
+    identity: str | None
+    kind: Literal['object', 'player', 'spell', 'ability']
+    position: int | None = None
+    controller: str | None = None
+    owner: str | None = None
+    zone: str | None = None
+    token: bool | None = None
+    facts: Mapping[str, Any] = field(default_factory=dict)
+    resolution: dict | None = None
+
+
+@dataclass(frozen=True)
+class CandidatePool:
+    """Completeness is supplied evidence, not inferred from the available deck positions.
+
+    Groups can include an empty controller/owner partition. Unknown group identity
+    or an incomplete pool cannot prove that an obligatory selection is empty.
+    """
+
+    members: tuple[Member, ...]
+    complete: bool = False
+    groups: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AssignmentResult:
+    """Keep independently proven participants even when another binding stays unknown."""
+
+    possible: bool | None
+    participants: Mapping[str, bool | None]
+    reasons: tuple[str, ...] = ()
+
+
+def _all(values: Sequence[bool | None]) -> bool | None:
+    return False if False in values else None if None in values else True
+
+
+def _any(values: Sequence[bool | None]) -> bool | None:
+    return True if True in values else None if None in values else False
+
+
+def _side(wanted: p.Side | None, actual: str | None, actor: str | None) -> bool | None:
+    if wanted in (None, 'either'):
+        return True
+    if not actual or not actor or actual == 'either' or actor == 'either':
+        return None
+    return (actual == actor) if wanted == 'you' else (actual != actor)
+
+
+def _member_card(graph: CompiledGraph, member: Member) -> dict:
+    """A known derived occurrence uses its own characteristics, never its maker's."""
+    for holder, card in graph._subjects.items():
+        if member.identity == f'token:{holder}':
+            return card
+    if member.position is None:
+        return {}
+    if not 0 <= member.position < len(graph._cards):
+        raise IndexError('Participant position outside this graph')
+    return graph._cards[member.position]
+
+
+def _eligible(
+    graph: CompiledGraph,
+    edge: Ability,
+    option: Any,
+    member: Member,
+    assignments: Mapping[str, tuple[Member, ...]],
+    actor: str | None,
+    context: PredicateContext | None,
+) -> bool | None:
+    if option.kind != member.kind:
+        return False
+    if not member.identity:
+        return None
+    facts = {**(context.facts if context else {}), **member.facts, 'object': member.identity}
+    # Exact identities belong to the occurrence, independent of printed card position.
+    facts.update(object_controller=member.controller, object_owner=member.owner)
+    objects = dict(context.objects) if context else {}
+    candidate = _member_card(graph, member)
+    if candidate:
+        objects[member.identity] = candidate
+    # The checked holder owns source characteristics, including custom tokens.
+    # A caller context cannot substitute an unrelated source or the maker.
+    try:
+        source = edge.subject(list(graph._cards), graph._subjects)
+    except KeyError:
+        source = {}
+    objects[edge.object_id] = source
+    facts['source'] = edge.object_id
+    if actor is not None:
+        facts['actor'] = actor
+    resolution = dict(context.resolution or {}) if context else {}
+    if member.resolution is not None:
+        resolution[member.identity] = member.resolution
+    bound = PredicateContext(
+        facts,
+        objects,
+        resolution,
+        context.cause if context else None,
+        edge.source_id,
+        context.trigger if context else None,
+    )
+    tests: list[bool | None] = []
+    if isinstance(option, (p.Player, p.PlayerSelection)):
+        tests.append(_side(option.player, member.identity, actor))
+    else:
+        controller = option.controller
+        if isinstance(controller, p.Ref):
+            trigger = context.trigger if context else None
+            if controller.origin == 'trigger' and controller.role == 'destination' and not controller.via and trigger:
+                tests.append(compare_values('eq', member.controller, trigger.facts.get('attack_target')))
+                tests.append(compare_values('eq', trigger.facts.get('attack_target_kind'), 'player'))
+            elif isinstance(controller.origin, str) and controller.origin in assignments:
+                choices = assignments[controller.origin]
+                tests.append(
+                    _any(
+                        [
+                            compare_values('eq', member.controller, player.identity)
+                            if player.kind == 'player'
+                            else False
+                            for player in choices
+                        ]
+                    )
+                )
+            else:
+                tests.append(None)
+        else:
+            tests.append(_side(controller, member.controller, actor))
+        fragment = object_fragment(option.fragment) if member.kind == 'object' else option.fragment
+        snapshot = resolution if getattr(option, 'snapshot', 'objects') == 'resolution' else objects
+        tests.append(compile_fragment(fragment)(snapshot.get(member.identity, {})))
+        zone = getattr(option, 'zone', None)
+        if zone is not None:
+            tests.append(None if member.zone is None else member.zone == zone)
+        token = getattr(option, 'token', None)
+        if token is not None:
+            tests.append(None if member.token is None else member.token is token)
+    tests.extend(g.as_guard().check(facts, objects, resolution, context=bound) for g in option.guards)
+    return _all(tests)
+
+
+def _scalar(amount: p.CountOperand, scalars: Mapping[tuple[str, str], int]) -> int | None:
+    value = amount if isinstance(amount, int) else scalars.get((amount.at, amount.origin))
+    if type(value) is not int or value < 0:
+        return None
+    return value + amount.plus if isinstance(amount, p.AddedCountReference) else value
+
+
+def _count(
+    count: p.Count,
+    selected: tuple[Member, ...],
+    pool: CandidatePool | None,
+    scalars: Mapping[tuple[str, str], int],
+    graph: CompiledGraph,
+    context: PredicateContext | None,
+) -> bool | None:
+    size = len(selected)
+    if isinstance(count, p.ManaValueBudget):
+        limit = _scalar(count.maximum, scalars)
+        values = []
+        for member in selected:
+            if count.snapshot == 'resolution':
+                card = member.resolution or (
+                    (context.resolution or {}).get(member.identity or '', {}) if context else {}
+                )
+            else:
+                card = _member_card(graph, member)
+            value = card.get('cmc')
+            values.append(value if number(value) and value >= 0 else None)
+        if limit is None:
+            return None
+        known = sum(value for value in values if value is not None)
+        accepted = compare_values('lte', known, limit)
+        if accepted is False:
+            return False
+        return None if None in values else accepted
+    if isinstance(count, p.CountRange):
+        return _all([compare_values('gte', size, count.minimum), compare_values('lte', size, count.maximum)])
+    if isinstance(count, p.BoundedCount):
+        wanted = _scalar(count.amount, scalars)
+        if wanted is None:
+            return None
+        return compare_values('eq' if count.kind == 'exact' else 'lte', size, wanted)
+    if isinstance(count, p.PossibleCount):
+        if size > count.amount:
+            return False
+        if size == count.amount:
+            return True
+        if pool and len(pool.members) > size:
+            return False
+        if not pool or not pool.complete:
+            return None
+        return size == min(count.amount, len(pool.members))
+    if count.kind == 'any':
+        return True
+    # Each known eligible member is required, even if the search is incomplete.
+    if pool and any(m.identity not in {s.identity for s in selected} for m in pool.members):
+        return False
+    return True if pool and pool.complete else None
+
+
+def named_participant(slot: p.Declaration) -> p.NamedParticipant:
+    """Use one evaluator for old slots; preserve their authored numeric bounds exactly."""
+    if isinstance(slot, p.NamedParticipant):
+        return slot
+    from pipeline.transforms.strategy.ability_selection import slot_options
+
+    options = slot_options(slot)
+    eligible = [o.model_dump(exclude={'id', 'minimum', 'maximum', 'mode', 'distinct_from'}) for o in options]
+    return p.NamedParticipant.model_validate(
+        {
+            'id': slot.id,
+            'eligible': {'one_of': slot.model_dump()['one_of']} if isinstance(slot, p.Alternatives) else eligible[0],
+            'count': {'kind': 'range', 'minimum': slot.minimum, 'maximum': slot.maximum},
+            'targeting': True,
+            'mode': slot.mode,
+            'distinct_from': slot.distinct_from,
+            'group_by': None,
+        }
+    )
+
+
+def _group_count(
+    decl: p.NamedParticipant,
+    selected: tuple[Member, ...],
+    pool: CandidatePool | None,
+    scalars: Mapping[tuple[str, str], int],
+    graph: CompiledGraph,
+    context: PredicateContext | None,
+    assignments: Mapping[str, tuple[Member, ...]],
+) -> bool | None:
+    if not decl.group_by:
+        return _count(decl.count, selected, pool, scalars, graph, context)
+    group = decl.group_by
+    selected_groups = {getattr(m, group) for m in selected}
+    pool_groups = {getattr(m, group) for m in pool.members} if pool else set()
+    known = (selected_groups | pool_groups | set(pool.groups if pool else ())) - {None}
+    # A declared list of players supplies the exact partitions, including
+    # those with no objects. It does not prove the available object pool.
+    complete_groups = False
+    if group == 'controller' and len(decl.options) == 1:
+        supplier = getattr(decl.options[0], 'controller', None)
+        if isinstance(supplier, p.Ref) and isinstance(supplier.origin, str) and supplier.origin in assignments:
+            players = assignments[supplier.origin]
+            if all(m.kind == 'player' and m.identity is not None for m in players):
+                complete_groups = True
+                known = {m.identity for m in players if m.identity is not None}
+                if None in selected_groups:
+                    return None
+    tests = []
+    for identity in known:
+        members = tuple(m for m in selected if getattr(m, group) == identity)
+        local = (
+            CandidatePool(
+                tuple(m for m in pool.members if getattr(m, group) == identity),
+                complete=pool.complete and None not in pool_groups,
+            )
+            if pool
+            else None
+        )
+        tests.append(_count(decl.count, members, local, scalars, graph, context))
+    if None in selected_groups or None in pool_groups:
+        tests.append(None)
+    # An upper bound admits empty unobserved partitions. Exact/each counts need
+    # a complete partition domain to prove no required player was omitted.
+    optional = isinstance(decl.count, p.UnboundedCount) and decl.count.kind == 'any'
+    optional |= isinstance(decl.count, p.BoundedCount) and decl.count.kind == 'up-to'
+    optional |= isinstance(decl.count, p.CountRange) and decl.count.minimum == 0
+    optional |= isinstance(decl.count, p.ManaValueBudget)
+    if not optional and not complete_groups and (pool is None or not pool.complete):
+        tests.append(None)
+    return _all(tests)
+
+
+def _attachment_uses(
+    graph: CompiledGraph,
+    action: ac.SpellAbility | ac.ActivatedAbility | ac.TriggeredAbility,
+    slots: Mapping[str, p.NamedParticipant],
+    assignments: Mapping[str, tuple[Member, ...]],
+    uses: Mapping[tuple[int, str], tuple[str, ...]],
+    context: PredicateContext | None,
+) -> list[bool | None]:
+    """Check each proposed attachment independently of choosing the shared recipient."""
+    rules = AttachmentRules(graph.abilities, missing_enchant=graph._missing_enchant)
+    members = {member.identity: member for group in assignments.values() for member in group if member.identity}
+    tests: list[bool | None] = []
+
+    def card(member: Member, ref: object) -> dict | None:
+        origin = ref.origin if isinstance(ref, p.Ref) and isinstance(ref.origin, str) else None
+        decl = slots.get(origin) if origin else None
+        snapshot = member.resolution or ((context.resolution or {}).get(member.identity or '') if context else None)
+        if decl and any(getattr(option, 'snapshot', None) == 'resolution' for option in decl.options):
+            return snapshot
+        return snapshot if snapshot is not None else _member_card(graph, member)
+
+    def canonical(member: Member) -> str:
+        if any(member.identity == f'token:{holder}' for holder in graph._subjects):
+            return member.identity or ''
+        return str(member.position) if member.position is not None else member.identity or ''
+
+    for ordinal, result in enumerate(action.effects):
+        if not isinstance(result, ev.AttachmentResult):
+            continue
+        sources, recipients = uses.get((ordinal, 'source')), uses.get((ordinal, 'recipient'))
+        if sources is None and recipients is None:
+            continue
+        if sources is None or recipients is None:
+            tests.append(None)
+            continue
+        if not sources:
+            continue
+        if len(recipients) == 1:
+            recipients = recipients * len(sources)
+        if len(sources) != len(recipients):
+            tests.append(False)
+            continue
+        for source_id, recipient_id in zip(sources, recipients, strict=True):
+            source, recipient = members.get(source_id), members.get(recipient_id)
+            if source is None or recipient is None:
+                tests.append(None)
+                continue
+            if source_id == recipient_id:
+                tests.append(False)
+                continue
+            attachment, target = card(source, result.source), card(recipient, result.recipient)
+            if attachment is None or target is None:
+                tests.append(None)
+                continue
+            left, right = canonical(source), canonical(recipient)
+            if left == right:
+                # Two occurrences can share one printed position. That position
+                # alone cannot establish which attachment restrictions apply.
+                tests.append(None)
+                continue
+            relative = (
+                None
+                if not source.controller or not recipient.controller
+                else ('you' if source.controller == recipient.controller else 'opponent')
+            )
+            if compile_fragment('t:aura')(attachment) is True and recipient.token is None:
+                tests.append(None)
+                continue
+            tests.append(
+                rules.legal(
+                    left,
+                    attachment,
+                    None if recipient.kind == 'player' else target,
+                    recipient_id=right,
+                    actor=relative,
+                    token=recipient.token is True,
+                )
+            )
+    return tests
+
+
+def evaluate_participants(
+    graph: CompiledGraph,
+    edge: Ability,
+    assignments: Mapping[str, tuple[Member, ...]],
+    *,
+    pools: Mapping[str, CandidatePool] | None = None,
+    scalars: Mapping[tuple[str, str], int] | None = None,
+    uses: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
+    actor: str | None = None,
+    context: PredicateContext | None = None,
+) -> AssignmentResult:
+    """Check declarations and supplied role uses on one actual action and mode.
+
+    Scalar keys are (announcement|result, supplier). Uses are (zero-based result
+    index, role) -> occurrence identities. A supplied use must preserve the named
+    binding; it may select members of a declared group but cannot replace them.
+    Missing assignments remain unknown. Unknown or out-of-scope names are errors.
+    This result describes the participant constraints, not complete effect legality.
+    """
+    if edge not in graph.abilities:
+        raise ValueError('The ability must belong to this graph')
+    action = edge.declaration
+    if not isinstance(action, ac.Selecting):
+        return AssignmentResult(None, {}, ('No participant declaration on this ability',))
+    slots = {s.id: named_participant(s) for s in action.targets if s.mode in (None, edge.mode)}
+    if len(slots) != sum(s.mode in (None, edge.mode) for s in action.targets):
+        raise ValueError('Duplicate participant declaration')
+    if (set(assignments) | set(pools or {})) - slots.keys():
+        raise ValueError('Unknown or out-of-scope participant declaration')
+    results: dict[str, bool | None] = {}
+    reasons: list[str] = []
+    pools, scalars = pools or {}, scalars or {}
+    for name, decl in slots.items():
+        selected = assignments.get(name)
+        if selected is None:
+            results[name] = None
+            reasons.append(f'Missing participant assignment {name}')
+            continue
+        ids = [m.identity for m in selected]
+        tests: list[bool | None] = [None if None in ids else len(set(ids)) == len(ids)]
+        tests.extend(
+            _any([_eligible(graph, edge, o, m, assignments, actor, context) for o in decl.options]) for m in selected
+        )
+        pool = pools.get(name)
+        # An exhaustive candidate pool must itself have established eligibility.
+        # Ineligible or unknown members cannot prove absence or a known zero.
+        if pool:
+            statuses = [
+                (m, _any([_eligible(graph, edge, o, m, assignments, actor, context) for o in decl.options]))
+                for m in pool.members
+            ]
+            pool = replace(
+                pool,
+                members=tuple(m for m, ok in statuses if ok is True),
+                complete=pool.complete and all(ok is not None for _, ok in statuses),
+            )
+            if len({m.identity for m in pool.members}) != len(pool.members):
+                raise ValueError('Candidate pool repeats an occurrence identity')
+            if pool.complete and any(m.identity not in {c.identity for c in pool.members} for m in selected):
+                tests.append(False)
+        tests.append(_group_count(decl, selected, pool, scalars, graph, context, assignments))
+        printed = edge.printed_result
+        role = 'recipient' if isinstance(printed, (ev.DamageResult, ev.AttachmentResult)) else 'subject'
+        reference = getattr(printed, role, None)
+        if edge.output and (
+            (isinstance(reference, p.Ref) and reference.origin == name and not reference.via)
+            or edge.selection_id == name
+        ):
+            expected = (
+                'player'
+                if edge.output.subject == 'player'
+                else 'spell'
+                if isinstance(printed, (ev.SpellResult, ev.CounterSpell))
+                else 'ability'
+                if isinstance(printed, ev.CounterAbility)
+                else 'object'
+            )
+            proposed = (uses or {}).get((edge.result_index, role)) if edge.result_index is not None else None
+            if proposed is not None:
+                tests.append(
+                    all(any(m.identity == identity and m.kind == expected for m in selected) for identity in proposed)
+                )
+            elif selected:
+                # One projected result can operate on one domain of a mixed group.
+                # The count and shared identity still belong to the whole group.
+                tests.append(any(member.kind == expected for member in selected))
+        for other in decl.distinct_from:
+            if other == 'self':
+                tests.extend(m.identity != edge.object_id if m.identity is not None else None for m in selected)
+            elif other == 'trigger' and edge.trigger:
+                observed = context.trigger.facts.get('object') if context and context.trigger else None
+                tests.extend(compare_values('ne', m.identity, observed) for m in selected)
+            elif other not in slots:
+                raise ValueError('Unavailable earlier participant declaration')
+            elif other not in assignments:
+                tests.append(None)
+            else:
+                excluded = [m.identity for m in assignments[other]]
+                tests.append(None if None in ids or None in excluded else not (set(ids) & set(excluded)))
+        results[name] = _all(tests)
+        if results[name] is not True:
+            reasons.append(f'Participant {name} is {"incompatible" if results[name] is False else "unresolved"}')
+    role_tests: list[bool | None] = []
+    for (ordinal, role), proposed in (uses or {}).items():
+        if not 0 <= ordinal < len(action.effects):
+            raise ValueError('Unknown result for participant use')
+        result = action.effects[ordinal]
+        if result.mode not in (None, edge.mode):
+            raise ValueError('Participant use crosses modes')
+        ref = getattr(result, role, None)
+        if not isinstance(ref, p.Ref):
+            raise ValueError('The result role has no participant reference')
+        if ref.via or not isinstance(ref.origin, str) or ref.origin not in slots:
+            role_tests.append(None)
+            continue
+        selected = assignments.get(ref.origin)
+        if selected is None or any(m.identity is None for m in selected):
+            role_tests.append(None)
+        else:
+            eligible_ids = {m.identity for m in selected}
+            role_tests.append(all(identity in eligible_ids for identity in proposed))
+    role_tests.extend(_attachment_uses(graph, action, slots, assignments, uses or {}, context))
+    if _all(role_tests) is not True:
+        reasons.append(
+            'Result role assignment is incompatible' if False in role_tests else 'Result role assignment is unresolved'
+        )
+    return AssignmentResult(_all([*results.values(), *role_tests]), results, tuple(reasons))

@@ -320,7 +320,7 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
         or source.fields.get('token') is not None
         or source.fields.get('origin') not in (None, 'battlefield')
         or source.fields.get('destination')
-        or source.fields.get('snapshot', 'objects') != 'objects'
+        or (role != 'attachment' and source.fields.get('snapshot', 'objects') != 'objects')
         or not source.fields['fragment']
         or (source.receipt and (not source.selection or role != 'dealer'))
     ):
@@ -329,6 +329,7 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
     guards.append(
         Guard(
             slot=role,
+            snapshot=source.fields.get('snapshot', 'objects'),
             fragment=source.fields['fragment'],
             bind={} if actor == 'either' else {role + '_controller': actor},
         )
@@ -595,6 +596,8 @@ def lower(
     player_link: PlayerLink | None = None,
 ) -> tuple[Effect, tuple[str, ...]]:
     """Only alternatives of the primary role can enter the shared OR receipt list."""
+    if isinstance(value, ev.ReplacementResult):
+        raise ValueError('Replacement evidence requires the direct graph builder')
     if isinstance(value, ev.MissingResult):
         raise ValueError(value.unavailable)
     if isinstance(value, ev.StaticProperty):

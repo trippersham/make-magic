@@ -139,6 +139,10 @@ class _Index:
         # changes the proof even if the printed interaction stays possible.
         if not row.get('after_filters'):
             row.pop('after_filters', None)
+        # Historical snapshots predate replacement edges. A missing edge
+        # equals the explicit absence of one. Keep every actual constraint.
+        if row.get('replacement') is None:
+            row.pop('replacement', None)
         # Controller binding requires an actual selection, regardless of its local name.
         row['selection_id'] = bool(a['selection_id'])
         # A token's source, grant and payment owner can all name the same local
@@ -207,6 +211,9 @@ class _Index:
     def path(self, row: dict, ids: dict[int, int]) -> str:
         """Compare every participant, including prior objects and attachment routes."""
         result = dict(row)
+        for context in ('trigger_observation', 'resolution'):
+            if result.get(context) is None:
+                result.pop(context, None)
         for name in ('source', 'target', 'support', 'origin_support'):
             if row[name] is not None:
                 result[name] = ids.get(row[name], -1)

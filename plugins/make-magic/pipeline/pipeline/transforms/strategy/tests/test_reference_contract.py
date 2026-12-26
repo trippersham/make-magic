@@ -141,6 +141,24 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
     schema = ac.Extraction.model_json_schema()
     defs = schema['$defs']
 
+    # Value operands have a closed origin domain of their own. They cannot
+    # inherit player/attachment transformations from participant references.
+    operands = {
+        'AbilityIdentity',
+        'ActorIdentity',
+        'AddedCountReference',
+        'Characteristic',
+        'CountReference',
+        'NumericLiteral',
+        'ObjectIdentity',
+        'PlayerRelationship',
+    }
+    assert {
+        name
+        for name, shape in defs.items()
+        if 'from' in shape.get('properties', {}) and 'via' not in shape['properties']
+    } == operands
+
     def sites(node):
         # Follow only inline alternatives. The referenced definition has
         # its own properties and is counted once, even when used repeatedly.
@@ -150,7 +168,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         elif isinstance(node, dict):
             if '$ref' in node:
                 target = defs[node['$ref'].split('/')[-1]]
-                if 'from' in target.get('properties', {}):
+                if 'from' in target.get('properties', {}) and 'via' in target['properties']:
                     yield target
             else:
                 for child in node.values():
@@ -164,6 +182,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
     # ability to supply it. For example, a player can be enchanted.
     by_field = {
         'after': direct,
+        'pending': direct,
         'created_by': direct,
         'action': direct,
         'replacement': direct,

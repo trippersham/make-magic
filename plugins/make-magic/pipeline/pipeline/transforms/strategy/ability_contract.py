@@ -14,6 +14,7 @@ from pipeline.transforms.strategy import keyword_rules, token_rules
 from pipeline.transforms.strategy.ability_events import Color, Effect, Endpoint, Evidence
 from pipeline.transforms.strategy.ability_participants import (
     Closed,
+    Declaration,
     Fragment,
     Guards,
     Line,
@@ -22,7 +23,6 @@ from pipeline.transforms.strategy.ability_participants import (
     Ref,
     Role,
     Side,
-    Slot,
     Text,
 )
 from pipeline.transforms.strategy.payment_expressions import AdditionalPayment
@@ -221,7 +221,7 @@ class Shared[LibraryMove: bool | None](Citation):
 
 
 class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
-    targets: list[Slot]
+    targets: list[Declaration]
 
 
 class _AbilityKind[K](Closed):

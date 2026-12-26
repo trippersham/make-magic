@@ -70,8 +70,11 @@ def replay(source, doc, version):
     with pytest.raises(ValidationError):
         ac.Extraction.model_validate_json(raw)
     packet = migrate_legacy_extraction(raw, source_version=version, lines=source['oracle_text'].splitlines())
-    wire = checked_document(packet.model_dump_json().encode(), SCHEMA)
-    assert ac.Extraction.model_validate_json(wire) == packet
+    from pipeline.transforms.strategy.tests.test_ability_compiler import live_reply
+
+    wire = checked_document(live_reply(packet).encode(), SCHEMA)
+    migrated = ac.Extraction.model_validate_json(wire)
+    assert live_reply(migrated) == live_reply(packet)
     graph = inspect_card(source, record(source, packet), set(load_assets().events))
     assert graph.gaps
     return packet, graph

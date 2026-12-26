@@ -84,13 +84,26 @@ def check_history(port, fact, kind):
         assert event.check(port, holder=None, producer=True) is False
 
 
-def test_destruction_and_its_consequences_keep_the_selected_victim():
+@pytest.mark.parametrize('named', [True, False])
+def test_destruction_and_its_consequences_keep_the_selected_victim(named):
     source = card('Removal', 'Instant', f'Destroy target creature {DAMAGE}.\nDraw a card.')
     hit = dict(RESULT, event='damage-dealt', source=ref('self'), recipient=ref('body'), amount=1)
     dealer = card('Ping', 'Instant', 'Ping deals 1 damage to target creature.')
     shroud = dict(BASE, keyword={'name': 'shroud', 'clause': 'Shroud', 'value': None, 'mana': None, 'land_type': None})
+    action = destroy()
+    if named:
+        from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named as declaration
+
+        obj = dict(
+            OBJ,
+            zone='battlefield',
+            fragment='t:creature',
+            controller='either',
+            guards=[selector_guard('damaged_this_turn', True)],
+        )
+        action['targets'] = [declaration('body', targeting=True, eligible=obj)]
     view = deck(
-        (source, packet(destroy())),
+        (source, packet(action)),
         (dealer, packet(dict(SPELL, targets=[CREATURE], effects=[hit]))),
         watcher('permanent-dies', actor='either'),
         (card('Victim', 'Creature'), packet()),

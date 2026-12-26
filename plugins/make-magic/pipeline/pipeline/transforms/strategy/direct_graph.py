@@ -301,6 +301,94 @@ class _Graph(Routes):
         self.keywords: dict[int, set[str]] = {}
         self.rolls = {row: header for header in range(1, len(lines) + 1) for row in roll_ranges(lines, header)}
 
+    def route(self, index, a, route, entry, paid, values):
+        """Bind each replacement component while retaining independent sibling results."""
+        from pipeline.transforms.strategy.ability_events import LocalReplacement, ReplacementResult
+        from pipeline.transforms.strategy.replacement_rules import (
+            copied_event,
+            copy_receipts,
+            independent_siblings,
+            qualify_local,
+            self_copy,
+            static_edge,
+        )
+
+        replacements = [(i, e) for i, e in values if isinstance(e, ReplacementResult)]
+        if not replacements:
+            return super().route(index, a, route, entry, paid, values)
+        copies = [(i, e) for i, e in values if isinstance(e, ev.TokenResult) and e.rule == 'copy']
+        receipts = copy_receipts(values, copies) if copies else {}
+        ordinary: list[tuple[int, ev.Effect]] = [
+            (i, e)
+            for i, e in values
+            if not isinstance(e, ReplacementResult) and (i, e) not in copies and i not in receipts.values()
+        ]
+        start = len(self.edges)
+        exported = None
+        try:
+            if ordinary:
+                exported = super().route(index, a, route, entry, paid, ordinary)
+                pending = self.edges[start:]
+                for ordinal, value in copies:
+                    claims = [
+                        r.replace
+                        for _, r in replacements
+                        if isinstance(r.replace, LocalReplacement) and r.replace.outcome == value.result_id
+                    ]
+                    if len(claims) != 1 or claims[0].consequence != 'result':
+                        raise ValueError('A self-copy needs one local replacement relationship')
+                    candidates = [
+                        e
+                        for e in pending
+                        if e.printed_result and e.printed_result.result_id == claims[0].pending.origin
+                    ]
+                    if len(candidates) != 1:
+                        raise ValueError('A self-copy needs its unique pending token result')
+                    pending.append(
+                        self_copy(
+                            candidates[0], value, ordinal, self.card, self.lines[a.line - 1], linked=ordinal in receipts
+                        )
+                    )
+                for ordinal, value in replacements:
+                    if not isinstance(value.replace, LocalReplacement):
+                        raise ValueError('A modifier cannot share ordinary production')
+                    line = value.line or a.line
+                    if line != a.line and line not in continuation_lines(
+                        a.line, a.kind, bool(paid or a.source_clause), {line}, self.lines
+                    ):
+                        raise ValueError('Replacement cannot cross an independent ability')
+                    pending = qualify_local(pending, value, ordinal, self.lines[line - 1])
+                for creation in tuple(pending):
+                    if creation.result_index in receipts:
+                        pending.append(copied_event(creation, receipts[creation.result_index]))
+                self.edges[start:] = pending
+                return exported
+            if paid or entry or len(replacements) != 1:
+                raise ValueError('An external modifier needs one independent static declaration')
+            ordinal, value = replacements[0]
+            self.edges.append(
+                static_edge(a, value, ordinal, self.card, self.position, self.number + 1, self.lines[a.line - 1])
+            )
+            self.number += 1
+            return {}
+        except ValueError as error:
+            if exported is not None:
+                original = self.edges[start:]
+                kept = independent_siblings(original, [value for _, value in replacements])
+                self.edges[start:] = kept
+                retained = {edge.branch for edge in kept}
+                for edge in original:
+                    if edge.branch not in retained:
+                        self.evidence.pop(edge.branch, None)
+                self.gap(a.line, str(error))
+                return {
+                    name: supplies
+                    for name, options in exported.items()
+                    if (supplies := [s for s in options if s.receipt in retained])
+                }
+            del self.edges[start:]
+            raise
+
     def independent_price(self, action: ac.Ability) -> bool:
         """Retain a standalone tap or self-sacrifice even if its outcomes are unavailable.
 
@@ -419,7 +507,7 @@ class _Graph(Routes):
             raise ValueError('Missing printed Investigate command')
         if effect.token_card:
             effect.token_card.validate_source(self.lines[n - 1], unsupported=False)
-        validate_effects(base, [effect], self.lines)
+        validate_effects(base, [effect], self.lines, source_card=self.card)
 
     def commit(
         self, base: dict, effects: list[Effect], receipts: dict[str, Receipt], bindings: PaymentBindings | None
@@ -473,7 +561,7 @@ class _Graph(Routes):
             self.lines,
             [g.line for g in self.gaps],
         )
-        validate_effects(base, effects, self.lines)
+        validate_effects(base, effects, self.lines, source_card=self.card)
         commands = (
             set()
             if base.get('source_clause')
@@ -622,11 +710,13 @@ class _Graph(Routes):
                 self.lines[n - 1]
             ) - self.keywords.get(n, set()):
                 gaps.add(n)
-        covered = ignored | self.headers | {b.line for b in self.edges}
+        covered = ignored | self.empty_lines | self.headers | {b.line for b in self.edges}
         gaps.update(set(range(1, len(self.lines) + 1)) - covered)
         if ignored.intersection(b.line for b in self.edges):
             raise ValueError('An ignored line cannot supply an Event')
-        edges, gaps = review_edges(self.edges, self.lines, gaps)
+        from pipeline.transforms.strategy.replacement_rules import coverage_lines
+
+        edges, gaps = review_edges(self.edges, coverage_lines(self.edges, self.lines), gaps)
         entries = {key for e in edges if e.output and e.output.is_battlefield_entry for key in e.from_results}
         partial = set()
         for e in edges:

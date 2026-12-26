@@ -12,12 +12,12 @@ from pipeline.transforms.strategy.engine_report import identify_engines
 from pipeline.transforms.strategy.graph_observation import Selector, compile_graph, inspect_card, observe
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
     BASE,
-    CREATURE,
     DRAW,
     RESULT,
     SPELL,
     TRIGGER,
     card,
+    live_reply,
     packet,
     ref,
     trigger,
@@ -32,11 +32,17 @@ THEM = card('Their reward', 'Enchantment', 'Whenever an opponent gains life, dra
 
 
 def spell(controller='either', *, recipient='body', power='body', alias=None):
+    from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ
+    from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+
+    body = named(
+        'body', targeting=True, eligible=dict(OBJ, controller=controller, zone='battlefield', fragment='t:creature')
+    )
     return packet(
         dict(
             SPELL,
             moves_library=False,
-            targets=[dict(CREATURE, controller=controller)],
+            targets=[body],
             effects=[
                 dict(RESULT, line=1, event='card-exiled', result_id=alias, subject=ref('body')),
                 dict(
@@ -62,7 +68,7 @@ class Saved:
 
     def generate(self, prompt, *, schema):
         self.calls += 1
-        return self.docs[json.loads(prompt.splitlines()[-1])['name']].model_dump_json(by_alias=True)
+        return live_reply(self.docs[json.loads(prompt.splitlines()[-1])['name']])
 
 
 def setup_graph(tmp_path, doc, *bodies):
@@ -238,7 +244,7 @@ def test_second_result_is_independent_of_malformed_sibling(tmp_path):
     )
     payload = spell(power='missing').model_dump(by_alias=True)
     ability = payload['abilities'][0]
-    ability['targets'][0]['fragment'] = 't:artifact t:creature'
+    ability['targets'][0]['eligible']['fragment'] = 't:artifact t:creature'
     ability['effects'].append(dict(DRAW, line=1, subject=ref('body', via='controller-before-move'), quantity=2))
     doc = packet(ability)
     records = materialize_card_edges(

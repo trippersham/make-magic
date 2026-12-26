@@ -8,12 +8,13 @@ activation was paid for, or a strategy is reachable in a particular game.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
+from pipeline.transforms.strategy import replacement_rules
 from pipeline.transforms.strategy.ability_permissions import PermissionBranch
 from pipeline.transforms.strategy.assets import StrategyAssets, load_assets
 from pipeline.transforms.strategy.attachment_roles import (
@@ -60,10 +61,13 @@ from pipeline.transforms.strategy.token_derivation import Death, Token, expand_t
 from pipeline.transforms.strategy.token_rules import definitions
 from pipeline.transforms.strategy.trigger_links import TriggerWitnesses, matches_trigger
 from pipeline.transforms.strategy.trigger_links import result_key as _result_key
+from pipeline.transforms.strategy.typed_guards import needs_trigger
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.participant_assignments import AssignmentResult, CandidatePool, Member
     from pipeline.transforms.strategy.target_responses import ResponseResult
+    from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 # These restrictions belong to the Event regardless of which ability supplies it.
 _NATIVE_EVENTS = {
@@ -120,6 +124,10 @@ class Path:
     # permanent. Keep that earlier participant distinct from the player.
     prior_object: tuple[Literal['printed'], int] | tuple[Literal['token'], AbilityKey] | None = None
 
+    # A follow-up keeps its exact incoming Event and explicitly supplied snapshot.
+    trigger_observation: Observation | None = field(default=None, repr=False)
+    resolution: dict[str, dict] | None = field(default=None, repr=False)
+
     @property
     def participant(self) -> tuple | None:
         if self.player_role and self.producer.subject == 'player':
@@ -134,6 +142,8 @@ class Path:
 
     def continues_to(self, step: Path) -> bool:
         """Preserve either the affected object or the targeting player across this branch."""
+        if not replacement_rules.compatible(self.target, step.source):
+            return False
         if self.prerequisite or step.prerequisite:
             return False
         if step.targeting_action is not None and step.targeting_action != self.source.key:
@@ -205,6 +215,10 @@ class ConditionalGraph:
     _opposing: frozenset[int] = field(default_factory=frozenset, repr=False)
     source_gaps: tuple[Gap, ...] = ()
 
+    _subjects: dict[AbilityKey, dict] = field(default_factory=dict, repr=False)
+    _rules: AttachmentRules | None = field(default=None, repr=False, compare=False)
+    _receipts: _Receipts | None = field(default=None, repr=False, compare=False)
+
     def response(
         self,
         response: Ability,
@@ -244,13 +258,58 @@ class ConditionalGraph:
         index = defaultdict(list)
         for path in self.paths:
             index[path.source.key].append(path)
+        for path in self.unresolved:
+            if _reads_trigger(path):
+                index[path.source.key].append(path)
         return dict(index)
 
-    def downstream(self, path: Path) -> tuple[Path, ...]:
-        """Follow the very same branch, even when its holder has other outputs."""
-        # A copy has its own stack occurrence, but inherits the selected
-        # card's position as provenance. Two copies of Opt in a deck differ.
-        return tuple(step for step in self._outgoing.get(path.target.key, ()) if path.continues_to(step))
+    def downstream(self, path: Path, *, resolution: dict[str, dict] | None = None) -> tuple[Path, ...]:
+        """Recheck a linked result against this incoming Event, never a sibling entrant.
+
+        Printed characteristics cannot supply a resolution snapshot. Unresolved
+        requirements remain unresolved even when an incoming Event is available.
+        """
+        steps = [step for step in self._outgoing.get(path.target.key, ()) if path.continues_to(step)]
+        if not any(_reads_trigger(step) for step in steps):
+            return tuple(steps)
+        cards = list(self._cards)
+        subject = _path_subject(path, cards, self._subjects)
+        if subject is None or self._rules is None:
+            return tuple(step for step in steps if not _reads_trigger(step))
+        receipts = deepcopy(self._receipts)
+        incoming: list[Observation] = []
+        bound = replace(path, resolution=resolution if resolution is not None else path.resolution)
+        _qualifies(bound, subject, cards, self._subjects, rules=self._rules, receipts=receipts, observations=incoming)
+        result = []
+        for step in steps:
+            if not _reads_trigger(step):
+                result.append(step)
+                continue
+            candidate = _path_subject(step, cards, self._subjects)
+            if candidate is None:
+                continue
+            for observed in incoming:
+                linked = replace(step, trigger_observation=observed, resolution=bound.resolution)
+                if _qualifies(linked, candidate, cards, self._subjects, rules=self._rules, receipts=receipts) is True:
+                    result.append(linked)
+        return tuple(result)
+
+
+def _reads_trigger(path: Path) -> bool:
+    """Defer only the typed predicates with an explicit incoming supplier."""
+    return any(needs_trigger(predicate) for guard in path.producer.guards for predicate in guard.predicates)
+
+
+def _path_subject(path: Path, cards: list[dict], subjects: dict[AbilityKey, dict]) -> dict | None:
+    """Recover the same printed object or token used by the original candidate."""
+    participant = path.participant
+    if path.position is not None:
+        return cards[path.position] if path.position < len(cards) else None
+    if participant and participant[0] == 'token':
+        return subjects.get(participant[1])
+    if path.producer.subject == 'player':
+        return {'name': path.player_role or path.producer.actor}
+    return None
 
 
 def _native(card: dict, position: int) -> Iterator[tuple[Ability, Endpoint]]:
@@ -365,6 +424,7 @@ def _qualifies(
     receipts: _Receipts | None = None,
     matches: list[_Match] | None = None,
     absent_grants: Sequence[Ability] = (),
+    observations: list[Observation] | None = None,
 ) -> bool | None:
     """Use one witness for both ends. Either denotes a domain of possible actors."""
     out, need = path.producer, path.listener
@@ -595,7 +655,19 @@ def _qualifies(
             }
             if 'object_owner' in facts:
                 producer_facts['object_owner'] = relative(facts['object_owner'], True)
-        producer = Observation(out.event, producer_facts, characteristics(path.origin_support))
+        producer = Observation(
+            out.event,
+            producer_facts,
+            characteristics(path.origin_support),
+            path.resolution,
+            cause=path.source.source_id,
+            action=path.source.source_id,
+            trigger=path.trigger_observation,
+        )
+        # A symbolic requirement keeps both alternatives available. A
+        # contradiction on this occurrence rules out that particular path.
+        if path.source.replacement and replacement_rules.enabled(path.source, producer) is False:
+            return False
         if out.event != path.event:
             origin = out.origin if out.is_battlefield_entry or face_down else None
             if path.event in ('permanent-leaves-battlefield', 'card-enters-graveyard'):
@@ -652,7 +724,15 @@ def _qualifies(
                     facts = {**facts, 'target': key}
             else:
                 trigger_target = None
-        observed = Observation(path.event, facts, effective)
+        observed = Observation(
+            path.event,
+            facts,
+            effective,
+            path.resolution,
+            cause=path.source.source_id,
+            action=path.target.source_id,
+            trigger=path.trigger_observation,
+        )
         routes: list[Ability] = []
         selected, binds_input = _selection(path, receipts, rules, facts, objects)
         result = conjunction(
@@ -672,6 +752,12 @@ def _qualifies(
             )
         )
 
+        if result and observations is not None:
+            # Entry establishes control, independently of the card's owner.
+            normalized = dict(facts)
+            if out.is_battlefield_entry or path.targeting:
+                normalized['object_controller'] = controlling
+            observations.append(replace(observed, facts=normalized))
         if result and receipts and path.target.needs_trigger_witness:
             receipts.triggers.record(path.target, participant, actor)
         if result and evidence is not None:
@@ -745,7 +831,7 @@ def _extend_direct(
     causes: dict[AbilityKey, Ability],
 ) -> None:
     """Attach face-specific facts and deterministic consequences to already bound edges."""
-    from pipeline.transforms.strategy import corpus_actions, corpus_triggers
+    from pipeline.transforms.strategy import corpus_triggers
 
     for edge in edges:
         for port in (edge.trigger, edge.output, *(r.endpoint for r in edge.requires)):
@@ -761,7 +847,7 @@ def _extend_direct(
         if goal := counter_goal(primary):
             primary = replace(primary, requires=(*primary.requires, goal))
         abilities.append(primary)
-        for result in corpus_actions.expand(primary):
+        for result in replacement_rules.expand(primary):
             if result is primary:
                 continue
             result = replace(result, counter_kind=_counter_kind(result, card, result.evidence))
@@ -1048,6 +1134,86 @@ class CompiledGraph:
     @cached_property
     def _results(self) -> dict[_ResultKey, Ability]:
         return {_result_key(a, a.branch): a for a in self.abilities if a.output}
+
+    def participants(
+        self,
+        edge: Ability,
+        assignments: Mapping[str, tuple[Member, ...]],
+        *,
+        pools: Mapping[str, CandidatePool] | None = None,
+        scalars: Mapping[tuple[str, str], int] | None = None,
+        uses: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
+        actor: str | None = None,
+        context: PredicateContext | None = None,
+    ) -> AssignmentResult:
+        """Verify one proposed binding in this action's scope, preserving unknown requirements."""
+        from pipeline.transforms.strategy.participant_assignments import evaluate_participants
+
+        return evaluate_participants(
+            self, edge, assignments, pools=pools, scalars=scalars, uses=uses, actor=actor, context=context
+        )
+
+    @cached_property
+    def modifiers(self) -> tuple[Ability, ...]:
+        """These abilities require a pending operation, so they never supply an Event themselves."""
+        return tuple(a for a in self.abilities if a.replacement and a.replacement.role == 'modifier')
+
+    def matches_replacement(self, modifier: Ability, producer: Ability, pending: Observation) -> bool | None:
+        """Check both ends of a replace edge against the same proposed occurrence."""
+        from pipeline.transforms.strategy.bindings import conjunction
+
+        if not any(producer is a for a in self.abilities) or not any(modifier is m for m in self.modifiers):
+            raise ValueError('Producer and modifier must belong to this graph')
+        if not producer.output or (pending.cause is not None and pending.cause != producer.source_id):
+            return False
+        if pending.facts.get('source', producer.object_id) != producer.object_id:
+            return False
+        obj = pending.facts.get('object')
+        if pending.event == 'token-created' and producer.output.token_type:
+            if not isinstance(obj, str) or not obj:
+                return None
+            if pending.facts.get('token') is False:
+                return False
+            observed = pending.objects.get(obj, {})
+            actual = observed.get('type_line')
+            if actual and actual.removeprefix('Token ') != producer.output.token_type.removeprefix('Token '):
+                return False
+            # Observational evidence can narrow a token definition but
+            # cannot replace its known characteristics with another token's.
+            known = self._subjects.get(producer.key, {})
+            for name in ('cmc', 'power', 'toughness', 'colors'):
+                observed_value, expected = observed.get(name), known.get(name)
+                if observed_value is None or expected is None:
+                    continue
+                if name == 'colors':
+                    if set(observed_value) != set(expected):
+                        return False
+                elif str(observed_value) != str(expected):
+                    return False
+        occurrence = replace(pending, cause=producer.source_id, facts={**pending.facts, 'source': producer.object_id})
+        return conjunction(
+            (
+                occurrence.check(producer.output, holder=producer.object_id, producer=True),
+                replacement_rules.enabled(producer, occurrence),
+                replacement_rules.match_modifier(modifier, occurrence),
+            )
+        )
+
+    def modified_creation(
+        self, producer: Ability, pending: Observation, modifiers: Sequence[Ability]
+    ) -> replacement_rules.ModifiedOccurrence | None:
+        """Check a proposed stack on one creation without choosing or enumerating replacement orders."""
+        if not modifiers or pending.event != 'token-created':
+            return None
+        occurrence = replacement_rules.ModifiedOccurrence(producer, producer, ())
+        for modifier in modifiers:
+            if self.matches_replacement(modifier, producer, pending) is not True:
+                return None
+            step = replacement_rules.apply_modifier(modifier, occurrence.result, pending, applied=occurrence.applied)
+            if step is None:
+                return None
+            occurrence = replace(step, producer=producer)
+        return occurrence
 
     def traverse(
         self,
@@ -1376,6 +1542,8 @@ def _joins(
         for bound, subject in _candidates(
             source, out, controller, relevant, listeners, cards, subjects, makers, opposing_targeters, receipts
         ):
+            if not replacement_rules.compatible(source, bound.target):
+                continue
             if player and not bound.player_role and out.subject == bound.listener.subject == 'player':
                 bound = replace(bound, player_role=player)
             evidence: list[Ability] = []
@@ -1508,9 +1676,17 @@ def _traverse(
         deck.tokens,
         deck.token_cards,
         _requirements(abilities, supplies, cards, subjects, makers, rules, opposing_targeters, receipts),
-        tuple(deepcopy(cards)) if any(ref.response for ref in abilities) else (),
+        tuple(deepcopy(cards))
+        if any(
+            ref.response or any(g.predicates for port in (ref.output, ref.trigger) if port for g in port.guards)
+            for ref in abilities
+        )
+        else (),
         opposing_targeters,
         source_gaps=deck.gaps,
+        _subjects=subjects,
+        _rules=rules,
+        _receipts=receipts,
     )
 
 

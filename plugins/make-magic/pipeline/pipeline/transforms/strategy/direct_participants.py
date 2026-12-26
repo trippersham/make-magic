@@ -7,6 +7,7 @@ change of viewpoint or the route remains unavailable.
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.ability_selection import is_targeting, single_target
 
 
 def _local_checks(effect: ev.Effect, targets: set[str]) -> ev.Effect:
@@ -50,16 +51,17 @@ def _selected_creator(effect: ev.Effect, ability: ac.Ability, text: str) -> ev.E
     if not isinstance(ability, ac.Selecting) or len(ability.targets) != 1:
         return effect
     slot = ability.targets[0]
+    selected = slot.eligible if isinstance(slot, p.NamedParticipant) else slot
     ref = effect.subject.controller
     if (
-        not isinstance(slot, p.PlayerSelection)
+        not isinstance(selected, p.Player)
+        or not is_targeting(slot)
         or slot.id != ref.origin
         or ref.role not in (None, 'subject')
         or ref.via
-        or slot.minimum != 1
-        or slot.maximum != 1
+        or single_target([slot]) is not True
         or slot.distinct_from
-        or slot.guards
+        or selected.guards
         or slot.mode
         or effect.mode
         or effect.line not in (None, ability.line)
@@ -67,21 +69,27 @@ def _selected_creator(effect: ev.Effect, ability: ac.Ability, text: str) -> ev.E
         return effect
     # Corroborate the actor of creation itself. A different instruction
     # targeting a player cannot assign control of a token to that player.
-    noun = {'opponent': 'opponent', 'either': 'player'}.get(slot.player)
+    noun = {'opponent': 'opponent', 'either': 'player'}.get(selected.player)
     source = (ability.source_clause or text).partition('"')[0].casefold().split()
     if not noun or source.count('target') != 1 or source.count('creates') != 1:
         return effect
     start = source.index('target')
     if source[start + 1 : start + 3] != [noun, 'creates']:
         return effect
-    obj = p.Object.model_validate({**effect.subject.model_dump(), 'controller': slot.player})
+    obj = p.Object.model_validate({**effect.subject.model_dump(), 'controller': selected.player})
     return effect.model_copy(update={'subject': obj})
 
 
 def participants(ability: ac.Ability, text: str) -> ac.Ability:
     """Normalize only fully specified assignments. Retain source and result ordinals."""
     targets = (
-        {s.id for s in ability.targets if isinstance(s, p.ObjectSelection) and s.zone == 'battlefield'}
+        {
+            s.id
+            for s in ability.targets
+            if is_targeting(s)
+            and isinstance(obj := s.eligible if isinstance(s, p.NamedParticipant) else s, (p.Object, p.ObjectSelection))
+            and obj.zone == 'battlefield'
+        }
         if isinstance(ability, ac.Selecting)
         else set()
     )

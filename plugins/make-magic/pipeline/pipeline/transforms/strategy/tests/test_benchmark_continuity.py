@@ -344,3 +344,21 @@ def test_an_attack_listener_cannot_rename_the_same_creatures_native_entry(tmp_pa
     report = compare_graphs(before, reverse)
     assert report.paths.gained
     assert not report.changed_evidence and not report.paths.lost
+
+
+def test_missing_optional_context_matches_only_an_empty_context(tmp_path):
+    current = snapshot(lighthouse(tmp_path))
+    old = deepcopy(current)
+    for row in old['refs']:
+        assert row.pop('replacement', None) is None
+    for path in old['paths']:
+        assert path.pop('trigger_observation', None) is None
+        assert path.pop('resolution', None) is None
+    assert compare_graphs(old, current).paths.matched == ((0, 0),)
+    changed = deepcopy(current)
+    changed['refs'][changed['paths'][0]['source']]['replacement'] = {'role': 'original'}
+    assert compare_graphs(old, changed).paths.lost == (0,)
+    for key in ('trigger_observation', 'resolution'):
+        changed = deepcopy(current)
+        changed['paths'][0][key] = {'object': 'another'}
+        assert compare_graphs(old, changed).paths.lost == (0,)

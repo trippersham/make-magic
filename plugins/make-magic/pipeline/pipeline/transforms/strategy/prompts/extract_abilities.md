@@ -69,9 +69,22 @@ sibling. Never omit a restriction to make an operation representable.
 
 ## Participants
 
-- Give each printed target a slot with a local identifier such as target_1,
-  multiplicity and eligibility. Keep distinct participants separate. Represent
-  an alternative kind as one slot. Targeting follows from these declarations.
+- In targets declare one named participant per independent selection.
+  Set targeting true for a target, false for a choice without targeting.
+  Reuse its id for every result affecting the same selection. Put alternatives
+  for the same selection together in eligible.one_of. Keep the filter on
+  eligible. Do not redeclare self, the trigger, or a created result.
+  For example, target creature, and separately choose any number of artifacts
+{"id":"target_1","eligible":{"kind":"object","zone":"battlefield","destination":null,"controller":"either","token":null,"fragment":"t:creature","guards":[],"snapshot":"objects"},"count":{"kind":"exact","amount":1},"targeting":true,"mode":null,"distinct_from":[],"group_by":null}
+{"id":"chosen","eligible":{"kind":"object","zone":"battlefield","destination":null,"controller":"you","token":null,"fragment":"t:artifact","guards":[],"snapshot":"objects"},"count":{"kind":"any"},"targeting":false,"mode":null,"distinct_from":[],"group_by":null}
+  Use exact for required counts, up-to for an upper limit, any for any
+  number including zero, each for all, if-possible for a required choice
+  when available. Use {"from":"X","at":"announcement"} for the declared
+  X amount. Use total-mana-value for a shared limit across the chosen group.
+  For additional selections use a named payment count and plus for a printed
+  offset. Counts do not assert how many objects actually change zones.
+  Set group_by only when the count applies separately per owner
+  or controller. Never invent a bound or estimate a board state.
 - Refer to a slot, self, trigger, or an earlier result via "from". Declare
   result_id before referencing a result. A collection of references in one
   role means alternatives. Use role to select one participant of a compound
@@ -188,6 +201,32 @@ sibling. Never omit a restriction to make an operation representable.
   For "unless you pay", put the payment in payments and the verbatim unless
   clause on the consequence of declining. Only a paid result references
   that payment. Never make the decline pay the price.
+
+- When comparing two participants, bind each operand to its own source and
+  snapshot. For example, at resolution a candidate with mana value at most
+  that of the triggering object uses this guard
+{"fragment":"","bind":[{"left":{"from":"candidate","property":"mana_value","snapshot":"resolution"},"op":"lte","right":{"from":"trigger","property":"mana_value","snapshot":"resolution"}}],"slot":"object","snapshot":"objects","mv_above":null}
+  A restriction excluding an Event caused by this same ability compares
+  event.source_ability to action.source_ability with ne.
+
+## Replacement effects
+
+- A replace result describes what would happen instead. Cite the exact
+  printed clause. Preserve its guards and optionality. For a local change
+  first give both ordinary and alternative results distinct result_id values.
+  Add a replace result on the same ability referencing those names. Use
+  consequence result to displace the whole pending result. For a counter
+  that exiles instead of moving to the graveyard, keep the successful
+  counter, link the exile to the countered spell, and displace only the move.
+  The replace field in that last effect would look like this
+{"kind":"local","pending":{"from":"countered","role":"action","via":null},"consequence":"counter-graveyard","outcome":"exiled","optional":false,"clause":"exile it instead of putting it into its owner's graveyard"}
+- For a local replacement creating a copy of this very permanent, use
+  token-created with rule copy, definition null and subject referencing self.
+  Keep the ordinary token definition separate. Do not infer arbitrary copies.
+- On static replacements, multiply-tokens scales an existing creation,
+  retain-mana replaces losing unspent mana, and copy-entry modifies the
+  entrant. None independently creates a token, produces mana or triggers
+  on a completed Event. Keep the normal counter placement modifier below.
 
 ## Source shapes
 

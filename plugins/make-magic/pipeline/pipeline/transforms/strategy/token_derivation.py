@@ -294,6 +294,8 @@ def expand_tokens(
     token_cards: dict[str, TokenCard] | None = None,
 ) -> tuple[list[Ability], list[Token], set[int]]:
     """Derive one step of copy selection from original makers, then let the graph project entry."""
+    from pipeline.transforms.strategy.replacement_rules import copied_source
+
     catalog = definitions()
     # Only continuous grants qualify. Phase triggers can have a kind without an Event.
     grants = [
@@ -318,7 +320,17 @@ def expand_tokens(
             abilities.append(source)
             continue
         original = None
-        if rule and rule.type_line:
+        lineage = copied_source(source)
+        if lineage is not None:
+            # A copied permanent keeps its own mana cost. A generic token
+            # definition would incorrectly make even a known copy cost zero.
+            if not isinstance(lineage, int) or lineage != source.position:
+                gaps.add(source.position)
+                abilities.append(replace(source, trigger=None, output=None))
+                continue
+            original = lineage
+            abilities.extend(_inherited(source, original, refs))
+        elif rule and rule.type_line:
             out = out.model_copy(
                 update={'token_power': rule.power, 'token_toughness': rule.toughness, 'token_colors': rule.colors}
             )
@@ -335,7 +347,7 @@ def expand_tokens(
         copied = cards[original] if original is not None else {}
         colors = copied.get('colors', out.token_colors)
         card = None
-        if not source.rule or (rule and rule.type_line):
+        if lineage is None and (not source.rule or (rule and rule.type_line)):
             # A death copy derives from its victim. An unverified rule has
             # no definition, even if its supplied type matches a known one.
             spec = rule.token_card if rule else source.token_card or TokenSpec()

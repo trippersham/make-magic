@@ -273,20 +273,23 @@ def _prior_selection(edge: Ability, body: str, required: RequiredEvent, fact: st
     """A possible earlier Event cannot substitute for a guard on the actual target."""
     from pipeline.transforms.strategy.ability_contract import Selecting
     from pipeline.transforms.strategy.ability_events import ReturnToPlay
-    from pipeline.transforms.strategy.ability_participants import ObjectSelection, Ref
+    from pipeline.transforms.strategy.ability_participants import NamedParticipant, Object, ObjectSelection, Ref
 
     action, result, out = edge.declaration, edge.printed_result, edge.output
     if not isinstance(action, Selecting) or len(action.targets) != 1 or not out:
         raise ValueError('A prior selection needs one declared object')
-    target = action.targets[0]
+    slot = action.targets[0]
+    if isinstance(slot, NamedParticipant) and not slot.targeting:
+        raise ValueError('A prior target restriction needs a targeting declaration')
+    target = slot.eligible if isinstance(slot, NamedParticipant) else slot
     if (
-        not isinstance(target, ObjectSelection)
+        not isinstance(target, (ObjectSelection, Object))
         or target.fragment != required.endpoint.fragment
         or target.zone != ('graveyard' if required.endpoint.event == 'card-milled' else 'battlefield')
         or target.controller != 'either'
         or target.snapshot != 'objects'
         or target.token is not None
-        or target.mode
+        or slot.mode
     ):
         raise ValueError('The prior Event must qualify the selected object')
     guards = [g.as_guard() for g in target.guards]
@@ -305,11 +308,11 @@ def _prior_selection(edge: Ability, body: str, required: RequiredEvent, fact: st
 
     # A shared requirement also travels on the payment. Only a reference
     # to the selected slot can establish which result uses the guarded card.
-    uses = [e for e in action.effects if selects(e, target.id)]
+    uses = [e for e in action.effects if selects(e, slot.id)]
     if len(uses) != 1:
         raise ValueError('Require one unambiguous use of the selected card')
     use = uses[0]
-    shared = edge.payment_evidence is not None or edge.selection_id == target.id
+    shared = edge.payment_evidence is not None or edge.selection_id == slot.id
     if result is use:
         if (
             out.origin != target.zone
@@ -487,6 +490,7 @@ def check_requirements(
     lines: list[str],
     *,
     direct_target: bool = False,
+    source_card: dict | None = None,
 ) -> None:
     """Verify literal evidence within its printed ability. Only the author selects the Event."""
 
@@ -511,6 +515,28 @@ def check_requirements(
             (guard,) = required.endpoint.guards
             label = guard.bind['counter_kind']
             holder, _, quantity = clause.partition(' has ')
+            # A condition on one activated outcome can identify the issuer
+            # by its own printed name or card type. The ordinary result of
+            # the same activation must remain independent of this condition.
+            if source_card and kind == 'activated' and required is not requires and not source_clause:
+                name = source_card['name'].casefold()
+                types = set(source_card.get('type_line', '').partition('—')[0].casefold().split())
+                subject = holder.removeprefix('if ')
+                before, found, following = source.partition(clause)
+                if (
+                    holder.startswith('if ')
+                    and (subject == name or (subject.startswith('this ') and subject[5:] in types & set(_CARD_TYPES)))
+                    and found
+                    and before.endswith((': ', '. '))
+                    and following.startswith(', ')
+                    and clause in {c.casefold().removesuffix('.') for c in conditions}
+                    and isinstance(label, str)
+                    and label
+                    and guard == Guard(bind={'counter_kind': label})
+                    and _positive_counter_clause(quantity, label)
+                ):
+                    return
+
             if (
                 required is not requires
                 or kind is not None
@@ -559,7 +585,7 @@ def check_requirements(
             cite(effect.requires, effect.conditions, body(effect.line or line))
 
 
-def validate_effects(base: dict, effects: list[Effect], lines: list[str]) -> None:
+def validate_effects(base: dict, effects: list[Effect], lines: list[str], *, source_card: dict | None = None) -> None:
     """Check only the evidence claimed for this route, in reader order."""
     line = base['line']
     source_clause = base.get('source_clause')
@@ -575,6 +601,7 @@ def validate_effects(base: dict, effects: list[Effect], lines: list[str]) -> Non
             base.get('requires'),
             effects,
             lines,
+            source_card=source_card,
             direct_target=base.get('single_target') is True and not base.get('target_player'),
         )
     for effect in effects:

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract, ability_events
     from pipeline.transforms.strategy.ability_permissions import Permission
     from pipeline.transforms.strategy.ability_resolution import PlayerLink
+from pipeline.transforms.strategy.replacement_rules import ReplacementEvidence
 
 type AbilityKey = tuple[int, int, str]
 type ActionId = tuple[int | AbilityKey, int]
@@ -110,6 +111,7 @@ class Ability:
     # Populated only by the activation verifier. A condition string or an
     # arbitrary observed discard cannot establish a whole-hand payment.
     payment_evidence: PaymentBindings | None = None
+    replacement: ReplacementEvidence | None = None
 
     @property
     def exile_port(self) -> Endpoint | None:
@@ -214,10 +216,30 @@ class Observation:
     objects: dict[str, dict]
     resolution: dict[str, dict] | None = None
 
+    cause: SourceAbilityId | None = None
+    action: SourceAbilityId | None = None
+    trigger: Observation | None = None
+
+    def context(self):
+        """Keep the incoming occurrence and both snapshots together."""
+        from pipeline.transforms.strategy.typed_guards import PredicateContext
+
+        return PredicateContext(
+            self.facts,
+            self.objects,
+            self.resolution,
+            self.cause,
+            self.action,
+            self.trigger.context() if self.trigger else None,
+        )
+
     def check(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
         """Return True only when all predicates hold on the same subject."""
         if port.event != self.event:
             return False
+        from pipeline.transforms.strategy.native_predicates import compare_values
+        from pipeline.transforms.strategy.typed_guards import PredicateContext
+
         facts = {**self.facts, 'listener': holder}
         if producer and self.event == 'damage-dealt':
             # An effect that deals damage never produces the combat damage Event (CR 120.2).
@@ -271,9 +293,19 @@ class Observation:
             if required is None or required == 'either':
                 continue
             actual = facts.get(key)
-            results.append(actual == required if type(required) is type(actual) else None)
+            results.append(compare_values('eq', actual, required, strict=True))
         snapshot = self.resolution if port.snapshot == 'resolution' else self.objects
         subject = (snapshot or {}).get(obj, {}) if isinstance(obj, str) else {}
         results.append(compile_fragment(port.fragment)(subject))
-        results.extend(guard.check(facts, self.objects, self.resolution) for guard in port.guards)
+        # Typed source references name the holder of the checked ability.
+        # The Event's immediate producing ability has a separate cause operand.
+        context = PredicateContext(
+            {**facts, 'source': facts.get('source') if producer else holder},
+            self.objects,
+            self.resolution,
+            self.cause,
+            self.action,
+            self.trigger.context() if self.trigger else None,
+        )
+        results.extend(guard.check(facts, self.objects, self.resolution, context=context) for guard in port.guards)
         return conjunction(results)

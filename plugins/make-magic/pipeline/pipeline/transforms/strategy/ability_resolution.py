@@ -85,8 +85,22 @@ class Supply:
 _DAMAGE = {'combat-damage-dealt', 'damage-dealt'}
 
 
-def _controlled_by_attack_destination(slot: p.Slot | p.Participant) -> bool:
+def _controlled_by_attack_destination(slot: p.Declaration | p.Participant) -> bool:
     """Only a required battlefield target can constrain the whole attack route."""
+    if isinstance(slot, p.NamedParticipant):
+        from pipeline.transforms.strategy.ability_selection import slot_bounds
+
+        minimum, _ = slot_bounds(slot)
+        if len(slot.options) != 1 or not isinstance(slot.options[0], p.Object) or not minimum or slot.mode:
+            return False
+        obj = slot.options[0]
+        return (
+            obj.zone == 'battlefield'
+            and isinstance(obj.controller, p.Ref)
+            and obj.controller.origin == 'trigger'
+            and obj.controller.role == 'destination'
+            and not obj.controller.via
+        )
     return (
         isinstance(slot, p.ObjectSelection)
         and slot.zone == 'battlefield'
@@ -232,6 +246,8 @@ def participant(
     value: p.Participant | p.ObjectSelection | p.PlayerSelection | p.SpellSelection | p.AbilitySelection,
     *,
     trigger: Endpoint | None = None,
+    declaration: p.Declaration | None = None,
+    scope: 'Scope | None' = None,
 ) -> Supply:
     """Map a selector without confusing the actor with the targeting action's controller."""
     guards = [g.as_guard() for g in value.guards]
@@ -247,15 +263,33 @@ def participant(
     controller = value.controller
     if isinstance(controller, p.Ref):
         if (
-            not _controlled_by_attack_destination(value)
-            or not trigger
-            or trigger.event != 'creature-attacks'
-            or trigger.actor != 'you'
+            _controlled_by_attack_destination(declaration if declaration is not None else value)
+            and trigger
+            and trigger.event == 'creature-attacks'
+            and trigger.actor == 'you'
         ):
+            controller = 'opponent'
+            guards.append(Guard(bind={'object_controller': '$attack_target'}))
+        elif (
+            isinstance(declaration, p.NamedParticipant)
+            and scope
+            and isinstance(controller.origin, str)
+            and controller.role in (None, 'subject')
+            and not controller.via
+        ):
+            name = controller.origin
+            suppliers = scope.names.get(name, [])
+            if len(suppliers) != 1:
+                raise ValueError('A referenced controller requires an earlier player declaration')
+            player = suppliers[0]
+            if not player.selection or player.kind != 'player' or player.mode not in (None, declaration.mode):
+                raise ValueError('A referenced controller needs a player selection in scope')
+            # Preserve a dependent controller even when the side is known.
+            # An isolated traversal cannot choose which opponent was selected.
+            guards.append(Guard(bind={'object_controller': f'$selection_{name}'}))
+            controller = player.fields['actor']
+        else:
             raise ValueError('A controller reference needs a separate player assignment')
-        # The side alone does not identify which opponent was attacked.
-        controller = 'opponent'
-        guards.append(Guard(bind={'object_controller': '$attack_target'}))
     fields: dict[str, Any] = {
         'subject': 'deck',
         'actor': controller or 'either',

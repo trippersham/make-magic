@@ -5,13 +5,14 @@ projection adds only the joins that the shared reader and graph can enforce.
 Keep a diagnostic for each unavailable result, even on a supported line.
 """
 
+import re
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
@@ -37,11 +38,15 @@ from pipeline.transforms.strategy.ability_resolution import (
     selector,
 )
 from pipeline.transforms.strategy.ability_selection import (
+    count_references,
     independent_mode,
+    is_targeting,
     selection_base,
     selection_branch,
     selection_slots,
     single_target,
+    slot_bounds,
+    slot_options,
 )
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.bindings import Guard
@@ -660,6 +665,20 @@ def _assignments(scope: Scope, values: list[tuple[int, ev.Effect]]) -> Iterator[
         yield i, e, scope
 
 
+def _uses_empty(value: object, names: set[str]) -> bool:
+    """A proven empty binding supplies no participant or successful later operation."""
+    if isinstance(value, p.Ref):
+        origins = [value.origin] if isinstance(value.origin, str) else value.origin
+        return all(name in names for name in origins)
+    if isinstance(value, p.Operation):
+        return value.origin in names
+    if isinstance(value, BaseModel):
+        return any(_uses_empty(getattr(value, key), names) for key in type(value).model_fields)
+    if isinstance(value, list):
+        return any(_uses_empty(item, names) for item in value)
+    return False
+
+
 class Routes(ABC):
     """Keep provisional declarations private until their entire action passes source checks."""
 
@@ -675,6 +694,7 @@ class Routes(ABC):
         self.partial_triggers: dict[int, set[ac.Gap]] = {}
         self.number = 0
         self.evidence: dict[str, Receipt] = {}
+        self.empty_lines: set[int] = set()
         self.exports: dict[str, list[Supply]] = {}
         self.tokens: dict[str, tuple[dict, TokenSpec]] = {}
         self.grants: dict[str, Mana] = {}
@@ -807,7 +827,7 @@ class Routes(ABC):
             elif any(e.line in self.casts for e in a.effects if e.line):
                 raise ValueError('Spell result crosses a shared casting payment')
         if isinstance(a, ac.Selecting):
-            base['targets'] = bool(a.targets) or any(
+            base['targets'] = any(is_targeting(s) and slot_bounds(s)[1] != 0 for s in a.targets) or any(
                 isinstance(e, ev.KeywordEffect) and e.rule == 'earthbend' for e in a.effects
             )
             if a.targets:
@@ -924,6 +944,7 @@ class Routes(ABC):
                 'mode_cost': option.cost.as_cost() if option and option.cost else None,
             }
 
+        empty_names: set[str] = set()
         if isinstance(a, ac.Selecting):
             derived = [
                 e.participant.origin
@@ -936,30 +957,69 @@ class Routes(ABC):
             if a.targets and all(slot.mode for slot in a.targets):
                 base['single_target'] = None
             for slot in a.targets:
-                if slot.minimum > slot.maximum or (slot.mode and slot.mode not in modes):
+                minimum, maximum = slot_bounds(slot)
+                if (minimum is not None and maximum is not None and minimum > maximum) or (
+                    slot.mode and slot.mode not in modes
+                ):
                     raise ValueError('Invalid selection count or mode')
-                options = slot.options if isinstance(slot, p.Alternatives) else [slot]
+                for bound in count_references(slot):
+                    if bound.at == 'result':
+                        prior = scope.names.get(bound.origin)
+                        if not prior or any(
+                            s.selection or not s.event or (s.mode and s.mode != slot.mode) for s in prior
+                        ):
+                            raise ValueError('Unavailable participant count supplier')
+                    if bound.at == 'payment':
+                        payments = {payment.id for payment in a.payments}
+                        if isinstance(a, ac.SpellAbility) and a.additional:
+                            payments.add(a.additional.id)
+                        if bound.origin not in payments and not (bound.origin == 'action' and a.kind == 'spell'):
+                            raise ValueError('Unavailable participant payment count supplier')
+                if maximum == 0:
+                    scope.put(slot.id, [])
+                    empty_names.add(slot.id)
+                    continue
+                options = slot_options(slot)
                 n = modes[slot.mode].line if slot.mode else a.line
                 supplies = []
                 for supply in selection_slots(
-                    slot, [participant(o, trigger=base['trigger']) for o in options], scope, n, self.gap
+                    slot,
+                    [participant(o, trigger=base['trigger'], declaration=slot, scope=scope) for o in options],
+                    scope,
+                    n,
+                    self.gap,
                 ):
                     key = None
                     if slot.id in derived:
-                        if len(options) != 1 or slot.maximum != 1 or slot.minimum != 1 or slot.mode:
+                        if len(options) != 1 or single_target([slot]) is not True or slot.mode:
                             raise ValueError('Earthbend requires one unambiguous land selection')
-                    elif supply.kind == 'object' and supply.fields['origin'] in (None, 'battlefield'):
+                    elif (
+                        is_targeting(slot)
+                        and supply.kind == 'object'
+                        and supply.fields['origin'] in (None, 'battlefield')
+                    ):
                         spec = Effect(output=selector(supply), **citation(n, slot.mode))
                         key = append(spec, Receipt(ability=index, route=route, slot=slot.id))
                         roots[key] = (key,)
-                    elif supply.kind == 'player' and not slot.mode:
+                    elif is_targeting(slot) and supply.kind == 'player' and not slot.mode:
                         base['target_player'] = supply.fields['actor']
                     supplies.append(
-                        replace(supply, receipt=key, selection=True, mode=slot.mode, selected_by=(key,) if key else ())
+                        replace(
+                            supply,
+                            receipt=key,
+                            selection=True,
+                            mode=slot.mode,
+                            selected_by=(key,) if key else (),
+                            single_target=single_target([slot]) is True,
+                        )
                     )
                 scope.put(slot.id, supplies)
 
         for ordinal, value, assignment in _assignments(scope, values):
+            if _uses_empty(value, empty_names):
+                if value.result_id:
+                    empty_names.add(value.result_id)
+                continue
             n = value.line or a.line
             try:
                 if value.result_id and (self.results[value.result_id] > 1 or value.result_id in scope.names):
@@ -1061,6 +1121,14 @@ class Routes(ABC):
                         exports[value.result_id] = [supply]
             except ValueError as error:
                 self.gap(n if n <= len(self.lines) else a.line, f'Effect {ordinal + 1}: {_reason(error)}')
+        if empty_names and not effects and values and all(_uses_empty(value, empty_names) for _, value in values):
+            lines = {a.line, *(value.line or a.line for _, value in values)}
+            # A no-op still needs printed evidence and cannot account for an
+            # unrepresented payment. Preserve every original source and declaration.
+            if not (base.get('cost') or base.get('casting') or paid) and all(
+                re.search(r'\b(?:0|zero)\b', _printed(self.lines[n - 1]).casefold()) for n in lines
+            ):
+                self.empty_lines.update(lines)
         if not effects and bindings is not None and self.independent_price(a):
             # Route the verified header through normal payment checks. No
             # result name, selection or derived outcome may escape this route.
@@ -1330,6 +1398,13 @@ class _Compiler(Routes):
         super().__init__(doc, lines, name, token_definition=token_definition)
         self.rows: list[Action] = []
 
+    def prepare(self, a: ac.Ability) -> ac.Ability:
+        # The archived instruction reader cannot suppress a displaced result.
+        # Do not present the original and replacement as independent actions.
+        if any(isinstance(effect, ev.ReplacementResult) for effect in a.effects):
+            raise ValueError('Replacement evidence requires direct graph construction')
+        return a
+
     def custom(self, token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
         return _custom(token)
 
@@ -1367,7 +1442,9 @@ class _Compiler(Routes):
         return ResolvedCard(
             instructions=self.rows,
             unsupported=sorted({g.line for g in self.gaps}),
-            ignored=[n for n in self.doc.ignored if not any(g.line == n for g in self.gaps)],
+            ignored=sorted(
+                n for n in {*self.doc.ignored, *self.empty_lines} if not any(g.line == n for g in self.gaps)
+            ),
             diagnostics=self.gaps,
             # Only the unavailable trigger can be isolated. A second gap on
             # the same line can affect shared payments or a result.

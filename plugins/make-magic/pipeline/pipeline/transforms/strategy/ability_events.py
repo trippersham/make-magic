@@ -595,4 +595,57 @@ class MissingResult(Outcome):
     unavailable: Text
 
 
-type Effect = EventResult | StaticProperty | ResponseOnly | KeywordEffect | MissingResult
+class LocalReplacement(Closed):
+    """Name an authored result or its shared-rule consequence, not a generated ID."""
+
+    kind: Literal['local']
+    pending: Operation[Literal['action']]
+    consequence: Literal['result', 'counter-graveyard']
+    outcome: ResultName
+    optional: bool
+    clause: Text
+
+
+class TokenMultiplier(Closed):
+    """Scale the eligible player's part of one creation, preserving its cause."""
+
+    kind: Literal['multiply-tokens']
+    match: Endpoint
+    factor: int = Field(ge=2)
+    clause: Text
+
+
+class ManaRetention(Closed):
+    """Only loss of unspent units is replaced. Spending and production are distinct."""
+
+    kind: Literal['retain-mana']
+    actor: Side
+    color: Literal['W', 'U', 'B', 'R', 'G', 'C']
+    clause: Text
+
+
+class EntryCopy(Closed):
+    """An optional copy changes this entrant, with a separately selected original.
+
+    A selector establishes eligibility, not unknown copied text. That text and
+    any additional quoted ability need their own admitted holder evidence.
+    """
+
+    kind: Literal['copy-entry']
+    match: Endpoint
+    original: Object
+    optional: bool
+    added_ability: Text | None
+    clause: Text
+
+
+type Replacement = LocalReplacement | TokenMultiplier | ManaRetention | EntryCopy
+
+
+class ReplacementResult(Outcome):
+    """Use ordinary citations, native guards and dependencies for a replace edge."""
+
+    replace: Replacement
+
+
+type Effect = EventResult | StaticProperty | ResponseOnly | KeywordEffect | MissingResult | ReplacementResult

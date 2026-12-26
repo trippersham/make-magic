@@ -206,9 +206,11 @@ def test_wire_selects_participant_kind_before_the_fields_specific_to_it():
         'Object',
         'Spell',
         'AbilityParticipant',
-        'ObjectSelection',
         'DiscardObject',
     } <= participants.keys()
+    assert 'ObjectSelection' not in definitions
+    named = definitions['NamedParticipant']['properties']
+    assert set(named) == {'id', 'eligible', 'count', 'targeting', 'group_by', 'distinct_from', 'mode'}
     assert all(keys[0] == 'kind' for keys in participants.values()), participants
 
 
@@ -290,3 +292,18 @@ def test_return_price_grounding_is_the_filter_accepted_by_the_price_checker(pric
 def test_return_effect_cannot_supply_grounding_for_an_activation_price():
     data = author.card_input(dict(SOURCE, oracle_text="{T}: Return this creature to its owner's hand."))
     assert 'Return filters by activation line' not in author.ability_prompt(data)
+
+
+def test_new_author_examples_are_closed_and_executable():
+    from pipeline.transforms.strategy.ability_events import LocalReplacement
+    from pipeline.transforms.strategy.ability_participants import Guard, NamedParticipant
+
+    lines = author.ability_prompt(author.card_input(SOURCE)).splitlines()
+    for prefix, model in (
+        ('{"id":"chosen"', NamedParticipant),
+        ('{"id":"target_1"', NamedParticipant),
+        ('{"kind":"local"', LocalReplacement),
+        ('{"fragment":"","bind":[{"left"', Guard),
+    ):
+        (raw,) = [line for line in lines if line.startswith(prefix)]
+        assert model.model_validate_json(raw).model_dump(by_alias=True) == json.loads(raw)

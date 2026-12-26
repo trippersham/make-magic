@@ -17,7 +17,7 @@ to isolate reader changes, and preserve the reason for each lost witness.
 ## Decision
 
 Use the existing Event names in the complete card declaration. The four
-ability kinds carry their own inputs. Selection slots and result references
+ability kinds carry their own inputs. Named declarations and result references
 identify participants. One ability can have several triggers and several
 effects. Preserve the original ability and its cited lines through each
 projection. Ability identity belongs on the edges of the existing graph.
@@ -79,6 +79,46 @@ the token. Each creation route retains its own controller assignments.
 Resolve dependent creation routes until no new controller is supported.
 An isolated cycle supplies no starting evidence. Deck order has no bearing
 on the outcome.
+
+### A choice establishes one binding
+
+A declaration under an ability's `targets` names a Participant. Its
+eligible domain, count, grouping and targeting flag answer different
+questions. Choosing one Dwarf and attaching any number of Equipment
+to it establishes one shared recipient, even if no Equipment is chosen.
+Only targeting supplies a targeting Event. Two candidates with the same
+printed characteristics can still represent different occurrences.
+
+Use [participants](../../pipeline/pipeline/transforms/strategy/participant_assignments.py)
+on the compiled graph to test a proposed assignment. Supply the original
+holder, the trigger's evidence and the correct snapshot when needed.
+Resolve an announced X from its supplier. A missing X leaves the count
+unknown. Zero is a known quantity. One valid assignment proves possibility.
+Ruling out all options requires a complete pool. An absent match in a
+partial deck search cannot prove that a mandatory choice was impossible.
+
+Use native typed comparisons for relationships and supported query
+fragments for printed characteristics. An immediate cause comparison
+includes the ability and its holder. Removing the cause leaves its
+comparison unknown. Leave game frequency and likely choices to later
+analysis.
+
+### Replacement on an occurrence
+
+A [replacement](../../pipeline/pipeline/transforms/strategy/replacement_rules.py)
+cites a printed clause. A local change links results in one ability.
+For example, replacing the graveyard move on a successful counter
+keeps the counter as a prerequisite and suppresses its displaced move.
+Conditional alternatives can both be reachable. They remain exclusive
+for a single occurrence. A false predicate blocks the affected route.
+
+External modifiers qualify a pending occurrence. A token multiplier
+keeps the producer, token characteristics and controller. Two distinct
+eligible modifiers can modify the same creation. Applying one twice to
+that occurrence must fail. Record the identities of modifiers applied
+without selecting a particular game order. A multiplier alone supplies
+no creation. The same principle keeps retention of unspent mana separate
+from new production. Payment provenance across casts remains out of scope.
 
 ### Result dependencies in direct construction
 
@@ -170,6 +210,25 @@ proves incompatibility. Keep the signed differences for prerequisites,
 unresolved assignments and source gaps alongside those for positive paths.
 
 ## Migration limits
+
+Extraction version 22 introduces named declarations and replacement
+results. Derivation version 31 carries them into the direct graph.
+Version 32 also resolves controllers supplied by earlier players and
+exclusions tied to a triggering object. It binds an explicitly linked
+self-copy to its own token result and permits a replacement on a verified
+continuation of the same spell. Both derivations use the same author.
+The live contract admits only the new declaration shape. To compare
+old replies, verify their original bytes against the old schema and use
+[the offline migration](../../pipeline/pipeline/transforms/strategy/ability_migration.py)
+on a derived copy. Preserve historical bounds exactly and keep the
+original authoring and current admission results separate. The reader
+cannot safely express a replacement. It must withhold the affected
+ability to avoid restoring the displaced result.
+
+When comparing historical witnesses, absent optional context and
+an empty default are equivalent. Preserve a nonempty replacement,
+participant binding or restriction in that comparison. Check the
+ability to resolve concrete assignments separately.
 
 The persisted input is the typed declaration. Extraction version 19
 puts `event` first in each Event and preserves the order of shared keys.

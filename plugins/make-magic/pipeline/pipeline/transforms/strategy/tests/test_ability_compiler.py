@@ -99,6 +99,15 @@ def packet(*abilities, **kw):
     return Extraction.model_validate(dict(EMPTY, abilities=list(abilities), **kw))
 
 
+def live_reply(document: Extraction) -> str:
+    """Present historical mechanics to a fresh author using the current wire contract."""
+    import json
+
+    from pipeline.transforms.strategy.ability_migration import migrate_targets
+
+    return json.dumps(migrate_targets(document.model_dump(mode='json', by_alias=True)))
+
+
 def graph(*pairs):
     cards = []
     records = {}
@@ -392,7 +401,7 @@ def test_two_roles_survive_structured_store_replay(tmp_path):
 
     class Saved:
         def generate(self, prompt, *, schema):
-            return doc.model_dump_json()
+            return live_reply(doc)
 
     for _ in range(2):
         record = materialize_card_edges([source], backend=Saved(), model_id='offline', store_dir=tmp_path)['Host']

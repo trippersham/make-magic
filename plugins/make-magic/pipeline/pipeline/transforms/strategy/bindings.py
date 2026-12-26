@@ -1,13 +1,15 @@
 """Evaluate participant facts and card characteristics on one Event occurrence."""
 
-import math
 import re
 from collections.abc import Iterable, Mapping
-from typing import Annotated, Any, Literal, TypeGuard
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.native_predicates import compare_values
+from pipeline.transforms.strategy.native_predicates import number as _number
+from pipeline.transforms.strategy.typed_guards import Predicate, PredicateContext, evaluate
 
 _NAME = r'[a-z][a-z0-9_]*'
 _Role = Annotated[str, Field(pattern=f'^{_NAME}$')]
@@ -24,11 +26,6 @@ def conjunction(values: Iterable[bool | None]) -> bool | None:
         if value is None:
             result = None
     return result
-
-
-def _number(value: object) -> TypeGuard[int | float]:
-    """Booleans are observations in their own right, never counts."""
-    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def _fact(facts: Mapping[str, Any], role: str) -> _Scalar | None:
@@ -84,15 +81,9 @@ def _compare(facts: Mapping[str, Any], role: str, rule: _Rule) -> bool | None:
     actual = _fact(facts, role)
     if isinstance(expected, str) and expected.startswith('$'):
         expected = _fact(facts, expected[1:])
-    if actual is None or expected is None:
-        return None
-    if op in ('min', 'max'):
-        if not (_number(actual) and _number(expected)):
-            return None
-        return actual >= expected if op == 'min' else actual <= expected
-    if type(actual) is not type(expected) and not (_number(actual) and _number(expected)):
-        return None
-    return actual != expected if op == 'ne' else actual == expected
+    return compare_values(
+        'gte' if op == 'min' else 'lte' if op == 'max' else 'ne' if op == 'ne' else 'eq', actual, expected
+    )
 
 
 class Guard(BaseModel):
@@ -109,6 +100,7 @@ class Guard(BaseModel):
     slot: _Role = 'object'
     snapshot: Literal['objects', 'resolution'] = 'objects'
     mv_above: _Role | None = None
+    predicates: list[Predicate] = Field(default_factory=list, max_length=32)
 
     @field_validator('fragment')
     @classmethod
@@ -121,6 +113,8 @@ class Guard(BaseModel):
         facts: Mapping[str, Any],
         objects: Mapping[str, dict],
         resolution: Mapping[str, dict] | None = None,
+        *,
+        context: PredicateContext | None = None,
     ) -> bool | None:
         """The caller matches the Event and supplies the listener for this ability."""
         snapshot = objects if self.snapshot == 'objects' else resolution
@@ -136,4 +130,6 @@ class Guard(BaseModel):
             valid = type(count) is int and 0 <= count < 10**12
             results.append(compile_fragment(f'mv>{count}')(card) if valid else None)
         results.extend(_compare(facts, role, rule) for role, rule in self.bind.items())
+        bound = context or PredicateContext(facts, objects, resolution)
+        results.extend(evaluate(predicate, bound) for predicate in self.predicates)
         return conjunction(results)

@@ -8,6 +8,7 @@ from pipeline.transforms.strategy.card_extraction import materialize_card_edges
 from pipeline.transforms.strategy.card_rules import Branch
 from pipeline.transforms.strategy.graph_observation import Selector, compile_graph, inspect_card
 from pipeline.transforms.strategy.instructions import CardRecord
+from pipeline.transforms.strategy.tests.test_ability_compiler import live_reply
 from pipeline.transforms.strategy.tests.test_trigger_links import (
     BODY,
     RELIC,
@@ -38,14 +39,17 @@ def disable_reader(monkeypatch):
 
 def test_direct_author_to_graph_cold_warm_and_reader_replay(monkeypatch, tmp_path):
     events = set(load_assets().events)
-    source = packet(activation(), reaction())
+    from pipeline.transforms.strategy.ability_contract import Extraction
+
+    original = Extraction.model_validate_json(live_reply(packet(activation(), reaction())))
+    source = original
 
     class Author:
         calls = 0
 
         def generate(self, prompt, *, schema):
             self.calls += 1
-            return source.model_dump_json(by_alias=True)
+            return live_reply(source)
 
     author = Author()
 
@@ -66,7 +70,7 @@ def test_direct_author_to_graph_cold_warm_and_reader_replay(monkeypatch, tmp_pat
         source = packet(reaction())
         with pytest.raises(ValueError, match='Incomplete evidence'):
             load(force=True)
-        assert load()[RELIC['oracle_id']].packet == packet(activation(), reaction())
+        assert load()[RELIC['oracle_id']].packet == original
     monkeypatch.delenv('MAKE_MAGIC_GRAPH_BUILDER', raising=False)
     assert compile_graph([RELIC, BODY], load(), events).traverse().paths
     assert author.calls == 2
@@ -144,7 +148,7 @@ def test_switch_reuses_the_declaration_without_reusing_the_other_builders_edges(
 
         def generate(self, prompt, *, schema):
             self.calls += 1
-            return doc.model_dump_json(by_alias=True)
+            return live_reply(doc)
 
     author = Author()
     observed = {}

@@ -13,6 +13,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     RESULT,
     SPELL,
     graph,
+    live_reply,
     packet,
     ref,
     watcher,
@@ -58,7 +59,7 @@ def directed(tmp_path):
 
     class Saved:
         def generate(self, prompt, *, schema):
-            return doc.model_dump_json(by_alias=True)
+            return live_reply(doc)
 
     records = materialize_card_edges([source], backend=Saved(), model_id='fixture', store_dir=tmp_path)
     deck = inspect_card(source, records[source['oracle_id']], set(load_assets().events))

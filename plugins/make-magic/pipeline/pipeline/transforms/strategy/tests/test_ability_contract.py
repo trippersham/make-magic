@@ -27,7 +27,14 @@ OUTCOME = {
     'after': [],
     'check': [],
 }
-SELECT = {'id': 'target_1', 'minimum': 1, 'maximum': 1, 'mode': None, 'distinct_from': []}
+SELECT = {
+    'id': 'target_1',
+    'count': {'kind': 'exact', 'amount': 1},
+    'mode': None,
+    'distinct_from': [],
+    'targeting': True,
+    'group_by': None,
+}
 FILTER = {'controller': None, 'fragment': '', 'guards': []}
 REF = {'from': 'target_1', 'role': None, 'via': None}
 SPELL = dict(**ACTION, kind='spell', targets=[], additional=None)
@@ -138,7 +145,7 @@ def test_damage_fields_do_not_leak_into_inputs_or_results():
 
 def test_rebuff_requires_qualified_counter_even_with_a_valid_sibling():
     # Rebuff the Wicked, the same command as test_target_verification.
-    target = dict(**SELECT, **FILTER, kind='spell', zone='stack')
+    target = dict(SELECT, eligible=dict(FILTER, kind='spell', zone='stack'))
     rule = {
         'operation': 'counter',
         'kind': 'spell',
@@ -247,18 +254,18 @@ def test_catalog_coverage_and_role_layouts():
 
 
 def test_rebuke_preserves_distinct_targets_and_power_reference():
-    target = dict(
-        **SELECT,
-        kind='object',
-        fragment='t:creature',
-        controller='you',
-        zone='battlefield',
-        destination=None,
-        snapshot='objects',
-        token=None,
-        guards=[],
-    )
-    other = dict(target, id='target_2', controller='opponent', distinct_from=['target_1'])
+    creature = {
+        'kind': 'object',
+        'fragment': 't:creature',
+        'controller': 'you',
+        'zone': 'battlefield',
+        'destination': None,
+        'snapshot': 'objects',
+        'token': None,
+        'guards': [],
+    }
+    target = dict(SELECT, eligible=creature)
+    other = dict(target, id='target_2', eligible=dict(creature, controller='opponent'), distinct_from=['target_1'])
     recipient = dict(REF, **{'from': 'target_2'})
     hit = dict(OUTCOME, event='damage-dealt', source=REF, recipient=recipient, amount={'power_of': REF})
     doc = dict(EMPTY, abilities=[dict(SPELL, effects=[hit], targets=[target, other])])
@@ -420,11 +427,11 @@ def test_trigger_and_prior_events_are_read_before_legacy_conversion():
 def test_alternatives_and_explicit_gaps_survive_missing_results():
     spell = dict(FILTER, kind='spell', zone='stack')
     ability = dict(FILTER, kind='ability')
-    slot = dict(SELECT, one_of=[spell, ability])
+    slot = dict(SELECT, eligible={'one_of': [spell, ability]})
     unavailable = dict(OUTCOME, unavailable='The selected action has an unsupported replacement.')
     action = dict(SPELL, targets=[slot], effects=[unavailable])
     accepted(dict(EMPTY, abilities=[action]))
-    rejected(dict(EMPTY, abilities=[dict(action, targets=[dict(slot, one_of=[spell])])]))
+    rejected(dict(EMPTY, abilities=[dict(action, targets=[dict(slot, eligible={'one_of': [spell]})])]))
     rejected(dict(EMPTY, abilities=[dict(action, effects=[])]))
     with pytest.raises(ValidationError, match='distinct supplier'):
         events.Ref.model_validate({**REF, 'from': ['one', 'one']})
@@ -520,7 +527,7 @@ def test_mixed_targets_need_a_player_and_a_permanent():
     result = dict(OUTCOME, event='damage-dealt', source=dict(REF, **{'from': 'self'}), recipient=REF, amount=2)
 
     def doc(alternatives):
-        slot = dict(SELECT, one_of=alternatives)
+        slot = dict(SELECT, eligible={'one_of': alternatives})
         return dict(EMPTY, abilities=[dict(SPELL, targets=[slot], effects=[result])])
 
     accepted(doc({'player': player, 'permanent': obj}))

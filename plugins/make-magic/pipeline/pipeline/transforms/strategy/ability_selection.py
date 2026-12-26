@@ -10,10 +10,62 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import Scope, Supply
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch
+from pipeline.transforms.strategy.participant_assignments import (
+    AssignmentResult as AssignmentResult,
+)
+from pipeline.transforms.strategy.participant_assignments import (
+    CandidatePool as CandidatePool,
+)
+from pipeline.transforms.strategy.participant_assignments import (
+    Member as Member,
+)
+from pipeline.transforms.strategy.participant_assignments import (
+    evaluate_participants as evaluate_participants,
+)
+
+
+def slot_options(slot: p.Declaration) -> list:
+    """Read both archived slots and the single provider declaration shape."""
+    return slot.options if isinstance(slot, (p.NamedParticipant, p.Alternatives)) else [slot]
+
+
+def is_targeting(slot: p.Declaration) -> bool:
+    """Only archived target slots imply targeting without an explicit operation flag."""
+    return slot.targeting if isinstance(slot, p.NamedParticipant) else True
+
+
+def slot_bounds(slot: p.Declaration) -> tuple[int | None, int | None]:
+    """Return known bounds without guessing a value for a reference or unrestricted choice."""
+    if not isinstance(slot, p.NamedParticipant):
+        return slot.minimum, slot.maximum
+    count = slot.count
+    if isinstance(count, p.CountRange):
+        return count.minimum, count.maximum
+    if isinstance(count, p.PossibleCount):
+        return 0, count.amount
+    if isinstance(count, (p.UnboundedCount, p.ManaValueBudget)):
+        return 0, None
+    amount = count.amount if isinstance(count.amount, int) else None
+    return (amount if count.kind == 'exact' else 0), amount
+
+
+def count_references(slot: p.Declaration) -> tuple[p.CountReference, ...]:
+    """Keep each named bound visible for deterministic source and scope admission."""
+    if not isinstance(slot, p.NamedParticipant):
+        return ()
+    count = slot.count
+    value = (
+        count.amount
+        if isinstance(count, p.BoundedCount)
+        else count.maximum
+        if isinstance(count, p.ManaValueBudget)
+        else None
+    )
+    return (value,) if isinstance(value, p.CountReference) else ()
 
 
 def selection_slots(
-    slot: p.Slot, options: list[Supply], scope: Scope, line: int, gap: Callable[[int, str], None]
+    slot: p.Declaration, options: list[Supply], scope: Scope, line: int, gap: Callable[[int, str], None]
 ) -> list[Supply]:
     """Keep each alternative once. An exclusion can only cite an earlier slot on this route.
 
@@ -22,6 +74,7 @@ def selection_slots(
     of the selected participant, and expose the limitation to the caller.
     """
     earlier = {}
+    exclude_trigger = False
     for name in slot.distinct_from:
         if name == 'self':
             if any(option.kind != 'object' for option in options):
@@ -29,6 +82,18 @@ def selection_slots(
                 return []
             continue
         previous = scope.names.get(name)
+        if name == 'trigger' and isinstance(slot, p.NamedParticipant):
+            if (
+                previous
+                and len(previous) == 1
+                and previous[0].kind == 'object'
+                and previous[0].role == 'subject'
+                and all(o.kind == 'object' for o in options)
+            ):
+                exclude_trigger = True
+                continue
+            gap(line, 'The exclusion requires one object trigger')
+            return []
         if not previous or any(not s.selection or (s.mode and s.mode != slot.mode) for s in previous):
             gap(line, f'Unavailable earlier selection {name} for {slot.id}')
             return []
@@ -50,6 +115,18 @@ def selection_slots(
             guard = Guard(bind={'object': {'ne': '$source'}})
             fields = {**option.fields, 'guards': [*option.fields['guards'], guard]}
             option = replace(option, fields=fields)
+        if exclude_trigger:
+            from pipeline.transforms.strategy.typed_guards import ObjectComparison
+
+            identity = ObjectComparison.model_validate(
+                {
+                    'left': {'from': 'candidate', 'property': 'identity'},
+                    'op': 'ne',
+                    'right': {'from': 'trigger', 'property': 'identity'},
+                }
+            )
+            fields = {**option.fields, 'guards': [*option.fields['guards'], Guard(predicates=[identity])]}
+            option = replace(option, fields=fields)
         if exclusions:
             gap(line, f'Selection {slot.id} requires a distinct assignment to another target')
             fields = {**option.fields, 'guards': [*option.fields['guards'], *exclusions]}
@@ -58,22 +135,26 @@ def selection_slots(
     return supplies
 
 
-def single_target(slots: list[p.Slot]) -> bool | None:
+def single_target(slots: list[p.Declaration]) -> bool | None:
     """A range alone cannot establish exactly one selected participant."""
-    if not slots or any(s.minimum != s.maximum for s in slots):
+    slots = [s for s in slots if is_targeting(s) and slot_bounds(s)[1] != 0]
+    bounds = [slot_bounds(s) for s in slots]
+    if not slots or any(lo is None or hi is None or lo != hi for lo, hi in bounds):
         return None
-    return len(slots) == 1 and slots[0].maximum == 1
+    if any(isinstance(s, p.NamedParticipant) and s.group_by for s in slots):
+        return None
+    return len(slots) == 1 and bounds[0] == (1, 1)
 
 
 def _details(ability: ac.Ability, mode: str | None) -> dict[str, Any]:
     """A mode owns its local selections and shares any selection printed on the header."""
     if not isinstance(ability, ac.Selecting) or not any(s.mode for s in ability.targets):
         return {}
-    slots = [s for s in ability.targets if s.mode in (None, mode)]
+    slots = [s for s in ability.targets if s.mode in (None, mode) and is_targeting(s) and slot_bounds(s)[1] != 0]
     players = {
         option.player
         for slot in slots
-        for option in (slot.options if isinstance(slot, p.Alternatives) else [slot])
+        for option in slot_options(slot)
         if isinstance(option, (p.Player, p.PlayerSelection))
     }
     return {

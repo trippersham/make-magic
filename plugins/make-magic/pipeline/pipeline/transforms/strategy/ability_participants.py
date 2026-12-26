@@ -4,9 +4,11 @@ A selection introduces an identity. A reference carries that identity to another
 role, possibly through a relationship such as the controller before a move.
 """
 
-from typing import Annotated, Literal, Self
+from typing import Annotated, Generic, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
+from typing_extensions import TypeVar
 
 from pipeline.transforms.strategy import bindings
 from pipeline.transforms.strategy.fragments import object_fragment
@@ -117,17 +119,24 @@ class Guard(Closed):
     """Keep the production guard evaluator authoritative for participant comparisons."""
 
     fragment: Fragment
-    bind: list[Comparison | Threshold | Membership] = Field(max_length=32)
+    bind: list[Comparison | Threshold | Membership | bindings.Predicate] = Field(max_length=32)
     slot: Fact
     snapshot: Snapshot
     mv_above: Fact | None
 
     def as_guard(self) -> bindings.Guard:
-        rules = {b.fact: b.value if b.op == 'eq' else {b.op: b.value} for b in self.bind}
-        if len(rules) != len(self.bind):
+        old = [b for b in self.bind if isinstance(b, (Comparison, Threshold, Membership))]
+        predicates = [b for b in self.bind if not isinstance(b, (Comparison, Threshold, Membership))]
+        rules = {b.fact: b.value if b.op == 'eq' else {b.op: b.value} for b in old}
+        if len(rules) != len(old):
             raise ValueError('Only one comparison per fact is allowed in a guard')
         return bindings.Guard.model_validate(
-            {**self.model_dump(exclude={'bind'}), 'fragment': object_fragment(self.fragment), 'bind': rules}
+            {
+                **self.model_dump(exclude={'bind'}),
+                'fragment': object_fragment(self.fragment),
+                'bind': rules,
+                'predicates': predicates,
+            }
         )
 
 
@@ -149,8 +158,13 @@ class _Object[Origin: Zone | None, Destination: Zone | None](Filter[Literal['obj
     snapshot: Snapshot
 
 
-class Object[Origin: Zone | None, Destination: Zone | None](_Object[Origin, Destination]):
-    controller: Side | None
+OriginT = TypeVar('OriginT', bound=Zone | None)
+DestinationT = TypeVar('DestinationT', bound=Zone | None)
+ControllerT = TypeVar('ControllerT', covariant=True, default=Side | None)
+
+
+class Object(_Object[OriginT, DestinationT], Generic[OriginT, DestinationT, ControllerT]):
+    controller: ControllerT
 
 
 class LinkedToken(_Object):
@@ -169,12 +183,12 @@ class _Spell(Filter[Literal['spell']]):
     zone: Zone | None
 
 
-class Spell(_Spell):
-    controller: Side | None
+class Spell(_Spell, Generic[ControllerT]):
+    controller: ControllerT
 
 
-class AbilityParticipant(Filter[Literal['ability']]):
-    controller: Side | None
+class AbilityParticipant(Filter[Literal['ability']], Generic[ControllerT]):
+    controller: ControllerT
 
 
 type Participant = Object | Player | Spell | AbilityParticipant
@@ -228,3 +242,99 @@ class Alternatives(Selection):
 
 
 type Slot = ObjectSelection | PlayerSelection | SpellSelection | AbilitySelection | Alternatives
+
+
+class CountReference(Closed):
+    """A scalar supplied at announcement or by an earlier operation, never an invented bound."""
+
+    origin: ResultName | Literal['X'] = Field(alias='from')
+    at: Literal['announcement', 'result', 'payment']
+
+
+class AddedCountReference(CountReference):
+    """Add a printed literal to a named scalar, such as one target plus paid additions."""
+
+    plus: Annotated[int, Field(ge=0)]
+
+
+type CountOperand = Annotated[int, Field(ge=0)] | CountReference | AddedCountReference
+
+
+class BoundedCount(Closed):
+    kind: Literal['exact', 'up-to']
+    amount: CountOperand
+
+
+class CountRange(Closed):
+    kind: Literal['range']
+    minimum: Annotated[int, Field(ge=0)]
+    maximum: Annotated[int, Field(ge=0)]
+
+    @model_validator(mode='after')
+    def ordered(self) -> Self:
+        if self.minimum > self.maximum:
+            raise ValueError('Participant count has reversed bounds')
+        return self
+
+
+class UnboundedCount(Closed):
+    kind: Literal['any', 'each']
+
+
+class PossibleCount(Closed):
+    kind: Literal['if-possible']
+    amount: Annotated[int, Field(ge=1)]
+
+
+class ManaValueBudget(Closed):
+    """Choose a group whose summed characteristic does not exceed one supplied limit."""
+
+    kind: Literal['total-mana-value']
+    maximum: CountOperand
+    snapshot: Snapshot
+
+
+type Count = BoundedCount | CountRange | UnboundedCount | PossibleCount | ManaValueBudget
+
+
+type EligibleObject = Object[Zone | None, Zone | None, Side | PlayerRef | None]
+type EligibleSpell = Spell[Side | PlayerRef | None]
+type EligibleAbility = AbilityParticipant[Side | PlayerRef | None]
+type Eligible = EligibleObject | Player | EligibleSpell | EligibleAbility
+
+
+class EligibleAlternatives(Closed):
+    """All alternatives establish one identity, not independently chosen participants."""
+
+    one_of: MixedTarget | Annotated[list[EligibleObject | EligibleSpell | EligibleAbility], Field(min_length=2)]
+
+    @property
+    def options(self) -> list[Eligible]:
+        if isinstance(self.one_of, MixedTarget):
+            return [self.one_of.player, self.one_of.permanent]
+        return list(self.one_of)
+
+
+class NamedParticipant(Closed):
+    """A scoped declaration; references reuse its identity and multiplicity.
+
+    Targeting is independent of both eligibility and grouping. A choice can
+    establish an identity even when a later optional group contains no members.
+    """
+
+    id: ResultName
+    eligible: Eligible | EligibleAlternatives
+    count: Count
+    targeting: bool
+    mode: RuleId | None
+    distinct_from: list[ResultName]
+    group_by: Literal['controller', 'owner'] | None
+
+    @property
+    def options(self) -> list[Eligible]:
+        return self.eligible.options if isinstance(self.eligible, EligibleAlternatives) else [self.eligible]
+
+
+# Archived slots retain their exact wire form for replay. Schema generation
+# exposes only named declarations to prevent new replies from losing count semantics.
+type Declaration = NamedParticipant | SkipJsonSchema[Slot]

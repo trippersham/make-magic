@@ -49,7 +49,15 @@ def removal(side='either'):
 
 
 def leveler(controller):
-    slot = dict(CREATURE, id='target_1', minimum=0, fragment='-t:land')
+    from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ
+    from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+
+    slot = named(
+        'target_1',
+        targeting=True,
+        count={'kind': 'up-to', 'amount': 1},
+        eligible=dict(OBJ, zone='battlefield', controller='either', fragment='-t:land'),
+    )
     ability = dict(
         TRIGGER,
         line=2,
@@ -197,7 +205,11 @@ def test_unresolved_creator_withholds_only_the_dependent_token(tmp_path, supplie
     ability = raw['abilities'][0]
     ability['targets'].insert(0, dict(CREATURE, id='other', fragment='t:artifact'))
     ability['effects'].insert(0, dict(RESULT, event='became-tapped', subject=ref('other')))
-    snapshot = compile_graph(*deck(tmp_path, source, accepted(raw), card('Body', 'Creature'), card('Rock', 'Artifact')))
+    from pipeline.transforms.strategy.ability_migration import migrate_targets
+
+    snapshot = compile_graph(
+        *deck(tmp_path, source, accepted(migrate_targets(raw)), card('Body', 'Creature'), card('Rock', 'Artifact'))
+    )
     assert snapshot.select(Selector(0, 'became-tapped'))
     assert snapshot.select(Selector(0, 'card-exiled'))
     assert snapshot.incomplete == (0,)
