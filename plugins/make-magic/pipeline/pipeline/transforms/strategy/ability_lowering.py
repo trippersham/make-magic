@@ -10,6 +10,7 @@ from pipeline.transforms.strategy.ability_permissions import PermissionEffect, p
 from pipeline.transforms.strategy.ability_resolution import PlayerLink, Scope, participant
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, Endpoint, RedirectToSource
+from pipeline.transforms.strategy.corpus_actions import discover_limit
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.instructions import Effect
@@ -508,6 +509,8 @@ def lower(
             extra['tapped'] = value.tapped
             if isinstance(subject, p.Ref) and subject.role == 'found':
                 fields['actor'] = _found_controller(fields['actor'], guards, text)
+        if event == 'discover':
+            extra['quantity'] = discover_limit(text)
         if isinstance(value, ev.DamageResult):
             if isinstance(value.amount, ev.PowerOf):
                 if value.amount.power_of != value.source:

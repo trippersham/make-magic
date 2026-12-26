@@ -160,6 +160,17 @@ def derive[T: Branch | Ability](source: T, *, condition: str | None = None, **ch
     return source.model_copy(update=changes)
 
 
+def discover_limit(text: str) -> int | None:
+    """CR 701.57. Only a single printed Discover command can supply a fixed cast limit."""
+    from pipeline.transforms.strategy.corpus_rules import _printed
+
+    printed = _printed(text).casefold()
+    if '"' in printed or len(re.findall(r'\bdiscovers?\b', printed)) != 1:
+        return None
+    command = re.search(r'(?:^|[.,:] )discover ([1-9][0-9]*)\.', printed)
+    return int(command[1]) if command else None
+
+
 def expand[T: Branch | Ability](branch: T) -> list[T]:
     """Preserve the paid action, source, trigger and mode across each distinct result.
 
