@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy.ability_compiler import validate_citations
 from pipeline.transforms.strategy.ability_contract import Extraction
+from pipeline.transforms.strategy.ability_migration import migrate_outcomes
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.benchmark_contract import Claims, dependency, project, score
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
@@ -85,7 +86,7 @@ class Case(Frozen):
     card: dict[str, Any]
     fingerprint: str
     reply: str = Field(min_length=1)
-    legacy_version: Literal[17, 18] | None = None
+    legacy_version: Literal[17, 18, 'pre-v25'] | None = None
     basic: Checks
     linked: Checks
     dependencies: frozenset[Dependency] = frozenset()
@@ -123,11 +124,13 @@ def graphs(case: Case) -> Iterator[CompiledGraph]:
     card = case.card
     source = card_input(card)
     try:
-        packet = (
-            Extraction.model_validate(decode_document(case.reply.encode()))
-            if case.legacy_version is None
-            else migrate_legacy_extraction(case.reply, source_version=case.legacy_version, lines=source['lines'])
-        )
+        if case.legacy_version in (17, 18):
+            packet = migrate_legacy_extraction(case.reply, source_version=case.legacy_version, lines=source['lines'])
+        else:
+            payload = decode_document(case.reply.encode())
+            if case.legacy_version == 'pre-v25':
+                payload = migrate_outcomes(payload)
+            packet = Extraction.model_validate(payload)
         validate_citations(packet, source['lines'])
     except (GenerationError, ValueError):
         if case.rejected:
@@ -195,6 +198,9 @@ def inspect(case: Case) -> Iterator[Failure]:
 
 
 class Manifest(Frozen):
+    # Only the original archive format predates explicit outcome choices.
+    # Never infer a version by retrying a rejected response.
+    format_version: Literal[1, 2] = 1
     cases: int = Field(gt=0)
     digest: str
 
@@ -223,7 +229,7 @@ def freeze(root: Path, cases: Iterable[Case]) -> None:
     with gzip.open(path, 'xt', encoding='utf-8') as stream:
         for line in lines:
             print(line, file=stream)
-    manifest = Manifest(cases=len(seen), digest=_digest(path))
+    manifest = Manifest(format_version=2, cases=len(seen), digest=_digest(path))
     (root / 'manifest.json').write_text(manifest.model_dump_json(), encoding='utf-8')
 
 
@@ -245,6 +251,8 @@ def load(root: Path) -> History:
             ):
                 raise ValueError('Missing verdict sets')
             case = Case.model_validate_json(row)
+            if manifest.format_version == 1 and case.legacy_version is None:
+                case = case.model_copy(update={'legacy_version': 'pre-v25'})
             identity = case.run, case.card['oracle_id']
             if identity in history:
                 raise ValueError(f'Duplicate delivery {identity}')

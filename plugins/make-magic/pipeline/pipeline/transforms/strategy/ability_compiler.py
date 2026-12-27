@@ -61,7 +61,7 @@ from pipeline.transforms.strategy.card_rules import (
     payment_bindings,
 )
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
-from pipeline.transforms.strategy.contingent_payments import verify_link, verify_price
+from pipeline.transforms.strategy.contingent_payments import choice_source, verify_link, verify_price
 from pipeline.transforms.strategy.corpus_rules import _printed, check_trigger_action
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.instruction_recovery import review
@@ -89,6 +89,7 @@ class Receipt(p.Closed):
     slot: str | None = None
     creator: str | None = None
     on_payment: str | None = None
+    choice_from: str | None = None
     bindings: PaymentBindings | None = None
     trigger_checks: tuple[Guard, ...] = ()
     created_from: tuple[str, ...] = ()
@@ -159,6 +160,7 @@ class ResolvedCard(p.Closed):
             payment_evidence=owner.bindings if not receipt else None,
             route_index=owner.route,
             result_index=receipt.effect if receipt else None,
+            choice_from=receipt.choice_from if receipt else None,
             selection_id=receipt.slot if receipt else None,
             trigger_from=owner.trigger_from,
             player_link=receipt.player_link if receipt else None,
@@ -452,7 +454,7 @@ def _grant(row: ac.Ability, lines: list[str]) -> Mana | ac.StaticAbility:
     return Mana.model_validate({'symbol': e.symbol, 'cost': row.cost.as_cost(), 'spell_filter': e.spell_filter or ''})
 
 
-def _movement_conditions(value: ev.Outcome, source: str) -> list[str]:
+def _movement_conditions(value: ev.Effect, source: str) -> list[str]:
     """Only corroborate a local restriction. Never generate a movement or filter from text."""
     if value.conditions:
         return value.conditions
@@ -490,7 +492,7 @@ def _movement_guard(clause: str, guard: Guard, source: str, *, enters: bool) -> 
 
 
 def _checks(
-    value: ev.Outcome, ability: ac.Ability, base: dict, scope: Scope, after: tuple[str, ...], text: str
+    value: ev.Effect, ability: ac.Ability, base: dict, scope: Scope, after: tuple[str, ...], text: str
 ) -> tuple[tuple[Guard, ...], tuple[Guard, ...]]:
     """Keep restrictions on a prior result local to the dependent edge.
 
@@ -1082,6 +1084,7 @@ class Routes(ABC):
                     )
                 scope.put(slot.id, supplies)
 
+        offers: dict[str, tuple[ev.Effect, str]] = {}
         for ordinal, value, assignment in _assignments(scope, values):
             if _uses_empty(value, empty_names):
                 if value.result_id:
@@ -1097,6 +1100,8 @@ class Routes(ABC):
                 assignment.mode = value.mode
                 assignment.row = n if n in rolls else None
                 extras = {**citation(n, value.mode), **requirements(value)}
+                source = a.source_clause if n == a.line and a.source_clause else self.lines[n - 1]
+                choice = choice_source(a, value, source, offers)
                 after = prerequisite(value, assignment, independent=self.independent_prerequisites)
                 # Exported results belong to another action or payment group.
                 # Only the local route owns the ordered effects of this action.
@@ -1157,6 +1162,7 @@ class Routes(ABC):
                         ability=owner,
                         route=route,
                         effect=source_ordinal,
+                        choice_from=choice,
                         trigger_checks=checks,
                         created_from=links,
                         after=after,
@@ -1178,6 +1184,8 @@ class Routes(ABC):
                 ):
                     moved.update(selectors)
                 roots[key] = selectors
+                if value.optional is True and value.result_id:
+                    offers[value.result_id] = value, key
                 if value.result_id and output and isinstance(value, (ev.CreatureCopy, ev.SpellCopy)):
                     from pipeline.transforms.strategy.provision_copies import copy_supplies
 
@@ -1373,6 +1381,9 @@ class Routes(ABC):
             groups: dict[str | None, list[tuple[int, ev.Effect]]] = {}
             cast = a.additional if isinstance(a, ac.SpellAbility) else None
             used = {e.payment for e in a.effects}
+            # A result can itself be the offered price (CR 118.12). Keep
+            # both commands on the same route and verify the reference there.
+            offers = {e.result_id for e in a.effects if e.optional is True and e.result_id}
             if any(payment.id not in used for payment in a.payments):
                 try:
                     if not declined_payment(a, self.lines[a.line - 1]):
@@ -1389,7 +1400,12 @@ class Routes(ABC):
                         self.gap(n, _reason(error))
                         continue
                 label = e.payment
-                if cast and label == cast.id:
+                if label in offers:
+                    if (cast and label == cast.id) or any(pmt.id == label for pmt in a.payments):
+                        self.gap(n, 'Ambiguous result and payment name')
+                        continue
+                    label = None
+                elif cast and label == cast.id:
                     if any(payment.id == label for payment in a.payments):
                         self.gap(a.line, 'Ambiguous casting payment')
                         continue

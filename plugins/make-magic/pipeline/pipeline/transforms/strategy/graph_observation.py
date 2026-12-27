@@ -70,6 +70,7 @@ class Selector:
     payment: ActionId | None = None
     action: ActionId | None = None
     roll_range: tuple[int, int | None] | None = None
+    optional: bool | None = None
 
     def matches(self, ability: Ability, port: Endpoint | None = None) -> bool:
         """Match a primary result, or one specific port on the same action."""
@@ -81,6 +82,7 @@ class Selector:
             want is None or want == got
             for want, got in (
                 (self.event, out and out.event),
+                (self.optional, ability.optional),
                 (self.line, ability.line),
                 (self.trigger, trigger and trigger.event),
                 (self.trigger_subject, trigger and trigger.subject),

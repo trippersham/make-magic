@@ -1,7 +1,25 @@
 """Upgrade already decoded, archived target declarations for offline replay only."""
 
+from copy import deepcopy
+
 from pipeline.transforms.strategy.ability_contract import Extraction, Selecting
 from pipeline.transforms.strategy.participant_assignments import named_participant
+
+
+def migrate_outcomes(payload: dict) -> dict:
+    """Preserve unknown elections on verified pre-v25 packets, including tokens.
+
+    Call only for an archive whose original schema and source are verified.
+    Neither an absent flag nor prose proves that a result was mandatory.
+    """
+    copy = deepcopy(payload)
+    for actions in (copy['abilities'], *(item['token']['abilities'] for item in copy['tokens'])):
+        for action in actions:
+            for effect in action['effects']:
+                if effect.get('optional') is not None:
+                    raise ValueError('Cannot migrate a declared choice as a historical result')
+                effect['optional'] = None
+    return copy
 
 
 def migrate_targets(payload: dict) -> dict:

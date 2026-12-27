@@ -183,6 +183,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
     # ability to supply it. For example, a player can be enchanted.
     by_field = {
         'after': direct,
+        'optional': direct,
         'pending': direct,
         'created_by': direct,
         'action': direct,

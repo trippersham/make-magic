@@ -1158,6 +1158,9 @@ class CompiledGraph:
             if result.player_link:
                 primary = result.player_link.role
             roles[primary] = tuple(self._results.get(_result_key(result, ref)) for ref in result.from_results)
+        if result.choice_from:
+            role = 'payment' if result.payment_choice else 'choice'
+            roles[role] = (self._results.get(_result_key(result, result.choice_from)),)
         if result.after:
             roles['after'] = tuple(self._results.get(_result_key(result, ref)) for ref in result.after)
         if refs := result.dealer_from:

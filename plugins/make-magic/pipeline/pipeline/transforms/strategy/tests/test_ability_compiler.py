@@ -22,6 +22,7 @@ RESULT = {
     'requires': [],
     'guards': [],
     'after': [],
+    'optional': None,
     'check': [],
     'payment': None,
     'mode': None,

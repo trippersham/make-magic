@@ -357,3 +357,30 @@ Evaluate reference fidelity independently from graph execution. A
 faithful reference may still expose a missing graph consumer. A graph
 with no reported gaps can still omit a mechanic. Preserve both results
 and challenge the exact witness for each claim.
+
+### Choices during resolution
+
+Extraction 25 and derivation 37 distinguish a choice from both activation
+and Event occurrence. [CR 603.5](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.pdf#page=96)
+places an optional triggered effect's decision at resolution. The trigger
+still fires. On a printed outcome, `optional` is true for a direct offer,
+false for a compulsory result once reached and null when unclassified.
+The same named choice can govern several commands. Reference its first
+result through `optional` on the others. Independent choices have distinct
+identities even if they produce the same Event.
+
+Use `payment` to cite the accepted price in an "if you do" clause. Prefer
+the existing cost representation when it describes that price. When the
+price is itself an offered Event, give it a result name and refer to that
+name from the consequence. Riddlesmith offers a draw. The discard depends
+on taking the offer even if a replacement changes the draw, under
+[CR 118.11 and 118.12](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.pdf#page=35).
+An `after` link instead requires the referenced operation to succeed.
+A `requires` predicate tests prior evidence in its own window. It cannot
+prove a particular price was accepted.
+
+A local choice must survive admission on the same route. Reject missing
+suppliers, unrelated payments and attempts to join different choices.
+Keep elected results visible to the ordinary graph walk. Traversal
+establishes possibility and leaves the player's decision unresolved.
+Only offline migration may insert null for missing pre-v25 result flags.

@@ -653,6 +653,7 @@ class _Graph(Routes):
                     if base.get('_aura_departure') and receipt.creator
                     else receipt.after,
                     after_filters=receipt.after_filters,
+                    choice_from=receipt.choice_from,
                     selection_id=receipt.slot,
                     player_link=receipt.player_link,
                     from_results=receipt.player_link.selectors if receipt.player_link else edge.from_results,
@@ -791,6 +792,9 @@ class _Graph(Routes):
                 and isinstance(effect.provision, LinkedPaidExileOffer)
                 and not has_producer(effect.provision, result)
             ):
+                gaps.add(edge.line)
+                continue
+            if edge.choice_from and edge.choice_from not in valid:
                 gaps.add(edge.line)
                 continue
             refs = (*edge.from_results, *edge.trigger_from, *edge.dealer_from, *edge.after)

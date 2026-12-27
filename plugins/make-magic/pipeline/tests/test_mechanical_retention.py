@@ -207,3 +207,27 @@ def test_sealed_rejections_have_no_credit_and_cannot_hide_supported_evidence(tmp
     gate.freeze(tmp_path / 'revived', [revived])
     with pytest.raises(ValueError, match='Review previously rejected'):
         gate.verify(tmp_path / 'revived')
+
+
+def test_explicit_archive_migration_cannot_repair_a_missing_live_key(tmp_path, monkeypatch):
+    """Identical bytes are admissible only under an earlier sealed contract."""
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    case = sample()
+    data = json.loads(case.reply)
+    del data['abilities'][0]['effects'][0]['optional']
+    raw = json.dumps(data)
+    historical = case.model_copy(update={'reply': raw})
+    root = tmp_path / 'history'
+    gate.freeze(root, [historical])
+    with pytest.raises(ValueError, match='rejected'):
+        gate.verify(root)
+    # Pre-v25 manifests had only the case count and digest.
+    path = root / 'manifest.json'
+    manifest = json.loads(path.read_text())
+    path.write_text(json.dumps({name: manifest[name] for name in ('cases', 'digest')}))
+    assert gate.verify(root) == 1
+    assert next(iter(gate.load(root).values())).reply == raw
+    fresh = gate.Fresh(oracle_id=SOURCE['oracle_id'], fingerprint=case.fingerprint, reply=raw)
+    with pytest.raises(ValueError, match='rejected'):
+        gate.verify_fresh(root, [fresh])
+    assert gate.verify_fresh(root, [fresh.model_copy(update={'reply': case.reply})]) == 1

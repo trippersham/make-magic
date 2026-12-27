@@ -25,6 +25,7 @@ OUTCOME = {
     'payment': None,
     'guards': [],
     'after': [],
+    'optional': None,
     'check': [],
 }
 SELECT = {

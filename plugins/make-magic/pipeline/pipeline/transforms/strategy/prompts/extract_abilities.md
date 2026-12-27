@@ -102,14 +102,28 @@ sibling. Never omit a restriction to make an operation representable.
   Results use {"from":"selected","role":null,"via":null}. Preserve that
   result's identity for later uses. Keep casting permissions, restrictions
   and costs on their own results. Selection alone grants no permission.
+- On each Event or keyword result set optional to true only for a choice
+  to perform that result. Cite the exact "may ..." clause in that result's
+  conditions. Use false when the result is mandatory once reached. Use
+  null for unknown evidence and for non-Event rules with their own terms.
+  Activating, paying, choosing targets and choosing a mode are separate.
+  For "you may draw a card and gain 1 life", name the draw result and set
+  its optional to true. On the gain set optional to
+  {"from":"draw","role":"action","via":null} using the draw's result_id.
+  One election governs both. For "you may draw a card. If you do, discard
+  a card", set optional to true only on the draw and false on the discard.
+  Draw is the offered price. Set its result_id to "draw" and the discard's
+  payment to "draw". Cite "If you do" on the discard. Paying is sufficient
+  even if a replacement changes the draw. Use this form only for a price
+  expressed as a result. Keep supported structured costs in payments.
+  Do not predict whether an offer is accepted.
 - Refer to a slot, self, trigger, or an earlier result via "from". Declare
   result_id before referencing a result. A collection of references in one
   role means alternatives. Use role to select one participant of a compound
   result. Use via only for an actual relationship such as the owner.
   Give a result a name only when another operation uses it. Use after only
   when a prior result must succeed, never for ordinary printed order.
-  For "if you do", name the required result and use after with its ID,
-  role action and via null. Select the affected participant separately.
+  Use role action and via null. Select the affected participant separately.
   If the amount is "that many" of an earlier result, use after to point
   to that result even when its quantity is unknown. For a shuffle inside
   an optional search use after with that search's result_id, even when

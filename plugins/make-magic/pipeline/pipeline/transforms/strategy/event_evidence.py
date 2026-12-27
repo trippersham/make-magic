@@ -107,6 +107,8 @@ class Ability:
     unresolved_actor: bool = False
     # Success of an earlier operation need not select this operation's participant.
     after: tuple[str, ...] = ()
+    # A required decision has a supplier even if its Event is replaced.
+    choice_from: str | None = None
     after_filters: tuple[Guard, ...] = ()
     counted_exile: str | None = None
     # Populated only by the activation verifier. A condition string or an
@@ -134,6 +136,32 @@ class Ability:
         if self.declaration is None or self.result_index is None:
             return None
         return self.declaration.effects[self.result_index]
+
+    @property
+    def optional(self) -> bool | None:
+        """Whether the printed result itself is elective, independently of its costs."""
+        result = self.printed_result
+        if result is None or result.optional is None:
+            return None
+        return result.optional is not False
+
+    @property
+    def optional_choice(self) -> tuple[SourceAbilityId, str | int] | None:
+        """Identify a shared choice on this source without assuming it was made."""
+        result = self.printed_result
+        if not result or self.result_index is None or not result.optional:
+            return None
+        if result.optional is True:
+            return self.source_id, result.result_id or self.result_index
+        return self.source_id, result.optional.origin
+
+    @property
+    def payment_choice(self) -> tuple[SourceAbilityId, str] | None:
+        """An optional result accepted as a price, even if its Event changes."""
+        result = self.printed_result
+        if self.choice_from and result and result.payment and not self.optional:
+            return self.source_id, result.payment
+        return None
 
     def controller_on_entry(self, actor: str | None) -> str | None:
         """Resolve an explicit entry controller without asserting who controls the object later."""

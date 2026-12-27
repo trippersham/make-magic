@@ -302,7 +302,12 @@ class Test(Closed):
     guard: Guard
 
 
-class Outcome(Evidence):
+# A named choice shares an election, not a prerequisite on the first
+# result succeeding. Null leaves older or uncertain evidence unclassified.
+Optionality = bool | Operation[Literal['action']] | None
+
+
+class _OutcomeFields(Evidence):
     """A result may cite a mode or depend on an earlier payment, result or participant."""
 
     line: Line | None
@@ -312,6 +317,12 @@ class Outcome(Evidence):
     guards: Guards
     after: list[Operation[Role]] = Field(max_length=1)
     check: list[Test]
+
+
+class Outcome(_OutcomeFields):
+    """An instruction can itself be elective or share an earlier election."""
+
+    optional: Optionality
 
 
 class PowerOf(Closed):
@@ -543,7 +554,13 @@ type EventResult = (
 )
 
 
-class StaticProperty(Outcome):
+class _NonEvent(_OutcomeFields):
+    """Modifiers and permissions carry any election on the rule itself."""
+
+    optional: None
+
+
+class StaticProperty(_NonEvent):
     property: Literal['double-damage', 'triple-damage']
 
 
@@ -577,7 +594,7 @@ class ProtectPlayer(_Counter):
     protects_you: TrueFlag
 
 
-class ResponseOnly(Outcome):
+class ResponseOnly(_NonEvent):
     response: ChangeTargets | ProtectPermanent | ProtectPlayer
     action: DirectRef
     replacement: DirectRef | None
@@ -589,7 +606,7 @@ class KeywordEffect(Outcome):
     quantity: Line | None
 
 
-class MissingResult(Outcome):
+class MissingResult(_NonEvent):
     unavailable: Text
 
 
@@ -640,13 +657,13 @@ class EntryCopy(Closed):
 type Replacement = LocalReplacement | TokenMultiplier | ManaRetention | EntryCopy
 
 
-class ReplacementResult(Outcome):
+class ReplacementResult(_NonEvent):
     """Use ordinary citations, native guards and dependencies for a replace edge."""
 
     replace: Replacement
 
 
-class ProvisionResult(Outcome):
+class ProvisionResult(_NonEvent):
     """Change an eligible action or participant without declaring a new occurrence."""
 
     provision: provision_schema.Rule

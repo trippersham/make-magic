@@ -19,6 +19,7 @@ EFFECT = {
     'payment': None,
     'guards': [],
     'after': [],
+    'optional': None,
     'check': [],
     'event': 'draw-a-card',
     'subject': {'kind': 'player', 'player': 'you', 'guards': []},

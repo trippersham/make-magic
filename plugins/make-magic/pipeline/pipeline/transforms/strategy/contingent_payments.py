@@ -5,10 +5,11 @@ claim, including the claim that an unlinked result is independent (CR 118.12).
 """
 
 import re
+from collections.abc import Iterator
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
-from pipeline.transforms.strategy.ability_participants import Object, Ref
+from pipeline.transforms.strategy.ability_participants import Object, Operation, Ref
 from pipeline.transforms.strategy.branch_coverage import _EFFECTS
 from pipeline.transforms.strategy.card_rules import payment_bindings
 from pipeline.transforms.strategy.corpus_rules import _printed
@@ -29,6 +30,76 @@ _ADDITIONAL = re.compile(r'\bif you paid the additional cost, ', re.I)
 
 def _unquoted(line: str) -> str:
     return '"'.join(_printed(line).split('"')[::2])
+
+
+def _offers(effect: ev.Effect, text: str) -> Iterator[str]:
+    """Only a cited clause can justify an offer. Never extract it from prose."""
+    for clause in effect.conditions:
+        quote = clause.casefold().rstrip('.')
+        if not re.search(r'\bmay\s+\w', quote) or quote not in text:
+            continue
+        # A known command elsewhere on the line cannot substantiate this one.
+        if _cited(effect, text) and not _cited(effect, quote):
+            continue
+        yield quote
+
+
+def choice_source(
+    ability: ac.Ability, effect: ev.Effect, source: str, offers: dict[str, tuple[ev.Effect, str]]
+) -> str | None:
+    """Bind an election locally. Its Event need not succeed (CR 118.11-12).
+
+    The optional field links parts of one instruction. Payment links the
+    consequence of accepting an offer. Neither link can cross a route.
+    """
+    choice = effect.optional
+    if choice is None and not offers and not effect.payment:
+        return None
+    text = _printed(source).casefold()
+    if choice is True and not any(_offers(effect, text)):
+        raise ValueError('Optional result needs its printed offer')
+    if isinstance(choice, Operation):
+        name = choice.origin
+    elif effect.payment and any(e.result_id == effect.payment and e.optional is True for e in ability.effects):
+        name = effect.payment
+    else:
+        # A missing payment must not turn a named, conditional result into
+        # an independent command. Keep the older unknown evidence unchanged.
+        _, marker, consequence = text.partition('. if you do, ')
+        if (
+            offers
+            and not effect.payment
+            and marker
+            and (
+                any(c.casefold().startswith('if you do') for c in effect.conditions)
+                or _cited(effect, consequence.partition('.')[0])
+            )
+        ):
+            raise ValueError('Missing link to the accepted offer')
+        return None
+    prior = offers.get(name)
+    if not prior:
+        raise ValueError('Missing earlier optional result')
+    supplier, branch = prior
+    if supplier.mode != effect.mode or (supplier.line or ability.line) != (effect.line or ability.line):
+        raise ValueError('Optional choice crosses result scope')
+    if isinstance(choice, Operation):
+        if supplier.payment != effect.payment:
+            raise ValueError('Shared choice crosses payment scope')
+        # A separate sentence or a second election cannot borrow this one.
+        if _cited(effect, text) and not any(
+            _cited(effect, quote + text.partition(quote)[2].partition('.')[0].partition(' may ')[0])
+            for quote in _offers(supplier, text)
+        ):
+            raise ValueError('Result outside the cited optional instruction')
+    else:
+        if choice is not False or supplier.payment or any(r.origin == name for r in effect.after):
+            raise ValueError('Payment by choice cannot require its Event to occur')
+        if not any(c.casefold().startswith('if you do') for c in effect.conditions) or not any(
+            f'{quote}. if you do, ' in text for quote in _offers(supplier, text)
+        ):
+            raise ValueError('Expected a printed payment consequence of this offer')
+    return branch
 
 
 def _component(part: str, cost: Cost, name: str) -> str:
