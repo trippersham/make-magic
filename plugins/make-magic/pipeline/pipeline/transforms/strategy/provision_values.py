@@ -17,6 +17,7 @@ from pipeline.transforms.strategy.cel_predicates import compare_values, conjunct
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
@@ -107,6 +108,38 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         annotation = ability.effects[index]
         if annotation.mode != result.mode or annotation.payment != result.payment:
             raise ValueError('A value must retain its operation mode and payment scope')
+
+
+def price_citations(ability: ac.ActivatedAbility, price: str) -> tuple[str, ...]:
+    """A typed X count can cite the exact price without repeating it in conditions."""
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.payment_selectors import price_clauses
+
+    claims = [
+        (i, e, e.provision)
+        for i, e in enumerate(ability.effects)
+        if isinstance(e, ev.ProvisionResult) and isinstance(e.provision, SacrificeValue)
+    ]
+    if not claims:
+        return tuple(ability.conditions)
+    index, claim, rule = claims[0]
+    if (
+        len(claims) != 1
+        or not rule.clause.startswith('Sacrifice X ')
+        or rule.clause not in price_clauses(price)
+        or (claim.line or ability.line) != ability.line
+        or claim.payment
+        or claim.mode
+        or claim.after
+        or claim.check
+        or claim.guards
+        or claim.requires
+        or claim.optional
+        or claim.result_id
+    ):
+        raise ValueError('An announced sacrifice count must belong to the whole activation')
+    validate(rule, ability, index, ())
+    return (*ability.conditions, rule.clause)
 
 
 def signed_amount(amount: int | None, sign: Literal[-1, 1]) -> int | None:

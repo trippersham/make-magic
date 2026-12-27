@@ -213,3 +213,94 @@ def test_population_quantity_missing_controller_identity_cannot_prove_a_number()
     for actor, supplied in [('a', ''), (' ', 'a'), ('either', 'either')]:
         proof = graph.population_value(edge, replace(evidence, actor=supplied), actor=actor, trigger=evidence.trigger)
         assert proof.amount is None
+
+
+def attached_count(via='equipped', snapshot='objects', **filters) -> tuple[dict, dict]:
+    aura = via == 'enchanted'
+    source = card(
+        'Source',
+        'Enchantment — Aura' if aura else 'Artifact — Equipment',
+        f'{via.capitalize()} creature gets +2/-1 for each artifact you control.',
+    )
+    group = slot('t:artifact')
+    group['eligible'].update(snapshot=snapshot, **filters)
+    effect: dict = dict(
+        CHANGE, subject=ref('self', via=via), optional=False, delta={'power': 2, 'toughness': -1, 'per': SIZE}
+    )
+    if aura:
+        effect['guards'] = [
+            {'fragment': 't:creature', 'bind': [], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}
+        ]
+    return source, dict(STATIC, targets=[group], effects=[effect])
+
+
+@pytest.mark.parametrize('via', ['equipped', 'enchanted'])
+def test_counted_attachment_requires_current_holder_and_distinct_creature(via):
+    source, action = attached_count(via)
+    graph = deck((source, packet(action)), (card('Rock', 'Artifact'), packet()))
+    assert not graph.gaps
+    (edge,) = [a for a in graph.abilities if a.output and a.output.event == CHANGE['event']]
+    assert edge.declaration and edge.declaration.model_dump()['targets'][0]['eligible']['snapshot'] == 'objects'
+    port = edge.output
+    assert port
+    holder = member(edge.object_id, source['type_line'])
+    rock = replace(member('rock', 'Artifact'), position=1)
+
+    def read(*rows, complete=True):
+        facts = pa.Population(edge, 'team', 'a', 'resolution', pa.CandidatePool(rows, complete))
+        return graph.population_value(edge, facts, actor='a')
+
+    expected = 2 if via == 'equipped' else 1
+    proof = read(holder, rock)
+    assert (proof.amount, proof.power, proof.toughness) == (expected, 2 * expected, -expected)
+    assert read(rock).amount is None
+    assert read(replace(holder, controller=None), rock).amount is None
+    assert read(replace(holder, zone=None), rock).amount is None
+    assert read(holder, rock, complete=False).amount is None
+    assert read(holder, replace(rock, resolution=None)).amount is None
+    assert read(holder, replace(rock, position=None)).amount is None
+    assert read(holder, replace(rock, resolution={'type_line': 'Land'})).amount is None
+    with pytest.raises(ValueError):
+        read(holder, rock, rock)
+    with pytest.raises(ValueError):
+        read(replace(holder, controller='b'), rock)
+
+    def recipient(obj, target, kind):
+        facts = {'source': edge.object_id, 'object': obj, 'attached_to': target, 'origin': 'battlefield'}
+        obs = Observation(port.event, facts, {obj: {'type_line': kind}} if kind else {})
+        return obs.check(port, holder=edge.object_id, producer=True)
+
+    assert recipient('one', 'one', 'Creature') is True
+    assert recipient('one', 'two', 'Creature') is False
+    assert recipient('one', 'one', 'Artifact') is False
+    assert recipient(edge.object_id, edge.object_id, 'Creature') is False
+    assert recipient('one', None, 'Creature') is None
+    assert recipient('one', 'one', None) is None
+
+
+@pytest.mark.parametrize(
+    'filters', [{'fragment': 't:land'}, {'controller': 'either'}, {'token': True}, {'zone': 'hand'}]
+)
+def test_printed_population_cannot_substitute_another_filter(filters):
+    source, action = attached_count(**filters)
+    graph = deck((source, packet(action)))
+    assert graph.gaps
+    assert not any(a.output and a.output.event == CHANGE['event'] for a in graph.abilities)
+
+
+@pytest.mark.parametrize('missing', ['guard', 'holder', 'sign', 'relation', 'exception'])
+def test_collection_requires_the_same_source_and_recipient(missing):
+    source, action = attached_count('enchanted')
+    effect = action['effects'][0]
+    if missing == 'guard':
+        effect['guards'] = []
+    elif missing == 'holder':
+        source['type_line'] = 'Artifact — Equipment'
+    elif missing == 'sign':
+        effect['delta']['toughness'] = 1
+    elif missing == 'relation':
+        effect['subject'] = ref('self')
+    else:
+        source['oracle_text'] = source['oracle_text'].replace('each artifact', 'each other artifact')
+    graph = deck((source, packet(action)))
+    assert graph.gaps and not graph.abilities

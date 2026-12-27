@@ -659,7 +659,9 @@ def population_value(
     ids = [m.identity for m in pool.members if m.identity]
     if len(ids) != len(set(ids)):
         raise ValueError('Candidate pool repeats an occurrence identity')
-    if isinstance(result, ev.StatChangeResult) and edge.output.subject == 'self':
+    if isinstance(result, ev.StatChangeResult) and (
+        edge.output.subject == 'self' or (isinstance(result.subject, p.Ref) and result.subject.via)
+    ):
         # A continuous effect requires its own holder on this battlefield.
         # A triggered effect can outlive its source, so it has no such premise.
         holder = next((m for m in pool.members if m.identity == edge.object_id), None)
@@ -671,6 +673,20 @@ def population_value(
             or _side('you', holder.controller, actor) is False
         ):
             raise ValueError('The modifier must use the current holder and its controller')
+        elif holder.zone is None or _side('you', holder.controller, actor) is None:
+            pool = replace(pool, complete=False)
+        elif isinstance(result.subject, p.Ref) and result.subject.via:
+            kind = 't:equipment' if result.subject.via == 'equipped' else 't:aura'
+            if compile_fragment(kind)(holder.resolution or {}) is not True:
+                return PopulationValue(edge, population, (), None)
+    if isinstance(slot.eligible, p.Object) and slot.eligible.snapshot == 'objects':
+        # Printed evidence alone cannot certify a current population. Require identical
+        # membership per occurrence, even when two changes would cancel in the total.
+        current = slot.eligible.model_copy(update={'snapshot': 'resolution'})
+        for member in pool.members:
+            printed = _eligible(graph, edge, slot.eligible, member, {}, actor, None)
+            if printed is None or printed is not _eligible(graph, edge, current, member, {}, actor, None):
+                return PopulationValue(edge, population, (), None)
     selected = tuple(m for m in pool.members if _eligible(graph, edge, slot.eligible, m, {}, actor, None) is True)
     checked = graph.participants(edge, {slot.id: selected}, pools={slot.id: pool}, actor=actor)
     members = tuple(m.identity for m in selected if m.identity)

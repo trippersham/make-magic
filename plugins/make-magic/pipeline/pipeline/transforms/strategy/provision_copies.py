@@ -67,6 +67,41 @@ def _result(ability: Ability, name: str, before: int):
     return found[0]
 
 
+def entry_original(ability: Ability, original: p.EligibleObject | p.ObjectRef) -> p.EligibleObject:
+    """Resolve one local choice without dropping restrictions on the chosen creature."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy.ability_selection import slot_bounds
+
+    if isinstance(original, p.Ref):
+        if (
+            not isinstance(ability, ac.StaticSelection)
+            or not ability.modifies
+            or not ability.modifies.match.as_endpoint().is_battlefield_entry
+            or ability.modifies.match.subject != 'self'
+            or len(ability.targets) != 1
+            or original.role not in (None, 'subject')
+            or original.via is not None
+        ):
+            raise ValueError('Entry copy needs a direct choice on this entrant')
+        slot = ability.targets[0]
+        if (
+            slot.id != original.origin
+            or slot.targeting
+            or slot.mode
+            or slot.group_by
+            or slot.distinct_from
+            or slot_bounds(slot) != (1, 1)
+            or not isinstance(slot.eligible, p.Object)
+            or slot.eligible.destination is not None
+            or isinstance(slot.eligible.controller, p.Ref)
+        ):
+            raise ValueError('Entry copy requires one independent original')
+        original = slot.eligible
+    if not isinstance(original, p.Object) or original.zone != 'battlefield':
+        raise ValueError('Entry copy requires a battlefield original selector')
+    return original
+
+
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     """Reject identity changes, unrelated grants and newly invented selectors."""
     from pipeline.transforms.strategy import ability_contract as ac
@@ -86,8 +121,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         grant = _result(ability, rule.grant, index)
         if not isinstance(copied, ev.CreatureCopy) or not _self(copied.copy_result):
             raise ValueError('Entry copy must preserve this entrant identity')
-        if not isinstance(copied.original, p.Object) or copied.original.zone != 'battlefield':
-            raise ValueError('Entry copy requires a battlefield original selector')
+        entry_original(ability, copied.original)
         if (
             not isinstance(grant, ev.GrantResult)
             or grant.subject != rule.copied
@@ -109,11 +143,24 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     else:
         if not isinstance(ability, ac.SpellAbility):
             raise ValueError('Copy targets require the original spell declaration')
-        if rule.copied.role != 'action' or rule.copied.via or not isinstance(rule.copied.origin, str):
-            raise ValueError('Copy targets must name the copy action')
+        if rule.copied.role not in ('action', 'copy') or rule.copied.via or not isinstance(rule.copied.origin, str):
+            raise ValueError('Copy targets must name the copy action or its stack copy')
         copied = _result(ability, rule.copied.origin, index)
         if not isinstance(copied, ev.SpellCopy) or not _self(copied.original):
             raise ValueError('Copy targets must copy this spell')
+        if rule.copied.role == 'copy':
+            # Naming the stack object alone does not establish success of its action.
+            owner = ability.effects[index] if 0 <= index < len(ability.effects) else None
+            if (
+                not isinstance(owner, ev.ProvisionResult)
+                or owner.provision != rule
+                or len(owner.after) != 1
+                or owner.after[0].origin != rule.copied.origin
+                or owner.after[0].role != 'action'
+                or not isinstance(copied.copy_result, p.Spell)
+                or copied.copy_result.zone != 'stack'
+            ):
+                raise ValueError('Retargeting the copy requires its own copy action')
         targets = {
             target.id: target
             for target in ability.targets
@@ -211,7 +258,8 @@ def copy_values(
     elif identity and identity == original.identity:
         possible = False
     else:
-        possible = conjunction((possible, _eligible(graph, copied, result.original, original, {}, actor, context)))
+        selector = entry_original(bound.declaration, result.original)
+        possible = conjunction((possible, _eligible(graph, copied, selector, original, {}, actor, context)))
     ability = getattr(grant, 'granted_ability', None) if accept and possible is not False else None
     return CopyValues(possible, identity, original_id, ability, bound, copied, accept)
 

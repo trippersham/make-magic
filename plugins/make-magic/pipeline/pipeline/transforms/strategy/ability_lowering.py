@@ -729,6 +729,11 @@ def lower(
             subject = scope.linked_player(player_link)
         suppliers = scope.resolve(subject, _kinds(value))
         fields = suppliers[0].transferred(event)
+        if isinstance(value, ev.StatChangeResult) and isinstance(subject, p.Ref) and subject.via:
+            # An attachment cannot modify itself through its recipient (CR 301.5c, 303.4d).
+            guards.append(
+                Guard(fragment='t:creature' if subject.via == 'equipped' else '', bind={'object': {'ne': '$source'}})
+            )
         origins = tuple(s.receipt for s in suppliers if s.receipt)
         if isinstance(value, ev.SpellResult) and any(s.kind == 'object' for s in suppliers):
             _cast_card(value, scope, text, kind)

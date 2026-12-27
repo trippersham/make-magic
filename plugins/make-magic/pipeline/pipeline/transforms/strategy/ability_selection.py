@@ -49,11 +49,54 @@ def population_slot(action: ac.Ability, size: ev.CollectionSize) -> p.NamedParti
                 and isinstance(slot.eligible, p.Object)
                 and slot.eligible.zone == 'battlefield'
                 and slot.eligible.destination is None
-                and slot.eligible.snapshot == 'resolution'
+                and (slot.eligible.snapshot == 'resolution' or isinstance(action, ac.StaticSelection))
                 and slot.eligible.controller == 'you'
             ):
                 return slot
     raise ValueError('A population needs an exhaustive controlled battlefield collection')
+
+
+def attached_population(action: ac.Ability, effect: ev.Effect, slot: p.NamedParticipant, card: dict, line: str) -> None:
+    """Corroborate a printed filter on one continuous modifier. Never infer a selector from text."""
+    obj = slot.eligible
+    if not (
+        isinstance(action, ac.StaticSelection)
+        and len(action.targets) == len(action.effects) == 1
+        and not (
+            action.modifies
+            or action.source_clause
+            or action.conditions
+            or action.requires
+            or action.payments
+            or action.choices
+        )
+        and isinstance(effect, ev.StatChangeResult)
+        and effect.line in (None, action.line)
+        and effect.optional is False
+        and not (effect.mode or effect.requires or effect.check or effect.after or effect.payment or slot.mode)
+        and isinstance(effect.subject, p.Ref)
+        and effect.subject.origin == 'self'
+        and effect.subject.via in ('equipped', 'enchanted')
+        and isinstance(obj, p.Object)
+        and obj.token is None
+        and not obj.guards
+        and re.fullmatch(r't:[a-z]+', obj.fragment)
+    ):
+        raise ValueError('A printed collection requires a corroborated continuous modifier')
+    via = effect.subject.via
+    equipment = via == 'equipped'
+    if compile_fragment('t:equipment' if equipment else 't:aura')(card) is not True:
+        raise ValueError('The holder must supply the declared attachment')
+    # Equipment requires a creature (CR 301.5c). Auras need independent typed evidence.
+    if not equipment and not any(
+        g.slot == 'object' and g.fragment == 't:creature' and g.snapshot == 'objects' for g in effect.guards
+    ):
+        raise ValueError('Missing creature restriction on the enchanted object')
+    delta = effect.delta
+    scale = f'for each {obj.fragment[2:]} you control'
+    expected = f'{via.capitalize()} creature gets {delta.power:+d}/{delta.toughness:+d} {scale}.'
+    if line != expected or effect.conditions not in ([], [scale], [expected]):
+        raise ValueError('The declared population and modifier need their own printed command')
 
 
 def slot_options(slot: p.Declaration) -> list:

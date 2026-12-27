@@ -40,6 +40,7 @@ from pipeline.transforms.strategy.ability_resolution import (
     selector,
 )
 from pipeline.transforms.strategy.ability_selection import (
+    attached_population,
     collection,
     count_references,
     independent_mode,
@@ -737,6 +738,7 @@ class Routes(ABC):
     independent_prerequisites = False
 
     def __init__(self, doc: ac.Extraction, lines: list[str], name: str, *, token_definition: bool):
+        self.card: dict = {}
         self.token_definition = token_definition
         self.doc = doc
         self.lines = lines
@@ -844,13 +846,15 @@ class Routes(ABC):
                 base['kind'] = 'loyalty'
             else:
                 if colon:
+                    from pipeline.transforms.strategy.provision_values import price_citations
+
                     bindings = payment_bindings(
                         price,
                         # Verify the declared count before projection folds
                         # a singleton into the implicit one-object port.
                         a.cost.as_cost(),
                         source_name=self.name,
-                        conditions=tuple(a.conditions),
+                        conditions=price_citations(a, price),
                         sacrifice_guards=tuple(fields['sacrifice_guards']),
                     )
                 if bindings is None:
@@ -1127,11 +1131,13 @@ class Routes(ABC):
                 assignment.mode = value.mode
                 assignment.row = n if n in rolls else None
                 if size := collection(value):
-                    population_slot(a, size)
+                    slot = population_slot(a, size)
+                    if isinstance(slot.eligible, p.Object) and slot.eligible.snapshot == 'objects':
+                        if not self.card or self.token_definition:
+                            raise ValueError('Printed population requires direct card evidence')
+                        attached_population(a, value, slot, self.card, self.lines[a.line - 1])
                     if not assignment.single(size.members, {'object'}).selection:
                         raise ValueError('The count must read a local Participant')
-                if isinstance(value, ev.StatChangeResult) and not isinstance(a, ac.StaticAbility):
-                    raise ValueError('A continuous stat modifier needs a static ability')
                 extras = {**citation(n, value.mode), **requirements(value)}
                 source = a.source_clause if n == a.line and a.source_clause else self.lines[n - 1]
                 choice = choice_source(a, value, source, offers)
@@ -1181,8 +1187,16 @@ class Routes(ABC):
                     self.gap(n, value.unavailable)
                     effect, links = Effect(output=None, **extras), ()
                 else:
+                    projected = assignment.project_group(a, value)
+                    if isinstance(projected, ev.CreatureCopy) and isinstance(projected.original, p.Ref):
+                        from pipeline.transforms.strategy.provision_copies import entry_original
+
+                        # Only the projection uses the selector. Keep the named binding on both copy ports.
+                        selector_object = entry_original(a, projected.original)
+                        assignment.single(projected.original, {'object'})
+                        projected = projected.model_copy(update={'original': selector_object})
                     effect, links = lower(
-                        assignment.project_group(a, value),
+                        projected,
                         assignment,
                         extras,
                         self.tokens,

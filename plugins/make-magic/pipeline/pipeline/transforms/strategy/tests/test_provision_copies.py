@@ -157,7 +157,7 @@ def test_shared_name_rule_is_bound_to_one_existing_object_result():
         )
 
 
-def candidate_graph(case):
+def candidate_graph(case, *, named_original=False, copy_role='action'):
     """Compile portable source-backed fixtures without private files."""
     from pipeline.transforms.strategy.tests.test_ability_compiler import card
     from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
@@ -206,6 +206,9 @@ def candidate_graph(case):
             modifies=trigger('permanent-enters-battlefield', subject='self'),
             effects=[copy, grant, values],
         )
+        if named_original:
+            ability['targets'] = [named('model', eligible=original)]
+            copy['original'] = ref('model')
         exclusion = {
             'fragment': '',
             'bind': [{'fact': 'object', 'op': 'ne', 'value': '$source'}],
@@ -286,7 +289,7 @@ def candidate_graph(case):
             provision={
                 'kind': 'copy-targets',
                 'clause': 'may choose a new target for the copy',
-                'copied': ref('duplicate', 'action'),
+                'copied': ref('duplicate', copy_role),
                 'targets': ['target_1'],
                 'optional': True,
             },
@@ -306,17 +309,20 @@ def direct(monkeypatch):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
 
 
-def test_copy_target_choices_compile_and_use_original_selector():
+@pytest.mark.parametrize('role', ['action', 'copy'])
+def test_copy_target_choices_compile_and_use_original_selector(role):
     from pipeline.transforms.strategy import provision_copies as c
     from pipeline.transforms.strategy.graph_observation import Selector
     from pipeline.transforms.strategy.participant_assignments import Member
 
-    graph, _document = candidate_graph('spell')
+    graph, _document = candidate_graph('spell', copy_role=role)
     assert not graph.gaps, graph.gaps
     (bound,) = graph.provisions
     assert isinstance(bound.rule, c.CopyTargets)
     c.validate(bound.rule, bound.declaration, bound.result_index, ())
     (copied,) = graph.select(Selector(0, 'spell-copied'))
+    assert bound.rule.copied.role == role
+    assert graph.dependency_roles(bound.edge)['after'] == (copied,)
     old = {'target_1': (Member('old', 'object', position=1, controller='p0', zone='graveyard', token=False),)}
     new = {'target_1': (Member('new', 'object', position=1, controller='p0', zone='graveyard', token=False),)}
     assert (
@@ -340,12 +346,13 @@ def test_copy_target_choices_compile_and_use_original_selector():
     )
 
 
-def test_entry_copy_accept_decline_and_shared_current_names():
+@pytest.mark.parametrize('named_original', [False, True])
+def test_entry_copy_accept_decline_and_shared_current_names(named_original):
     from pipeline.transforms.strategy import provision_copies as c
     from pipeline.transforms.strategy.graph_observation import Selector
     from pipeline.transforms.strategy.participant_assignments import Member
 
-    graph, _document = candidate_graph('entry')
+    graph, _document = candidate_graph('entry', named_original=named_original)
     assert not graph.gaps, graph.gaps
     values = next(bound for bound in graph.provisions if isinstance(bound.rule, c.EntryCopyValues))
     names = next(bound for bound in graph.provisions if isinstance(bound.rule, c.SharedName))
@@ -591,14 +598,15 @@ def test_other_creature_guard_uses_the_copied_holder_identity():
         ({'identity': 'entrant'}, False),
     ],
 )
-def test_entry_original_eligibility_uses_the_existing_copy_selector(change, expected):
+@pytest.mark.parametrize('named_original', [False, True])
+def test_entry_original_eligibility_uses_the_existing_copy_selector(change, expected, named_original):
     from dataclasses import replace
 
     from pipeline.transforms.strategy import provision_copies as c
     from pipeline.transforms.strategy.graph_observation import Selector
     from pipeline.transforms.strategy.participant_assignments import Member
 
-    graph, _ = candidate_graph('entry')
+    graph, _ = candidate_graph('entry', named_original=named_original)
     bound = next(x for x in graph.provisions if isinstance(x.rule, c.EntryCopyValues))
     (edge,) = graph.select(Selector(0, 'creature-copied'))
     original = replace(Member('original', 'object', position=1, controller='p1', zone='battlefield'), **change)
@@ -628,3 +636,76 @@ def test_removing_a_copy_relationship_cannot_leave_an_unconditional_goad(missing
     rebuilt = deck((graph.cards[0], changed))
     assert rebuilt.gaps
     assert not rebuilt.select(Selector(0, 'creature-goaded'))
+
+
+@pytest.mark.parametrize('after', [[], [ref('other', 'action')], [ref('duplicate', 'original')]])
+def test_copy_port_requires_its_own_action(after):
+    from pipeline.transforms.strategy import provision_copies as c
+
+    _, document = candidate_graph('spell', copy_role='copy')
+    raw = document.model_dump(by_alias=True)['abilities'][0]
+    raw['effects'][2]['after'] = after
+    ability = packet(raw).abilities[0]
+    with pytest.raises(ValueError):
+        c.validate(c.CopyTargets.model_validate(raw['effects'][2]['provision']), ability, 2, ())
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'id': 'unrelated'},
+        {'count': {'kind': 'exact', 'amount': 2}},
+        {'count': {'kind': 'up-to', 'amount': 1}},
+        {'group_by': 'controller'},
+        {'distinct_from': ['other']},
+        {'eligible': dict(OBJ, zone='graveyard', fragment='t:creature')},
+    ],
+)
+def test_named_original_requires_a_single_direct_battlefield_choice(change):
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    graph, document = candidate_graph('entry', named_original=True)
+    raw = document.model_dump(by_alias=True)['abilities']
+    raw[0]['targets'][0].update(change)
+    rebuilt = deck((graph.cards[0], packet(*raw)))
+    assert rebuilt.gaps
+    assert not rebuilt.select(Selector(0, 'creature-copied'))
+    assert not rebuilt.select(Selector(0, 'creature-goaded'))
+
+
+def test_named_original_retains_nontoken_and_mana_value_restrictions():
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy import provision_copies as c
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.participant_assignments import Member
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    graph, document = candidate_graph('entry', named_original=True)
+    source, small, large, _ = graph.cards
+    text = source['oracle_text'].replace(
+        'a creature an opponent controls', 'a nontoken creature you control with mana value 2 or less'
+    )
+    raw = document.model_dump(by_alias=True)['abilities']
+    slot = raw[0]['targets'][0]
+    slot.update(
+        id='template',
+        eligible=dict(OBJ, zone='battlefield', token=False, controller='you', fragment='t:creature mv<=2'),
+    )
+    copy, _, values = raw[0]['effects']
+    copy.update(original=ref('template', 'subject'), conditions=[text.split(',')[0]])
+    values['provision']['clause'] = text
+    graph = deck((dict(source, oracle_text=text), packet(*raw)), (small, packet()), (large, packet()))
+    assert not graph.gaps
+    bound = next(x for x in graph.provisions if isinstance(x.rule, c.EntryCopyValues))
+    (edge,) = graph.select(Selector(0, 'creature-copied'))
+    assert edge.printed_result
+    assert edge.printed_result.model_dump(by_alias=True)['original'] == ref('template', 'subject')
+    entrant = Member('entrant', 'object', position=0)
+    model = Member('model', 'object', position=1, controller='p0', zone='battlefield', token=False)
+    for change, expected in [({}, True), ({'position': 2}, False), ({'token': True}, False), ({'token': None}, None)]:
+        result = c.copy_values(
+            bound, graph, edge, entrant=entrant, original=replace(model, **change), accept=True, actor='p0'
+        )
+        assert result.possible is expected

@@ -82,7 +82,8 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
     command = clause.removesuffix(suffix).removeprefix(prefix)
     if result.optional is True:
         verb = 'may draw '
-        if result.conditions != [command]:
+        # The offer may retain the exact timing already verified on the action.
+        if result.conditions not in ([command], [command + suffix]):
             return False
     elif result.optional or result.conditions:
         return False

@@ -308,3 +308,62 @@ def test_offline_restriction_migration_uses_printed_source_and_never_the_supplie
     assert not graph.gaps and graph.payments[0].restrictions
     with pytest.raises(ValueError):
         migrate_restrictions(migrated, [line])
+
+
+def pump(*restrictions, fragment='t:creature', text='until end of turn', amount=2):
+    from pipeline.transforms.strategy.tests.test_ability_compiler import CREATURE
+
+    line = f'{{T}}: Target creature gets +2/+1 {text}. {TIMING}'
+    effect = dict(
+        RESULT,
+        event='power-toughness-changed',
+        subject=ref('body'),
+        delta={'power': amount, 'toughness': 1, 'per': None},
+        requires=list(restrictions),
+    )
+    ability = dict(
+        ACT,
+        cost=Cost(tap=True).model_dump(),
+        targets=[dict(CREATURE, fragment=fragment)],
+        requires=[LIMIT],
+        effects=[effect],
+    )
+    return deck((card('Bell', 'Artifact', line), packet(ability)))
+
+
+def test_resolving_bonus_keeps_target_duration_and_activation_limit_separate():
+    graph = pump(END)
+    assert not graph.gaps
+    (edge,) = graph.select(Selector(0, 'power-toughness-changed'))
+    (paid,) = graph.payments
+    assert [r.kind for r in paid.restrictions] == ['sorcery-timing']
+    assert [r.kind for r in edge.restrictions] == ['sorcery-timing', 'duration']
+    proof = graph.population_value(edge)
+    assert (proof.power, proof.toughness) == (2, 1)
+    ctx = facts(edge, priority='p', main_phase=True, turn_player='p', empty_stack=True, cleanup_reached=False)
+    assert graph.check_restrictions(edge, ctx).possible is True
+    assert graph.check_restrictions(edge, replace(ctx, cleanup_reached=True)).possible is False
+    assert graph.check_restrictions(edge, replace(ctx, cleanup_reached=None)).possible is None
+
+
+def test_temporary_bonus_requires_corroboration():
+    for graph in [pump(fragment='t:artifact'), pump(STAY), pump(END, text='this turn'), pump(END, amount=8)]:
+        assert graph.gaps and not graph.select(Selector(0, 'power-toughness-changed'))
+
+
+@pytest.mark.parametrize(
+    'clause, expected', [(MANA + '.', True), (MANA, True), (MANA + '..', False), (MANA[:-6], False)]
+)
+def test_exact_source_citation_may_include_its_sentence_stop(clause, expected):
+    source = card('Flier', 'Creature', f'Flier has haste {MANA}.')
+    rule = {'kind': 'unspent-mana', 'minimum': 4, 'clause': clause}
+    grant = dict(HASTE, subject=ref('self'), until='while-source-applies')
+    graph = deck((source, packet(dict(STATIC, effects=[grant], requires=[rule]))))
+    assert bool(graph.select(Selector(0, 'ability-granted'))) is expected
+
+
+def test_printed_duration_uses_the_signed_pair_without_a_prose_hint():
+    graph = pump()
+    assert not graph.gaps
+    (edge,) = graph.select(Selector(0, 'power-toughness-changed'))
+    assert [r.kind for r in edge.restrictions] == ['sorcery-timing', 'duration']

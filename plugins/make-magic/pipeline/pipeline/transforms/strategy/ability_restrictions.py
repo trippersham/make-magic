@@ -91,6 +91,31 @@ def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) ->
         match = re.search(r'\b(as long as this [\w -]+ remains on the battlefield), [^.]*\bgoaded\b', text, re.I)
         if match:
             return (ev.DurationRestriction(kind='duration', clause=match[1], until='while-source-on-battlefield'),)
+    if isinstance(result, ev.StatChangeResult) and not isinstance(action, ac.StaticAbility):
+        # Check the declared pair as a unit. Another effect's duration, a
+        # different magnitude or a per-member bonus cannot supply this proof.
+        from pipeline.transforms.strategy.ability_participants import Object
+        from pipeline.transforms.strategy.participant_assignments import named_participant
+
+        delta = result.delta
+        clause = f'gets {delta.power:+d}/{delta.toughness:+d} until end of turn'
+        if (
+            delta.per is not None
+            or not isinstance(action, ac.Selecting)
+            or len(action.targets) != 1
+            or not (slot := named_participant(action.targets[0])).targeting
+            or not isinstance(slot.eligible, Object)
+            or slot.eligible.zone != 'battlefield'
+            or slot.eligible.fragment != 't:creature'
+            or not isinstance(result.subject, ev.Ref)
+            or result.subject.origin != action.targets[0].id
+            or result.subject.via
+            or result.subject.role not in (None, 'subject')
+            or not re.search(r'(?:^|: |\. )Target creature ' + re.escape(clause) + r'\.(?: |$)', text, re.I)
+            or text.casefold().count('gets ') != 1
+        ):
+            raise ValueError('A resolved stat change needs its own printed, bounded duration')
+        return (ev.DurationRestriction(kind='duration', clause='until end of turn', until='end-of-turn'),)
     if isinstance(result, ev.TypeGrantResult):
         match = re.search(r'\bbecomes? [^.]*(until end of turn)\b', text, re.I)
         if match:
@@ -105,7 +130,17 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
     action = edge.declaration
     body = _body(lines[action.line - 1], action.source_clause)
     rules: tuple[ev.Restriction | OnceOwnTurn, ...] = action.restrictions
-    if rules != printed_limits(action, lines):
+    expected = printed_limits(action, lines)
+    if (
+        len(rules) == len(expected) == 1
+        and isinstance(rules[0], ev.Threshold)
+        and rules[0].clause == expected[0].clause + '.'
+        and rules[0].clause in body
+    ):
+        # Allow the author to include the actual sentence stop. All other
+        # fields and the complete cited clause must still agree.
+        rules = (rules[0].model_copy(update={'clause': expected[0].clause}),)
+    if rules != expected:
         raise ValueError('Restriction does not match its source action')
     if _paid_offer(action) and (prefix := body.partition(', ')[0]).casefold() == 'once during each of your turns':
         if prefix not in action.conditions:
@@ -118,9 +153,15 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
             and result.until != 'while-source-applies'
         ):
             raise ValueError('A continuous mana threshold needs a continuous grant')
-        if result.restrictions != printed_duration(action, result, lines):
+        duration = printed_duration(action, result, lines)
+        # The signed result and its complete printed clause suffice to derive
+        # this duration. Never trust free text or replace an authored guard.
+        if isinstance(result, ev.StatChangeResult) and not result.restrictions:
+            rules += duration
+        elif result.restrictions != duration:
             raise ValueError('Restriction does not match this result')
-        rules += result.restrictions
+        else:
+            rules += result.restrictions
     return replace(edge, restrictions=rules) if rules else edge
 
 
