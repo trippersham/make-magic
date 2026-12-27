@@ -622,11 +622,7 @@ def derive_events(
         for n in set(ignored) | keywords:
             if not 1 <= n <= len(lines):
                 continue
-            named = {
-                ins.keyword.clause.casefold()
-                for _, ins in actions
-                if ins.line == n and ins.keyword and ins.keyword.clause
-            }
+            named = {ins.keyword.receipt for _, ins in actions if ins.line == n and ins.keyword}
             if printed_members(lines[n - 1]) - named:
                 omissions.add(n)
     omissions.update(earthbend.omissions(actions, lines or [], ignored))

@@ -23,6 +23,7 @@ from pipeline.transforms.strategy.ability_lowering import (
     _commands,
     activation_guard,
     declined_payment,
+    explicit_selection_copy,
     lower,
     prerequisite,
     requirements,
@@ -347,6 +348,8 @@ def _instruction_cost(fields: dict[str, Any], bindings: PaymentBindings | None =
         other = Guard(bind={'object': {'ne': '$source'}})
         if other not in guards:
             guards.append(other)
+        if cost.sacrifice_count == 2:
+            guards.append(Guard(slot='second', bind={'second': {'ne': '$source'}}))
     return {
         'cost': cost.model_copy(update={'sacrifice_token': None}),
         'sacrifice_token': cost.sacrifice_token,
@@ -1085,7 +1088,10 @@ class Routes(ABC):
                 scope.put(slot.id, supplies)
 
         offers: dict[str, tuple[ev.Effect, str]] = {}
+        folded: int | None = None
         for ordinal, value, assignment in _assignments(scope, values):
+            if ordinal == folded:
+                continue
             if _uses_empty(value, empty_names):
                 if value.result_id:
                     empty_names.add(value.result_id)
@@ -1097,6 +1103,15 @@ class Routes(ABC):
                     # back to a built-in participant or a previous result.
                     scope.names.pop(value.result_id, None)
                     raise ValueError('Duplicate result name')
+                # Only fold a corroborating selection after the named result
+                # passes uniqueness checks. It creates no second participant.
+                if (
+                    value.result_id
+                    and ordinal + 1 < len(a.effects)
+                    and explicit_selection_copy(value, a.effects[ordinal + 1])
+                ):
+                    folded = ordinal + 1
+                    value = value.model_copy(update={'result_id': None})
                 assignment.mode = value.mode
                 assignment.row = n if n in rolls else None
                 extras = {**citation(n, value.mode), **requirements(value)}

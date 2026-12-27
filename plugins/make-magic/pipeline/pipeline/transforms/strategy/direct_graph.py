@@ -474,7 +474,7 @@ class _Graph(Routes):
 
     def keyword(self, line: int, use: KeywordUse) -> None:
         cited = self.keywords.setdefault(line, set())
-        clause = (use.clause or '').casefold()
+        clause = use.receipt
         if clause in cited or any(e.line == line and not e.keyword_rule for e in self.edges):
             raise ValueError('Duplicate or conflicting keyword citation')
         if use.clause:

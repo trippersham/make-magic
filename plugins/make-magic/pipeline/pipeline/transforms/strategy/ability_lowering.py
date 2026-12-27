@@ -92,6 +92,44 @@ def declined_payment(a: ac.Ability, text: str) -> str | None:
     return None
 
 
+def explicit_selection_copy(creation: ev.Effect, annotation: ev.Effect) -> bool:
+    """Recognize two descriptions of the same selection, never two creations.
+
+    The shared rule owns the original selector and the copy. An explicit
+    annotation may corroborate it only on the very same instruction. Keep
+    additional restrictions and references on the ordinary validation path.
+    """
+    if not isinstance(creation, ev.TokenResult) or not isinstance(annotation, ev.CreatureCopy):
+        return False
+    rule = definitions().get(creation.rule) if creation.rule else None
+    if not rule or not rule.selection or not creation.result_id:
+        return False
+    link, source = annotation.copy_result, annotation.original
+    if not isinstance(link, p.Ref) or link.origin != creation.result_id or link.role or link.via:
+        return False
+    return (
+        isinstance(source, p.Object)
+        and source.zone == 'battlefield'
+        and source.snapshot == 'resolution'
+        and source.controller == rule.controller
+        and source.token is True
+        and source.fragment == rule.selection
+        and not (source.destination or source.guards)
+        and annotation.payment == creation.payment
+        and annotation.line == creation.line
+        and annotation.mode == creation.mode
+        and annotation.optional == creation.optional
+        and not (
+            annotation.conditions
+            or annotation.guards
+            or annotation.requires
+            or annotation.after
+            or annotation.check
+            or annotation.result_id
+        )
+    )
+
+
 def _creation(
     value: ev.TokenResult, custom: dict[str, tuple[dict, TokenSpec]], extra: dict, link: PlayerLink | None
 ) -> dict:

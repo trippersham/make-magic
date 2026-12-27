@@ -143,7 +143,7 @@ def test_author_input_carries_the_actual_contract_and_no_deck(tmp_path):
 
     data = card_input(card('Case', 'Sorcery', 'Investigate.'))
     prompt = extraction_prompt(data)
-    assert EXTRACTION_VERSION == 25 and DERIVATION_VERSION == 37
+    assert EXTRACTION_VERSION == 25 and DERIVATION_VERSION == 38
     assert json.loads(prompt.splitlines()[-1]) == data
     assert all(
         term in prompt

@@ -82,6 +82,13 @@ def _list_item(item: str) -> bool:
     return False
 
 
+def _keyword_neighbor(item: str) -> bool:
+    """A numbered member may accompany a property without supplying its receipt."""
+    from pipeline.transforms.strategy.keyword_rules import missed_keyword
+
+    return _list_item(item) or (item.partition(' ')[2].isdecimal() and missed_keyword(item))
+
+
 def printed_members(source: str) -> set[str]:
     """Veto silent omissions. This check never contributes an operation to a card."""
     from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
@@ -91,7 +98,7 @@ def printed_members(source: str) -> set[str]:
     except ValueError:
         return set()
     items = [body] if _list_item(body) else body.split(', ')
-    if not all(_list_item(item) for item in items):
+    if not all(_keyword_neighbor(item) for item in items):
         return set()
     # A reviewed standalone keyword needs its own receipt even when another
     # keyword's reader also accepts it as a list neighbor.
@@ -105,7 +112,7 @@ def resolve(name: str, clause: str, line: int, source: str) -> list[tuple[int, d
     copies = 1
     if clause != printed:
         members = printed.split(', ')
-        if not all(_list_item(item) for item in members) or clause not in members:
+        if not all(_keyword_neighbor(item) for item in members) or clause not in members:
             raise ValueError('Expected an exact standalone keyword receipt')
         copies = sum(item.casefold() == clause.casefold() for item in members)
     for family in FAMILIES:
@@ -117,6 +124,12 @@ def resolve(name: str, clause: str, line: int, source: str) -> list[tuple[int, d
             if not actions:
                 raise ValueError('Empty keyword expansion')
             return [(i, a) for i in range(1, copies + 1) for a in actions]
+    # Static keywords that are valid list neighbors carry an intrinsic
+    # property. Require an explicit matching receipt even for these.
+    from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
+
+    if clause.casefold() in _NEIGHBORS and slug(clause) == name:
+        return [(i, {'line': line, 'effects': [{'property': name, 'output': None}]}) for i in range(1, copies + 1)]
     raise ValueError(f'Unsupported keyword receipt {name}')
 
 

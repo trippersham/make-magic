@@ -722,6 +722,9 @@ def payment_bindings(
             if noun.startswith('another '):
                 bindings = bindings._replace(sacrifice_other=True)
                 noun = 'a ' + noun.removeprefix('another ')
+            elif cost.sacrifice_count == 2 and (pair := re.fullmatch(r'(two|2) other (.+)', noun)):
+                bindings = bindings._replace(sacrifice_other=True)
+                noun = f'{pair[1]} {pair[2]}'
             if noun.endswith(' of the chosen type'):
                 if not any(
                     g.slot == 'object' and (g.bind.get('chosen_type') is True or g.bind.get('has_chosen_type') is True)

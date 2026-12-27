@@ -126,6 +126,13 @@ class KeywordUse(BaseModel):
     land_type: str | None = None
     clause: str | None = Field(default=None, min_length=1)
 
+    @property
+    def receipt(self) -> str:
+        """Match the exact declared list member, including its numbered parameter."""
+        if self.clause:
+            return self.clause.casefold()
+        return f'{self.name} {self.value}' if self.value is not None else ''
+
     def resolve(self, line: int, lines: list[str] | None) -> dict:
         """Use a verified effect template or the existing token mechanism for a keyword action."""
         if not lines or not 1 <= line <= len(lines):

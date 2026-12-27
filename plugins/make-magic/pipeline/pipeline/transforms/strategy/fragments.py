@@ -118,6 +118,16 @@ def _atom(token: str) -> _Predicate:
         name = token[2:-1]
         if name == ' '.join(name.split()):
             return lambda card: _has_name(card.get('name'), name)
+    if exact := re.fullmatch(r'mana=(\{(?:0|[1-9][0-9]*)\})', token):
+        # One printed generic mana symbol. A missing cost field is unknown,
+        # while an empty Scryfall mana_cost denotes no cost, distinct from {0}.
+        def exact_generic(card: _Subject) -> bool | None:
+            cost = card.get('mana_cost')
+            if not isinstance(cost, str) or (cost and not re.fullmatch(r'(?:\{[A-Za-z0-9/]+\})+', cost)):
+                return None
+            return cost == exact[1]
+
+        return exact_generic
     match = re.fullmatch(r'(mv|pow|tou)(>=|<=|!=|=|>|<)(-?[0-9]+)', token)
     if not match:
         raise ValueError(f'Unsupported fragment term {token!r}')
@@ -231,7 +241,7 @@ def compile_fragment(text: str) -> _Predicate:
     """Return a cached predicate or raise ValueError for unsupported syntax.
 
     Blank text adds no restriction. Use t:/type:, c:/color: (one color),
-    kw:/keyword:, !"exact name", mv:even, mv:odd or mv/pow/tou comparisons.
+    kw:/keyword:, !"exact name", mana={N}, mv:even, mv:odd or mv/pow/tou comparisons.
     Combine atoms with spaces for AND, OR, parentheses and -atom for negation.
     """
     # Bound both the recursive parse depth and the size of a cached expression.

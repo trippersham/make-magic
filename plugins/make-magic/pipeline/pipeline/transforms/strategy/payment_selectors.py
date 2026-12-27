@@ -77,6 +77,18 @@ def sacrifice_matches(phrase: str, cost: Cost) -> bool:
     # cannot check a second token restriction independently.
     if cost.sacrifice_count == 2 and (not cost.sacrifice or token is not None):
         return False
+    if 'and/or' in words:
+        # A pair can contain two of one kind or one of each. Both slots
+        # use the same complete union, never a split pair of fixed types.
+        if cost.sacrifice_count != 2 or token is not None or len(words) != 3 or words[1] != 'and/or':
+            return False
+        left, right = words[0].removesuffix('s'), words[2]
+        if words[0] != left + 's' or not {left, right} <= _TYPES:
+            return False
+        fragment = cost.sacrifice.casefold()
+        if fragment.startswith('(') and fragment.endswith(')'):
+            fragment = fragment[1:-1]
+        return sorted(fragment.split(' or ')) == sorted([f't:{left}', f't:{right}'])
     if 'or' in words:
         # One object may satisfy any arm. Do not reinterpret a conjunction,
         # a token qualifier on just one arm, or a mixed pair as a union.

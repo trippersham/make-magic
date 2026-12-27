@@ -102,6 +102,9 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         slots = [s for s in ability.targets if isinstance(s, p.NamedParticipant) and s.id == ref.origin]
         if len(slots) != 1 or any(not isinstance(o, p.Object) or o.zone != 'battlefield' for o in slots[0].options):
             raise ValueError('Block restriction needs one declared battlefield object')
+        for check in ability.effects[index].check:
+            if check.participant != ref or check.guard.slot != 'object' or check.guard.snapshot != 'resolution':
+                raise ValueError('Block restriction must recheck the selected object at resolution')
     elif ability.kind != 'static':
         raise ValueError('This permission or prohibition is continuous and static')
 
@@ -246,8 +249,9 @@ def evaluate(
         checks.extend([action.kind == 'block', selected, facts.uninterrupted_control])
         if getattr(bound, 'edge', None) and (result := bound.edge.printed_result):
             for test in result.check:
-                target = (facts.resolution or {}).get(action.subject) if action.subject else None
-                checks.append(test.guard.as_guard().check({}, {}, {'object': target} if target else {}))
+                # The subject is an occurrence identity. A slot name alone
+                # cannot identify a card in a resolution snapshot.
+                checks.append(test.guard.as_guard().check({'object': action.subject}, {}, facts.resolution))
         dependencies.extend(['selected-participant', 'uninterrupted-source-control'])
         effect_kind = 'prohibition'
     return PermissionDecision(bound, conjunction(checks), effect_kind, tuple(dependencies))
