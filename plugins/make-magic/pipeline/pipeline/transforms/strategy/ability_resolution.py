@@ -116,10 +116,21 @@ def _controlled_by_attack_destination(slot: p.Declaration | p.Participant) -> bo
     )
 
 
+def _participant_guard(guard: Guard, slot: str, authored: str, resolved: str) -> Guard:
+    """Rename the role and its local controller together, leaving other participants alone."""
+    facts = guard.bind.copy()
+    if authored in facts:
+        value = facts.pop(authored)
+        if resolved in facts and facts[resolved] != value:
+            raise ValueError('A participant cannot have conflicting controller restrictions')
+        facts[resolved] = value
+    return guard.model_copy(update={'slot': slot, 'bind': facts})
+
+
 def _damage_guard(guard: Guard) -> Guard:
     """Keep the action's source distinct from the object dealing damage."""
     if guard.slot == 'source':
-        return guard.model_copy(update={'slot': 'dealer'})
+        return _participant_guard(guard, 'dealer', 'source_controller', 'dealer_controller')
     if guard == Guard(slot='recipient', bind={'kind': 'player'}):
         return Guard(bind={'victim_type': 'player'})
     return guard
@@ -231,6 +242,12 @@ def qualified_trigger(
         # A third party can cause another object to deal damage. The graph
         # reserves source for that third party and dealer for the object.
         guards = [_damage_guard(g) for g in port.guards]
+    elif port.event == 'became-target' and any(g.slot == 'target' for g in port.guards):
+        # The selecting action and the targeted object have independent controllers.
+        guards = [
+            _participant_guard(g, 'object', 'controller', 'object_controller') if g.slot == 'target' else g
+            for g in port.guards
+        ]
     elif (
         port.event == 'creature-attacks'
         and port.actor == 'you'
