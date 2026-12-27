@@ -40,9 +40,11 @@ from pipeline.transforms.strategy.ability_resolution import (
     selector,
 )
 from pipeline.transforms.strategy.ability_selection import (
+    collection,
     count_references,
     independent_mode,
     is_targeting,
+    population_slot,
     selection_base,
     selection_branch,
     selection_slots,
@@ -747,7 +749,7 @@ class Routes(ABC):
         self.empty_lines: set[int] = set()
         self.exports: dict[str, list[Supply]] = {}
         self.tokens: dict[str, tuple[dict, TokenSpec]] = {}
-        self.grants: dict[str, Mana | ac.StaticAbility] = {}
+        self.grants: dict[str, Mana | ac.StaticAbility | ac.ActivatedAbility] = {}
         self.casts = casting_scope(lines)
         self.owners: dict[tuple[int, int], tuple[int, int]] = {}
         self.results = Counter(e.result_id for a in doc.abilities for e in a.effects if e.result_id)
@@ -779,9 +781,15 @@ class Routes(ABC):
     ) -> None:
         """Publish the entire route only after shared prerequisites have passed."""
 
+    def keyword_use(self, citation: ac.Keyword) -> keyword_rules.KeywordUse:
+        return citation.declaration()
+
     @abstractmethod
-    def keyword(self, line: int, use: keyword_rules.KeywordUse) -> None:
+    def keyword(self, citation: ac.Keyword, use: keyword_rules.KeywordUse) -> None:
         """Expand a verified keyword in the same numbering scope as the other routes."""
+
+    def grant_definition(self, a: ac.Ability) -> Mana | ac.StaticAbility | ac.ActivatedAbility:
+        return _grant(a, self.lines)
 
     def prepare(self, a: ac.Ability) -> ac.Ability:
         """Retain the declaration as evidence even when binding an equivalent participant spelling."""
@@ -946,6 +954,7 @@ class Routes(ABC):
         }
         from pipeline.transforms.strategy.provision_auras import departure_creator, initial_enchant
 
+        linked_upkeep = False
         holder = base.pop('_command_holder', None)
         creator = (
             holder[0] if holder else departure_creator(a, index, self.doc, visible, self.evidence, tuple(self.lines))
@@ -960,8 +969,11 @@ class Routes(ABC):
             elif isinstance(entry, ac.Trigger) and upkeep_continuation(a, entry, _printed(self.lines[a.line - 1])):
                 # A continuation is a separate delayed action. Its creator
                 # must already have a verified result on this same face.
-                previous = a.line - 1
-                if (
+                linked_upkeep = a.source_clause != _printed(self.lines[a.line - 1])
+                previous = a.line if linked_upkeep else a.line - 1
+                if linked_upkeep and not self.independent_prerequisites:
+                    raise ValueError('A delayed player assignment requires the direct graph')
+                if not linked_upkeep and (
                     not previous
                     or self.lines[previous - 1].rpartition(' | ')[0] != face
                     or a.line not in continuation_lines(previous, 'spell', False, {a.line}, self.lines)
@@ -1114,6 +1126,12 @@ class Routes(ABC):
                     value = value.model_copy(update={'result_id': None})
                 assignment.mode = value.mode
                 assignment.row = n if n in rolls else None
+                if size := collection(value):
+                    population_slot(a, size)
+                    if not assignment.single(size.members, {'object'}).selection:
+                        raise ValueError('The count must read a local Participant')
+                if isinstance(value, ev.StatChangeResult) and not isinstance(a, ac.StaticAbility):
+                    raise ValueError('A continuous stat modifier needs a static ability')
                 extras = {**citation(n, value.mode), **requirements(value)}
                 source = a.source_clause if n == a.line and a.source_clause else self.lines[n - 1]
                 choice = choice_source(a, value, source, offers)
@@ -1127,6 +1145,10 @@ class Routes(ABC):
                     supplier = self.doc.abilities[prior.ability].effects[prior.effect]
                     if supplier.payment and supplier.payment != value.payment:
                         raise ValueError('Ordered prerequisite needs its original payment')
+                if linked_upkeep and isinstance(value, ev.CountedResult):
+                    # The original Ref stays on the delayed declaration. Its stack
+                    # controller requires the creator's assignment at resolution.
+                    value = value.model_copy(update={'subject': p.Player(kind='player', player='either', guards=[])})
                 player_link = assignment.player_link(value, moved)
                 checks, after_filters = _checks(value, a, extras, assignment, after, self.lines[n - 1])
                 if checks and not base['trigger']:
@@ -1354,7 +1376,7 @@ class Routes(ABC):
         for a in self.doc.abilities:
             if a.id and a.id in granted and ids[a.id] == 1:
                 try:
-                    self.grants[a.id] = _grant(a, self.lines)
+                    self.grants[a.id] = self.grant_definition(a)
                 except ValueError as error:
                     self.gap(a.line, _reason(error))
         for index, a in self._actions():
@@ -1378,7 +1400,7 @@ class Routes(ABC):
             if a.id and ids[a.id] > 1:
                 self.gap(a.line, 'Duplicate ability identifier')
                 continue
-            if a.id in granted and not isinstance(self.grants.get(a.id), ac.StaticAbility):
+            if a.id in granted and not isinstance(self.grants.get(a.id), (ac.StaticAbility, ac.ActivatedAbility)):
                 continue
             if identities[a.line, a.source_clause, a.occurrence] != 1:
                 self.gap(a.line, 'Ambiguous ability citation')
@@ -1491,14 +1513,14 @@ class Routes(ABC):
             self.exports.update(exported)
         for keyword in self.doc.keywords:
             try:
-                use = keyword.declaration()
+                use = self.keyword_use(keyword)
                 if use.name == 'cumulative-upkeep' and use.clause:
                     # A separately cited fee must be the entire printed price.
                     # The shared keyword rule still verifies and expands the full line.
                     printed = _printed(self.lines[keyword.line - 1])
                     if printed.partition('—')[2] == use.clause:
                         use = use.model_copy(update={'clause': printed})
-                self.keyword(keyword.line, use)
+                self.keyword(keyword, use)
                 self.number += 1
             except ValueError as error:
                 self.gap(keyword.line, _reason(error))
@@ -1512,6 +1534,8 @@ class _Compiler(Routes):
         self.rows: list[Action] = []
 
     def prepare(self, a: ac.Ability) -> ac.Ability:
+        if a.restrictions or any(effect.restrictions for effect in a.effects):
+            raise ValueError('Static restrictions require direct graph construction')
         if any(isinstance(effect, ev.ProvisionResult) for effect in a.effects):
             raise ValueError('A typed provision requires the direct graph builder')
         # The archived instruction reader cannot suppress a displaced result.
@@ -1523,8 +1547,8 @@ class _Compiler(Routes):
     def custom(self, token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
         return _custom(token)
 
-    def keyword(self, line: int, use: keyword_rules.KeywordUse) -> None:
-        self.admit(Action(line=line, keyword=use), {})
+    def keyword(self, citation: ac.Keyword, use: keyword_rules.KeywordUse) -> None:
+        self.admit(Action(line=citation.line, keyword=use), {})
 
     @staticmethod
     def _project(effect: Effect) -> Effect:

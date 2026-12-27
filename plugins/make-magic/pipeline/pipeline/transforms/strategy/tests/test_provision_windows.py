@@ -122,7 +122,10 @@ def test_entry_qualification_is_same_object_and_not_after_success(w):
     action = opening()
     rule = w.EntryWithCounters.model_validate(entry_doc())
     w.validate(rule, action, 3, ())
+    from pipeline.transforms.strategy.ability_events import TriggerAmount
+
     for update in (
+        {'quantity': TriggerAmount.model_validate({'from': 'trigger', 'property': 'amount'})},
         {'after': [w.p.Operation.model_validate(ref('opening_entry', 'action'))]},
         {'subject': w.p.ObjectRef.model_validate(ref('other'))},
     ):

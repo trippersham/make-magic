@@ -15,9 +15,11 @@ from pipeline.transforms.strategy.ability_events import Color, Effect, Endpoint,
 from pipeline.transforms.strategy.ability_participants import (
     Closed,
     Declaration,
+    FalseFlag,
     Fragment,
     Guards,
     Line,
+    NamedParticipant,
     ObjectRef,
     Operation,
     Ref,
@@ -201,6 +203,10 @@ class Keyword(Citation):
         """
         if self.requires or self.conditions:
             raise ValueError('Unsupported restriction on a standalone keyword')
+        return self.printed_use()
+
+    def printed_use(self) -> keyword_rules.KeywordUse:
+        """Check the citation independently of the holder's eligibility."""
         use = self.keyword.as_keyword()
         if self.source_clause:
             printed = use.clause or (use.name if use.value is None else f'{use.name} {use.value}')
@@ -257,7 +263,19 @@ class StaticAbility(Shared[bool | None], _AbilityKind[Literal['static']]):
     effects: Results
 
 
-type Ability = SpellAbility | ActivatedAbility | TriggeredAbility | StaticAbility
+class StaticParticipant(NamedParticipant):
+    """A static operation can use a collection or choose without targeting."""
+
+    targeting: FalseFlag  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+class StaticSelection(StaticAbility, Selecting[bool | None]):
+    """Continuous effects can refer to a non-targeting collection on their own holder."""
+
+    targets: list[StaticParticipant] = Field(min_length=1)  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+type Ability = SpellAbility | ActivatedAbility | TriggeredAbility | StaticAbility | StaticSelection
 
 
 class Capture(Closed):

@@ -1,11 +1,12 @@
 """Project typed target slots without lending one mode another mode's evidence."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
 from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import _DAMAGE, Scope, Supply
 from pipeline.transforms.strategy.bindings import Guard
@@ -24,6 +25,35 @@ from pipeline.transforms.strategy.participant_assignments import (
     evaluate_participants as evaluate_participants,
 )
 from pipeline.transforms.strategy.player_bindings import attack_destination_guard
+
+
+def collection(effect: ev.Effect) -> ev.CollectionSize | None:
+    """A modifier reads one population for both signed axes."""
+    if isinstance(effect, ev.StatChangeResult):
+        return effect.delta.per
+    if isinstance(effect, ev.TokenResult) and isinstance(effect.quantity, ev.CollectionSize):
+        return effect.quantity
+    return None
+
+
+def population_slot(action: ac.Ability, size: ev.CollectionSize) -> p.NamedParticipant:
+    """Reject subsets, alternative suppliers and controller bindings outside this action."""
+    name = size.members.origin
+    if isinstance(action, ac.Selecting) and isinstance(name, str):
+        for slot in action.targets:
+            if (
+                slot.id == name
+                and isinstance(slot, p.NamedParticipant)
+                and slot.count.kind == 'each'
+                and not (slot.targeting or slot.group_by or slot.distinct_from)
+                and isinstance(slot.eligible, p.Object)
+                and slot.eligible.zone == 'battlefield'
+                and slot.eligible.destination is None
+                and slot.eligible.snapshot == 'resolution'
+                and slot.eligible.controller == 'you'
+            ):
+                return slot
+    raise ValueError('A population needs an exhaustive controlled battlefield collection')
 
 
 def slot_options(slot: p.Declaration) -> list:
@@ -134,7 +164,7 @@ def selection_slots(
                 and not (slot.targeting or slot.group_by or slot.distinct_from)
                 and len(options) == 1
                 and len(trigger) == 1
-                and trigger[0].event == 'creature-attacks'
+                and trigger[0].event in ('creature-attacks', 'player-is-attacked')
                 and option.fields['guards'] == [attack_destination_guard()]
             ):
                 raise ValueError('Unsupported player selection guards')
@@ -167,7 +197,7 @@ def selection_slots(
     return supplies
 
 
-def single_target(slots: list[p.Declaration]) -> bool | None:
+def single_target(slots: Sequence[p.Declaration]) -> bool | None:
     """A range alone cannot establish exactly one selected participant."""
     slots = [s for s in slots if is_targeting(s) and slot_bounds(s)[1] != 0]
     bounds = [slot_bounds(s) for s in slots]

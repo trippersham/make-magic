@@ -9,12 +9,12 @@ from collections.abc import Iterator
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
-from pipeline.transforms.strategy.ability_participants import Object, Operation, Ref
+from pipeline.transforms.strategy.ability_participants import BoundedCount, Object, Operation, Ref
 from pipeline.transforms.strategy.branch_coverage import _EFFECTS
 from pipeline.transforms.strategy.card_rules import payment_bindings
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
-from pipeline.transforms.strategy.payment_selectors import sacrifice_matches
+from pipeline.transforms.strategy.payment_selectors import cards_match, sacrifice_matches
 from pipeline.transforms.strategy.token_rules import Cost
 
 # A citation must contain the whole offer and its acceptance, outside quoted
@@ -37,6 +37,13 @@ def _offers(effect: ev.Effect, text: str) -> Iterator[str]:
     for clause in effect.conditions:
         quote = clause.casefold().rstrip('.')
         if not re.search(r'\bmay\s+\w', quote) or quote not in text:
+            continue
+        if (
+            isinstance(effect, ev.CountedResult)
+            and effect.event == 'draw-a-card'
+            and isinstance(effect.quantity, int)
+            and 'may draw up to ' in quote
+        ):
             continue
         # A known command elsewhere on the line cannot substantiate this one.
         if _cited(effect, text) and not _cited(effect, quote):
@@ -75,6 +82,17 @@ def choice_source(
                 or _cited(effect, consequence.partition('.')[0])
             )
         ):
+            # Pregame consequences require a successful move, even if an
+            # accepted offer alone would suffice for an ordinary price.
+            from pipeline.transforms.strategy.provision_windows import pregame_consequence
+
+            if (
+                isinstance(ability, ac.StaticSelection)
+                and effect.after
+                and effect.after[0].origin in offers
+                and pregame_consequence(ability, effect, source)
+            ):
+                return None
             raise ValueError('Missing link to the accepted offer')
         return None
     prior = offers.get(name)
@@ -140,6 +158,10 @@ def verify_price(ability: ac.Ability, payment: ac.Payment, cost: Cost, line: str
 def cites_quantity(effect: ev.CountedResult, text: str, *, third_person: bool = False) -> bool:
     """Check a proposed quantity against its citation. Never infer a missing result."""
     n = effect.quantity
+    if isinstance(n, BoundedCount):
+        if effect.event != 'draw-a-card' or n.kind != 'up-to' or not isinstance(n.amount, int):
+            return False
+        return any(cards_match(match[1], n.amount, '') for match in re.finditer(r'\bdraws? up to (\w+ cards?)\b', text))
     if isinstance(n, ev.PowerOf):
         return effect.event == 'lifegain' and 'life' in text and 'power' in text
     if not isinstance(n, int):
@@ -172,7 +194,7 @@ def _cited(effect: ev.Effect, text: str) -> bool:
     text = text.casefold()
     if (
         isinstance(effect, ev.CountedResult)
-        and isinstance(effect.quantity, int)
+        and isinstance(effect.quantity, (int, BoundedCount))
         and effect.event in ('draw-a-card', 'lifegain', 'life-loss-drain')
     ):
         return cites_quantity(effect, text)

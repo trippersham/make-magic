@@ -59,6 +59,9 @@ def test_source_recheck_requires_same_occurrence_at_both_boundaries():
         )
     )
     w = a.AuraSourceWitness('source-1', 'source-1', True, True, source_position=0)
+    for invalid in (replace(b, rule=b.rule.model_copy()), replace(b, declaration=b.declaration.model_copy())):
+        with pytest.raises(ValueError):
+            query(invalid, w)
     assert query(b, w).possible is True
     assert query(b, replace(w, at_trigger=False)).possible is False
     assert query(b, replace(w, at_resolution=False)).possible is False

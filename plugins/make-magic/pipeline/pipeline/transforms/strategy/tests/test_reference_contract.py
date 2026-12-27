@@ -153,12 +153,16 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         'NumericLiteral',
         'ObjectIdentity',
         'PlayerRelationship',
+        'TriggerAmount',
     }
     assert {
         name
         for name, shape in defs.items()
         if 'from' in shape.get('properties', {}) and 'via' not in shape['properties']
     } == operands
+    trigger = defs['TriggerAmount']['properties']
+    assert trigger['from']['const'] == 'trigger'
+    assert set(trigger['property']['enum']) == {'amount', 'mana-spent'}
 
     def sites(node):
         # Follow only inline alternatives. The referenced definition has
@@ -214,6 +218,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         'participant': either,
     }
     by_owner = {
+        'members': {'CollectionSize': direct},
         'owner': {'LibraryCount': {'controller-before-move'}},
         'copy': {'SpellCopy': direct, 'CreatureCopy': attached},
         'original': {'SpellCopy': direct, 'CreatureCopy': attached},
@@ -245,6 +250,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
                     'EntryResult',
                     'ManaResult',
                     'ObjectResult',
+                    'StatChangeResult',
                     'PlayResult',
                     'ControlledReturnToPlay',
                     'ReturnToPlay',

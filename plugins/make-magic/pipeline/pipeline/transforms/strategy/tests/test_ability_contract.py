@@ -169,6 +169,10 @@ def test_rebuff_requires_qualified_counter_even_with_a_valid_sibling():
     accepted(response(dict(plain, unrestricted=True)))
 
 
+# These Events are derived only from members of a combat occurrence.
+COMBAT_OBSERVATIONS = {'player-is-attacked', 'player-takes-combat-damage'}
+
+
 def catalog_results():
     """One explicit role layout per installed operation, shared with the executable tests."""
     inventory = set(load_assets().events) | set(EXTRA_EVENTS)
@@ -213,7 +217,7 @@ def catalog_results():
         },
         'recursion-from-graveyard': {'tapped': True, 'destination': 'battlefield'},
     }
-    for event in sorted(inventory):
+    for event in sorted(inventory - COMBAT_OBSERVATIONS):
         roles = next((keys for keys, names in shapes.items() if event in names.split()), ('subject',))
         details = next((data for names, data in extra.items() if event in names.split()), {})
         result: dict = dict(OUTCOME, event=event, **dict.fromkeys(roles, REF), **details)
@@ -248,7 +252,9 @@ def test_catalog_coverage_and_role_layouts():
         return set(node['enum']) if 'enum' in node else {node['const']}
 
     defs = SCHEMA['$defs']
-    assert labels(defs['SpellAbility']['properties']['effects']) == inventory - {'became-target'}
+    for event in COMBAT_OBSERVATIONS:
+        rejected(dict(EMPTY, abilities=[dict(SPELL, effects=[dict(OUTCOME, event=event, subject=REF)])]))
+    assert labels(defs['SpellAbility']['properties']['effects']) == inventory - {'became-target'} - COMBAT_OBSERVATIONS
     inputs = [defs[option['$ref'].split('/')[-1]] for option in defs['Trigger']['anyOf']]
     assert set().union(*(labels(item['properties']['match']) for item in inputs)) == inventory
     assert labels(defs['RequiredEvent']['properties']['endpoint']) == inventory

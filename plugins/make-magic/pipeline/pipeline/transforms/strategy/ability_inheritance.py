@@ -97,6 +97,7 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
         or holder.token is not None
         or holder.controller != 'you'
         or len(value.requires) != 1
+        or not isinstance(value.requires[0], ev.RequiredEvent)
         or value.requires[0].window != 'on-holder'
     ):
         raise ValueError('Require an exiled card and a counter on the recipient')

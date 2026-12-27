@@ -17,7 +17,8 @@ def _local_checks(effect: ev.Effect, targets: set[str]) -> ev.Effect:
     role or an earlier operation must pass the ordinary dependency checks.
     """
     if not isinstance(
-        effect, (ev.ObjectResult, ev.PlacementResult, ev.GrantResult, ev.TypeGrantResult, ev.SpellResult)
+        effect,
+        (ev.ObjectResult, ev.StatChangeResult, ev.PlacementResult, ev.GrantResult, ev.TypeGrantResult, ev.SpellResult),
     ):
         return effect
     if not isinstance(effect.subject, p.Ref) or not effect.check:

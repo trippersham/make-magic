@@ -227,7 +227,7 @@ def qualified_trigger(
         and not entry.same_as
     ):
         port = port.for_trigger_holder()
-    if damage:
+    if damage or port.event == 'player-takes-combat-damage':
         # A third party can cause another object to deal damage. The graph
         # reserves source for that third party and dealer for the object.
         guards = [_damage_guard(g) for g in port.guards]

@@ -244,6 +244,8 @@ def test_bound_alternative_retains_payment_and_does_not_prohibit_normal_cast(mon
     assert not graph.gaps, graph.gaps
     (bound,) = graph.provisions
     action = m.PriceAction(bound.edge.source_id, 'spell-1', 'p0', 'p0', 'alternative', turn_player='p1')
+    with pytest.raises(ValueError):
+        m.quote(replace(bound, rule=bound.rule.model_copy()), action)
     result = m.quote(bound, action)
     assert result.possible is True
     assert result.cost is not None

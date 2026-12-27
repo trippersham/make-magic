@@ -1,0 +1,221 @@
+"""Corroborate static restrictions on the owning action or result and test proposed facts."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, sorcery_timing
+from pipeline.transforms.strategy.corpus_rules import _printed
+from pipeline.transforms.strategy.corpus_spells import _COUNTS
+from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+
+
+@dataclass(frozen=True, slots=True)
+class OnceOwnTurn:
+    """The paid offer verifier corroborates the full prefix on this permission."""
+
+    clause: str
+    kind: Literal['once-own-turn'] = 'once-own-turn'
+
+
+def _station(lines: list[str], line: int) -> str | None:
+    """CR 722.2b. A band includes subsequent lines up to the next symbol on this face."""
+    band = None
+    for text in reversed(lines[:line]):
+        if text == '//':
+            break
+        if band is None and (match := re.search(r'(?:^| \| )(\d+\+) \| ', text)):
+            band = match[1]
+        if _printed(text).casefold() == 'station':
+            return band
+    return None
+
+
+def _body(text: str, clause: str | None) -> str:
+    """An enclosing action cannot borrow an embedded ability's restriction."""
+    printed = _printed(text).split('"')
+    if clause and clause in printed[1::2]:
+        return clause
+    return '"'.join(printed[::2])
+
+
+def _threshold(
+    kind: Literal['players-lost', 'unspent-mana', 'charge-counters'], clause: str, number: str
+) -> ev.Threshold:
+    value = int(number) if number.isdecimal() else _COUNTS.get(number.casefold())
+    if value is None:
+        raise ValueError('Unknown threshold')
+    return ev.Threshold(kind=kind, clause=clause, minimum=value)
+
+
+def printed_limits(action: ac.Ability, lines: list[str]) -> tuple[ev.Restriction, ...]:
+    """Recognize the printed evidence for a declared limit, scoped to its owning clause."""
+    body = _body(lines[action.line - 1], action.source_clause)
+    if isinstance(action, ac.ActivatedAbility) and (
+        match := re.search(r'(?:^|\. )(Activate only as a sorcery(?:\.|$))', body, re.I)
+    ):
+        return (ev.SorceryTiming(kind='sorcery-timing', clause=match[1]),)
+    if isinstance(action, ac.TriggeredAbility):
+        match = re.search(r'^[^,]+, (if (\w+) or more players have lost the game), ', body, re.I)
+        if match:
+            return (_threshold('players-lost', match[1], match[2]),)
+    if isinstance(action, ac.StaticAbility):
+        match = re.search(r'\b(as long as you have (\w+) or more unspent mana)\.?$', body, re.I)
+        if match:
+            return (_threshold('unspent-mana', match[1], match[2]),)
+        if _paid_offer(action) and (band := _station(lines, action.line)):
+            return (_threshold('charge-counters', band, band[:-1]),)
+    return ()
+
+
+def _paid_offer(action: ac.Ability) -> bool:
+    return (
+        isinstance(action, ac.StaticAbility)
+        and bool(action.payments)
+        and any(isinstance(e, ev.SpellResult) and e.event == 'spell-cast' for e in action.effects)
+    )
+
+
+def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) -> tuple[ev.Restriction, ...]:
+    """A duration qualifies a change, never unrelated actions on the same line."""
+    line = result.line or action.line
+    text = _body(lines[line - 1], action.source_clause if line == action.line else None)
+    if isinstance(result, ev.ObjectResult) and result.event == 'creature-goaded':
+        match = re.search(r'\b(as long as this [\w -]+ remains on the battlefield), [^.]*\bgoaded\b', text, re.I)
+        if match:
+            return (ev.DurationRestriction(kind='duration', clause=match[1], until='while-source-on-battlefield'),)
+    if isinstance(result, ev.TypeGrantResult):
+        match = re.search(r'\bbecomes? [^.]*(until end of turn)\b', text, re.I)
+        if match:
+            return (ev.DurationRestriction(kind='duration', clause=match[1], until='end-of-turn'),)
+    return ()
+
+
+def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
+    """Attach verified requirements to the surviving operation including shared payment ports."""
+    if not edge.declaration:
+        return edge
+    action = edge.declaration
+    body = _body(lines[action.line - 1], action.source_clause)
+    rules: tuple[ev.Restriction | OnceOwnTurn, ...] = action.restrictions
+    if rules != printed_limits(action, lines):
+        raise ValueError('Restriction does not match its source action')
+    if _paid_offer(action) and (prefix := body.partition(', ')[0]).casefold() == 'once during each of your turns':
+        if prefix not in action.conditions:
+            raise ValueError('Missing once-per-own-turn offer prefix')
+        rules += (OnceOwnTurn(prefix),)
+    if result := edge.printed_result:
+        if (
+            isinstance(result, ev.GrantResult)
+            and any(r.kind == 'unspent-mana' for r in rules)
+            and result.until != 'while-source-applies'
+        ):
+            raise ValueError('A continuous mana threshold needs a continuous grant')
+        if result.restrictions != printed_duration(action, result, lines):
+            raise ValueError('Restriction does not match this result')
+        rules += result.restrictions
+    return replace(edge, restrictions=rules) if rules else edge
+
+
+@dataclass(frozen=True, slots=True)
+class TurnUses:
+    """Prior uses of this permission on a single proposed turn, across controller changes."""
+
+    source: SourceAbilityId
+    turn: str | None
+    count: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class RestrictionFacts:
+    """One proposed use and its snapshots. A pool includes only currently unspent units."""
+
+    source: SourceAbilityId
+    holder: str | None
+    controller: str | None = None
+    turn_player: str | None = None
+    priority: str | None = None
+    main_phase: bool | None = None
+    empty_stack: bool | None = None
+    lost_at_trigger: int | None = None
+    lost_at_resolution: int | None = None
+    pool_owner: str | None = None
+    unspent: tuple[Literal['W', 'U', 'B', 'R', 'G', 'C'], ...] | None = None
+    charge_counters: int | None = None
+    turn: str | None = None
+    uses: TurnUses | None = None
+    source_remained: bool | None = None
+    cleanup_reached: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RestrictionCheck:
+    """Eligibility under these restrictions alone. Other dependencies still apply."""
+
+    edge: Ability
+    possible: bool | None
+    at_trigger: bool | None
+
+
+def _count(value: int | None) -> int | None:
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError('A supplied count must be a nonnegative integer')
+    return value
+
+
+def _same_player(left: str | None, right: str | None) -> bool | None:
+    """A wildcard side is not the identity of a particular player."""
+    return None if 'either' in (left, right) else compare_values('eq', left, right)
+
+
+def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> RestrictionCheck:
+    """Bind participants before CEL compares operands. A known failure survives unknown siblings."""
+    if not any(a is edge for a in graph.abilities):
+        raise ValueError('Restriction check needs an admitted edge of this graph')
+    if facts.source != edge.source_id:
+        raise ValueError('Evidence belongs to another ability')
+    holder = compare_values('eq', facts.holder, edge.object_id)
+    own_turn = _same_player(facts.controller, facts.turn_player)
+    checks = [holder] if edge.restrictions else []
+    trigger = None
+    for rule in edge.restrictions:
+        if isinstance(rule, ev.SorceryTiming):
+            priority = _same_player(facts.controller, facts.priority)
+            checks.append(sorcery_timing(priority, conjunction((own_turn, facts.main_phase)), facts.empty_stack))
+        elif isinstance(rule, ev.DurationRestriction):
+            if rule.until == 'end-of-turn':
+                checks.append(compare_values('eq', facts.cleanup_reached, False))
+            else:
+                checks.append(compare_values('eq', facts.source_remained, True))
+        elif isinstance(rule, OnceOwnTurn):
+            uses = facts.uses
+            checks.append(own_turn)
+            if uses is None:
+                checks.append(None)
+            else:
+                checks.extend(
+                    (
+                        uses.source == edge.source_id,
+                        compare_values('eq', uses.turn, facts.turn),
+                        compare_values('eq', _count(uses.count), 0),
+                    )
+                )
+        elif rule.kind == 'players-lost':
+            trigger = conjunction((holder, compare_values('gte', _count(facts.lost_at_trigger), rule.minimum)))
+            checks.extend((trigger, compare_values('gte', _count(facts.lost_at_resolution), rule.minimum)))
+        elif rule.kind == 'unspent-mana':
+            checks.append(_same_player(facts.pool_owner, facts.controller))
+            if facts.unspent is not None and any(unit not in ('W', 'U', 'B', 'R', 'G', 'C') for unit in facts.unspent):
+                raise ValueError('Expected individual unspent mana units')
+            total = None if facts.unspent is None else len(facts.unspent)
+            checks.append(compare_values('gte', total, rule.minimum))
+        else:
+            checks.append(compare_values('gte', _count(facts.charge_counters), rule.minimum))
+    return RestrictionCheck(edge, conjunction(checks), trigger)

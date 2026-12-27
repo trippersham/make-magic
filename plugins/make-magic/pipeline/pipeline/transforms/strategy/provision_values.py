@@ -12,11 +12,18 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import Field
 
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Ability as Edge
     from pipeline.transforms.strategy.event_evidence import SourceAbilityId
+    from pipeline.transforms.strategy.participant_assignments import AssignmentResult, CandidatePool, Member
+    from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 
 class AnnouncedValue(p.Closed):
@@ -143,23 +150,18 @@ def evaluate(bound: BoundProvision, context: ValueContext) -> ValueProof:
     ``resolves`` is evidence supplied by a caller, never inferred from the count
     of successful exiles. Missing resolution evidence cannot prove a consequence.
     """
-    from pipeline.transforms.strategy import ability_events as ev
-
     rule = bound.rule
     if not isinstance(rule, (SacrificeValue, StatValue, QuantityValue)):
         raise ValueError('Expected a bound action value')
     if context.source != bound.edge.source_id or context.source.position != bound.position:
         raise ValueError('Value context belongs to a different source action')
-    if bound.edge.declaration is not bound.declaration or bound.edge.result_index != bound.result_index:
-        raise ValueError('Incomplete owning declaration identity')
-    result = bound.declaration.effects[bound.result_index]
-    if not isinstance(result, ev.ProvisionResult) or result.provision != rule:
+    if not bound.authentic():
         raise ValueError('Bound value does not match its owning result')
     validate(rule, bound.declaration, bound.result_index, ())
     amount = signed_amount(context.announced_x, 1)
     if isinstance(rule, SacrificeValue):
         paid = signed_amount(context.sacrificed, 1)
-        possible = None if amount is None or paid is None else amount == paid
+        possible = compare_values('eq', amount, paid)
         return ValueProof(bound, possible, amount)
     possible = False if context.resolves is False else None if amount is None else context.resolves
     if isinstance(rule, StatValue):
@@ -172,3 +174,65 @@ def evaluate(bound: BoundProvision, context: ValueContext) -> ValueProof:
             rule.result_index,
         )
     return ValueProof(bound, possible, amount, result_index=rule.result_index)
+
+
+@dataclass(frozen=True, slots=True)
+class Proposal:
+    """Joint evidence for a proposed action, before replacing any individual results."""
+
+    possible: bool | None
+    selection: AssignmentResult
+    values: tuple[ValueProof, ...]
+
+
+def propose(
+    graph: CompiledGraph,
+    edge: Edge,
+    proposal: ValueContext,
+    assignments: Mapping[str, tuple[Member, ...]],
+    *,
+    actor: str | None = None,
+    context: PredicateContext | None = None,
+    pools: Mapping[str, CandidatePool] | None = None,
+) -> Proposal:
+    """Bind X once across selection, the cost and every dependent value on this route.
+
+    The caller supplies a single announcement. Neither a later success count nor
+    an independently computed result can substitute for it. The joint verdict
+    concerns only selection and value requirements, not full ability resolution.
+    """
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.participant_assignments import AssignmentResult
+
+    if not any(candidate is edge for candidate in graph.abilities) or edge.source_id != proposal.source:
+        raise ValueError('The action must be an admitted route of the proposed source')
+    if edge.declaration is None:
+        raise ValueError('An announcement needs its owning declaration')
+    amount = signed_amount(proposal.announced_x, 1)
+    scalars = {} if amount is None else {('announcement', 'X'): amount}
+    if isinstance(edge.declaration, ac.Selecting) and edge.declaration.targets:
+        selection = graph.participants(edge, assignments, actor=actor, pools=pools, scalars=scalars, context=context)
+    elif assignments or pools:
+        raise ValueError('No selections on this action')
+    else:
+        selection = AssignmentResult(True, {})
+    expected = {
+        i
+        for i, effect in enumerate(edge.declaration.effects)
+        if isinstance(effect, ev.ProvisionResult)
+        and isinstance(effect.provision, (SacrificeValue, StatValue, QuantityValue))
+        and effect.mode in (None, edge.mode)
+    }
+    proofs = tuple(
+        evaluate(bound, proposal)
+        for bound in graph.provisions
+        if bound.declaration is edge.declaration
+        and bound.edge.source_id == edge.source_id
+        and bound.edge.action_id == edge.action_id
+        and bound.edge.mode in (None, edge.mode)
+        and bound.result_index in expected
+    )
+    complete = {proof.bound.result_index for proof in proofs} == expected
+    possible = conjunction((selection.possible, True if complete else None, *(p.possible for p in proofs)))
+    return Proposal(possible, selection, proofs)

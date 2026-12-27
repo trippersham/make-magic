@@ -29,7 +29,7 @@ def trigger_player(edge: Ability, context: PredicateContext | None, *, damage: b
             return False, None
         # The damage source and the ability holder are distinct from the victim.
         role, domain = 'object', 'victim_type'
-    elif port.event == 'creature-attacks':
+    elif port.event in ('creature-attacks', 'player-is-attacked'):
         role, domain = 'attack_target', 'attack_target_kind'
     else:
         return False, None
@@ -51,6 +51,8 @@ def trigger_player(edge: Ability, context: PredicateContext | None, *, damage: b
     # The generic domain produced by a static walk is not an individual player.
     if not isinstance(identity, str) or not identity.strip() or identity == 'player' or kind is not True:
         identity = None
+    if port.event == 'player-is-attacked' and incoming.event is None:
+        return None, None
     return conjunction((kind, witness.check(port, holder=edge.object_id), True if identity else None)), identity
 
 

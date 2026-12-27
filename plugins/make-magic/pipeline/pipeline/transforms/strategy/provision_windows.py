@@ -10,12 +10,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjoint
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, disjoint
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
+    from pipeline.transforms.strategy.ability_events import Effect
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Ability as Edge
 
 
 class PregameOption(p.Closed):
@@ -79,6 +81,7 @@ def _same_scope(owner, other) -> None:
 
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     """Check semantic relationships without interpreting the source citation."""
+    from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy import ability_events as ev
 
     if not 0 <= index < len(ability.effects):
@@ -107,6 +110,27 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         if not isinstance(consequence, ev.ObjectResult) or consequence.event != 'card-exiled':
             raise ValueError('Pregame consequence must be the declared exile Event')
         subject = consequence.subject
+        if isinstance(subject, p.Ref):
+            if not isinstance(ability, ac.StaticSelection) or not isinstance(subject.origin, str):
+                raise ValueError('Pregame consequence needs a single named selection')
+            slots = [s for s in ability.targets if s.id == subject.origin]
+            if (
+                len(slots) != 1
+                or not isinstance(slot := slots[0], p.NamedParticipant)
+                or not _intrinsic(subject, slot.id)
+                or slot.mode != consequence.mode
+                or slot.targeting
+                or slot.group_by
+                or slot.distinct_from
+                or not isinstance(slot.count, p.PossibleCount)
+                or not isinstance(slot.eligible, p.Object)
+                or slot.eligible.fragment
+                or slot.eligible.guards
+                or entry.optional is not True
+                or consequence.optional is not False
+            ):
+                raise ValueError('An optional entry requires a mandatory choice from the remaining hand')
+            subject = slot.eligible
         if not isinstance(subject, p.Object) or subject.zone != 'hand' or subject.controller != 'you':
             raise ValueError('Pregame consequence must select a card from that same player hand')
         if subject.destination != 'exile' or subject.token is not False:
@@ -127,8 +151,21 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         _same_scope(owner, placement)
         if placement.after:
             raise ValueError('Entry counter is part of entry, not an after-success operation')
-        if not placement.counter_kind or placement.quantity is None or placement.quantity <= 0:
+        if not placement.counter_kind or not isinstance(placement.quantity, int) or placement.quantity <= 0:
             raise ValueError('Entry counter kind and positive amount must be known')
+
+
+def pregame_consequence(ability: Ability, effect: Effect, source: str) -> bool:
+    """Only a cited, verified entry rule can exempt an offer from payment linkage."""
+    from pipeline.transforms.strategy.ability_events import ProvisionResult
+
+    for index, result in enumerate(ability.effects):
+        if not isinstance(result, ProvisionResult) or not isinstance(rule := result.provision, PregameOption):
+            continue
+        if rule.consequence.origin == effect.result_id and rule.clause.strip() and rule.clause in source:
+            validate(rule, ability, index, (source,))
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -142,6 +179,10 @@ class PregameFacts:
     starting_player: str | None
     mulligans_complete: bool | None
     first_turn_started: bool | None
+    # A partial hand can establish membership, but cannot establish absence.
+    hand_complete: bool = True
+    entered: Edge | None = None
+    selected: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -188,13 +229,16 @@ class WindowResult:
     dependencies: tuple[str, ...]
     conditional_on: str
     earlier_skips: tuple[WindowActivation, ...] = ()
+    selection_possible: bool | None = None
 
 
 def _pregame_eligibility(rule: PregameOption, facts: PregameFacts) -> bool | None:
     """Check this player's opening hand and setup window, without taking an option."""
     present = None
     if facts.source_identity and facts.source_identity.strip() and facts.opening_hand is not None:
-        present = facts.source_identity in facts.opening_hand
+        present = covers(facts.opening_hand, (facts.source_identity,))
+        if present is False and not facts.hand_complete:
+            present = None
     return conjunction(
         (
             present,
@@ -216,19 +260,50 @@ def _turn_eligibility(rule: NextTurnSkip, window: TurnWindow, *, activator: str 
     )
 
 
-def _admitted_dependencies(graph: CompiledGraph, bound: BoundProvision, names: tuple[str, ...]) -> bool | None:
-    """A declaration alone cannot rescue an earlier result rejected at admission."""
-    for name in names:
-        indices = [i for i, effect in enumerate(bound.declaration.effects) if effect.result_id == name]
-        if len(indices) != 1 or not any(
-            edge.position == bound.position
-            and edge.declaration is bound.declaration
-            and edge.result_index == indices[0]
-            and edge.output is not None
-            for edge in graph.abilities
-        ):
-            return None
-    return True
+def _pregame_selection(graph: CompiledGraph, facts: PregameFacts, arrival: Edge, exile: Edge) -> bool | None:
+    """Check the proposed hand assignment only after the cited holder entered."""
+    from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member
+
+    subject = getattr(exile.printed_result, 'subject', None)
+    if not isinstance(subject, p.Ref) or not isinstance(subject.origin, str) or facts.selected is None:
+        return None
+    name = subject.origin
+    hand = facts.opening_hand or ()
+    remaining = tuple(i for i in hand if i != facts.source_identity and i.strip())
+    complete = facts.opening_hand is not None and facts.hand_complete and all(i.strip() for i in hand)
+
+    def member(identity: str) -> Member:
+        return Member(identity, 'object', controller=facts.player, owner=facts.player, zone='hand', token=False)
+
+    pool = CandidatePool(tuple(member(i) for i in remaining), complete=complete)
+    proposal = tuple(member(i) for i in facts.selected)
+    assignment = graph.participants(exile, {name: proposal}, pools={name: pool}, actor=facts.player)
+    membership = covers(remaining, facts.selected)
+    return conjunction(
+        (
+            None if facts.entered is None else facts.entered is arrival,
+            disjoint(facts.selected, (facts.source_identity,)),
+            membership if complete or membership is True else None,
+            assignment.participants[name],
+        )
+    )
+
+
+def _admitted_result(graph: CompiledGraph, bound: BoundProvision, name: str) -> Edge | None:
+    """A declaration alone cannot rescue an earlier result rejected on this route."""
+    matches = [
+        edge
+        for edge in graph.abilities
+        if edge.position == bound.position
+        and edge.declaration is bound.declaration
+        and edge.action_id == bound.edge.action_id
+        and edge.route_index == bound.edge.route_index
+        and edge.holder == bound.edge.holder
+        and edge.output
+        and edge.printed_result
+        and edge.printed_result.result_id == name
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _successive_skips(
@@ -268,7 +343,7 @@ def query(
     """Use only a provision admitted by this graph, retaining its owning ability.
 
     No failed sibling operation can suppress a mandatory turn skip. A pregame
-    result is conditional on choosing the option and performing its consequence.
+    selection requires successful entry. It cannot veto the option itself.
     """
     if not bound.belongs_to(graph):
         raise ValueError('Window provision does not belong to this graph')
@@ -279,11 +354,22 @@ def query(
             return WindowResult(None, bound, dependencies, 'pregame option chosen')
         if pregame.source_position != bound.position:
             raise ValueError('Setup facts refer to another holder')
+        arrival = _admitted_result(graph, bound, rule.entry.origin)
+        exile = _admitted_result(graph, bound, rule.consequence.origin)
+        selection = None
+        admitted = None
+        if arrival and exile:
+            dependencies_after = graph.dependency_roles(exile).get('after', ())
+            if len(dependencies_after) == 1 and dependencies_after[0] is arrival:
+                admitted = True
+                selection = _pregame_selection(graph, pregame, arrival, exile)
+        possible = conjunction((_pregame_eligibility(rule, pregame), admitted))
         return WindowResult(
-            conjunction((_pregame_eligibility(rule, pregame), _admitted_dependencies(graph, bound, dependencies))),
+            possible,
             bound,
             dependencies,
-            'pregame option chosen; mandatory exile',
+            'pregame option chosen',
+            selection_possible=conjunction((possible, selection)),
         )
     if isinstance(rule, NextTurnSkip):
         if activation is not None and (
@@ -310,7 +396,7 @@ def query(
                     compare_values('eq', entry.entrant_identity, entry.counter_identity),
                     compare_values('eq', entry.entry_result, rule.entry.origin),
                     compare_values('eq', entry.placement_result, rule.placement.origin),
-                    _admitted_dependencies(graph, bound, dependencies),
+                    True if all(_admitted_result(graph, bound, name) for name in dependencies) else None,
                 )
             )
         return WindowResult(possible, bound, dependencies, 'same admitted entry occurrence')

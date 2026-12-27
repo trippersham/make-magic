@@ -26,12 +26,14 @@ class DealerEndpoint(Endpoint):
 
 def requirements(item: ev.Evidence) -> dict[str, Any]:
     """The shared verifier checks the literal clause and its scope on expansion."""
-    if len(item.requires) > 1:
+    prior = [r for r in item.requires if isinstance(r, ev.RequiredEvent)]
+    if len(prior) > 1:
         raise ValueError('Multiple prior Events at one scope require a conjunctive join')
-    req = item.requires[0].as_required() if item.requires else None
+    req = prior[0].as_required() if prior else None
     conditions = list(item.conditions)
-    if req and req.clause not in conditions:
-        conditions.append(req.clause)
+    for requirement in item.requires:
+        if requirement.clause not in conditions:
+            conditions.append(requirement.clause)
     return {'conditions': conditions, 'requires': req}
 
 
@@ -168,7 +170,8 @@ def _creation(
     }
     if compile_fragment(obj.fragment)(characteristics) is not True:
         raise ValueError('The created definition cannot establish its selector')
-    extra.update(tapped=value.tapped, quantity=value.quantity)
+    # A count stays symbolic on the qualified result until the caller supplies its pool.
+    extra.update(tapped=value.tapped, quantity=value.quantity if isinstance(value.quantity, int) else None)
     return dict(
         subject='created',
         actor='either' if link else obj.controller or 'you',
@@ -345,6 +348,18 @@ def _found_controller(actor: str, guards: list[Guard], text: str) -> str:
     ):
         raise ValueError('A different putting player needs a separate assignment')
     return actor
+
+
+def _trigger_amount(scope: Scope, value: ev.TriggerAmount) -> None:
+    """Resolve the supplier in each alternative before admitting the dependent output."""
+    if value.property == 'amount':
+        source = p.DirectRef.model_validate({'from': value.origin, 'role': 'source', 'via': None})
+        if not scope.damage_source(source):
+            raise ValueError('A hit amount requires a damage trigger')
+    else:
+        spell = p.DirectRef.model_validate({'from': value.origin, 'role': None, 'via': None})
+        if scope.single(spell, {'spell'}).event != 'spell-cast':
+            raise ValueError('Mana spent requires a cast trigger')
 
 
 def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, guards: list[Guard]) -> tuple[str, ...]:
@@ -633,7 +648,7 @@ def lower(
     scope: Scope,
     extra: dict[str, Any],
     custom: dict[str, tuple[dict, TokenSpec]],
-    grants: dict[str, Mana | ac.StaticAbility],
+    grants: dict[str, Mana | ac.StaticAbility | ac.ActivatedAbility],
     *,
     text: str,
     kind: str,
@@ -804,6 +819,8 @@ def lower(
                 if value.amount.power_of != value.source:
                     raise ValueError('Power reference requires a separate source assignment')
                 scope.single(value.amount.power_of, {'object'})
+            elif isinstance(value.amount, ev.TriggerAmount):
+                _trigger_amount(scope, value.amount)
             else:
                 fields['amount'] = value.amount
         if isinstance(value, ev.GrantResult):
@@ -816,7 +833,7 @@ def lower(
                 if value.granted_ability not in grants:
                     raise ValueError('Unverified granted activation')
                 definition = grants[value.granted_ability]
-                if isinstance(definition, ac.StaticAbility):
+                if isinstance(definition, (ac.StaticAbility, ac.ActivatedAbility)):
                     extra['granted_definition'] = definition.id
                 else:
                     extra['mana'] = definition
@@ -833,14 +850,22 @@ def lower(
                 raise ValueError('Separate counter placer needs its own assignment')
             if value.counter_kind and event == 'counter-placed':
                 guards.append(Guard(bind={'counter_kind': value.counter_kind}))
-            if event in ('counter-placed', 'counter-modified'):
+            if isinstance(value.quantity, ev.TriggerAmount):
+                if event != 'counter-placed':
+                    raise ValueError('Only a placement can use a trigger quantity')
+                _trigger_amount(scope, value.quantity)
+            elif event in ('counter-placed', 'counter-modified'):
                 extra['quantity'] = value.quantity
         if isinstance(value, ev.ManaResult):
             extra.update(symbol=value.symbol, spell_filter=value.spell_filter or '', quantity=value.quantity)
         if isinstance(value, (ev.CountedResult, ev.DiscardResult)):
-            if player_link and isinstance(value, ev.CountedResult):
-                from pipeline.transforms.strategy.contingent_payments import cites_quantity
+            from pipeline.transforms.strategy.contingent_payments import cites_quantity
 
+            if isinstance(value.quantity, p.BoundedCount):
+                # The bound remains on the declaration. Its upper limit is never a fixed output.
+                if not isinstance(value, ev.CountedResult) or not cites_quantity(value, _printed(text).casefold()):
+                    raise ValueError('Unverified draw bound')
+            elif player_link and isinstance(value, ev.CountedResult):
                 if not cites_quantity(value, _printed(text).casefold(), third_person=True):
                     raise ValueError('Missing evidence for the linked quantity')
                 if isinstance(value.quantity, int) and event != 'scry':

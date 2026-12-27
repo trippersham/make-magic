@@ -11,6 +11,7 @@ from pydantic import Field, model_validator
 from pipeline.transforms.strategy import card_rules, provision_schema
 from pipeline.transforms.strategy.ability_participants import (
     AbilityParticipant,
+    BoundedCount,
     Closed,
     DirectRef,
     DiscardDestination,
@@ -101,7 +102,8 @@ Entry = Literal[
     'artifact-enters', 'creature-enters-battlefield', 'land-enters-battlefield', 'permanent-enters-battlefield'
 ]
 Return = Literal['card-moved-from-exile', 'permanent-returned']
-PlayerObservation = Literal[PlayerOnly, CountedEvent, 'vote']
+# These player Events can be observed only through their combat witnesses.
+PlayerObservation = Literal[PlayerOnly, CountedEvent, 'vote', 'player-is-attacked', 'player-takes-combat-damage']
 ObjectObservation = Literal[
     ObjectEvent,
     AbilityEvent,
@@ -292,9 +294,35 @@ type Endpoint = (
 )
 
 
+class Threshold(Closed):
+    """The operand and its snapshot come from the rule, never an authored expression."""
+
+    kind: Literal['players-lost', 'unspent-mana', 'charge-counters']
+    clause: Text
+    minimum: Line
+
+
+class SorceryTiming(Closed):
+    kind: Literal['sorcery-timing']
+    clause: Text
+
+
+class DurationRestriction(Closed):
+    kind: Literal['duration']
+    clause: Text
+    until: Literal['end-of-turn', 'while-source-on-battlefield']
+
+
+type Restriction = Threshold | SorceryTiming | DurationRestriction
+
+
 class Evidence(Closed):
     conditions: list[Text] = Field(max_length=16)
-    requires: list[RequiredEvent]
+    requires: list[RequiredEvent | Restriction]
+
+    @property
+    def restrictions(self) -> tuple[Restriction, ...]:
+        return tuple(r for r in self.requires if not isinstance(r, RequiredEvent))
 
 
 class Test(Closed):
@@ -325,6 +353,13 @@ class Outcome(_OutcomeFields):
     optional: Optionality
 
 
+class TriggerAmount(Closed):
+    """A property of the incoming occurrence on this route."""
+
+    origin: Literal['trigger'] = Field(alias='from')
+    property: Literal['amount', 'mana-spent']
+
+
 class PowerOf(Closed):
     power_of: ObjectRef
 
@@ -339,13 +374,33 @@ class ObjectResult(Outcome, _Event[Literal[ObjectEvent, Return]]):
     subject: Object | ObjectRef
 
 
+class CollectionSize(Closed):
+    """Read the whole eligible population from one named Participant."""
+
+    members: DirectRef
+    property: Literal['count']
+
+
+class StatDelta(Closed):
+    """Signed changes, optionally per member. Neither axis sets base characteristics."""
+
+    power: int
+    toughness: int
+    per: CollectionSize | None
+
+
+class StatChangeResult(Outcome, _Event[Literal['power-toughness-changed']]):
+    subject: Object | ObjectRef
+    delta: StatDelta
+
+
 class PlayerResult(Outcome, _Event[PlayerEvent]):
     subject: Player | PlayerRef
 
 
 class CountedResult(Outcome, _Event[CountedEvent]):
     subject: Player | PlayerRef
-    quantity: Line | PowerOf | None
+    quantity: Line | PowerOf | BoundedCount | None
 
 
 class DiscardObject(Object[DiscardOrigin, DiscardDestination]):
@@ -439,7 +494,7 @@ class TokenResult(Outcome, _Event[Literal['token-created']]):
     subject: Object | LinkedToken | ObjectRef
     rule: RuleId | None
     definition: ResultName | None
-    quantity: Line | None
+    quantity: Line | CollectionSize | None
     tapped: bool | None
 
 
@@ -467,7 +522,7 @@ class ManaResult(Outcome, _Event[Literal['mana-produced']]):
 class PlacementResult(Outcome, _Event[Placement]):
     subject: Object | Player | Ref
     counter_kind: Text | None
-    quantity: Line | None
+    quantity: Line | TriggerAmount | None
     placer: Player | PlayerRef | None
 
 
@@ -489,7 +544,7 @@ class CombatDamageResult(Outcome, _Event[Literal['combat-damage-dealt']]):
 
 class DamageResult(Outcome, _Event[Literal['damage-dealt']]):
     recipient: Object | Player | Ref
-    amount: Line | PowerOf | None
+    amount: Line | PowerOf | TriggerAmount | None
     source: Object | Spell | ObjectRef
 
 
@@ -522,6 +577,7 @@ class Exploit(Outcome, _Event[Literal['creature-exploited']]):
 
 type EventResult = (
     ObjectResult
+    | StatChangeResult
     | PlayerResult
     | CountedResult
     | DiscardResult

@@ -215,13 +215,9 @@ def quote(bound: BoundProvision, action: PriceAction, *, count: PriceCountSnapsh
 
     if not isinstance(action.source, SourceAbilityId) or action.source != bound.edge.source_id:
         raise ValueError('A price proposal must name the exact bound source ability')
-    if bound.position != bound.edge.position or bound.line != bound.edge.line:
-        raise ValueError('The price proof must retain its source position and cited line')
-    if bound.edge.declaration is not bound.declaration or bound.edge.result_index != bound.result_index:
-        raise ValueError('The price proof must retain its actual owning declaration and result')
+    if not bound.authentic():
+        raise ValueError('The price proof must retain its cited source and owning result')
     effect = bound.declaration.effects[bound.result_index]
-    if not isinstance(effect, ev.ProvisionResult) or effect.provision != bound.rule:
-        raise ValueError('The price proof must retain its actual provision')
     if not isinstance(bound.rule, (AlternativeManaPayment, GenericPriceReduction, GrantedKeywordPrice)):
         raise ValueError('Expected a price provision')
     rule = cast(Rule, bound.rule)

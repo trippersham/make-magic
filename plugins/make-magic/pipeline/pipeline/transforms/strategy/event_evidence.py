@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.card_rules import (
     TargetPlayer,
 )
 from pipeline.transforms.strategy.casting_costs import CastingCost
+from pipeline.transforms.strategy.combat_events import COMBAT_GROUPS, member_evidence
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract, ability_events
     from pipeline.transforms.strategy.ability_permissions import Permission
     from pipeline.transforms.strategy.ability_resolution import PlayerLink
+    from pipeline.transforms.strategy.ability_restrictions import OnceOwnTurn
 from pipeline.transforms.strategy.replacement_rules import ReplacementEvidence
 
 type AbilityKey = tuple[int, int, str]
@@ -101,6 +103,8 @@ class Ability:
     activation: Endpoint | None = None
     occurrence: int = 1
     created_by: AbilityKey | None = None
+    # A resolution supplies this schedule, independently of its result succeeding.
+    next_upkeep_from: str | None = None
     requires: tuple[RequiredEvent, ...] = ()
     unqualified_target: bool = False
     targets: bool | None = None
@@ -130,6 +134,7 @@ class Ability:
     # arbitrary observed discard cannot establish a whole-hand payment.
     payment_evidence: PaymentBindings | None = None
     replacement: ReplacementEvidence | None = None
+    restrictions: tuple[ability_events.Restriction | OnceOwnTurn, ...] = ()
 
     @property
     def exile_port(self) -> Endpoint | None:
@@ -151,6 +156,17 @@ class Ability:
         if self.declaration is None or self.result_index is None:
             return None
         return self.declaration.effects[self.result_index]
+
+    @property
+    def trigger_amount(self) -> ability_events.TriggerAmount | None:
+        """Keep the symbolic read on its own result, independent of a known number."""
+        from pipeline.transforms.strategy import ability_events as ev
+
+        result = self.printed_result
+        if not self.output or not isinstance(result, (ev.DamageResult, ev.PlacementResult)):
+            return None
+        value = result.amount if isinstance(result, ev.DamageResult) else result.quantity
+        return value if result.event == self.output.event and isinstance(value, ev.TriggerAmount) else None
 
     @property
     def optional(self) -> bool | None:
@@ -262,6 +278,16 @@ class Ability:
 _ORIGIN = {'permanent-dies': 'battlefield', 'permanent-sacrificed': 'battlefield', 'discard': 'hand'}
 
 
+@dataclass(frozen=True)
+class CastPaymentTotal:
+    """Actual total on the consuming cast, distinct from a single mana contribution."""
+
+    cast_id: str
+    spell: str
+    caster: str
+    mana_spent: int | None
+
+
 @dataclass
 class Observation:
     """One bound Event. The caller chooses the listener for each branch independently.
@@ -278,6 +304,7 @@ class Observation:
     cause: SourceAbilityId | None = None
     action: SourceAbilityId | None = None
     trigger: Observation | None = None
+    cast_payment: CastPaymentTotal | None = None
 
     def context(self):
         """Keep the incoming occurrence and both snapshots together."""
@@ -304,12 +331,21 @@ class Observation:
 
     def check(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
         """Return True only when all predicates hold on the same subject."""
-        if port.event != self.event:
+        if COMBAT_GROUPS.get(port.event, port.event) != self.event:
             return False
         from pipeline.transforms.strategy.cel_predicates import compare_values
         from pipeline.transforms.strategy.typed_guards import PredicateContext
 
-        facts = {**self.facts, 'listener': holder}
+        # A grouped listener can see a qualifying member, never an authored
+        # group payload. Only the graph can count the distinct occurrences.
+        results: list[bool | None] = []
+        supplied = self.facts
+        if port.event in COMBAT_GROUPS:
+            if producer:
+                return False
+            eligible, supplied = member_evidence(port, self)
+            results.append(eligible)
+        facts = {**supplied, 'listener': holder}
         if producer and self.event == 'damage-dealt':
             # Only the incoming occurrence can supply a referenced dealer.
             if any(g.bind.get('dealer') == '$trigger_dealer' for g in port.guards):
@@ -358,7 +394,6 @@ class Observation:
                 if facts.get('owner', object_owner) != object_owner:
                     return False
                 facts['owner'] = facts['object_owner'] = object_owner
-        results: list[bool | None] = []
         if producer and port.origin == 'library':
             from pipeline.transforms.strategy.library_evidence import LibraryEndpoint
 

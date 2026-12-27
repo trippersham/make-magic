@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, sorcery_timing
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -224,17 +224,7 @@ class AuraDecision:
 
 def _owning(bound: BoundProvision) -> Rule:
     """An intrinsic declaration and its compiled branch must own this exact rule."""
-    if not 0 <= bound.result_index < len(bound.declaration.effects):
-        raise ValueError('Aura provision does not belong to its claimed result')
-    effect = bound.declaration.effects[bound.result_index]
-    if getattr(effect, 'provision', None) != bound.rule:
-        raise ValueError('Aura provision does not match its owning effect')
-    if (
-        bound.edge.position != bound.position
-        or bound.line != bound.edge.line
-        or bound.edge.declaration != bound.declaration
-        or bound.edge.result_index != bound.result_index
-    ):
+    if not bound.authentic():
         raise ValueError('Aura provision does not match its compiled source route')
     rule = bound.rule
     if not isinstance(
@@ -312,7 +302,7 @@ def evaluate(
             rule.grant.origin,
         )
     elif isinstance(rule, AuraOffTimingCleanup) and isinstance(witness, AuraCastWitness):
-        normal = _all((witness.had_priority, witness.own_main_phase, witness.empty_stack))
+        normal = sorcery_timing(witness.had_priority, witness.own_main_phase, witness.empty_stack)
         outside = None if normal is None else not normal
         checks = (
             _position(bound.position, witness.source_position),

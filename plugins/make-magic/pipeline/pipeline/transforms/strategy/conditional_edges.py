@@ -38,6 +38,7 @@ from pipeline.transforms.strategy.card_rules import (
     RequiredEvent,
 )
 from pipeline.transforms.strategy.casting_costs import SelectedCost
+from pipeline.transforms.strategy.combat_events import COMBAT_GROUPS, COMBAT_PROJECTIONS
 from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 from pipeline.transforms.strategy.enablement import Enablement, counter_goal, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
@@ -66,9 +67,20 @@ from pipeline.transforms.strategy.typed_guards import needs_trigger
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.ability_restrictions import RestrictionCheck, RestrictionFacts
+    from pipeline.transforms.strategy.combat_events import CombatMatches
+    from pipeline.transforms.strategy.counted_choices import CountProposal
+    from pipeline.transforms.strategy.delayed_draws import DelayedDraw, Upkeep
     from pipeline.transforms.strategy.graph_observation import Selector
-    from pipeline.transforms.strategy.participant_assignments import AssignmentResult, CandidatePool, Member
+    from pipeline.transforms.strategy.participant_assignments import (
+        AssignmentResult,
+        CandidatePool,
+        Member,
+        Population,
+        PopulationValue,
+    )
     from pipeline.transforms.strategy.target_responses import ResponseResult
+    from pipeline.transforms.strategy.trigger_quantities import QuantityEvidence
     from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 # These restrictions belong to the Event regardless of which ability supplies it.
@@ -126,6 +138,7 @@ class Path:
     # permanent. Keep that earlier participant distinct from the player.
     prior_object: tuple[Literal['printed'], int] | tuple[Literal['token'], AbilityKey] | None = None
 
+    delayed_draw: DelayedDraw | None = None
     # A follow-up keeps its exact incoming Event and explicitly supplied snapshot.
     trigger_observation: Observation | None = field(default=None, repr=False)
     resolution: dict[str, dict] | None = field(default=None, repr=False)
@@ -328,7 +341,7 @@ def _reads_trigger(path: Path) -> bool:
             reads(nested) for branch in guard.any_of for nested in branch
         )
 
-    return any(reads(guard) for guard in path.producer.guards)
+    return path.source.trigger_amount is not None or any(reads(guard) for guard in path.producer.guards)
 
 
 def _path_subject(path: Path, cards: list[dict], subjects: dict[AbilityKey, dict]) -> dict | None:
@@ -363,7 +376,9 @@ def _native(card: dict, position: int) -> Iterator[tuple[Ability, Endpoint]]:
 
 
 def candidate_events(output: Endpoint) -> tuple[str, ...]:
-    """Project an Event to possible listeners. Their base types filter the same subject."""
+    """Identify potential listeners. Each projection still needs its own participant evidence."""
+    if projection := COMBAT_PROJECTIONS.get(output.event):
+        return output.event, projection
     if output.event in ('spell-cast', 'spell-copied'):
         return output.event, 'spell-on-stack'
     if output.event == 'permanent-sacrificed':
@@ -429,9 +444,15 @@ def _occurrence(path: Path, subject: dict) -> dict:
             if source.kind == 'activated' and source.cost and source.cost.tap
             else False,
         }
+    if path.event == 'damage-dealt' and path.producer.amount is not None:
+        return {'amount': path.producer.amount}
     if path.event == 'counter-placed':
         return {'counter_kind': path.source.counter_kind}
-    if path.event == 'draw-a-card' and path.source.trigger and path.source.trigger.event == 'combat-damage-dealt':
+    if (
+        path.event == 'draw-a-card'
+        and path.source.trigger
+        and path.source.trigger.event in ('combat-damage-dealt', *COMBAT_GROUPS)
+    ):
         return {'first_in_own_draw_step': False}
     if path.producer.is_battlefield_entry:
         if (status := entry_status(path.source.evidence)) is not None:
@@ -473,6 +494,10 @@ def _qualifies(
         return False
     if path.target.holder and need.subject == 'self' and path.participant != ('token', path.target.holder):
         return False
+    # Native use establishes a potential attacker, never a declaration or
+    # destination. Only combat_triggers can bind the actual player and group.
+    if path.event in COMBAT_GROUPS:
+        return None
     # An unrestricted dealer trigger observes damage even when the victim is a player.
     any_victim = (
         out.event == 'damage-dealt'
@@ -771,11 +796,17 @@ def _qualifies(
         )
         routes: list[Ability] = []
         selected, binds_input = _selection(path, receipts, rules, facts, objects)
+        actor_match = None if path.source.unresolved_actor and out is path.source.output else True
+        if receipts and receipts.draws:
+            if draw := receipts.draws.get(path.source.key):
+                actor_match = draw.matches(actor)
+            if listener_draw := receipts.draws.get(path.target.key):
+                selected = conjunction((selected, listener_draw.triggers))
         result = conjunction(
             (
                 base,
                 None if path.targeting and path.target.unqualified_target else True,
-                None if path.source.unresolved_actor and out is path.source.output else True,
+                actor_match,
                 selected,
                 receipts.prerequisite(path.source, cards, path.participant) if receipts else True,
                 receipts.prerequisite(path.target, cards) if receipts else True,
@@ -1165,9 +1196,25 @@ class CompiledGraph:
         """Return all matching results, preserving alternate proofs."""
         return tuple(a for a in self.abilities if query.matches(a))
 
+    def check_restrictions(self, edge: Ability, facts: RestrictionFacts) -> RestrictionCheck:
+        """Check the restrictions on this exact operation, independently of resolution."""
+        from pipeline.transforms.strategy.ability_restrictions import evaluate
+
+        return evaluate(self, edge, facts)
+
+    def combat_triggers(self, edge: Ability, observations: Sequence[Observation]) -> CombatMatches:
+        """Resolve an admitted listener against proposed declarations or simultaneous hits."""
+        from pipeline.transforms.strategy.combat_events import combat_triggers
+
+        if not any(edge is a for a in self.abilities):
+            raise ValueError('Combat listener must belong to this graph')
+        return combat_triggers(edge, observations)
+
     def dependency_roles(self, result: Ability) -> dict[str, tuple[Ability | None, ...]]:
         """Each required role accepts any one of its suppliers. None marks an unresolved reference."""
         roles: dict[str, tuple[Ability | None, ...]] = {}
+        if result.next_upkeep_from:
+            roles['created-by'] = (self._results.get(_result_key(result, result.next_upkeep_from)),)
         if result.trigger_from:
             roles['trigger'] = tuple(self._results.get(_result_key(result, ref)) for ref in result.trigger_from)
         if result.from_results:
@@ -1200,6 +1247,50 @@ class CompiledGraph:
     @cached_property
     def _results(self) -> dict[_ResultKey, Ability]:
         return {_result_key(a, a.branch): a for a in self.abilities if a.output}
+
+    def population_value(
+        self,
+        edge: Ability,
+        population: Population | None = None,
+        *,
+        actor: str | None = None,
+        trigger: Observation | None = None,
+    ) -> PopulationValue:
+        """Read a token count or signed stat change on this exact result and holder."""
+        from pipeline.transforms.strategy.participant_assignments import population_value
+
+        return population_value(self, edge, population, actor, trigger)
+
+    def delayed_draws(self, upkeep: Upkeep) -> tuple[DelayedDraw, ...]:
+        """Test proposed upkeep evidence without making a draw decision."""
+        from pipeline.transforms.strategy.delayed_draws import delayed_draws
+
+        return delayed_draws(self, upkeep)
+
+    def propose_counts(self, *results: tuple[Ability, bool | None, int | None]) -> CountProposal:
+        """Check (result, take, count) proposals for one action before replacements.
+
+        Supply a shared election on any dependent result. None leaves a
+        decision or amount unknown. A proposal is independent of trigger eligibility.
+        """
+        from pipeline.transforms.strategy.counted_choices import propose_counts
+
+        return propose_counts(self, results)
+
+    def trigger_quantity(
+        self,
+        edge: Ability,
+        incoming: Observation | None,
+        result: Observation,
+        *,
+        assignments: Mapping[str, tuple[Member, ...]] | None = None,
+        pools: Mapping[str, CandidatePool] | None = None,
+        actor: str | None = None,
+    ) -> QuantityEvidence:
+        """Bind one proposed result and its participants to the same incoming occurrence."""
+        from pipeline.transforms.strategy.trigger_quantities import evaluate
+
+        return evaluate(self, edge, incoming, result, assignments=assignments, pools=pools, actor=actor)
 
     def participants(
         self,
@@ -1297,9 +1388,13 @@ class CompiledGraph:
         *,
         on_failure: Callable[[Path, bool | None], None] | None = None,
         player: Literal['you', 'opponent'] | None = None,
+        upkeep: Upkeep | None = None,
     ) -> ConditionalGraph:
         """Run the deck consumer. Only scoped inquiries need explicit player roles and failed routes."""
-        return _traverse(self, on_failure, player)
+        draws = self.delayed_draws(upkeep) if upkeep else ()
+        if upkeep and not draws:
+            raise ValueError('No scheduled draw for the supplied creator')
+        return _traverse(self, on_failure, player, draws)
 
 
 def compile_graph(
@@ -1633,6 +1728,8 @@ def _joins(
                 continue
             if player and not bound.player_role and out.subject == bound.listener.subject == 'player':
                 bound = replace(bound, player_role=player)
+            if receipts.draws and (draw := receipts.draws.get(source.key)):
+                bound = replace(bound, player_role=bound.player_role or draw.player, delayed_draw=draw)
             evidence: list[Ability] = []
             matches = [] if receipt or source.from_results else None
             result = _qualifies(bound, subject, cards, subjects, observed, rules, evidence, receipts, matches)
@@ -1660,6 +1757,7 @@ def _traverse(
     deck: CompiledGraph,
     on_failure: Callable[[Path, bool | None], None] | None,
     player: Literal['you', 'opponent'] | None,
+    draws: tuple[DelayedDraw, ...] = (),
 ) -> ConditionalGraph:
     cards = list(deck._cards)
     subjects, makers = deck._subjects, deck._makers
@@ -1688,6 +1786,11 @@ def _traverse(
     selections: dict[_ResultKey, _Receipt | None] = {
         _result_key(a, branch): None for a in abilities for branch in (*a.from_results, *a.dealer_from, *a.after)
     }
+    # A chapter grant belongs to the issuer's action. Collect its ordinary
+    # result receipt even if no card explicitly listens for the grant.
+    for edge in abilities:
+        if edge.kind == 'activated' and edge.granted_by and edge.after == (edge.granted_by[2],):
+            selections[edge.position, None, None, edge.granted_by[2]] = None
     if pending:
         linked = {e: [(a, p) for a, p in pairs if a.trigger_from] for e, pairs in consumers.items()}
         linked = {e: pairs for e, pairs in linked.items() if pairs}
@@ -1701,7 +1804,7 @@ def _traverse(
                 pass
             if count == sum(map(len, pending.values())):
                 break
-    receipts = _Receipts(selections, creators=pending)
+    receipts = _Receipts(selections, creators=pending, draws={draw.ability.key: draw for draw in draws})
     mana_inputs = [(a, t) for a, t in consumers.get('mana-produced', ()) if t.tapped_for_mana and a.binds_input]
     if mana_inputs or any(a.after for a in abilities):
         # A native input can precede the listener's prerequisite in deck order.
@@ -1743,8 +1846,8 @@ def _traverse(
         elif on_failure:
             on_failure(step, False)
     for source, out, grant, attacker in deck._crew:
-        for target, need in consumers.get(out.event, ()):
-            path = Path(source, target, out.event, grant.card, grant.position, out, need, support=grant)
+        for target, need in (pair for event in candidate_events(out) for pair in consumers.get(event, ())):
+            path = Path(source, target, need.event, grant.card, grant.position, out, need, support=grant)
             result = _qualifies(path, attacker, cards, subjects, rules=rules, receipts=receipts)
             if result is True:
                 paths.append(path)
@@ -1766,6 +1869,7 @@ def _traverse(
         tuple(deepcopy(cards))
         if any(
             ref.response
+            or ref.trigger_amount
             or inherited_grant(ref)
             or any(g.predicates for port in (ref.output, ref.trigger) if port for g in port.guards)
             for ref in abilities
@@ -1899,11 +2003,22 @@ class _Receipts:
     selections: dict[_ResultKey, _Receipt | None]
     triggers: TriggerWitnesses = field(default_factory=TriggerWitnesses)
     creators: dict[AbilityKey, set[str]] = field(default_factory=dict)
+    draws: dict[AbilityKey, DelayedDraw] = field(default_factory=dict)
 
     def prerequisite(self, ability: Ability, cards: list[dict], selected: tuple | None = None) -> bool | None:
         """Filter the actual earlier witness. A shared selection cannot borrow a sibling."""
         if not ability.after:
             return None if ability.counted_exile or ability.after_filters else True
+        if ability.kind == 'activated' and ability.granted_by and ability.after == (ability.granted_by[2],):
+            from pipeline.transforms.strategy.chapter_grants import supplies_activation
+
+            receipt = self.selections.get((ability.position, None, None, ability.after[0]))
+            if not receipt:
+                return None
+            if not supplies_activation(receipt.source, ability):
+                return False
+            matches = receipt.matches.get(('printed', ability.position), ())
+            return True if any(m.eligible for m in matches) else None if matches else False
         receipt = self.selections.get(_result_key(ability, ability.after[0]))
         if receipt is None:
             return None

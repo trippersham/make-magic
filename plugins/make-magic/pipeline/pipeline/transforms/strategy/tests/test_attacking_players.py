@@ -39,7 +39,8 @@ def reward(monkeypatch, *, token=False, event='creature-attacks', **changes):
         eligible={'kind': 'player', 'player': 'opponent', 'guards': [condition]},
     )
     observed = guard('objects', attack_target_kind='player', attached_to='$attack_target')
-    start = trigger(event, actor='either', guards=[observed])
+    subject = 'player' if event == 'player-is-attacked' else 'any'
+    start = trigger(event, actor='either', subject=subject, guards=[observed])
     if token:
         result = dict(MAKE, result_id=None, definition=None, rule='gold', quantity=1)
         rewards = [dict(result, subject=dict(TOKEN, controller=actor)) for actor in ('you', ref('players'))]

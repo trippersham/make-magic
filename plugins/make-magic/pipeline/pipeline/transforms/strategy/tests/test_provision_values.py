@@ -193,6 +193,9 @@ def test_bound_query_rejects_wrong_source_and_forged_result(monkeypatch):
 
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
     (bound,) = compiled('quantity').provisions
+    for invalid in (replace(bound, line=999), replace(bound, rule=bound.rule.model_copy())):
+        with pytest.raises(ValueError):
+            v.evaluate(invalid, v.ValueContext(bound.edge.source_id, 2, resolves=True))
     source = bound.edge.source_id
     for wrong in (source._replace(position=2), source._replace(occurrence=2), source._replace(line=2)):
         with pytest.raises(ValueError):
@@ -213,3 +216,38 @@ def test_stat_cannot_silently_lose_its_shared_variable_price(monkeypatch):
     assert isinstance(stat.rule, v.StatValue)
     with pytest.raises(ValueError, match='sacrifice'):
         v.validate(stat.rule, broken, stat.result_index, ())
+
+
+@pytest.mark.parametrize('announced, expected', [(0, False), (2, True), (3, False), (None, None)])
+def test_proposed_targets_and_quantity_share_one_announcement(monkeypatch, announced, expected):
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    graph = compiled('quantity')
+    (bound,) = graph.provisions
+    targets = tuple(Member(name, 'object', position=1, zone='battlefield') for name in ('first', 'second'))
+    context = v.ValueContext(bound.edge.source_id, announced, resolves=True)
+    proof = v.propose(graph, bound.edge, context, {'victims': targets})
+    assert proof.possible is expected
+    assert proof.selection.possible is expected
+    assert proof.values[0].amount == announced
+    with pytest.raises(ValueError):
+        v.propose(graph, compiled('quantity').provisions[0].edge, context, {'victims': targets})
+
+
+@pytest.mark.parametrize('sacrificed, expected', [(0, False), (3, True), (2, False), (None, None)])
+def test_shared_price_cannot_be_omitted_from_stat_proposal(monkeypatch, sacrificed, expected):
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    graph = compiled('stat')
+    price, stat = graph.provisions
+    victim = Member('a', 'object', position=1, zone='battlefield')
+    proposal = v.ValueContext(stat.edge.source_id, 3, sacrificed, True)
+    proof = v.propose(graph, stat.edge, proposal, {'victim': (victim,)})
+    assert proof.possible is expected
+    assert tuple(p.bound.edge for p in proof.values) == (price.edge, stat.edge)
+    assert proof.values[0].amount == 3
+    assert proof.values[1].power == proof.values[1].toughness == -3
+    with pytest.raises(ValueError):
+        v.propose(graph, stat.edge, v.ValueContext(stat.edge.source_id._replace(occurrence=2), 3, 3, True), {})

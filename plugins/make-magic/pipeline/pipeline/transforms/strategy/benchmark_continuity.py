@@ -45,6 +45,28 @@ class Continuity:
     source_gaps: Delta
 
 
+def _value_source(edge: Ability) -> tuple:
+    """Project symbolic operands without persisting declarations or local slot names."""
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.ability_participants import BoundedCount
+    from pipeline.transforms.strategy.ability_selection import collection, population_slot
+
+    result = edge.printed_result
+    if not result or not edge.declaration:
+        return ()
+    if edge.trigger_amount:
+        return (edge.trigger_amount,)
+    if isinstance(result, ev.CountedResult) and isinstance(result.quantity, BoundedCount):
+        return (result.quantity,)
+    terms: tuple = ()
+    if isinstance(result, ev.StatChangeResult):
+        terms = (result.delta.power, result.delta.toughness)
+    if size := collection(result):
+        slot = population_slot(edge.declaration, size)
+        terms += (slot.eligible, slot.count, slot.mode)
+    return terms
+
+
 def snapshot(graph: ConditionalGraph) -> dict:
     """Capture just the evidence needed for comparison. Share references across paths."""
     refs: list[dict] = []
@@ -55,6 +77,8 @@ def snapshot(graph: ConditionalGraph) -> dict:
             if id(value) not in indexes:
                 indexes[id(value)] = len(refs)
                 row = {f.name: encode(getattr(value, f.name)) for f in fields(value) if f.name != 'declaration'}
+                if proof := _value_source(value):
+                    row['value_source'] = encode(proof)
                 refs.append(dict(row, source_id=encode(value.source_id)))
             return indexes[id(value)]
         if isinstance(value, BaseModel):
@@ -140,12 +164,18 @@ class _Index:
             row.pop('payment_evidence', None)
         # Absent and empty restrictions are the same proof. A new predicate
         # changes the proof even if the printed interaction stays possible.
-        if not row.get('after_filters'):
-            row.pop('after_filters', None)
+        for field in ('after_filters', 'restrictions'):
+            if not row.get(field):
+                row.pop(field, None)
         # Historical snapshots predate replacement edges. A missing edge
         # equals the explicit absence of one. Keep every actual constraint.
         if row.get('replacement') is None:
             row.pop('replacement', None)
+        # A scheduled action cites a real creator. Compare that supplier
+        # across snapshots even when local branch labels have changed.
+        if creator := row.pop('next_upkeep_from', None):
+            self.dependencies[i].append(self.results.get(self._name(a, creator), -1))
+            row['next_upkeep_from'] = True
         # Controller binding requires an actual selection, regardless of its local name.
         row['selection_id'] = bool(a['selection_id'])
         # A token's source, grant and payment owner can all name the same local
@@ -223,7 +253,7 @@ class _Index:
     def path(self, row: dict, ids: dict[int, int]) -> str:
         """Compare every participant, including prior objects and attachment routes."""
         result = dict(row)
-        for context in ('trigger_observation', 'resolution'):
+        for context in ('trigger_observation', 'resolution', 'delayed_draw'):
             if result.get(context) is None:
                 result.pop(context, None)
         for name in ('source', 'target', 'support', 'origin_support'):

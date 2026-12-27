@@ -124,6 +124,7 @@ def verify_copy(action: ac.TriggeredAbility, text: str, tokens: dict[str, tuple[
         or not isinstance(action.triggers[0], ac.Trigger)
         or action.triggers[0].match.event != 'permanent-dies'
         or len(action.requires) != 1
+        or not isinstance(action.requires[0], ev.RequiredEvent)
         or not damage_clause(action.triggers[0].match.as_endpoint(), action.requires[0].as_required(), body.casefold())
         or len(action.effects) != 2
         or action.targets

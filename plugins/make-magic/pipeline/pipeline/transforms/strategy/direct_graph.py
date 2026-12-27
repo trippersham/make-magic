@@ -53,7 +53,7 @@ from pipeline.transforms.strategy.mana_rules import ManaProduction, classify
 from pipeline.transforms.strategy.result_references import bind_result
 from pipeline.transforms.strategy.result_table import roll_ranges
 from pipeline.transforms.strategy.targeting import relative
-from pipeline.transforms.strategy.token_rules import Cost, TokenSpec
+from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
 
 
 def _known_permanent(edge: Ability, card: dict) -> bool:
@@ -446,10 +446,25 @@ class _Graph(Routes):
             base['_command_holder'] = holder
         return base, bindings
 
+    def grant_definition(self, a: ac.Ability) -> Mana | ac.StaticAbility | ac.ActivatedAbility:
+        from pipeline.transforms.strategy.chapter_grants import chapter_line, validate
+
+        if isinstance(a, ac.ActivatedAbility) and chapter_line(self.lines[a.line - 1]):
+            validate(a, self.doc, self.lines, self.card)
+            return a
+        return super().grant_definition(a)
+
     def prepare(self, a: ac.Ability) -> ac.Ability:
         from pipeline.transforms.strategy import direct_cost
+        from pipeline.transforms.strategy.chapter_grants import chapter_line
         from pipeline.transforms.strategy.direct_participants import participants
 
+        if (
+            isinstance(a, ac.ActivatedAbility)
+            and chapter_line(self.lines[a.line - 1])
+            and (not a.id or self.grants.get(a.id) is not a)
+        ):
+            raise ValueError('A chapter activation requires its grant')
         self.verified_offer = direct_cost.validate(a, self.lines[a.line - 1])
         return self.verified_offer or participants(a, self.lines[a.line - 1])
 
@@ -484,7 +499,26 @@ class _Graph(Routes):
             raise ValueError('No unique admitted spell result for this delayed trigger')
         return candidates[0]
 
-    def keyword(self, line: int, use: KeywordUse) -> None:
+    def keyword_use(self, citation: ac.Keyword) -> KeywordUse:
+        from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
+
+        # A flat record can retain the face divider even when the card view
+        # contains just one type line. Never promote a conditional property
+        # to an unconditional characteristic of the printed source.
+        if (
+            not isinstance(citation.keyword, ac.PrintedKeyword)
+            or citation.keyword.clause.casefold() not in _NEIGHBORS
+            or self.lines.count('//') != 1
+            or not 0 < self.lines.index('//') < citation.line - 1
+            or (not citation.conditions and '//' not in self.name)
+        ):
+            return super().keyword_use(citation)
+        if citation.requires or citation.conditions != ['Back face up']:
+            raise ValueError('Unverified face restriction on a keyword')
+        return citation.printed_use()
+
+    def keyword(self, citation: ac.Keyword, use: KeywordUse) -> None:
+        line = citation.line
         cited = self.keywords.setdefault(line, set())
         clause = use.receipt
         if clause in cited or any(e.line == line and not e.keyword_rule for e in self.edges):
@@ -508,6 +542,10 @@ class _Graph(Routes):
                     occurrence=occurrence,
                 )
             )
+        if citation.conditions:
+            if len(edges) != 1 or edges[0].property_name != use.name:
+                raise ValueError('A face property needs one standalone keyword')
+            edges[0] = replace(edges[0], conditions=tuple(citation.conditions), occurrence=citation.occurrence)
         self.edges.extend(edges)
         cited.add(clause)
 
@@ -675,8 +713,17 @@ class _Graph(Routes):
 
                 grant = grant_origin(self.doc, ability, self.edges)
                 edge = replace(edge, granted_by=grant.key, after=(*edge.after, grant.branch))
+            if isinstance(ability, ac.ActivatedAbility) and ability.id and self.grants.get(ability.id) is ability:
+                from pipeline.transforms.strategy.chapter_grants import chapter_origin
+
+                grant = chapter_origin(ability, self.edges)
+                edge = replace(edge, granted_by=grant.key, after=(*edge.after, grant.branch))
             if origin.creator:
                 grant = next((e for e in self.edges if e.branch == origin.creator), None)
+                if grant and edge.kind == 'delayed' and edge.trigger and edge.trigger.event == 'upkeep-begins':
+                    from pipeline.transforms.strategy.delayed_draws import bind_upkeep
+
+                    edge = bind_upkeep(edge, grant)
                 if grant and isinstance(grant.printed_result, ev.ProvisionResult):
                     from pipeline.transforms.strategy.provision_exile import Emblem
 
@@ -777,6 +824,7 @@ class _Graph(Routes):
                     partial.add(e.branch)
         disputed = {e.payment_id for e in edges if e.kind == 'activated' and (e.line in gaps or e.ability_line in gaps)}
         kept = card_rules.supported_edges(edges, self.lines, gaps, partial=partial)
+        from pipeline.transforms.strategy.ability_restrictions import bind_restrictions
         from pipeline.transforms.strategy.provision_foundry import LinkedPaidExileOffer, has_producer
 
         valid = set()
@@ -793,6 +841,7 @@ class _Graph(Routes):
                 exhaust.add(payment)
             try:
                 if edge.declaration:
+                    edge = bind_restrictions(edge, self.lines)
                     edge = qualify_participants(edge, result)
                     if edge.counted_exile and not edge.after:
                         gaps.add(edge.line)
@@ -807,6 +856,9 @@ class _Graph(Routes):
                 and isinstance(effect.provision, LinkedPaidExileOffer)
                 and not has_producer(effect.provision, result)
             ):
+                gaps.add(edge.line)
+                continue
+            if edge.next_upkeep_from and edge.next_upkeep_from not in valid:
                 gaps.add(edge.line)
                 continue
             if edge.choice_from and edge.choice_from not in valid:

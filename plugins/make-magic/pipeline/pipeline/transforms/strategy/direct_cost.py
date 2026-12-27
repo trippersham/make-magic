@@ -2,7 +2,7 @@
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy.ability_compiler import _cost
-from pipeline.transforms.strategy.ability_events import SpellResult
+from pipeline.transforms.strategy.ability_events import RequiredEvent, SpellResult
 from pipeline.transforms.strategy.ability_participants import Spell
 from pipeline.transforms.strategy.card_rules import payment_bindings
 from pipeline.transforms.strategy.conditional_edges import _PERMANENT
@@ -46,7 +46,7 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
         or ability.choices
         or ability.source_clause
         or ability.occurrence != 1
-        or ability.requires
+        or any(isinstance(r, RequiredEvent) for r in ability.requires)
         or ability.moves_library
         or len(ability.payments) != 1
         or len(ability.effects) != 1

@@ -26,6 +26,8 @@ def event_kinds() -> dict[str, str]:
         'card-moved-from-exile': 'object',
         'investigate': 'player',
         'equipment-unattached': 'object',
+        'player-is-attacked': 'player',
+        'player-takes-combat-damage': 'player',
     }
     for family in FAMILIES:
         for name, kind in family.EVENTS.items():

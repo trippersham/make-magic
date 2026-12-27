@@ -1,0 +1,165 @@
+"""Bind a Saga's quoted tap ability to the chapter that grants it (CR 715.2)."""
+
+import re
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
+from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.ability_proof import activation_source
+from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.token_rules import Cost
+
+
+def chapter_line(line: str) -> bool:
+    """A missing grant must not turn its quotation into an intrinsic action."""
+    return ' — This Saga gains "' in line.rpartition(' | ')[2]
+
+
+def _self(subject: object) -> bool:
+    return isinstance(subject, p.Ref) and subject.origin == 'self' and not subject.role and not subject.via
+
+
+def _creation(doc: ac.Extraction, name: str, body: str) -> bool:
+    """Check the stated colorless token and nested quotation against this action alone."""
+    definitions = [item.token for item in doc.tokens if item.definition == name]
+    if len(definitions) != 1:
+        return False
+    token = definitions[0]
+    types, _, subtype = token.type_line.removeprefix('Token ').partition(' — ')
+    if (
+        token.name
+        or token.colors != []
+        or token.keywords
+        or not subtype
+        or 'Creature' not in types.split()
+        or len(token.lines) != 1
+        or not token.abilities
+    ):
+        return False
+    description = f'{token.power}/{token.toughness} colorless {subtype} {types.lower()}'
+    return body == f"Create a {description} token with '{token.lines[0]}'"
+
+
+def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], card: dict) -> None:
+    """Verify one declaration pair. Only an admitted grant can subsequently enable the use."""
+    links = [
+        (issuer, grant)
+        for issuer in doc.abilities
+        for grant in issuer.effects
+        if isinstance(grant, ev.GrantResult) and grant.granted_ability == action.id
+    ]
+    if len(links) != 1:
+        raise ValueError('A chapter action requires one grant')
+    issuer, grant = links[0]
+    text = lines[action.line - 1].rpartition(' | ')[2]
+    chapter, _, command = text.partition(' — ')
+    # Keep the crossing as cited evidence. Check that any declared
+    # thresholds and any named chapter on the use agree with the header.
+    numerals = ('I', 'II', 'III', 'IV', 'V', 'VI')
+    if (
+        chapter not in numerals
+        or 'Saga' not in (card.get('type_line') or '').split()
+        or not isinstance(issuer, ac.TriggeredAbility)
+        or issuer.line != action.line
+        or issuer.source_clause
+        or issuer.targets
+        or issuer.created_by
+        or len(issuer.triggers) != 1
+        or len(issuer.effects) != 1
+        or not _self(grant.subject)
+        or grant.line not in (None, action.line)
+        or grant.until
+        or grant.grant_amount
+        or grant.optional
+        or not action.source_clause
+        or command != f'This Saga gains "{action.source_clause}"'
+        or len(issuer.conditions) < 2
+        or issuer.conditions[0] != chapter
+        or any(
+            label != chapter
+            for condition in action.conditions
+            for label in re.findall(r'\b[Cc]hapter ([IVX]+)\b', condition)
+        )
+    ):
+        raise ValueError('Unverified chapter grant or recipient')
+    threshold = numerals.index(chapter) + 1
+    if not re.search(rf'\bfrom less than {threshold} to at least {threshold}\b', issuer.conditions[1]):
+        raise ValueError('A lore count alone cannot establish the chapter crossing')
+    placement = Endpoint(
+        event='counter-placed',
+        subject='self',
+        actor='either',
+        fragment='',
+        guards=[Guard(bind={'counter_kind': 'lore'})],
+    )
+    trigger = issuer.triggers[0]
+    if not isinstance(trigger, ac.Trigger) or trigger.same_as or trigger.match.as_endpoint() != placement:
+        raise ValueError('A chapter needs lore placement on this holder')
+    cost = action.cost.as_cost()
+    if (
+        cost != Cost(tap=True, mana=cost.mana)
+        or not activation_source(action.line, action.source_clause, cost, lines)
+        or action.targets
+        or action.choices
+        or action.payments
+        or action.moves_library
+        or len(action.effects) != 1
+    ):
+        raise ValueError('Unverified quoted chapter activation')
+    effect = action.effects[0]
+    if effect.line not in (None, action.line):
+        raise ValueError('A chapter result must be in the quotation')
+    body = action.source_clause.partition(': ')[2]
+    if isinstance(effect, ev.ManaResult):
+        if (
+            _self(effect.subject)
+            and effect.quantity == 1
+            and not effect.spell_filter
+            and body == f'Add {{{effect.symbol}}}.'
+        ):
+            return
+    elif (
+        isinstance(effect, ev.TokenResult)
+        and effect.definition
+        and _creation(doc, effect.definition, body)
+        and effect.quantity == 1
+        and isinstance(effect.subject, p.Object)
+        and effect.subject.controller == 'you'
+    ):
+        return
+    raise ValueError('Unsupported chapter action result')
+
+
+def chapter_origin(action: ac.ActivatedAbility, edges: list[Ability]) -> Ability:
+    """Keep the grant's actual key on both the payment and the result."""
+    matches = [
+        edge
+        for edge in edges
+        if edge.line == action.line
+        and edge.output
+        and edge.output.event == 'ability-granted'
+        and edge.output.subject == 'self'
+        and isinstance(value := edge.printed_result, ev.GrantResult)
+        and value.granted_ability == action.id
+    ]
+    if len(matches) != 1:
+        raise ValueError('Missing admitted chapter grant')
+    return matches[0]
+
+
+def supplies_activation(grant: Ability, edge: Ability) -> bool:
+    """A successful grant on the same printed object can enable a distinct paid action."""
+    value = grant.printed_result
+    return (
+        grant.key == edge.granted_by
+        and grant.position == edge.position
+        and grant.line == edge.line
+        and grant.holder is None
+        and edge.holder is None
+        and isinstance(value, ev.GrantResult)
+        and _self(value.subject)
+        and isinstance(edge.declaration, ac.ActivatedAbility)
+        and value.granted_ability == edge.declaration.id
+    )

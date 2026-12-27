@@ -412,3 +412,26 @@ def test_granted_results_follow_the_exact_parent_across_scopes(monkeypatch):
     after = replace(before, abilities=tuple(a for a in before.abilities if a.key != parent.key))
     missing = [before.abilities[i] for i in compare_graphs(before, after).abilities.lost]
     assert all(a in missing for a in granted)
+
+
+def test_archived_paths_without_schedules_still_match_and_real_schedules_change_proof(tmp_path):
+    current = snapshot(lighthouse(tmp_path))
+    old = deepcopy(current)
+    for row in old['refs']:
+        assert row.pop('next_upkeep_from') is None
+    for path in old['paths']:
+        assert path.pop('delayed_draw') is None
+    unchanged = compare_graphs(old, current)
+    assert not unchanged.abilities.lost and not unchanged.paths.lost
+    current['paths'][0]['delayed_draw'] = {'triggers': False}
+    assert compare_graphs(old, current).paths.lost == (0,)
+    current['refs'][current['paths'][0]['source']]['next_upkeep_from'] = 'another-action'
+    assert compare_graphs(old, current).abilities.lost
+
+
+def test_trigger_quantity_changes_proof_even_when_the_event_is_unchanged():
+    from pipeline.transforms.strategy.tests.test_trigger_quantities import placement
+
+    supplied = snapshot(placement().traverse())
+    missing = snapshot(placement(None).traverse())
+    assert compare_graphs(supplied, missing).abilities.lost

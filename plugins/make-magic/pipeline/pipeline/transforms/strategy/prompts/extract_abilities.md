@@ -15,7 +15,14 @@ sibling. Never omit a restriction to make an operation representable.
 - Enumerate the alternatives in each trigger, including clauses separated
   by commas or "or". Preserve every distinct Event. For example, "Whenever
   an opponent attacks you or casts a spell" has two triggers on one ability,
-  creature-attacks and spell-cast. Tie each response to its actual cause.
+  player-is-attacked and spell-cast. Tie each response to its actual cause.
+- Distinguish the trigger from its witnesses. Use player-is-attacked
+  (subject player, actor the defender) for a player being attacked. Preserve
+  the attack destination and qualifying attacker together. Use creature-attacks
+  for each attacker. For one or more creatures dealing combat damage to a
+  player together use player-takes-combat-damage, subject player, role null.
+  Keep the source filter and controller on one source guard and the player
+  recipient guard. Use combat-damage-dealt for each separate hit.
 - Read the noun receiving each effect. "Each creature you control" receives
   damage, counters or abilities as a creature. You control it. The receiving
   subject or damage recipient is this object, narrowed further as printed.
@@ -57,6 +64,14 @@ sibling. Never omit a restriction to make an operation representable.
 
 - Use payments for contingent costs and refer to them on dependent results.
   Keep modal choices separate from costs. Keep thresholds as conditions.
+- Preserve printed restrictions in requires. For whole activations use
+  {"kind":"sorcery-timing","clause":"Activate only as a sorcery."}
+  when printed. Use players-lost for the intervening condition, unspent-mana
+  for the controller's pool, or charge-counters for a Station band on a paid
+  casting offer. Include minimum and the exact clause, including + for a
+  band. Keep a once-per-turn prefix in conditions. Qualify only the affected
+  goad or type change with kind duration, the exact clause and until
+  while-source-on-battlefield or end-of-turn, respectively.
 - For prior Events cite the full condition verbatim in both conditions and
   requires. Preserve the actual trigger. Never turn an input into an output.
   A local condition belongs only to its result.
@@ -102,6 +117,15 @@ sibling. Never omit a restriction to make an operation representable.
   Results use {"from":"selected","role":null,"via":null}. Preserve that
   result's identity for later uses. Keep casting permissions, restrictions
   and costs on their own results. Selection alone grants no permission.
+- A static instruction with a selection uses nonempty targets, all with
+  targeting false. For a mandatory hand choice after optional entry, name
+  the entry, bind the later result via after and use count kind if-possible
+  on the remaining hand. Preserve the choice independently of the count.
+- A limited draw uses quantity {"kind":"up-to","amount":N} for printed
+  "up to N", with optional separately recording "may". Keep delayed draws
+  separate and link each to its creating action. A spell's last controller
+  and the caster are different roles. Do not require successful countering
+  unless the printed text does.
 - On each Event or keyword result set optional to true only for a choice
   to perform that result. Cite the exact "may ..." clause in that result's
   conditions. Use false when the result is mandatory once reached. Use
@@ -170,9 +194,21 @@ sibling. Never omit a restriction to make an operation representable.
 - Cite the entire printed command verbatim in response.clause, including
   the operation, target and limiting phrase. Keep the target slot.
 - Label only supported standalone rules as keywords. Use the full printed
-  keyword command in keyword.clause for enchant and equip. Ignore standalone
-  combat or timing properties with no operation such as flying or flash.
+  keyword command in keyword.clause for enchant and equip. Preserve supported
+  standalone combat and timing keywords on each face, including combined lines.
   A grant of that property is a distinct ability-granted operation.
+- When a damage amount or counter quantity comes from the triggering
+  hit use {"from":"trigger","property":"amount"}. For mana actually spent
+  on the triggering cast use {"from":"trigger","property":"mana-spent"}.
+  Preserve the participants. Never substitute mana value or a guessed X.
+- For one token per member of a controlled population, declare one
+  non-targeted collection with count kind each, resolution snapshot and
+  the printed Scryfall filter. Set token quantity to
+  {"members":{"from":"group","role":null,"via":null},"property":"count"}
+  using that declaration's id. Continuous stat changes use delta with
+  signed power and toughness and per set to that collection reference
+  or null for fixed changes. Base setters are different. Put an intrinsic
+  token modifier and its selection on the token's own static ability.
 - A new token has no origin. Use a token subject with token true, null zone
   and destination, empty fragment and the correct controller. Put all
   intrinsic attributes on the definition. Link later uses of these tokens
@@ -211,10 +247,10 @@ sibling. Never omit a restriction to make an operation representable.
   conditions and use null quantity. Never invent a result ID for a cost.
   Set moves_library to true for movement to
   or from the library in the cost or result and false when there is none.
-- A positive prerequisite in requires describes a separate occurrence
+- An Event prerequisite in requires describes a separate occurrence
   explicitly required earlier this turn. A scale ("for each"), quantity
   already on a holder, or casting origin is not that prerequisite. Keep
-  "for each" in conditions. For "cast from your hand" on an entry, use
+  unsupported scales in conditions. For "cast from your hand" on an entry, use
   cast=true, caster=you, cast_origin=hand as comparisons on the entrant.
 - Use guards on the incoming participant. For example a trigger limited to
   nonmana activations needs ability-activated with the guard

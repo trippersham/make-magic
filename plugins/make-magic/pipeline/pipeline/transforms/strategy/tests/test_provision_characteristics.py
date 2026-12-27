@@ -243,6 +243,8 @@ def test_source_is_immutable_and_static_duration_requires_its_presence():
             c.project(graph, bound, creature(), source=invalid, actor='p0')
     assert c.project(graph, bound, creature(), source=source(zone='graveyard'), actor='p0').possible is False
     assert c.project(graph, bound, creature(), source=source(zone=None), actor='p0').possible is None
+    with pytest.raises(ValueError):
+        query(graph, replace(bound, rule=bound.rule.model_copy()))
     forged = replace(bound, position=1)
     with pytest.raises(ValueError):
         c.project(graph, forged, creature(), source=source(position=1, identity='1'), actor='p0')

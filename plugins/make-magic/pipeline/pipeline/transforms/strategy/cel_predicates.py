@@ -108,6 +108,11 @@ def conjunction(values: Iterable[bool | None]) -> bool | None:
     return _combine(tuple(values), every=True)
 
 
+def sorcery_timing(priority: bool | None, own_main_phase: bool | None, empty_stack: bool | None) -> bool | None:
+    """CR 307.5. A known timing conflict excludes even a partially known window."""
+    return conjunction((priority, own_main_phase, empty_stack))
+
+
 def disjunction(values: Iterable[bool | None]) -> bool | None:
     return _combine(tuple(values), every=False)
 

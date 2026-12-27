@@ -265,6 +265,7 @@ def self_copy(
     )
     if (
         value.rule != 'copy'
+        or isinstance(value.quantity, ev.CollectionSize)
         or not (new_token or _direct_reference(subject, 'self'))
         or value.definition
         or value.guards

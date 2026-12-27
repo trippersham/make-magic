@@ -26,7 +26,7 @@ from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
-    from pipeline.transforms.strategy.event_evidence import Ability
+    from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
 
 @dataclass(frozen=True)
@@ -294,7 +294,7 @@ def _group_count(
 
 def _attachment_uses(
     graph: CompiledGraph,
-    action: ac.SpellAbility | ac.ActivatedAbility | ac.TriggeredAbility,
+    action: ac.Ability,
     slots: Mapping[str, p.NamedSlot],
     assignments: Mapping[str, tuple[Member, ...]],
     uses: Mapping[tuple[int, str], tuple[str, ...]],
@@ -583,3 +583,100 @@ def evaluate_participants(
             'Result role assignment is incompatible' if False in role_tests else 'Result role assignment is unresolved'
         )
     return AssignmentResult(_all([*results.values(), *role_tests]), results, tuple(reasons), library_groups)
+
+
+@dataclass(frozen=True)
+class Population:
+    """Candidate occurrences at the operation, before it creates any new objects."""
+
+    edge: Ability
+    name: str
+    actor: str
+    snapshot: p.Snapshot
+    pool: CandidatePool
+    trigger: Observation | None = None
+
+
+@dataclass(frozen=True)
+class PopulationValue:
+    """Keep the qualified source and known witnesses even when the total is unknown."""
+
+    edge: Ability
+    population: Population | None
+    members: tuple[str, ...]
+    amount: int | None
+    power: int | None = None
+    toughness: int | None = None
+
+
+def population_value(
+    graph: CompiledGraph,
+    edge: Ability,
+    population: Population | None,
+    actor: str | None,
+    trigger: Observation | None,
+) -> PopulationValue:
+    """Count only an exhaustive assignment on the cited action, never a deck or token definition."""
+    from pipeline.transforms.strategy.ability_selection import collection, population_slot
+
+    if not any(edge is owned for owned in graph.abilities) or not edge.declaration or not edge.output:
+        raise ValueError('The result must belong to this graph')
+    result = edge.printed_result
+    if not isinstance(result, (ev.StatChangeResult, ev.TokenResult)) or edge.output.event != result.event:
+        raise ValueError('Expected a signed modifier or token creation')
+    size = collection(result)
+    if not size:
+        if population is not None:
+            raise ValueError('This result does not read a collection')
+        if isinstance(result, ev.StatChangeResult):
+            return PopulationValue(edge, None, (), None, result.delta.power, result.delta.toughness)
+        return PopulationValue(edge, None, (), edge.quantity)
+    slot = population_slot(edge.declaration, size)
+    if population is None:
+        return PopulationValue(edge, None, (), None)
+    same_actor = compare_values('eq', population.actor, actor)
+    if (
+        population.edge is not edge
+        or population.name != slot.id
+        or same_actor is False
+        or population.snapshot != 'resolution'
+        or population.trigger is not trigger
+    ):
+        raise ValueError('Population belongs to another result, controller or snapshot')
+    if same_actor is None or actor == 'either':
+        return PopulationValue(edge, population, (), None)
+    if edge.trigger:
+        if trigger is None:
+            return PopulationValue(edge, population, (), None)
+        matches = trigger.check(edge.trigger, holder=edge.object_id)
+        if matches is False or (trigger.action is not None and trigger.action != edge.source_id):
+            raise ValueError('Wrong triggering occurrence')
+        if trigger.action is None or matches is None:
+            return PopulationValue(edge, population, (), None)
+    elif trigger is not None:
+        raise ValueError('No trigger on this result')
+    pool = population.pool
+    ids = [m.identity for m in pool.members if m.identity]
+    if len(ids) != len(set(ids)):
+        raise ValueError('Candidate pool repeats an occurrence identity')
+    if isinstance(result, ev.StatChangeResult) and edge.output.subject == 'self':
+        # A continuous effect requires its own holder on this battlefield.
+        # A triggered effect can outlive its source, so it has no such premise.
+        holder = next((m for m in pool.members if m.identity == edge.object_id), None)
+        if holder is None:
+            pool = replace(pool, complete=False)
+        elif (
+            holder.kind != 'object'
+            or holder.zone not in (None, 'battlefield')
+            or _side('you', holder.controller, actor) is False
+        ):
+            raise ValueError('The modifier must use the current holder and its controller')
+    selected = tuple(m for m in pool.members if _eligible(graph, edge, slot.eligible, m, {}, actor, None) is True)
+    checked = graph.participants(edge, {slot.id: selected}, pools={slot.id: pool}, actor=actor)
+    members = tuple(m.identity for m in selected if m.identity)
+    amount = len(members) if checked.participants[slot.id] is True else None
+    if isinstance(result, ev.StatChangeResult) and amount is not None:
+        return PopulationValue(
+            edge, population, members, amount, amount * result.delta.power, amount * result.delta.toughness
+        )
+    return PopulationValue(edge, population, members, amount)

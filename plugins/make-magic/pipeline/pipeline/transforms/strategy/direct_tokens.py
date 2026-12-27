@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 from pydantic import Field, InstanceOf, TypeAdapter
 
 from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy.ability_compiler import Receipt, validate_citations
+from pipeline.transforms.strategy.ability_selection import collection, population_slot
 from pipeline.transforms.strategy.direct_graph import _Graph
 from pipeline.transforms.strategy.enablement import counter_goal
 from pipeline.transforms.strategy.event_evidence import Ability
@@ -47,16 +49,22 @@ class _TokenGraph(_Graph):
     def commit(
         self, base: dict, effects: list[Effect], receipts: dict[str, Receipt], bindings: PaymentBindings | None
     ) -> None:
-        # Only continuous grants can stand alone on a newly created holder.
-        if (
-            not base.get('kind')
-            and not base.get('trigger')
-            and (
-                base.get('cost')
-                or any(not e.output or e.output.event not in ('ability-granted', 'type-granted') for e in effects)
+        # A static self modifier belongs to the token's own line. A legacy
+        # citation can attest the Event, but cannot supply a numeric change.
+        def continuous(effect: Effect, result: ev.Effect | None) -> bool:
+            out = effect.output
+            if not out:
+                return False
+            if out.event in ('ability-granted', 'type-granted'):
+                return True
+            line = self.lines[base['line'] - 1]
+            return (
+                out.event == 'power-toughness-changed'
+                and out.subject == 'self'
+                and line.startswith('This token gets ')
+                and (effect.conditions == [line] or (not effect.conditions and isinstance(result, ev.StatChangeResult)))
             )
-        ):
-            raise ValueError('Token effects require a trigger or an activation with payment')
+
         row = _FIELDS.dump_python({k: v for k, v in base.items() if v is not None and v != []}, exclude_defaults=True)
         # The persisted ID numbers actions from one and their results from zero.
         # Local references must survive renaming a selection in the declaration.
@@ -74,7 +82,19 @@ class _TokenGraph(_Graph):
                 or source.occurrence != 1
             ):
                 raise ValueError('Unrepresentable dependency on this token holder')
+            result = source.effects[receipt.effect] if receipt.effect is not None else None
+            if (
+                not base.get('kind')
+                and not base.get('trigger')
+                and (base.get('cost') or not continuous(effect, result))
+            ):
+                raise ValueError('Token effects require a trigger or an activation with payment')
             data = effect.model_dump(exclude_defaults=True)
+            # Distinct continuous modifiers must not collapse into one catalog entry.
+            if isinstance(result, ev.StatChangeResult):
+                data['delta'] = result.delta.model_dump(exclude={'per'})
+            if result and (size := collection(result)):
+                data['population'] = population_slot(source, size).model_dump(exclude={'id'})
             if receipt.slot:
                 self.names[key] = f's{number}_{index}'
             elif (

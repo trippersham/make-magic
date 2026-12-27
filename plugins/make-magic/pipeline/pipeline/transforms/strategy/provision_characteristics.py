@@ -257,15 +257,7 @@ def project(
     from pipeline.transforms.strategy.participant_assignments import _eligible
 
     edge = bound.edge
-    if (
-        not any(edge is candidate for candidate in graph.abilities)
-        or bound.position != edge.position
-        or bound.declaration is not edge.declaration
-        or bound.result_index != edge.result_index
-        or bound.line != edge.line
-        or not isinstance(bound.rule, Rule)
-        or getattr(edge.printed_result, 'provision', None) != bound.rule
-    ):
+    if not bound.belongs_to(graph) or not isinstance(bound.rule, Rule):
         raise ValueError('Characteristic rule must be an admitted provision in this graph')
     if source.identity != edge.object_id or source.position != edge.position or source.kind != 'object':
         raise ValueError('Characteristic source must identify the immutable owning holder')

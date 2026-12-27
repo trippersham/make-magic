@@ -31,6 +31,29 @@ def migrate_targets(payload: dict) -> dict:
     document = Extraction.model_validate(payload)
     for actions in (document.abilities, *(item.token.abilities for item in document.tokens)):
         for action in actions:
-            if isinstance(action, Selecting):
+            # Static selections accept only named participants, never historical slots.
+            if isinstance(action, Selecting) and action.kind != 'static':
                 action.targets[:] = [named_participant(slot) for slot in action.targets]
     return document.model_dump(mode='json', by_alias=True)
+
+
+def migrate_restrictions(document: Extraction, lines: list[str]) -> Extraction:
+    """Upgrade authenticated pre-v26 declarations from the original cited lines.
+
+    This is an offline migration only. Share the compiler's source checks, skip
+    missing citations, never guess from prose, and never repair an authored guard.
+    """
+    from pipeline.transforms.strategy.ability_restrictions import printed_duration, printed_limits
+
+    packet = document.model_copy(deep=True)
+    for abilities, text in [(packet.abilities, lines), *((t.token.abilities, t.token.lines) for t in packet.tokens)]:
+        for action in abilities:
+            if action.restrictions or any(effect.restrictions for effect in action.effects):
+                raise ValueError('Cannot migrate an authored restriction')
+            if not 1 <= action.line <= len(text):
+                continue
+            action.requires.extend(printed_limits(action, text))
+            for effect in action.effects:
+                if 1 <= (effect.line or action.line) <= len(text):
+                    effect.requires.extend(printed_duration(action, effect, text))
+    return packet

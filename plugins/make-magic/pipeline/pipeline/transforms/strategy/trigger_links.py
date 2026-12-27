@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: str) -> bool:
-    """Check a separate scheduled draw without inheriting a target's controller."""
+    """Corroborate a next-turn window on a separate command or a trailing clause."""
     from pipeline.transforms.strategy.payment_selectors import cards_match
 
     timing = "at the beginning of the next turn's upkeep"
@@ -32,9 +32,8 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
         or trigger.same_as
         or trigger.role
         or trigger.match.as_endpoint() != Endpoint(event='upkeep-begins', subject='player', actor='either', fragment='')
-        or action.source_clause != text
+        or not action.source_clause
         or action.conditions != [timing]
-        or action.occurrence != 1
         or action.targets
         or action.requires
         or action.payments
@@ -44,25 +43,58 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
     ):
         return False
     result = action.effects[0]
-    command, suffix = 'You draw ', f' {timing}.'
+    clause = action.source_clause
+    suffix = f' {timing}.'
+    if (
+        not isinstance(result, ev.CountedResult)
+        or result.event != 'draw-a-card'
+        or result.line not in (None, action.line)
+        or result.guards
+        or result.after
+        or result.payment
+        or result.check
+        or result.mode
+        or result.requires
+        or not clause.endswith(suffix)
+    ):
+        return False
+    if isinstance(result.subject, p.Ref):
+        if (
+            result.subject.via != 'controller-before-move'
+            or result.subject.role not in (None, 'subject')
+            or not isinstance(result.subject.origin, str)
+            or action.occurrence != 2
+            or text.partition('. ')[2] != clause
+            or '"' in text
+        ):
+            return False
+        prefix = 'Its controller '
+        verb = 'draws '
+    else:
+        if (
+            result.subject != p.Player(kind='player', player='you', guards=[])
+            or action.occurrence != 1
+            or text != clause
+        ):
+            return False
+        prefix = 'You '
+        verb = 'draw '
+    command = clause.removesuffix(suffix).removeprefix(prefix)
+    if result.optional is True:
+        verb = 'may draw '
+        if result.conditions != [command]:
+            return False
+    elif result.optional or result.conditions:
+        return False
+    amount = result.quantity
+    if isinstance(amount, p.BoundedCount) and amount.kind == 'up-to':
+        verb += 'up to '
+        amount = amount.amount
     return (
-        isinstance(result, ev.CountedResult)
-        and result.event == 'draw-a-card'
-        and result.subject == p.Player(kind='player', player='you', guards=[])
-        and result.line in (None, action.line)
-        and not (
-            result.conditions
-            or result.guards
-            or result.after
-            or result.payment
-            or result.check
-            or result.mode
-            or result.requires
-        )
-        and text.startswith(command)
-        and text.endswith(suffix)
-        and isinstance(result.quantity, int)
-        and cards_match(text[len(command) : -len(suffix)], result.quantity, '')
+        clause.startswith(prefix)
+        and command.startswith(verb)
+        and isinstance(amount, int)
+        and cards_match(command.removeprefix(verb), amount, '')
     )
 
 

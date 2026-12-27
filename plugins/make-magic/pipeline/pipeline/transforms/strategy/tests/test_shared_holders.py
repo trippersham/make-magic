@@ -143,7 +143,7 @@ def test_author_input_carries_the_actual_contract_and_no_deck(tmp_path):
 
     data = card_input(card('Case', 'Sorcery', 'Investigate.'))
     prompt = extraction_prompt(data)
-    assert EXTRACTION_VERSION == 25 and DERIVATION_VERSION == 39
+    assert EXTRACTION_VERSION == 26 and DERIVATION_VERSION == 40
     assert json.loads(prompt.splitlines()[-1]) == data
     assert all(
         term in prompt
@@ -190,3 +190,23 @@ def test_listener_filter_uses_the_token_definition(tmp_path):
     assert len(g.paths) == 1 and not g.unresolved
     target = g.paths[0].target
     assert target.holder and target.position == 0
+
+
+def test_direct_prompt_distinguishes_grouped_occurrences_and_scoped_values():
+    from pipeline.transforms.strategy.card_extraction import ability_prompt, card_input
+
+    source = card_input(card('Example', 'Instant', 'Draw a card.'))
+    prompt = ability_prompt(source)
+    assert json.loads(prompt.splitlines()[-1]) == source
+    for symbol in (
+        'player-is-attacked',
+        'player-takes-combat-damage',
+        'sorcery-timing',
+        'mana-spent',
+        'players-lost',
+        'unspent-mana',
+        'charge-counters',
+        'delta',
+    ):
+        assert symbol in prompt
+    assert 'Ignore standalone' not in prompt
