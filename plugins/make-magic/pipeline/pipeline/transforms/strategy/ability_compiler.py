@@ -1139,6 +1139,10 @@ class Routes(ABC):
                     from pipeline.transforms.strategy.ability_provisions import admit
 
                     effect, links = admit(a, ordinal, self.lines, extras), ()
+                elif self.independent_prerequisites and isinstance(value, ev.GrantResult) and value.inherit:
+                    from pipeline.transforms.strategy.ability_inheritance import admit_grant
+
+                    effect, links = admit_grant(a, value, extras), ()
                 elif (
                     isinstance(value, ev.MissingResult)
                     and paid

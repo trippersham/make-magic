@@ -13,7 +13,7 @@ from pipeline.transforms.strategy.ability_compiler import Receipt, validate_cita
 from pipeline.transforms.strategy.direct_graph import _Graph
 from pipeline.transforms.strategy.enablement import counter_goal
 from pipeline.transforms.strategy.event_evidence import Ability
-from pipeline.transforms.strategy.token_rules import TokenSpec
+from pipeline.transforms.strategy.token_rules import TokenSpec, definitions
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import PaymentBindings
@@ -122,7 +122,18 @@ def custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
     for edge in edges:
         out = edge.output
         if edge.rule or edge.token_card or (out and out.event == 'token-created'):
-            raise ValueError('Nested token creation is unsupported')
+            # Only a fixed catalog definition can terminate the second creation.
+            rule = definitions().get(edge.rule or '')
+            if not (
+                rule
+                and rule.type_line
+                and not rule.trigger
+                and not edge.token_card
+                and out
+                and out.event == 'token-created'
+                and edge.kind in ('triggered', 'activated')
+            ):
+                raise ValueError('Nested creation needs a predefined token')
         if (edge.cost and edge.cost.exile_self_from_hand) or (out and out.subject == 'self' and out.origin == 'hand'):
             raise ValueError('A created token cannot pay from hand')
     return fields, DirectSpec(
@@ -159,7 +170,7 @@ def holder_edges(definition: TokenCard, maker: Ability, card: dict) -> Iterable[
             holder=maker.key,
             counter_kind=_counter_kind(edge, card, edge.evidence),
             is_mana_ability=None if edge.line in definition.unsupported else edge.is_mana_ability,
-            rule=maker.rule,
+            rule=edge.rule or maker.rule,
             action_id=(maker.key, edge.action_id[1]) if edge.action_id else None,
             payment_id=(maker.key, edge.payment_id[1]) if edge.payment_id else None,
         )

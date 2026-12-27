@@ -15,6 +15,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
 from pipeline.transforms.strategy import replacement_rules
+from pipeline.transforms.strategy.ability_inheritance import InheritedActivation, inherited_grant
 from pipeline.transforms.strategy.ability_permissions import PermissionBranch
 from pipeline.transforms.strategy.assets import StrategyAssets, load_assets
 from pipeline.transforms.strategy.attachment_roles import (
@@ -235,6 +236,13 @@ class ConditionalGraph:
     _subjects: dict[AbilityKey, dict] = field(default_factory=dict, repr=False)
     _rules: AttachmentRules | None = field(default=None, repr=False, compare=False)
     _receipts: _Receipts | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def inherited_activations(self) -> tuple[InheritedActivation, ...]:
+        """Possible assignments of linked activated abilities to their qualified recipients."""
+        from pipeline.transforms.strategy.ability_inheritance import inherited_activations
+
+        return tuple(inherited_activations(self))
 
     def response(
         self,
@@ -958,6 +966,15 @@ def _token_abilities(
         from pipeline.transforms.strategy.direct_tokens import holder_edges
 
         for edge in holder_edges(definition, maker, card):
+            # Traversal checks the immediate maker's assignment. A second holder
+            # cannot inherit a receipt that belongs to the first maker's action.
+            if (
+                edge.output
+                and edge.output.event == 'token-created'
+                and (maker.trigger_from or maker.player_link or maker.after or maker.unresolved_actor)
+            ):
+                gaps.add(maker.position)
+                continue
             trigger = edge.trigger
             if trigger and edge.kind == 'triggered':
                 try:
@@ -1397,9 +1414,11 @@ def compile_graph(
     for pos, group in properties.items():
         cards[pos] = effective_characteristics(cards[pos], group)
 
+    from pipeline.transforms.strategy.death_copy import DeathCopy, copy_event
+
     observed = death.observe(cards) if death else None
     token_cards: dict[str, TokenCard] = {}
-    abilities, derived, gaps = expand_tokens(abilities, cards, observed, token_cards=token_cards)
+    abilities, derived, gaps = expand_tokens(abilities, cards, observed, token_cards=token_cards, bind=_token_abilities)
     holders = {token.maker: token for token in derived if not token.unresolved_rule}
     subjects = {
         key: token_cards[token.card_id].subject() if token.card_id else token.subject()
@@ -1407,10 +1426,11 @@ def compile_graph(
     }
     sources = {ref.key: ref for ref in abilities}
     makers = {key: sources[key] for key in holders}
-    for key, token in holders.items():
-        if token.card_id:
-            maker = makers[key]
-            abilities.extend(_token_abilities(token, token_cards[token.card_id], maker, cards[maker.position], gaps))
+    for key, maker in makers.items():
+        if isinstance(out := maker.output, DeathCopy):
+            abilities.append(copy_event(maker))
+            activation = TokenCard.from_effect(out, out.activation, ())
+            abilities.extend(_token_abilities(holders[key], activation, maker, cards[maker.position], gaps))
     missing.extend(Gap(pos, 'token') for pos in sorted(gaps))
 
     # A delayed effect belongs to the maker. It is neither an intrinsic
@@ -1734,10 +1754,12 @@ def _traverse(
         enablements(abilities, bound, cards, tokens=subjects, rules=rules),
         deck.tokens,
         deck.token_cards,
-        _requirements(abilities, supplies, cards, subjects, makers, rules, opposing_targeters, receipts),
+        _requirements(abilities, supplies, cards, subjects, makers, rules, opposing_targeters, receipts, observed),
         tuple(deepcopy(cards))
         if any(
-            ref.response or any(g.predicates for port in (ref.output, ref.trigger) if port for g in port.guards)
+            ref.response
+            or inherited_grant(ref)
+            or any(g.predicates for port in (ref.output, ref.trigger) if port for g in port.guards)
             for ref in abilities
         )
         else (),
@@ -1777,12 +1799,15 @@ def _requirements(
     rules: AttachmentRules,
     opposing_targeters: frozenset[int],
     receipts: _Receipts,
+    death: Observation | None,
 ) -> tuple[RequirementSupport, ...]:
     """Reuse the trigger join for eligibility only. Each requirement keeps its own time window.
 
     A missing supplier does not prove a condition impossible. A supplier might
     come from outside this deck. Neither result authorizes a step in downstream().
     """
+    from pipeline.transforms.strategy.death_copy import damage_listener
+
     required = [(ref, r) for ref in abilities for r in ref.requires]
     if not required:
         return ()
@@ -1793,7 +1818,15 @@ def _requirements(
                 by_event[event].append((source, out))
     results = []
     for target, requirement in required:
-        need = requirement.endpoint
+        need = damage_listener(target, requirement, death)
+        if need is None:
+            results.append(RequirementSupport(target, requirement, (), ()))
+            continue
+        if inherited_grant(target) and target.output:
+            # The counter belongs to the recipient, not the source of the grant.
+            need = need.model_copy(
+                update={'subject': 'any', 'actor': target.output.actor, 'fragment': target.output.fragment}
+            )
         consumers = {need.event: [(target, need)]}
         hits, unknown = [], []
         for source, out in by_event[need.event]:

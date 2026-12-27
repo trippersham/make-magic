@@ -591,6 +591,11 @@ def check_requirements(
         # references in qualify_participants. Keep the archive boundary intact.
         before, found, after = source.partition(clause)
         cited = clause in {c.casefold().removesuffix('.') for c in conditions}
+        if source_card and cited and required is requires and trigger and trigger.event == 'permanent-dies':
+            from pipeline.transforms.strategy.death_copy import damage_clause
+
+            if damage_clause(trigger, required, source):
+                return
         if direct_target and found and cited and _target_clause(required, before, after):
             return
         if (
@@ -623,7 +628,14 @@ def check_requirements(
         ):
             raise ValueError('A prior Event must qualify an outcome')
         if effect.requires:
-            cite(effect.requires, effect.conditions, body(effect.line or line))
+            from pipeline.transforms.strategy.instructions import InheritedGrantEffect
+
+            if isinstance(effect, InheritedGrantEffect):
+                from pipeline.transforms.strategy.ability_inheritance import check_grant
+
+                check_grant(effect, body(effect.line or line), source_card)
+            else:
+                cite(effect.requires, effect.conditions, body(effect.line or line))
 
 
 def validate_effects(base: dict, effects: list[Effect], lines: list[str], *, source_card: dict | None = None) -> None:

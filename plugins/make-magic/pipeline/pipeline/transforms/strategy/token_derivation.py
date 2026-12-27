@@ -7,7 +7,7 @@ the same copiable values, regardless of how many times the action repeats.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -292,21 +292,61 @@ def expand_tokens(
     observation: Observation | None,
     *,
     token_cards: dict[str, TokenCard] | None = None,
+    bind: Callable[[Token, TokenCard, Ability, dict, set[int]], Iterable[Ability]] | None = None,
 ) -> tuple[list[Ability], list[Token], set[int]]:
-    """Derive one step of copy selection from original makers, then let the graph project entry."""
-    from pipeline.transforms.strategy.replacement_rules import copied_source
+    """Bind each custom holder once. Only a predefined token can follow it."""
+    catalog = token_cards if token_cards is not None else {}
+    gaps: set[int] = set()
 
-    catalog = definitions()
+    def intrinsic(routes: list[Ability], holders: list[Token]) -> list[Ability]:
+        if bind is None:
+            return []
+        makers = {a.key: a for a in routes}
+        bound: list[Ability] = []
+        for token in holders:
+            if token.card_id:
+                maker = makers[token.maker]
+                bound.extend(bind(token, catalog[token.card_id], maker, cards[maker.position], gaps))
+        return bound
+
     # Only continuous grants qualify. Phase triggers can have a kind without an Event.
     grants = [
         a for a in refs if a.mana and a.output and a.output.event == 'ability-granted' and not a.trigger and not a.kind
     ]
+    sources = [*refs, *_granted_fabricate(refs, cards, gaps)]
+    abilities, tokens = _derive(sources, cards, observation, catalog, grants, gaps)
+    bound = intrinsic(abilities, tokens)
+    if any(a.output and a.output.event == 'token-created' for a in bound):
+        # Do not revisit printed makers, selections or grants. A predefined
+        # child supplies its own activation, never a third creation pass.
+        bound, children = _derive(bound, cards, None, catalog, grants, gaps)
+        bound.extend(intrinsic(bound, children))
+        tokens.extend(children)
+    abilities.extend(bound)
+    return abilities, tokens, gaps
+
+
+def _derive(
+    refs: list[Ability],
+    cards: list[dict],
+    observation: Observation | None,
+    token_cards: dict[str, TokenCard],
+    grants: list[Ability],
+    gaps: set[int],
+) -> tuple[list[Ability], list[Token]]:
+    """Derive one step of copy selection from original makers, then let the graph project entry."""
+    from pipeline.transforms.strategy.replacement_rules import copied_source
+
+    catalog = definitions()
     abilities = []
     tokens = []
-    gaps = set()
     makers: list[tuple[Ability, Token]] = []
     selections: list[tuple[Ability, Definition]] = []
-    for source in [*refs, *_granted_fabricate(refs, cards, gaps)]:
+    for source in refs:
+        # Intrinsic payments can cite the maker's rule without making another token.
+        if source.holder and not (source.output and source.output.event == 'token-created'):
+            abilities.append(source)
+            continue
         rule = catalog.get(source.rule) if source.rule else None
         added = catalog.get(source.added_ability) if source.added_ability else None
         if (source.rule and not rule) or (source.added_ability and not added):
@@ -356,12 +396,11 @@ def expand_tokens(
             )
             if card.unsupported:
                 gaps.add(source.position)
-            if token_cards is not None:
-                # A plain Servo and a Fabricate Servo can share copiable
-                # facts. Keep each citation, independent of maker order.
-                known = token_cards.setdefault(card.card_id, card)
-                if card.rules and card.rules != known.rules:
-                    token_cards[card.card_id] = replace(known, rules=tuple(sorted(set(known.rules) | set(card.rules))))
+            # A plain Servo and a Fabricate Servo can share copiable
+            # facts. Keep each citation, independent of maker order.
+            known = token_cards.setdefault(card.card_id, card)
+            if card.rules and card.rules != known.rules:
+                token_cards[card.card_id] = replace(known, rules=tuple(sorted(set(known.rules) | set(card.rules))))
         token = Token(
             maker=source.key,
             type_line=out.token_type or '',
@@ -430,4 +469,4 @@ def expand_tokens(
                     + _granted(token, grants),
                 )
             )
-    return abilities, tokens, gaps
+    return abilities, tokens

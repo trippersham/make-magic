@@ -313,6 +313,18 @@ class _Graph(Routes):
             static_edge,
         )
 
+        if isinstance(a, ac.TriggeredAbility) and any(isinstance(e, ev.TokenResult) for _, e in values):
+            from pipeline.transforms.strategy.death_copy import bind_copy, verify_copy
+
+            if rule := verify_copy(a, self.lines[a.line - 1], self.tokens):
+                if values != list(enumerate(a.effects)):
+                    raise ValueError('A death copy must keep both results on the same route')
+                start = len(self.edges)
+                exports = super().route(index, a, route, entry, paid, values[:1])
+                if len(self.edges) > start:
+                    self.edges[start] = bind_copy(self.edges[start], rule)
+                return exports
+
         replacements = [(i, e) for i, e in values if isinstance(e, ReplacementResult)]
         if not replacements:
             return super().route(index, a, route, entry, paid, values)
@@ -738,9 +750,12 @@ class _Graph(Routes):
         gaps.update(set(range(1, len(self.lines) + 1)) - covered)
         if ignored.intersection(b.line for b in self.edges):
             raise ValueError('An ignored line cannot supply an Event')
+        from pipeline.transforms.strategy.death_copy import cover_activations
         from pipeline.transforms.strategy.replacement_rules import coverage_lines
 
-        edges, gaps = review_edges(self.edges, coverage_lines(self.edges, self.lines), gaps)
+        reviewed = coverage_lines(self.edges, self.lines)
+        cover_activations(self.edges, reviewed)
+        edges, gaps = review_edges(self.edges, reviewed, gaps)
         entries = {key for e in edges if e.output and e.output.is_battlefield_entry for key in e.from_results}
         partial = set()
         for e in edges:
@@ -823,7 +838,9 @@ class _Graph(Routes):
             else:
                 valid.add(edge.branch)
             result.append(edge)
-        return result, gaps
+        from pipeline.transforms.strategy.ability_inheritance import resolve_grants
+
+        return resolve_grants(result, gaps), gaps
 
 
 def exhaust_payment(edge: Ability) -> ActionId | None:

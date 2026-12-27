@@ -109,7 +109,13 @@ class Effect(_Input):
             raise ValueError('A result reference needs a card participant')
         if out and out.event in {'investigate', 'card-cycled'}:
             raise ValueError('This Event requires a verified keyword or Clue production')
-        if out and out.event == 'ability-granted' and not (out.granted_keyword or self.mana or self.granted_definition):
+        if (
+            out
+            and out.event == 'ability-granted'
+            and not (
+                out.granted_keyword or self.mana or self.granted_definition or isinstance(self, InheritedGrantEffect)
+            )
+        ):
             raise ValueError('Identify the granted keyword or activation')
         if self.granted_definition and (not out or out.event != 'ability-granted' or out.granted_keyword or self.mana):
             raise ValueError('A named static grant needs its own recipient')
@@ -126,6 +132,12 @@ class Effect(_Input):
         if self.spell_filter and not self.symbol:
             raise ValueError('A spending restriction needs a mana result')
         return self
+
+
+class InheritedGrantEffect(Effect):
+    """The direct compiler verified an external definition on the original declaration."""
+
+    eligible_type: str
 
 
 class Action(_Input):
