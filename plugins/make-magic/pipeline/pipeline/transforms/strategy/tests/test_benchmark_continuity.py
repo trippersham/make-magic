@@ -362,3 +362,53 @@ def test_missing_optional_context_matches_only_an_empty_context(tmp_path):
         changed = deepcopy(current)
         changed['paths'][0][key] = {'object': 'another'}
         assert compare_graphs(old, changed).paths.lost == (0,)
+
+
+def test_nested_token_operations_retain_their_exact_maker(monkeypatch):
+    from pipeline.transforms.strategy.tests.test_ability_compiler import graph, watcher
+    from pipeline.transforms.strategy.tests.test_direct_tokens import direct
+    from pipeline.transforms.strategy.tests.test_nested_token_creation import removal, saga
+
+    direct(monkeypatch)
+    graph_with_tokens = graph(saga(), removal(), saga('Other'), watcher('mana-produced', token=True))
+    before = json.loads(json.dumps(snapshot(graph_with_tokens)))
+    report = compare_graphs(before, graph_with_tokens)
+    assert not report.abilities.lost and not report.paths.lost
+    # Keep the identically named activation on the second maker. It cannot
+    # supply the first maker's children, even when the printed text matches.
+    creator = next(
+        a
+        for a in graph_with_tokens.abilities
+        if a.position == 0 and a.holder and a.output and a.output.event == 'token-created'
+    )
+    remaining = tuple(a for a in graph_with_tokens.abilities if a is not creator)
+    broken = compare_graphs(before, replace(graph_with_tokens, abilities=remaining))
+    lost = [graph_with_tokens.abilities[i] for i in broken.abilities.lost]
+    assert creator in lost
+    assert {a.output.event for a in lost if a.holder == creator.key and a.output} == {
+        'became-tapped',
+        'permanent-sacrificed',
+        'mana-produced',
+    }
+    assert not any(a.position == 2 for a in lost)
+
+
+def test_granted_results_follow_the_exact_parent_across_scopes(monkeypatch):
+    from pipeline.transforms.strategy.tests.test_provision_copies import candidate_graph
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    graph, _ = candidate_graph('entry')
+    granted = [a for a in graph.abilities if a.granted_by]
+    assert granted
+    parent = next(a for a in graph.abilities if a.key == granted[0].granted_by)
+    for a in granted:
+        assert graph.dependency_roles(a)['after'] == (parent,)
+    before = graph.traverse()
+    assert not compare_graphs(before, before).abilities.lost
+    # A reference to the same branch string on a different line is insufficient.
+    wrong = (parent.position, parent.line + 1, parent.branch)
+    assert graph.dependency_roles(replace(granted[0], granted_by=wrong))['after'] == (None,)
+    assert graph.dependency_roles(replace(granted[0], after=('missing',)))['after'] == (None,)
+    after = replace(before, abilities=tuple(a for a in before.abilities if a.key != parent.key))
+    missing = [before.abilities[i] for i in compare_graphs(before, after).abilities.lost]
+    assert all(a in missing for a in granted)

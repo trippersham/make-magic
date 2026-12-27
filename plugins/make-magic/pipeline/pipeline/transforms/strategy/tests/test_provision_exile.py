@@ -160,6 +160,13 @@ def test_command_zone_creation_is_independent_of_the_permanent(monkeypatch):
     assert damage.object_id != bound.edge.object_id
     assert damage.subject([parent], {}) == {}
     assert bound.edge.branch in damage.after
+    from pipeline.transforms.strategy.benchmark_continuity import compare_graphs
+
+    assert graph.dependency_roles(damage)['after'] == (bound.edge,)
+    walk = graph.traverse()
+    assert not compare_graphs(walk, walk).abilities.lost
+    assert graph.dependency_roles(replace(damage, command_source=None))['after'] == (None,)
+    assert graph.dependency_roles(replace(damage, after=('missing',)))['after'] == (None,)
     for link in ('other', None):
         broken = deck((parent, packet(dict(maker, id=link), child)))
         assert not any(e.output and e.output.event == 'damage-dealt' for e in broken.abilities)

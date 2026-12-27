@@ -41,7 +41,7 @@ from pipeline.transforms.strategy.casting_costs import SelectedCost
 from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 from pipeline.transforms.strategy.enablement import Enablement, counter_goal, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
-from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId
+from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId, after_parent
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import PERMANENT as _PERMANENT
 from pipeline.transforms.strategy.fragments import compile_fragment
@@ -1179,11 +1179,19 @@ class CompiledGraph:
             role = 'payment' if result.payment_choice else 'choice'
             roles[role] = (self._results.get(_result_key(result, result.choice_from)),)
         if result.after:
-            roles['after'] = tuple(self._results.get(_result_key(result, ref)) for ref in result.after)
+            roles['after'] = tuple(self._after_source(result, ref) for ref in result.after)
         if refs := result.dealer_from:
             selectors = (self._results.get(_result_key(result, ref)) for ref in refs)
             roles['dealer'] = tuple(a if a and _dealer_target(result, a) else None for a in selectors)
         return roles
+
+    def _after_source(self, result: Ability, ref: str) -> Ability | None:
+        # A grant belongs to its issuer. An emblem can be created by a provision
+        # without an Event output. Neither is a result of the child's action.
+        parent = after_parent(result.position, ref, result.granted_by, result.command_source)
+        if parent:
+            return next((a for a in self.abilities if a.key == parent), None)
+        return self._results.get(_result_key(result, ref))
 
     def dependencies(self, result: Ability) -> tuple[Ability | None, ...]:
         """Visit every cited supplier for completeness. Use dependency_roles for necessity."""

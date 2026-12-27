@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from pipeline.transforms.strategy.card_rules import PaymentBindings
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path
-from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.event_evidence import Ability, ability_key, after_parent
 
 type Pair = tuple[int, int]
 
@@ -103,8 +103,11 @@ class _Index:
         self.members: dict[tuple[str, str], set[int]] = defaultdict(set)
         self.admitted = set(self.data['abilities'])
         self.results = {}
+        # A holder can itself create another token. Rebuild its exact graph key
+        # from the saved fields, including the tuple that JSON encoded as a list.
         self.by_key = {
-            _key((a['position'], a['line'], a['branch'])): i for i, a in enumerate(self.refs) if a['holder'] is None
+            _key(ability_key(a['position'], a['line'], a['branch'], tuple(a['holder']) if a['holder'] else None)): i
+            for i, a in enumerate(self.refs)
         }
         self.gates: dict[int, list[dict]] = defaultdict(list)
         for gate in self.data['requirements']:
@@ -147,8 +150,10 @@ class _Index:
         row['selection_id'] = bool(a['selection_id'])
         # A token's source, grant and payment owner can all name the same local
         # maker. Bind that reference once, retaining its position and citation.
-        for field in ('holder', 'granted_by', 'created_by', 'template'):
-            if row[field] is not None:
+        if row.get('command_source') is None:
+            row.pop('command_source', None)
+        for field in ('holder', 'granted_by', 'created_by', 'template', 'command_source'):
+            if row.get(field) is not None:
                 self.dependencies[i].append(self.by_key.get(_key(row[field]), -1))
                 row[field] = row[field][:2]
         position, holder, grant, *citation = row['source_id']
@@ -168,7 +173,14 @@ class _Index:
             (row['player_link'], 'selectors'),
         ):
             if item and item.get(field):
-                self.dependencies[i].extend(self.results.get(self._name(a, name), -1) for name in item[field])
+                for name in item[field]:
+                    parent = (
+                        after_parent(a['position'], name, a['granted_by'], a.get('command_source'))
+                        if field == 'after'
+                        else None
+                    )
+                    supplier = self.by_key.get(_key(parent)) if parent else self.results.get(self._name(a, name))
+                    self.dependencies[i].append(supplier if supplier is not None else -1)
                 item[field] = len(item[field])
         return _key(row)
 

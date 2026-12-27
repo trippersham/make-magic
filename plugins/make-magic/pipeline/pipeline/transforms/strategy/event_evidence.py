@@ -29,6 +29,21 @@ type AbilityKey = tuple[int, int, str]
 type ActionId = tuple[int | AbilityKey, int]
 
 
+def ability_key(position: int, line: int, branch: str, holder: AbilityKey | None) -> AbilityKey:
+    """Scope a branch to its maker, including when the maker is itself a token."""
+    return position, line, f'{branch}@{holder}' if holder else branch
+
+
+def after_parent(
+    position: int, branch: str, grant: AbilityKey | None, command_source: AbilityKey | None
+) -> AbilityKey | None:
+    """Only an explicit parent can supply an ordered dependency outside the local scope."""
+    for key in (grant, command_source):
+        if key and key[0] == position and key[2] == branch:
+            return key
+    return None
+
+
 class SourceAbilityId(NamedTuple):
     """A citation in one deck snapshot. Face lines are numbered across the entire card."""
 
@@ -239,9 +254,7 @@ class Ability:
     @property
     def key(self) -> tuple[int, int, str]:
         """Identity within this deck, independent of endpoint payloads."""
-        if self.holder:
-            return self.position, self.line, f'{self.branch}@{self.holder}'
-        return self.position, self.line, self.branch
+        return ability_key(self.position, self.line, self.branch, self.holder)
 
 
 # CR 700.4, 701.21a and 701.9a define the origin as part of the action.
