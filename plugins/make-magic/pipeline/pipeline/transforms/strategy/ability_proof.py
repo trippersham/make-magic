@@ -18,6 +18,7 @@ from pipeline.transforms.strategy.card_rules import (
     payment_bindings,
 )
 from pipeline.transforms.strategy.casting_costs import CastingKind
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, _tokens, covers_all_permanents
 from pipeline.transforms.strategy.mana_rules import SourceKind
@@ -250,7 +251,12 @@ def check_targets(
     if 'target' not in text and not any(e.earthbend for e in effects):
         raise ValueError('Target details need a printed selection')
     if target_player and not any(term in text for term in ('target player', 'any target', f'target {target_player}')):
-        raise ValueError('Cite the player target of this action')
+        raise RuleViolation(
+            'Cite the player target of this action',
+            code='player-target-citation',
+            expected='The cited instruction must select a player as a target.',
+            observed=f'target_player={target_player!r}, source={text!r}',
+        )
     responds = any(e.response for e in effects)
     for effect in effects:
         if not effect.output or effect.response:
@@ -306,7 +312,16 @@ def _prior_selection(edge: Ability, body: str, required: RequiredEvent, fact: st
         or target.token is not None
         or slot.mode
     ):
-        raise ValueError('The prior Event must qualify the selected object')
+        zone = 'graveyard' if required.endpoint.event == 'card-milled' else 'battlefield'
+        raise RuleViolation(
+            'The prior Event must qualify the selected object',
+            code='prior-selection',
+            expected=(
+                f'{required.endpoint.event} requires one object with fragment={required.endpoint.fragment!r}, '
+                f'zone={zone!r}, controller=either, snapshot=objects, token=null and mode=null.'
+            ),
+            observed=f'slot={slot.id!r}, mode={slot.mode!r}, target={target.model_dump(by_alias=True)}',
+        )
     guards = [g.as_guard() for g in target.guards]
     checks = [g for g in guards if fact in g.bind]
     if not checks or any(g.slot != 'object' or g.snapshot != 'objects' or g.bind[fact] is not True for g in checks):
@@ -541,6 +556,7 @@ def check_requirements(
 
     def cite(required: RequiredEvent, conditions: Sequence[str], source: str) -> None:
         clause = required.clause.casefold().removesuffix('.')
+        scope = 'ability.requires' if required is requires else 'effect.requires'
         if required.window == 'on-holder':
             # The endpoint denotes this source, never each beneficiary of
             # a grant. Preserve the entire threshold as cited. A placement
@@ -585,7 +601,24 @@ def check_requirements(
                 or guard != Guard(bind={'counter_kind': label})
                 or not _positive_counter_clause(quantity, label)
             ):
-                raise ValueError('Require one explicit counter condition on the static source')
+                in_conditions = clause in {c.casefold().removesuffix('.') for c in conditions}
+                raise RuleViolation(
+                    'Require one explicit counter condition on the static source',
+                    code='holder-counter-condition',
+                    expected=(
+                        'For window=on-holder, endpoint.guards[0].bind must test only counter_kind. '
+                        'The clause must give a positive count of that counter on the source itself. '
+                        'Static ability.requires must open the unquoted line with "As long as this <type> has …, ". '
+                        'An activated effect.requires needs "If <source> has …, " in its own conditions.'
+                    ),
+                    observed=(
+                        f'{scope}, kind={kind or "static"}, clause={required.clause!r}, '
+                        f'counter_kind={label!r}, guard={guard.model_dump_json(exclude_defaults=True)}, '
+                        f'in conditions={in_conditions}, '
+                        f'line starts with clause={source.startswith(clause + ", ")}, '
+                        f'quoted={bool(source_clause)}, trigger={trigger.event if trigger else None!r}'
+                    ),
+                )
             return
         # Only direct construction can check the original slot and its
         # references in qualify_participants. Keep the archive boundary intact.
@@ -605,7 +638,28 @@ def check_requirements(
             or (after and after[0] not in ',.')
             or not cited
         ):
-            raise ValueError('Cite the printed prior Event condition at its own scope')
+            port = required.endpoint
+            target = ''
+            if direct_target:
+                target = (
+                    ' A target restriction needs endpoint.subject=any, endpoint.actor=either, endpoint.token=null '
+                    'and a matching card type in endpoint.fragment. "that was milled this turn" needs '
+                    'event=card-milled and origin=library. "that was dealt damage this turn" needs '
+                    'event=damage-dealt and origin=null.'
+                )
+            raise RuleViolation(
+                'Cite the printed prior Event condition at its own scope',
+                code='prior-event-condition',
+                expected=(
+                    'Include requires[].clause in conditions at the same scope. The printed condition must '
+                    'start the text or use "if" and end in "this turn" before a comma, period or end of text.' + target
+                ),
+                observed=(
+                    f'{scope}, clause={required.clause!r}, printed={bool(found)}, in conditions={cited}, '
+                    f'direct target={direct_target}, endpoint.event={port.event!r}, subject={port.subject!r}, '
+                    f'actor={port.actor!r}, origin={port.origin!r}, fragment={port.fragment!r}, token={port.token!r}'
+                ),
+            )
 
     header = body(line)
     schedule = header.partition(', ')[0].rpartition(' — ')[2]
@@ -699,7 +753,19 @@ def check_scope(
         raise ValueError('Missing source for the ability')
     body = lines[line - 1].rpartition(' | ')[2]
     if source_clause and (kind not in ('activated', 'static', 'triggered') or f'"{source_clause}"' not in body):
-        raise ValueError('Cite the complete quoted ability')
+        quoted = f'"{source_clause}"' in body
+        raise RuleViolation(
+            'Cite the complete quoted ability',
+            code='quoted-ability',
+            expected=(
+                'Only activated, static or triggered abilities can cite source_clause. '
+                'It must match the entire text inside double quotes on the cited line.'
+            ),
+            observed=(
+                f'line={line}, kind={kind!r}, source_clause length={len(source_clause)}, '
+                f'present={source_clause in body}, quoted={quoted}'
+            ),
+        )
     if missing_trigger:
         header, comma, command = body.partition(', ')
         # Only isolate an alternative in a modal trigger with no intervening
@@ -719,7 +785,25 @@ def check_scope(
                 for e in effects
             )
         ):
-            raise ValueError('A missing trigger must cite a separate alternative on a partial modal header')
+            modes = [
+                (e.mode, e.line, bool(e.line and e.line <= len(lines) and mode_line(lines[e.line - 1])))
+                for e in effects
+            ]
+            raise RuleViolation(
+                'A missing trigger must cite a separate alternative on a partial modal header',
+                code='missing-trigger-scope',
+                expected=(
+                    'An unsupported triggered line with a trigger, no cost or source_clause, and a When or Whenever '
+                    'header ending in " or <missing_trigger>, choose ...". Each effect must cite a later mode line.'
+                ),
+                observed=(
+                    f'kind={kind!r}, trigger={bool(trigger)}, cost={bool(cost)}, source_clause={bool(source_clause)}, '
+                    f'line={line}, unsupported={line in unsupported}, '
+                    f'header={header.startswith(("When ", "Whenever "))}, comma={bool(comma)}, '
+                    f'alternative matches={header.endswith(" or " + missing_trigger)}, '
+                    f'choose={command.casefold().startswith("choose ")}, modes (id, line, bullet)={modes}'
+                ),
+            )
 
 
 def validate_payment(

@@ -1,0 +1,153 @@
+"""Diagnostic locations must resolve on the exact author document, even for grouped declarations."""
+
+from pipeline.transforms.strategy import direct_graph
+from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, SPELL, packet
+
+
+def test_duplicate_results_retain_both_locations():
+    doc = packet(
+        dict(SPELL, effects=[dict(DRAW, result_id='seen')]), dict(SPELL, line=2, effects=[dict(DRAW, result_id='seen')])
+    )
+    lines = ['Draw a card.', 'Draw a card.']
+    item = {'name': 'Observations', 'type_line': 'Sorcery', 'lines': lines}
+    result = direct_graph.compile_card(doc, lines, item, 0)
+    problems = [d for d in result.diagnostics if d.code == 'duplicate-result']
+    assert [(d.line, d.pointer) for d in problems] == [(1, '/abilities/0/effects/0'), (2, '/abilities/1/effects/0')]
+    assert all('seen' in d.observed and 'unique' in d.expected for d in problems)
+    assert result.gaps == {1, 2}
+
+
+def test_report_preserves_coverage_and_distinguishes_author_claims():
+    lines = ['Scry 2, then draw a card.', 'Draw a card.', 'Another instruction.']
+    item = {'name': 'Study', 'type_line': 'Sorcery', 'lines': lines}
+    doc = packet(dict(SPELL, effects=[DRAW]), unsupported=[{'line': 3, 'reason': 'unsupported by author'}])
+    report = direct_graph.compile_card(doc, lines, item, 0)
+    assert (report.abilities, report.gaps) == direct_graph.build_card(doc, lines, item, 0)
+    assert report.gaps == {1, 2, 3}
+    by_line = {d.line: d for d in report.diagnostics}
+    assert set(by_line) == report.gaps
+    assert 'scry' in by_line[1].expected and 'draw-a-card' in by_line[1].observed
+    assert by_line[2].code == 'uncovered-line'
+    assert by_line[3].source == 'author' and by_line[3].pointer == '/unsupported/0'
+    assert not any(d.source == 'compiler' and d.line == 3 for d in report.diagnostics)
+
+
+def test_qualification_keeps_error_and_effect_location(monkeypatch):
+    from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+
+    lines = ['Draw a card.']
+    item = {'name': 'Study', 'type_line': 'Sorcery', 'lines': lines}
+    doc = packet(dict(SPELL, effects=[DRAW]))
+    baseline = direct_graph.compile_card(doc, lines, item, 0)
+    assert baseline.abilities and not baseline.diagnostics and not baseline.gaps
+
+    def fail(edge, result):
+        raise RuleViolation(
+            'Invalid participant', code='wrong-actor', expected='the chosen actor', observed='other actor'
+        )
+
+    monkeypatch.setattr(direct_graph, 'qualify_library', fail)
+    report = direct_graph.compile_card(doc, lines, item, 0)
+    assert report.gaps == {1} and not report.abilities
+    (issue,) = report.diagnostics
+    assert issue.pointer == '/abilities/0/effects/0'
+    assert issue.code == 'wrong-actor' and issue.reason == 'Invalid participant'
+    assert issue.observed == 'other actor'
+
+
+def test_grouped_paragraphs_keep_original_coordinates():
+    lines = ['As an additional cost to cast this spell, sacrifice a creature.', 'Draw a card.', 'Draw a card.']
+    from pipeline.transforms.strategy.token_rules import Cost
+
+    price = {
+        'id': 'price',
+        'line': 1,
+        'cost': Cost(sacrifice='t:creature').model_dump(),
+        'sacrifice_guards': [],
+        'optional': False,
+    }
+    doc = packet(
+        dict(SPELL, line=2, additional=price, effects=[dict(DRAW, result_id='a')]),
+        dict(SPELL, line=3, effects=[dict(DRAW, result_id='a')]),
+    )
+    report = direct_graph.compile_card(doc, lines, {'name': 'Study', 'type_line': 'Sorcery', 'lines': lines}, 0)
+    assert [(d.line, d.pointer) for d in report.diagnostics if d.code == 'duplicate-result'] == [
+        (2, '/abilities/0/effects/0'),
+        (3, '/abilities/1/effects/0'),
+    ]
+
+
+def test_unavailable_effect_text_is_not_a_compiler_verdict():
+    from pipeline.transforms.strategy.tests.test_ability_compiler import RESULT
+
+    lines = ['Draw a card.']
+    doc = packet(dict(SPELL, effects=[dict(RESULT, unavailable='Duplicate result name')]))
+    report = direct_graph.compile_card(doc, lines, {'name': 'Study', 'type_line': 'Sorcery', 'lines': lines}, 0)
+    assert report.gaps == {1}
+    (issue,) = report.diagnostics
+    assert issue.source == 'author'
+    assert issue.pointer == '/abilities/0/effects/0'
+
+
+def test_death_copy_reports_missing_binding_even_with_correct_counts(monkeypatch):
+    from pipeline.transforms.strategy.tests.test_death_copy import declaration
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    text, offered, token = declaration('Bird', 'Clue')
+    action: dict = offered
+    item = {'name': 'Keeper', 'type_line': 'Creature — Bird', 'lines': [text]}
+
+    def compile_offer():
+        doc = packet(action, tokens=[{'definition': 'meal', 'token': token}])
+        return direct_graph.compile_card(doc, [text], item, 0)
+
+    assert not compile_offer().gaps
+    action['triggers'][0]['match']['guards'] = []
+    (issue,) = compile_offer().diagnostics
+    assert issue.code == 'death-copy-scope'
+    assert 'dealer' in issue.expected and 'guards=[]' in issue.observed
+
+
+def test_granted_activation_reports_unavailable_issuer_and_dependent(monkeypatch):
+    from pipeline.transforms.strategy.tests.test_chapter_and_face import chapter
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    source, issuer, use, tokens = chapter()
+    lines = [source['oracle_text']]
+    assert not direct_graph.compile_card(packet(issuer, use, tokens=tokens), lines, source, 0).gaps
+    issuer['conditions'].pop()
+    report = direct_graph.compile_card(packet(issuer, use, tokens=tokens), lines, source, 0)
+    by_code = {d.code: d for d in report.diagnostics}
+    assert by_code['chapter-grant'].pointer == '/abilities/1'
+    assert 'condition count=1' in by_code['chapter-grant'].observed
+    assert by_code['grant-reference'].pointer == '/abilities/0/effects/0'
+    assert "'use'" in by_code['grant-reference'].observed
+
+
+def test_stat_duration_distinguishes_printed_pair_from_another_amount(monkeypatch):
+    from pipeline.transforms.strategy.tests.test_ability_compiler import ACT, CREATURE, RESULT, ref
+    from pipeline.transforms.strategy.tests.test_restrictions import END
+    from pipeline.transforms.strategy.token_rules import Cost
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    lines = ['{T}: Target creature gets +2/+1 until end of turn.']
+    item = {'name': 'Bell', 'type_line': 'Artifact', 'lines': lines}
+
+    def compile_change(power):
+        effect = dict(
+            RESULT,
+            event='power-toughness-changed',
+            subject=ref('body'),
+            delta={'power': power, 'toughness': 1, 'per': None},
+            requires=[END],
+        )
+        doc = packet(dict(ACT, cost=Cost(tap=True).model_dump(), targets=[CREATURE], effects=[effect]))
+        return direct_graph.compile_card(doc, lines, item, 0)
+
+    assert not compile_change(2).gaps
+    bad = compile_change(3)
+    assert bad.gaps == {1}
+    (issue,) = bad.diagnostics
+    assert issue.code == 'stat-duration'
+    assert '+3/+1' in issue.observed and 'printed' in issue.expected
+    assert issue.pointer == '/abilities/0/effects/0'

@@ -7,6 +7,7 @@ from pydantic import model_validator
 from pipeline.transforms.strategy.ability_events import PlayResult, RevealResult
 from pipeline.transforms.strategy.ability_participants import Object, Ref
 from pipeline.transforms.strategy.card_rules import Branch
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.fragments import covers_all_permanents, object_fragment
@@ -233,7 +234,17 @@ def printed_permission(value: Permission, text: str, kind: str, *, from_library:
         or value.mode
         or value.requires
     ):
-        raise ValueError('Unsupported restriction on a permission or top-library selection')
+        restrictions = ('guards', 'check', 'after', 'payment', 'mode', 'requires')
+        active = [name for name in restrictions if getattr(value, name)]
+        subject = obj.model_dump(by_alias=True, exclude_none=True) if isinstance(obj, Object) else type(obj).__name__
+        raise RuleViolation(
+            'Unsupported restriction on a permission or top-library selection',
+            code='permission-scope',
+            expected='An object with snapshot objects and no guards, destination or token restriction. '
+            'No guards, check, after, mode or requires on the result. Only a verified reveal can carry '
+            'a controller or linked payment here.',
+            observed=f'subject={subject}, cited reveal={cited}, active fields={active}',
+        )
     if isinstance(value, RevealResult) and kind in ('spell', 'activated', 'triggered'):
         if cited:
             return None

@@ -12,6 +12,7 @@ from dataclasses import replace
 
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch, Extraction
+from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.token_rules import Cost
 
@@ -31,15 +32,15 @@ _EFFECTS = {
 }
 
 
-def review_outputs(text: str, outputs: set[str]) -> tuple[bool, str | None]:
-    """Return a gap flag and any output contradicted by a single explicit instruction."""
+def _missing_outputs(text: str, outputs: set[str]) -> tuple[set[str], str | None]:
+    """Keep the operands of an omission check available to the diagnostic report."""
     if re.search(r'\bwould\b[^.]*\binstead\b', text):
         # Replacing an event is not listening for it. A counter modifier has
         # its own representation and does not place counters independently.
         if not (re.search(r'\bcounters?\b', text) and 'counter-modified' in outputs) and not outputs.intersection(
             {'double-damage', 'triple-damage'}
         ):
-            return True, None
+            return {'replacement evidence'}, None
         text = re.sub(r'[^.]*\bwould\b[^.]*\binstead\b[^.]*\.?', '', text).strip()
 
     effect = re.sub(r'\b(?:when|whenever|if|at the beginning of) [^.,]*, ', '', text)
@@ -56,7 +57,13 @@ def review_outputs(text: str, outputs: set[str]) -> tuple[bool, str | None]:
         r'put [\w +/\u2212-]+ counters? on [\w \'\u2019-]+\.?', effect
     ):
         conflict = 'token-created'
-    return bool(expected - outputs) or conflict in outputs, conflict
+    return expected - outputs, conflict
+
+
+def review_outputs(text: str, outputs: set[str]) -> tuple[bool, str | None]:
+    """Return a gap flag and any output contradicted by a single explicit instruction."""
+    missing, conflict = _missing_outputs(text, outputs)
+    return bool(missing) or conflict in outputs, conflict
 
 
 def check_coverage(data: dict, result: Extraction) -> Extraction:
@@ -77,9 +84,11 @@ def check_coverage(data: dict, result: Extraction) -> Extraction:
     )
 
 
-def review_edges(edges: list[Ability], lines: list[str], unsupported: set[int]) -> tuple[list[Ability], set[int]]:
+def review_edges(
+    edges: list[Ability], lines: list[str], unsupported: set[int], *, diagnostics: list[Diagnostic] | None = None
+) -> tuple[list[Ability], set[int]]:
     """Review the full source, including lines that produced no edge."""
-    reviewed, gaps = _review(edges, lines, unsupported)
+    reviewed, gaps = _review(edges, lines, unsupported, diagnostics=diagnostics)
     return reviewed, unsupported.union(gaps)
 
 
@@ -91,7 +100,12 @@ def _updated[T: (Branch, Ability)](edge: T, **changes: object) -> T:
 
 
 def _review[T: (Branch, Ability)](
-    edges: list[T], lines: list[str], unsupported: set[int], *, ignored: set[int] | None = None
+    edges: list[T],
+    lines: list[str],
+    unsupported: set[int],
+    *,
+    ignored: set[int] | None = None,
+    diagnostics: list[Diagnostic] | None = None,
 ) -> tuple[list[T], list[int]]:
     """Return new gaps in line order so replay preserves the original claim order."""
     from pipeline.transforms.strategy.corpus_rules import investigate_command
@@ -117,22 +131,29 @@ def _review[T: (Branch, Ability)](
             if branch.token_card:
                 for line in branch.token_card.lines:
                     body = body.replace(f'"{line.lower()}"', '')
-        partial, conflict = review_outputs(body, outputs)
+        missing, conflict = _missing_outputs(body, outputs)
+        if conflict in outputs:
+            missing.add(f'no conflicting {conflict}')
         if exits:
             # A second view of a move is still only one printed operation.
             direct = sum(bool(b.output and b.output.event == 'card-exiled') for b in by_line[number])
-            partial |= len(re.findall(r'\bexiles? (?=\w)', body)) > direct + exits
+            if len(re.findall(r'\bexiles? (?=\w)', body)) > direct + exits:
+                missing.add('distinct evidence for each exile')
         price, colon, _ = text.rpartition(' | ')[2].partition(' (')[0].partition('"')[0].partition(':')
-        if colon and 'Discard this card' in price:
-            partial |= any(
+        if (
+            colon
+            and 'Discard this card' in price
+            and any(
                 b.kind != 'activated' or not self_discard_price(price, b.cost)
                 for b in by_line[number]
                 if _typed(b) and not b.source_clause and not b.trigger and b.kind != 'delayed'
             )
+        ):
+            missing.add('activated discard payment matching the printed price')
         # A type alone never supplies a Clue's activation. Require a receipt
         # for an Investigate command, even when there is no reminder text.
-        if investigate_command(body):
-            partial |= not any(b.rule == 'clue' for b in by_line[number])
+        if investigate_command(body) and not any(b.rule == 'clue' for b in by_line[number]):
+            missing.add('investigate rule receipt')
         # An instruction referring to the entrant cannot untap a fresh
         # selection. Keep the input, with a gap, if the link is missing.
         command = body.partition(', ')[2].partition('.')[0].removeprefix('you may ')
@@ -148,13 +169,24 @@ def _review[T: (Branch, Ability)](
                     and b.relation != 'same'
                 ):
                     unbound.add((number, b.branch))
-                    partial = True
+                    missing.add(f'{verb} on the same entrant')
         # CR 118.12a treats the alternative as a cost. If a sacrifice
         # is present without a payment, preserve its Event and flag the gap.
-        if ' unless ' in body and 'permanent-sacrificed' in outputs:
-            partial |= not any(b.cost for b in by_line[number])
-        if partial and number not in unsupported:
+        if ' unless ' in body and 'permanent-sacrificed' in outputs and not any(b.cost for b in by_line[number]):
+            missing.add('sacrifice payment for the alternative')
+        if missing and number not in unsupported:
             gaps.append(number)
+            if diagnostics is not None:
+                diagnostics.append(
+                    Diagnostic(
+                        'line-coverage',
+                        number,
+                        '/abilities',
+                        'Printed instruction lacks matching evidence',
+                        ', '.join(sorted(missing)),
+                        f'Admitted outputs: {sorted(outputs)}',
+                    )
+                )
         if conflict in outputs:
             conflicts[number] = conflict
 

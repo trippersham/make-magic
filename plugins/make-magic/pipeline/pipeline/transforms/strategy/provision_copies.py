@@ -13,6 +13,7 @@ from pydantic import Field
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import conjunction
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
@@ -139,7 +140,17 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             raise ValueError('Shared names require the active static holder')
         result = _result(ability, rule.result, index)
         if not isinstance(result, ev.ObjectResult) or not isinstance(result.subject, p.Object):
-            raise ValueError('Shared names must narrow an existing object result')
+            subject = getattr(result, 'subject', None)
+            shape = subject.model_dump_json() if isinstance(subject, p.Ref) else getattr(subject, 'kind', 'absent')
+            raise RuleViolation(
+                'Shared names must narrow an existing object result',
+                code='shared-name-object',
+                expected=(
+                    'provision.result names an earlier object Event result_id on this declaration. '
+                    'Its subject must be a direct selector with subject.kind=object.'
+                ),
+                observed=f'provision.result={rule.result}, event={getattr(result, "event", None)}, subject={shape}',
+            )
     else:
         if not isinstance(ability, ac.SpellAbility):
             raise ValueError('Copy targets require the original spell declaration')

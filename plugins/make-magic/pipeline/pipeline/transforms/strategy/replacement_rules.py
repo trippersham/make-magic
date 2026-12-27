@@ -21,6 +21,7 @@ from pipeline.transforms.strategy.ability_events import (
 )
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract as ac
@@ -74,7 +75,17 @@ def _citation(value: ReplacementResult, text: str) -> None:
     if isinstance(claim, ManaRetention) and not re.search(r'\bwould lose unspent mana\b', command):
         raise ValueError('Mana retention requires printed loss of unspent mana')
     if value.result_id or value.mode or value.payment or value.check or value.after or value.requires:
-        raise ValueError('Unsupported replacement dependency or scope')
+        raise RuleViolation(
+            'Unsupported replacement dependency or scope',
+            code='replacement-scope',
+            expected='A replacement cannot declare result_id, mode, payment, check, after or requires.',
+            observed='Populated fields: '
+            + ', '.join(
+                field
+                for field in ('result_id', 'mode', 'payment', 'check', 'after', 'requires')
+                if getattr(value, field)
+            ),
+        )
     for guard in value.guards:
         guard.as_guard()
 

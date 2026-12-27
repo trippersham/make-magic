@@ -11,6 +11,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.token_rules import TokenSpec, definitions
@@ -133,7 +134,22 @@ def verify_copy(action: ac.TriggeredAbility, text: str, tokens: dict[str, tuple[
         or action.created_by
         or action.source_clause
     ):
-        raise ValueError('Death copy needs a single guarded death and its creation')
+        guards = [
+            g.model_dump(by_alias=True, exclude_none=True)
+            for t in action.triggers
+            if isinstance(t, ac.Trigger)
+            for g in t.match.guards
+        ]
+        raise RuleViolation(
+            'Death copy needs a single guarded death and its creation',
+            code='death-copy-scope',
+            expected='One other-creature death trigger with a dealer guard binding damage to the dying object. '
+            'One prior damage requirement this turn, two results for creation and copy. '
+            'No separate targets, payments, modes, creator or nested clause.',
+            observed=f'{len(action.triggers)} triggers, {len(action.requires)} requirements, '
+            f'{len(action.effects)} results, {len(action.targets)} targets, {len(action.payments)} payments, '
+            f'guards={guards}',
+        )
     make, copy = action.effects
     if (
         not isinstance(make, ev.TokenResult)

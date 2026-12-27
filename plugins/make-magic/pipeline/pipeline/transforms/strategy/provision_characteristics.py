@@ -14,6 +14,7 @@ from pydantic import Field, model_validator
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import conjunction, covers
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
 
 if TYPE_CHECKING:
@@ -161,7 +162,12 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     if not 1 <= line <= len(lines) or rule.clause not in (ability.source_clause or lines[line - 1]):
         raise ValueError('Characteristic clause must cite its exact owning source')
     if rule.duration == 'while-source-on-battlefield' and not isinstance(ability, ac.StaticAbility):
-        raise ValueError('A source-qualified continuous change requires a static ability')
+        raise RuleViolation(
+            'A source-qualified continuous change requires a static ability',
+            code='characteristic-duration',
+            expected='A characteristic change with duration=while-source-on-battlefield requires kind=static.',
+            observed=f'kind={ability.kind!r}, duration={rule.duration!r}',
+        )
     if isinstance(ability, ac.StaticAbility) and rule.duration != 'while-source-on-battlefield':
         raise ValueError('Static changes require their source to remain on the battlefield')
     if isinstance(rule.subject, p.Object):

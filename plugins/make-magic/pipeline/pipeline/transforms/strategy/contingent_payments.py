@@ -12,6 +12,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy.ability_participants import BoundedCount, Object, Operation, Ref
 from pipeline.transforms.strategy.branch_coverage import _EFFECTS
 from pipeline.transforms.strategy.card_rules import payment_bindings
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.payment_selectors import cards_match, sacrifice_matches
@@ -97,7 +98,12 @@ def choice_source(
         return None
     prior = offers.get(name)
     if not prior:
-        raise ValueError('Missing earlier optional result')
+        raise RuleViolation(
+            'Missing earlier optional result',
+            code='optional-supplier',
+            expected='A shared choice must cite an earlier optional result on this action.',
+            observed=f'supplier={name!r}, available={sorted(offers)}, mode={effect.mode!r}',
+        )
     supplier, branch = prior
     if supplier.mode != effect.mode or (supplier.line or ability.line) != (effect.line or ability.line):
         raise ValueError('Optional choice crosses result scope')
@@ -281,9 +287,11 @@ def _result_price(ability: ac.Ability, index: int, marker: re.Match[str]) -> boo
     return index == prior or (index > prior and len(effect.after) == 1 and effect.after[0].origin == supplier.result_id)
 
 
-def verify_link(ability: ac.Ability, index: int, line: str) -> None:
+def verify_link(ability: ac.Ability, index: int, line: str, *, local_index: int | None = None) -> None:
     """Never let a missing or transposed price reference create a free result."""
     effect = ability.effects[index]
+    # Payment scope spans the cast, but field guidance addresses the submitted paragraph.
+    field = f'effects[{index if local_index is None else local_index}].payment'
     cast = ability.additional if isinstance(ability, ac.SpellAbility) else None
     text = _unquoted(line)
     marker = _OFFER.search(text)
@@ -291,7 +299,14 @@ def verify_link(ability: ac.Ability, index: int, line: str) -> None:
         marker = _ADDITIONAL.search(text)
     if not marker:
         if not effect.payment and any(not p.optional for p in ability.payments):
-            raise ValueError('Unverified result of a required payment')
+            raise RuleViolation(
+                'Unverified result of a required payment',
+                code='required-payment-link',
+                expected=f'{field} must identify the required payments[].id.',
+                observed=(
+                    f'payment={effect.payment!r}, required ids={[p.id for p in ability.payments if not p.optional]}'
+                ),
+            )
         return
     if marker.re is _OFFER and _result_price(ability, index, marker):
         return
@@ -318,4 +333,40 @@ def verify_link(ability: ac.Ability, index: int, line: str) -> None:
         ]
         independent = len(same) == 2 and index == (same[0] if earlier else same[1])
     if independent != (effect.payment is None):
-        raise ValueError('Result conflicts with the printed payment scope')
+        supply = ''
+        if independent:
+            expected = f'{field}=null for an independently cited result.'
+        elif marker.re is _ADDITIONAL and cast:
+            expected = f'{field} must reference additional.id={cast.id!r}.'
+        elif (
+            not ability.payments
+            and not marker['optional']
+            and not reflexive
+            and marker['price'].casefold().startswith('sacrifice ')
+        ):
+            expected = (
+                f'{field} must link the price unless a single permanent-sacrificed result supplies it. '
+                'That result needs subject.kind=object, subject.controller=you, subject.zone=battlefield '
+                'and subject.destination=null. A later benefit in the same mode cites its result_id in after[0].from.'
+            )
+            sacrifices = [
+                (e.result_id, e.subject.model_dump(by_alias=True, exclude={'guards', 'snapshot'}))
+                for e in ability.effects
+                if isinstance(e, ev.ObjectResult) and e.event == 'permanent-sacrificed'
+            ]
+            supply = f', sacrifice (result_id, subject)={sacrifices!r}'
+        else:
+            ids = [p.id for p in ability.payments]
+            offers = [e.result_id for e in ability.effects if e.optional is True and e.result_id]
+            expected = f'{field} must link the printed price via payments[].id or the offered result_id.'
+            supply = f', declared payment ids={ids}, optional result ids={offers}'
+        raise RuleViolation(
+            'Result conflicts with the printed payment scope',
+            code='printed-payment-scope',
+            expected=expected,
+            observed=(
+                f'event={getattr(effect, "event", None)!r}, payment={effect.payment!r}, '
+                f'after[].from={[ref.origin for ref in effect.after]}, independent={independent}, '
+                f'printed offer={marker.group().strip()!r}{supply}'
+            ),
+        )

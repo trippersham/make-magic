@@ -65,6 +65,7 @@ from pipeline.transforms.strategy.card_rules import (
     payment_bindings,
 )
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
+from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, RuleViolation, describe
 from pipeline.transforms.strategy.contingent_payments import choice_source, verify_link, verify_price
 from pipeline.transforms.strategy.corpus_rules import _printed, check_trigger_action
 from pipeline.transforms.strategy.event_evidence import Ability
@@ -449,7 +450,15 @@ def _grant(row: ac.Ability, lines: list[str]) -> Mana | ac.StaticAbility:
     if isinstance(row, ac.StaticAbility) and static_definition(row, lines):
         return row
     if not isinstance(row, ac.ActivatedAbility) or len(row.effects) != 1:
-        raise ValueError('Unsupported granted action')
+        raise RuleViolation(
+            'Unsupported granted action',
+            code='granted-action',
+            expected=(
+                'A granted mana ability needs kind=activated with one mana-produced effect. '
+                'A static definition needs a verified quoted shared-name provision.'
+            ),
+            observed=f'id={row.id!r}, kind={row.kind}, effects={len(row.effects)}, source_clause={row.source_clause!r}',
+        )
     e = simple_mana(row, row.effects[0])
     if not e or e.conditions:
         raise ValueError('Unsupported granted result')
@@ -648,7 +657,18 @@ def _modes(ability: ac.Ability, lines: list[str]) -> dict[str, ac.Mode]:
         or choices.minimum > choices.maximum
         or (not choices.repeatable and choices.maximum > len(modes))
     ):
-        raise ValueError('Ambiguous mode identity or bounds')
+        raise RuleViolation(
+            'Ambiguous mode identity or bounds',
+            code='mode-options',
+            expected=(
+                'Use distinct choices.options ids and lines outside a verified inline choice. '
+                'Minimum cannot exceed maximum. Without repetition, maximum cannot exceed the number of modes.'
+            ),
+            observed=(
+                f'options (id, line)={[(m.id, m.line) for m in choices.options]!r}, '
+                f'minimum={choices.minimum}, maximum={choices.maximum}, repeatable={choices.repeatable}'
+            ),
+        )
     for m in modes.values():
         if not ability.line < m.line <= len(lines) or not (
             mode_line(lines[m.line - 1]) or lines[m.line - 1].rpartition(' | ')[2].startswith('+ ')
@@ -745,6 +765,12 @@ class Routes(ABC):
         self.name = name
         self.events = set(load_assets().events) | EXTRA_EVENTS
         self.gaps = list(doc.unsupported)
+        # An unsupported claim is a statement by the author. It is never an
+        # independent restriction established by the compiler.
+        self.diagnostics = [
+            Diagnostic('declared-unsupported', g.line, f'/unsupported/{i}', g.reason, '', '', 'author')
+            for i, g in enumerate(doc.unsupported)
+        ]
         self.partial_triggers: dict[int, set[ac.Gap]] = {}
         self.number = 0
         self.evidence: dict[str, Receipt] = {}
@@ -754,16 +780,58 @@ class Routes(ABC):
         self.grants: dict[str, Mana | ac.StaticAbility | ac.ActivatedAbility] = {}
         self.casts = casting_scope(lines)
         self.owners: dict[tuple[int, int], tuple[int, int]] = {}
+        self.price_owners: dict[int, int] = {}
         self.results = Counter(e.result_id for a in doc.abilities for e in a.effects if e.result_id)
 
     def independent_price(self, action: ac.Ability) -> bool:
         """Only a graph with independent payment ports can retain a resultless activation."""
         return False
 
-    def gap(self, line: int, reason: str) -> None:
+    def effect_pointer(self, index: int, ordinal: int) -> str:
+        """A cost shared across paragraphs can temporarily concatenate effects."""
+        owner, local = self.owners.get((index, ordinal), (index, ordinal))
+        return f'/abilities/{owner}/effects/{local}'
+
+    def _route_pointer(self, index: int, a: ac.Ability, error: ValueError) -> str:
+        """Attribute a failed shared price without moving an unrelated route failure."""
+        owner = self.price_owners.get(index)
+        if owner is not None and isinstance(a, ac.SpellAbility) and a.additional:
+            # The graph checks the price at commit, after effect and citation checks.
+            # Isolate that check only on failure to preserve rejection order.
+            try:
+                fields = self._additional(a.line, a.additional)
+                CastingCost(kind='additional', line=a.additional.line, cost=fields['cost']).validate_source(
+                    self.lines, self.casts
+                )
+            except ValueError as price_error:
+                if _reason(price_error) == _reason(error):
+                    return f'/abilities/{owner}/additional'
+        return f'/abilities/{index}'
+
+    def gap(
+        self,
+        line: int,
+        reason: str,
+        *,
+        pointer: str | None = None,
+        error: ValueError | None = None,
+        code: str = 'invalid-declaration',
+        expected: str = '',
+        observed: str = '',
+        author: bool = False,
+    ) -> None:
+        # Gap equality controls partial admission. A diagnostic must never
+        # change that equality or lose two failures on the same printed line.
         gap = ac.Gap(line=line, reason=reason)
         if gap not in self.gaps:
             self.gaps.append(gap)
+        diagnostic = (
+            Diagnostic(code, line, pointer, reason, '', '', 'author')
+            if author
+            else describe(line, pointer, reason, error=error, code=code, expected=expected, observed=observed)
+        )
+        if diagnostic not in self.diagnostics:
+            self.diagnostics.append(diagnostic)
 
     @abstractmethod
     def creator(self, a: ac.TriggeredAbility, line: int) -> str:
@@ -803,6 +871,11 @@ class Routes(ABC):
         if owns_alternative_payment(a, paid):
             return
         verify_price(a, paid, cost, self.lines[a.line - 1], self.name)
+
+    def _additional(self, line: int, payment: ac.Payment) -> dict[str, Any]:
+        if self.casts.get(line) != payment.line:
+            raise ValueError('Additional payment outside this cast')
+        return _instruction_cost(_cost(payment))
 
     def base(
         self, a: ac.Ability, entry: ac.Trigger | ac.Step | None, modes: dict[str, ac.Mode]
@@ -858,7 +931,20 @@ class Routes(ABC):
                         sacrifice_guards=tuple(fields['sacrifice_guards']),
                     )
                 if bindings is None:
-                    raise ValueError('Activation price does not match its source')
+                    raise RuleViolation(
+                        'Activation price does not match its source',
+                        code='activation-price',
+                        expected=(
+                            'Match cost and sacrifice_guards to every payment before the colon '
+                            'in source_clause or the cited activation line.'
+                        ),
+                        observed=(
+                            f'printed price={price if colon else None!r}, '
+                            f'cost={a.cost.as_cost().model_dump(exclude_defaults=True)!r}, '
+                            f'sacrifice_guards={[g.model_dump(by_alias=True) for g in a.sacrifice_guards]!r}, '
+                            f'conditions={a.conditions!r}'
+                        ),
+                    )
             if bindings and cost.sacrifice and _outside_battlefield(body, a.conditions):
                 # An ability used from another zone cannot sacrifice its
                 # own source. Use the ordinary non-self assignment check.
@@ -879,10 +965,8 @@ class Routes(ABC):
             base['missing_trigger'] = a.missing_trigger
         if isinstance(a, ac.SpellAbility):
             if a.additional:
-                if self.casts.get(a.line) != a.additional.line:
-                    raise ValueError('Additional payment outside this cast')
                 base.update(
-                    _instruction_cost(_cost(a.additional)),
+                    self._additional(a.line, a.additional),
                     line=a.additional.line,
                     casting='optional' if a.additional.optional else 'additional',
                 )
@@ -904,6 +988,12 @@ class Routes(ABC):
             base['_aura_outer_targets'] = True
         return base, bindings
 
+    def _same_payment(self, prior: Receipt, value: ev.Effect) -> bool:
+        if prior.effect is None:
+            return False
+        supplier = self.doc.abilities[prior.ability].effects[prior.effect]
+        return not supplier.payment or supplier.payment == value.payment
+
     def route(
         self,
         index: int,
@@ -923,7 +1013,13 @@ class Routes(ABC):
                 if not any(e.payment == a.additional.id for _, e in values):
                     raise ValueError('No result cites the optional cost')
             except ValueError as error:
-                self.gap(a.additional.line, _reason(error))
+                self.gap(
+                    a.additional.line,
+                    _reason(error),
+                    pointer=f'/abilities/{index}/additional',
+                    error=error,
+                    code='additional-cost',
+                )
                 # The shared verifier retains the unpriced evidence behind
                 # the disputed header, withholding the disputed choice.
                 values = [(i, e) for i, e in values if not e.payment]
@@ -1042,7 +1138,7 @@ class Routes(ABC):
             # only to its own effect, which may itself be unavailable.
             if a.targets and all(slot.mode for slot in a.targets):
                 base['single_target'] = None
-            for slot in a.targets:
+            for target_index, slot in enumerate(a.targets):
                 minimum, maximum = slot_bounds(slot)
                 if (minimum is not None and maximum is not None and minimum > maximum) or (
                     slot.mode and slot.mode not in modes
@@ -1073,7 +1169,9 @@ class Routes(ABC):
                     [participant(o, trigger=base['trigger'], declaration=slot, scope=scope) for o in options],
                     scope,
                     n,
-                    self.gap,
+                    lambda line, error, target=target_index: self.gap(
+                        line, str(error), pointer=f'/abilities/{index}/targets/{target}', error=error
+                    ),
                 ):
                     key = None
                     if slot.id in derived:
@@ -1117,8 +1215,14 @@ class Routes(ABC):
                 if value.result_id and (self.results[value.result_id] > 1 or value.result_id in scope.names):
                     # A later reference would be ambiguous. It must not fall
                     # back to a built-in participant or a previous result.
+                    was_visible = value.result_id in scope.names
                     scope.names.pop(value.result_id, None)
-                    raise ValueError('Duplicate result name')
+                    raise RuleViolation(
+                        'Duplicate result name',
+                        code='duplicate-result',
+                        expected='Use a unique result_id distinct from visible participant names.',
+                        observed=f'{value.result_id!r}: count={self.results[value.result_id]}, visible={was_visible}',
+                    )
                 # Only fold a corroborating selection after the named result
                 # passes uniqueness checks. It creates no second participant.
                 if (
@@ -1141,15 +1245,23 @@ class Routes(ABC):
                 extras = {**citation(n, value.mode), **requirements(value)}
                 source = a.source_clause if n == a.line and a.source_clause else self.lines[n - 1]
                 choice = choice_source(a, value, source, offers)
-                after = prerequisite(value, assignment, independent=self.independent_prerequisites)
+                lookup = assignment
+                if value.after and not assignment.names.get(value.after[0].origin):
+                    eligible = frozenset(key for key, r in receipts.items() if self._same_payment(r, value))
+                    lookup = replace(assignment, after_receipts=eligible)
+                after = prerequisite(value, lookup, independent=self.independent_prerequisites)
                 # Exported results belong to another action or payment group.
                 # Only the local route owns the ordered effects of this action.
                 for key in after:
                     prior = receipts.get(key)
                     if not prior or prior.effect is None:
-                        raise ValueError('Ordered prerequisite crosses action or payment scopes')
-                    supplier = self.doc.abilities[prior.ability].effects[prior.effect]
-                    if supplier.payment and supplier.payment != value.payment:
+                        raise RuleViolation(
+                            'Ordered prerequisite crosses action or payment scopes',
+                            code='after-scope',
+                            expected='Each after reference needs an earlier result in this action and payment scope.',
+                            observed=f'after={[ref.origin for ref in value.after]!r}, payment={value.payment!r}',
+                        )
+                    if not self._same_payment(prior, value):
                         raise ValueError('Ordered prerequisite needs its original payment')
                 if linked_upkeep and isinstance(value, ev.CountedResult):
                     # The original Ref stays on the delayed declaration. Its stack
@@ -1184,7 +1296,13 @@ class Routes(ABC):
                 ):
                     # A supported trigger and price remain observable without
                     # manufacturing any outcome for the unavailable instruction.
-                    self.gap(n, value.unavailable)
+                    self.gap(
+                        n,
+                        value.unavailable,
+                        pointer=self.effect_pointer(index, ordinal),
+                        code='declared-unavailable',
+                        author=True,
+                    )
                     effect, links = Effect(output=None, **extras), ()
                 else:
                     projected = assignment.project_group(a, value)
@@ -1261,7 +1379,13 @@ class Routes(ABC):
                     if not value.mode and not scope.row:
                         exports[value.result_id] = [supply]
             except ValueError as error:
-                self.gap(n if n <= len(self.lines) else a.line, f'Effect {ordinal + 1}: {_reason(error)}')
+                self.gap(
+                    n if n <= len(self.lines) else a.line,
+                    f'Effect {ordinal + 1}: {_reason(error)}',
+                    pointer=self.effect_pointer(index, ordinal),
+                    error=error,
+                    code='invalid-effect',
+                )
         if empty_names and not effects and values and all(_uses_empty(value, empty_names) for _, value in values):
             lines = {a.line, *(value.line or a.line for _, value in values)}
             # A no-op still needs printed evidence and cannot account for an
@@ -1284,7 +1408,7 @@ class Routes(ABC):
         try:
             self.exports.update(self.route(index, a, 0, None, None, values))
         except ValueError as error:
-            self.gap(a.line, _reason(error))
+            self.gap(a.line, _reason(error), pointer=f'/abilities/{index}', error=error)
 
     def _actions(self) -> Iterator[tuple[int, ac.Ability]]:
         """One printed additional cost can govern several spell paragraphs.
@@ -1317,11 +1441,21 @@ class Routes(ABC):
                     for _, row in group
                 )
             ):
-                for _, row in group:
-                    self.gap(row.line, 'No unique compatible payment for the spell paragraphs')
+                for owner, row in group:
+                    self.gap(
+                        row.line,
+                        'No unique compatible payment for the spell paragraphs',
+                        pointer=f'/abilities/{owner}',
+                        code='shared-price',
+                        expected='One shared mandatory cost. Paragraphs must agree on moves_library and have no '
+                        'independent choices, payments, targets, requires or source_clause.',
+                        observed=f'Lines {[r.line for _, r in group]}, prices {[(p.id, p.optional) for p in prices]}',
+                    )
                 continue
             effects = []
             for owner, row in group:
+                if row.additional:
+                    self.price_owners[i] = owner
                 for j, e in enumerate(row.effects):
                     self.owners[i, len(effects)] = (owner, j)
                     effects.append(
@@ -1366,7 +1500,14 @@ class Routes(ABC):
                 return fields, spec
         verify_identity(token, citations)
         for n in sorted(uses):
-            self.gap(n, 'Unsupported action on the created token')
+            self.gap(
+                n,
+                'Unsupported action on the created token',
+                pointer=f'/tokens/{self.doc.tokens.index(creation)}/token/abilities',
+                code='token-ability',
+                expected='The quoted actions must compile on the token holder.',
+                observed=creation.definition,
+            )
         return fields, spec
 
     def visit(self) -> None:
@@ -1387,12 +1528,12 @@ class Routes(ABC):
             if isinstance(e, ev.GrantResult) and e.granted_ability
         }
         ids = Counter(a.id for a in self.doc.abilities if a.id)
-        for a in self.doc.abilities:
+        for index, a in enumerate(self.doc.abilities):
             if a.id and a.id in granted and ids[a.id] == 1:
                 try:
                     self.grants[a.id] = self.grant_definition(a)
                 except ValueError as error:
-                    self.gap(a.line, _reason(error))
+                    self.gap(a.line, _reason(error), pointer=f'/abilities/{index}', error=error)
         for index, a in self._actions():
             # One action cannot span two faces, even if each paragraph
             # could otherwise be admitted independently.
@@ -1409,20 +1550,39 @@ class Routes(ABC):
                 )
                 for n in citations
             ):
-                self.gap(a.line, 'One ability cannot cite results on different faces')
+                self.gap(
+                    a.line,
+                    'One ability cannot cite results on different faces',
+                    pointer=f'/abilities/{index}/effects',
+                    code='face-scope',
+                )
                 continue
             if a.id and ids[a.id] > 1:
-                self.gap(a.line, 'Duplicate ability identifier')
+                self.gap(
+                    a.line,
+                    'Duplicate ability identifier',
+                    pointer=f'/abilities/{index}/id',
+                    code='duplicate-ability',
+                    expected='One declaration per ability id.',
+                    observed=f'{a.id!r} names {ids[a.id]} abilities.',
+                )
                 continue
             if a.id in granted and not isinstance(self.grants.get(a.id), (ac.StaticAbility, ac.ActivatedAbility)):
                 continue
             if identities[a.line, a.source_clause, a.occurrence] != 1:
-                self.gap(a.line, 'Ambiguous ability citation')
+                self.gap(
+                    a.line,
+                    'Ambiguous ability citation',
+                    pointer=f'/abilities/{index}/occurrence',
+                    code='ambiguous-ability',
+                    expected='A unique combination of line, source_clause and occurrence.',
+                    observed=f'line={a.line}, occurrence={a.occurrence}',
+                )
                 continue
             try:
                 a = self.prepare(a)
             except ValueError as error:
-                self.gap(a.line, _reason(error))
+                self.gap(a.line, _reason(error), pointer=f'/abilities/{index}', error=error)
                 continue
             routes: list[ac.Trigger | ac.Step | None] = (
                 list(a.triggers)
@@ -1442,27 +1602,49 @@ class Routes(ABC):
             if any(payment.id not in used for payment in a.payments):
                 try:
                     if not declined_payment(a, self.lines[a.line - 1]):
-                        self.gap(a.line, 'Unlinked contingent payment')
+                        self.gap(
+                            a.line,
+                            'Unlinked contingent payment',
+                            pointer=f'/abilities/{index}/payments',
+                            code='unlinked-payment',
+                            expected='Link each payment id to its dependent effects.',
+                            observed=f'Unused: {[pmt.id for pmt in a.payments if pmt.id not in used]!r}',
+                        )
                 except ValueError as error:
-                    self.gap(a.line, _reason(error))
+                    self.gap(a.line, _reason(error), pointer=f'/abilities/{index}', error=error)
                     continue
             for i, e in enumerate(a.effects):
                 n = e.line or a.line
                 if n <= len(self.lines):
                     try:
-                        verify_link(a, i, self.lines[n - 1])
+                        _, local = self.owners.get((index, i), (index, i))
+                        verify_link(a, i, self.lines[n - 1], local_index=local)
                     except ValueError as error:
-                        self.gap(n, _reason(error))
+                        self.gap(
+                            n, _reason(error), pointer=self.effect_pointer(index, i), error=error, code='payment-link'
+                        )
                         continue
                 label = e.payment
                 if label in offers:
                     if (cast and label == cast.id) or any(pmt.id == label for pmt in a.payments):
-                        self.gap(n, 'Ambiguous result and payment name')
+                        self.gap(
+                            n,
+                            'Ambiguous result and payment name',
+                            pointer=self.effect_pointer(index, i) + '/payment',
+                            code='payment-collision',
+                            observed=f'payment={label!r}',
+                        )
                         continue
                     label = None
                 elif cast and label == cast.id:
                     if any(payment.id == label for payment in a.payments):
-                        self.gap(a.line, 'Ambiguous casting payment')
+                        self.gap(
+                            a.line,
+                            'Ambiguous casting payment',
+                            pointer=self.effect_pointer(index, i) + '/payment',
+                            code='casting-payment',
+                            observed=f'payment={label!r}',
+                        )
                         continue
                     label = None
                 groups.setdefault(label, []).append((i, e))
@@ -1485,7 +1667,13 @@ class Routes(ABC):
                         local.append((i, e))
                         continue
                     if not a.line < n <= len(self.lines) or n in self.casts or mode_line(self.lines[n - 1]):
-                        self.gap(a.line, 'Invalid continuation line')
+                        self.gap(
+                            a.line,
+                            'Invalid continuation line',
+                            pointer=self.effect_pointer(index, i) + '/line',
+                            code='invalid-continuation',
+                            observed=str(n),
+                        )
                         continue
                     if local:
                         self._admit_spell(index, a, local)
@@ -1503,12 +1691,23 @@ class Routes(ABC):
                     try:
                         options = [pmt for pmt in a.payments if pmt.id == label]
                         if len(options) != 1 or options[0].line != a.line:
-                            raise ValueError('Missing or ambiguous payment')
+                            raise RuleViolation(
+                                'Missing or ambiguous payment',
+                                code='payment-scope',
+                                expected=f'One payment with id {label!r} on the owning line {a.line}.',
+                                observed=f'Payment ids and lines: {[(p.id, p.line) for p in a.payments]!r}',
+                            )
                         fields = _cost(options[0])
                         self.check_price(a, options[0], fields['cost'])
                         payment = _instruction_cost(fields)
                     except ValueError as error:
-                        self.gap(a.line, _reason(error))
+                        self.gap(
+                            a.line,
+                            _reason(error),
+                            pointer=f'/abilities/{index}/payments',
+                            error=error,
+                            code='invalid-payment',
+                        )
                         continue
                 checked.append((payment, values))
             for route, entry in enumerate(routes):
@@ -1521,11 +1720,19 @@ class Routes(ABC):
                         gap = ac.Gap(line=a.line, reason=_reason(error))
                         if len(routes) > 1 and gap not in self.doc.unsupported:
                             self.partial_triggers.setdefault(index, set()).add(gap)
-                        self.gap(a.line, gap.reason)
+                        self.gap(
+                            a.line,
+                            gap.reason,
+                            pointer=f'/abilities/{index}/triggers/{route}'
+                            if isinstance(a, ac.TriggeredAbility)
+                            else f'/abilities/{index}',
+                            error=error,
+                            code='invalid-trigger',
+                        )
                     except ValueError as error:
-                        self.gap(a.line, _reason(error))
+                        self.gap(a.line, _reason(error), pointer=self._route_pointer(index, a, error), error=error)
             self.exports.update(exported)
-        for keyword in self.doc.keywords:
+        for ki, keyword in enumerate(self.doc.keywords):
             try:
                 use = self.keyword_use(keyword)
                 if use.name == 'cumulative-upkeep' and use.clause:
@@ -1537,7 +1744,7 @@ class Routes(ABC):
                 self.keyword(keyword, use)
                 self.number += 1
             except ValueError as error:
-                self.gap(keyword.line, _reason(error))
+                self.gap(keyword.line, _reason(error), pointer=f'/keywords/{ki}', error=error, code='keyword')
 
 
 class _Compiler(Routes):

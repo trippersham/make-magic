@@ -8,6 +8,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_proof import activation_source
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.token_rules import Cost
 
@@ -57,6 +58,7 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
     chapter, _, command = text.partition(' — ')
     # Keep the crossing as cited evidence. Check that any declared
     # thresholds and any named chapter on the use agree with the header.
+    matches_quote = command == f'This Saga gains "{action.source_clause}"'
     numerals = ('I', 'II', 'III', 'IV', 'V', 'VI')
     if (
         chapter not in numerals
@@ -74,7 +76,7 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
         or grant.grant_amount
         or grant.optional
         or not action.source_clause
-        or command != f'This Saga gains "{action.source_clause}"'
+        or not matches_quote
         or len(issuer.conditions) < 2
         or issuer.conditions[0] != chapter
         or any(
@@ -83,10 +85,23 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
             for label in re.findall(r'\b[Cc]hapter ([IVX]+)\b', condition)
         )
     ):
-        raise ValueError('Unverified chapter grant or recipient')
+        raise RuleViolation(
+            'Unverified chapter grant or recipient',
+            code='chapter-grant',
+            expected='One trigger grants one unconditional quoted ability to self on this Saga line. '
+            'The issuer conditions start with the chapter numeral and its threshold crossing.',
+            observed=f'Chapter {chapter!r}, issuer line {issuer.line}, issuer kind {issuer.kind}, '
+            f'self={_self(grant.subject)}, matching quote={matches_quote}, '
+            f'issuer condition count={len(issuer.conditions)}, first matches={issuer.conditions[:1] == [chapter]}',
+        )
     threshold = numerals.index(chapter) + 1
     if not re.search(rf'\bfrom less than {threshold} to at least {threshold}\b', issuer.conditions[1]):
-        raise ValueError('A lore count alone cannot establish the chapter crossing')
+        raise RuleViolation(
+            'A lore count alone cannot establish the chapter crossing',
+            code='chapter-threshold',
+            expected=f'The second condition must cite a shift from less than {threshold} to at least {threshold}.',
+            observed=f'Issuer on line {issuer.line}, conditions[1]={issuer.conditions[1]!r}',
+        )
     placement = Endpoint(
         event='counter-placed',
         subject='self',

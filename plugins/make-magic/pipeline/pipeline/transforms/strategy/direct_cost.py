@@ -5,6 +5,7 @@ from pipeline.transforms.strategy.ability_compiler import _cost
 from pipeline.transforms.strategy.ability_events import RequiredEvent, SpellResult
 from pipeline.transforms.strategy.ability_participants import Spell
 from pipeline.transforms.strategy.card_rules import payment_bindings
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.conditional_edges import _PERMANENT
 from pipeline.transforms.strategy.contingent_payments import _component
 from pipeline.transforms.strategy.fragments import _CARD_TYPES
@@ -26,7 +27,12 @@ def _spell(spell: Spell) -> tuple[str, Spell]:
     else:
         field, _, kind = spell.fragment.partition(':')
         if field != 't' or kind not in _CARD_TYPES or kind == 'land':
-            raise ValueError('Unverified spell type')
+            raise RuleViolation(
+                'Unverified spell type',
+                code='spell-fragment',
+                expected='A castable type fragment t:<card type> other than land, or is:permanent.',
+                observed=f'spell.fragment={spell.fragment!r}',
+            )
     article = 'an' if kind[0] in 'aeiou' else 'a'
     return f'you may cast {article} {kind} spell from {origin}', spell
 

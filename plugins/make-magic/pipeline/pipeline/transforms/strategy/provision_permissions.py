@@ -15,6 +15,7 @@ from pydantic import Field, model_validator
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
@@ -92,7 +93,12 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             if ability.kind != 'static' or rule.until != 'while-source-applies':
                 raise ValueError('Self timing must be a continuous static permission')
         elif ability.kind == 'static' or rule.until != 'end-of-turn':
-            raise ValueError('A resolved timing grant needs an action and turn duration')
+            raise RuleViolation(
+                'A resolved timing grant needs an action and turn duration',
+                code='timing-grant',
+                expected='spells-you-cast requires a spell, activated or triggered ability and until=end-of-turn.',
+                observed=f'kind={ability.kind!r}, scope={rule.scope!r}, until={rule.until!r}',
+            )
     elif isinstance(rule, BlockingProhibition):
         if ability.kind == 'static':
             raise ValueError('Uninterrupted control begins on resolution')

@@ -5,7 +5,7 @@ its edges together, so a missing payment cannot leave behind a free outcome.
 Only intrinsic source evidence belongs in the persistent card store.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from pipeline.transforms.strategy import (
     ability_contract as ac,
@@ -45,6 +45,7 @@ from pipeline.transforms.strategy.casting_costs import (
     mana_symbols,
     symbolic_payment,
 )
+from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, describe
 from pipeline.transforms.strategy.event_evidence import Ability, ActionId
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword
@@ -392,7 +393,7 @@ class _Graph(Routes):
                 for edge in original:
                     if edge.branch not in retained:
                         self.evidence.pop(edge.branch, None)
-                self.gap(a.line, str(error))
+                self.gap(a.line, str(error), pointer=f'/abilities/{index}/effects', error=error, code='replacement')
                 return {
                     name: supplies
                     for name, options in exported.items()
@@ -783,18 +784,74 @@ class _Graph(Routes):
             for other in self.doc.abilities
         )
 
+    def _reject(
+        self,
+        gaps: set[int],
+        edge: Ability,
+        code: str,
+        reason: str,
+        *,
+        expected: str = '',
+        observed: str = '',
+        error: ValueError | None = None,
+    ) -> None:
+        """Keep final qualification separate from the earlier partial-acceptance checks."""
+        gaps.add(edge.line)
+        receipt = self.evidence.get(edge.branch)
+        pointer = None
+        if receipt:
+            pointer = f'/abilities/{receipt.ability}'
+            if receipt.effect is not None:
+                pointer += f'/effects/{receipt.effect}'
+        issue = describe(edge.line, pointer, reason, error=error, code=code, expected=expected, observed=observed)
+        if issue not in self.diagnostics:
+            self.diagnostics.append(issue)
+
     def finish(self) -> tuple[list[Ability], set[int]]:
         """A surviving result can only refer to other surviving results, in source order."""
         gaps = {g.line for g in self.gaps}
         ignored = set(self.doc.ignored)
-        gaps.update(earthbend.commands(self.lines) - self.commands.keys())
-        for n in ignored | self.keywords.keys():
+        for line in sorted(earthbend.commands(self.lines) - self.commands.keys() - gaps):
+            gaps.add(line)
+            self.diagnostics.append(
+                Diagnostic(
+                    'missing-command',
+                    line,
+                    '/abilities',
+                    'Unaccounted Earthbend command',
+                    'A matching Earthbend rule receipt',
+                    'No admitted command',
+                )
+            )
+        for n in sorted(ignored | self.keywords.keys()):
             if (n in ignored and missed_keyword(self.lines[n - 1])) or corpus_rules.printed_members(
                 self.lines[n - 1]
             ) - self.keywords.get(n, set()):
+                if n not in gaps:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            'missing-keyword',
+                            n,
+                            '/keywords',
+                            'Missing standalone keyword evidence',
+                            f'Printed keywords: {sorted(corpus_rules.printed_members(self.lines[n - 1]))}',
+                            f'Ignored: {n in ignored}, admitted: {sorted(self.keywords.get(n, set()))}',
+                        )
+                    )
                 gaps.add(n)
         covered = ignored | self.empty_lines | self.headers | {b.line for b in self.edges}
-        gaps.update(set(range(1, len(self.lines) + 1)) - covered)
+        for n in sorted(set(range(1, len(self.lines) + 1)) - covered - gaps):
+            gaps.add(n)
+            self.diagnostics.append(
+                Diagnostic(
+                    'uncovered-line',
+                    n,
+                    None,
+                    'No declaration accounts for this source line',
+                    'Cite the line or declare it unsupported if it cannot be represented.',
+                    'No admitted evidence',
+                )
+            )
         if ignored.intersection(b.line for b in self.edges):
             raise ValueError('An ignored line cannot supply an Event')
         from pipeline.transforms.strategy.death_copy import cover_activations
@@ -802,7 +859,7 @@ class _Graph(Routes):
 
         reviewed = coverage_lines(self.edges, self.lines)
         cover_activations(self.edges, reviewed)
-        edges, gaps = review_edges(self.edges, reviewed, gaps)
+        edges, gaps = review_edges(self.edges, reviewed, gaps, diagnostics=self.diagnostics)
         entries = {key for e in edges if e.output and e.output.is_battlefield_entry for key in e.from_results}
         partial = set()
         for e in edges:
@@ -812,7 +869,14 @@ class _Graph(Routes):
                 and search.found.destination == 'battlefield'
                 and e.branch not in entries
             ):
-                gaps.add(e.line)
+                self._reject(
+                    gaps,
+                    e,
+                    'missing-entry',
+                    'Missing battlefield entry for the found card',
+                    expected='An entry linked to this search result.',
+                    observed=f'Search {search.result_id!r} has destination battlefield without a linked entry.',
+                )
             receipt = self.evidence.get(e.branch)
             if receipt and e.declaration:
                 if e.line in gaps and e.production and self._independent_mana(e):
@@ -834,7 +898,14 @@ class _Graph(Routes):
             if edge.output and edge.output.event == 'exhaust-activated':
                 payment = exhaust_payment(edge)
                 if not payment or edge.output.subject != 'self' or edge.line in gaps:
-                    gaps.add(edge.line)
+                    self._reject(
+                        gaps,
+                        edge,
+                        'exhaust-payment',
+                        'Unverified exhaust activation',
+                        expected='A self activation with a verified Exhaust heading and price on a supported line.',
+                        observed=f'subject={edge.output.subject}, paid={bool(payment)}, gap={edge.line in gaps}',
+                    )
                     continue
                 if payment in exhaust:
                     continue
@@ -844,10 +915,17 @@ class _Graph(Routes):
                     edge = bind_restrictions(edge, self.lines)
                     edge = qualify_participants(edge, result)
                     if edge.counted_exile and not edge.after:
-                        gaps.add(edge.line)
+                        self._reject(
+                            gaps,
+                            edge,
+                            'exile-dependency',
+                            'Counted exile has no ordered prerequisite',
+                            expected='A qualified after dependency.',
+                            observed='No surviving after reference.',
+                        )
                 edge = qualify_library(edge, result)
-            except ValueError:
-                gaps.add(edge.line)
+            except ValueError as error:
+                self._reject(gaps, edge, 'qualification', str(error), error=error)
                 continue
             if edge.payment_id and edge.payment_id in disputed:
                 edge = replace(edge, is_mana_ability=None)
@@ -856,17 +934,33 @@ class _Graph(Routes):
                 and isinstance(effect.provision, LinkedPaidExileOffer)
                 and not has_producer(effect.provision, result)
             ):
-                gaps.add(edge.line)
+                self._reject(
+                    gaps,
+                    edge,
+                    'exile-producer',
+                    'Linked exile offer has no admitted producer',
+                    expected='An earlier qualifying paid exile on the same source.',
+                    observed='No qualified producer.',
+                )
                 continue
-            if edge.next_upkeep_from and edge.next_upkeep_from not in valid:
-                gaps.add(edge.line)
-                continue
-            if edge.choice_from and edge.choice_from not in valid:
-                gaps.add(edge.line)
-                continue
-            refs = (*edge.from_results, *edge.trigger_from, *edge.dealer_from, *edge.after)
-            if any(ref not in valid for ref in refs):
-                gaps.add(edge.line)
+            dependencies = {
+                'next upkeep': (edge.next_upkeep_from,) if edge.next_upkeep_from else (),
+                'shared choice': (edge.choice_from,) if edge.choice_from else (),
+                'participant': edge.from_results,
+                'trigger': edge.trigger_from,
+                'damage source': edge.dealer_from,
+                'after': edge.after,
+            }
+            missing = [kind for kind, refs in dependencies.items() if any(ref not in valid for ref in refs)]
+            if missing:
+                self._reject(
+                    gaps,
+                    edge,
+                    'unavailable-dependency',
+                    'Required evidence did not survive qualification',
+                    expected='Each dependency must resolve to an earlier admitted result.',
+                    observed=f'Unresolved: {", ".join(missing)}',
+                )
                 continue
             if (
                 self.opposing
@@ -886,13 +980,33 @@ class _Graph(Routes):
                 # A controller label cannot prove a dependency on the
                 # selected target or identify its controller. Keep the Event.
                 edge = replace(edge, unresolved_actor=True)
-                gaps.add(edge.line)
+                self._reject(
+                    gaps,
+                    edge,
+                    'manifest-controller',
+                    'Unbound library controller',
+                    expected='Identify the selection or link the player to the selected target.',
+                    observed='Neither selection nor player link was established.',
+                )
             else:
                 valid.add(edge.branch)
             result.append(edge)
         from pipeline.transforms.strategy.ability_inheritance import resolve_grants
 
-        return resolve_grants(result, gaps), gaps
+        resolved = resolve_grants(result, gaps)
+        if len(result) != len(resolved):
+            retained = {id(edge) for edge in resolved}
+            for edge in result:
+                if id(edge) not in retained:
+                    self._reject(
+                        gaps,
+                        edge,
+                        'inherited-grant',
+                        'Missing source of the inherited abilities',
+                        expected='A surviving exile activation for this grant.',
+                        observed='No qualifying activation.',
+                    )
+        return resolved, gaps
 
 
 def exhaust_payment(edge: Ability) -> ActionId | None:
@@ -914,6 +1028,32 @@ def exhaust_payment(edge: Ability) -> ActionId | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class CardCompilation:
+    """Final graph evidence and its diagnostics from a single compilation."""
+
+    abilities: list[Ability]
+    gaps: set[int]
+    diagnostics: tuple[Diagnostic, ...]
+
+
+def compile_card(
+    packet: ac.Extraction,
+    lines: list[str],
+    card: dict,
+    position: int,
+    *,
+    token_definition: bool = False,
+    opposing: bool = False,
+) -> CardCompilation:
+    """The only input carrying mechanical claims is the provider's typed declaration."""
+    validate_citations(packet, lines)
+    builder = _Graph(packet, lines, card, position, token_definition, opposing)
+    builder.visit()
+    abilities, gaps = builder.finish()
+    return CardCompilation(abilities, gaps, tuple(builder.diagnostics))
+
+
 def build_card(
     packet: ac.Extraction,
     lines: list[str],
@@ -923,8 +1063,6 @@ def build_card(
     token_definition: bool = False,
     opposing: bool = False,
 ) -> tuple[list[Ability], set[int]]:
-    """The only input carrying mechanical claims is the provider's typed declaration."""
-    validate_citations(packet, lines)
-    builder = _Graph(packet, lines, card, position, token_definition, opposing)
-    builder.visit()
-    return builder.finish()
+    """Preserve the ordinary graph interface without a second compiler pass."""
+    report = compile_card(packet, lines, card, position, token_definition=token_definition, opposing=opposing)
+    return report.abilities, report.gaps

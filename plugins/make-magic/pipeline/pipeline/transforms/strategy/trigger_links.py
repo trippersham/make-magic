@@ -13,8 +13,9 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import Scope, Supply
-from pipeline.transforms.strategy.attachment_roles import attached_role
+from pipeline.transforms.strategy.attachment_roles import attached_role, binding
 from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_compiler import Receipt
@@ -212,16 +213,52 @@ def resolve_trigger(
     ref = entry.same_as
     if not ref:
         if creator:
-            raise ValueError('A reflexive trigger needs the exact creating result')
+            results = [
+                (effect.result_id, getattr(effect, 'event', None), effect.line or owner.line)
+                for owner in declaration.abilities[:index]
+                if owner.id == creator.origin
+                for effect in owner.effects
+            ]
+            raise RuleViolation(
+                'A reflexive trigger needs the exact creating result',
+                code='reflexive-result',
+                expected=(
+                    'For a reflexive trigger, created_by.from names the earlier ability id. '
+                    'triggers[].same_as.from must name its object result_id on this line with event=match.event. '
+                    'A player match cannot witness an object result.'
+                ),
+                observed=(
+                    f'created_by.from={creator.origin!r}, same_as=None, match.event={entry.match.event!r}, '
+                    f'match.subject={entry.match.subject!r}, line={action.line}. '
+                    f'Creator (result_id, event, line)={results!r}'
+                ),
+            )
         return ()
     if ref.via in ('equipped', 'enchanted'):
         expected = 'dealer' if entry.role == 'source' else 'object'
         if creator or not port or attached_role(port) != expected:
-            raise ValueError('Missing attachment witness on the observed participant')
+            witness = binding(port, 'attached_to') if port else None
+            raise RuleViolation(
+                'Missing attachment witness on the observed participant',
+                code='attachment-witness',
+                expected=f'created_by=null and same_as.via={ref.via!r} must resolve to attached_to=${expected}.',
+                observed=(
+                    f'role={entry.role!r}, created_by.from={creator.origin if creator else None!r}, '
+                    f'match.event={entry.match.event!r}, attached_to={witness!r}'
+                ),
+            )
         return ()
     role = 'recipient' if entry.match.event == 'damage-dealt' else 'subject'
     if (entry.role or 'subject') != role or entry.match.subject == 'player' or ref.via:
-        raise ValueError('Trigger must observe the supplied object directly')
+        raise RuleViolation(
+            'Trigger must observe the supplied object directly',
+            code='trigger-participant',
+            expected=f'same_as.via=null, role={role!r} (null means subject) and a nonplayer match.subject.',
+            observed=(
+                f'match.event={entry.match.event!r}, match.subject={entry.match.subject!r}, '
+                f'role={entry.role!r}, same_as.via={ref.via!r}'
+            ),
+        )
 
     scope = Scope(visible)
     branches = []
@@ -240,7 +277,20 @@ def resolve_trigger(
                 or receipt.effect is None
                 or not 0 <= receipt.ability < index
             ):
-                raise ValueError(f'Trigger needs an earlier {entry.match.event} result for {name}')
+                location = (receipt.ability, receipt.effect, receipt.slot) if receipt else None
+                raise RuleViolation(
+                    f'Trigger needs an earlier {entry.match.event} result for {name}',
+                    code='trigger-result',
+                    expected=(
+                        f'same_as.from must identify an earlier effect result_id with event={entry.match.event!r} '
+                        f'and role={role!r}. A selection alone cannot supply the result.'
+                    ),
+                    observed=(
+                        f'same_as.from={name!r}, event={result.event!r}, role={result.role!r}, '
+                        f'selection={result.selection}, trigger index={index}, '
+                        f'receipt (ability, effect, slot)={location}'
+                    ),
+                )
             owner = declaration.abilities[receipt.ability]
             count = len(owner.triggers) if isinstance(owner, ac.TriggeredAbility) else 1
             if not 0 <= receipt.route < count:
@@ -255,7 +305,15 @@ def resolve_trigger(
             if effect.result_id != name or getattr(effect, 'event', None) != result.event:
                 raise ValueError(f'Trigger receipt does not identify {name}')
             if creator and (owner.id != creator.origin or (effect.line or owner.line) != action.line):
-                raise ValueError(f'The creating action must supply {name} on the trigger line')
+                raise RuleViolation(
+                    f'The creating action must supply {name} on the trigger line',
+                    code='reflexive-creator',
+                    expected='created_by.from must match the id owning same_as.from on this trigger line.',
+                    observed=(
+                        f'created_by.from={creator.origin!r}, line={action.line}, same_as.from={name!r}, '
+                        f'owner id={owner.id!r}, result line={effect.line or owner.line}'
+                    ),
+                )
             branches.append(key)
     return tuple(branches)
 

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, sorcery_timing
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
@@ -114,7 +115,15 @@ def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) ->
             or not re.search(r'(?:^|: |\. )Target creature ' + re.escape(clause) + r'\.(?: |$)', text, re.I)
             or text.casefold().count('gets ') != 1
         ):
-            raise ValueError('A resolved stat change needs its own printed, bounded duration')
+            targets = action.targets if isinstance(action, ac.Selecting) else []
+            raise RuleViolation(
+                'A resolved stat change needs its own printed, bounded duration',
+                code='stat-duration',
+                expected='One battlefield creature target referenced directly. The printed magnitude and '
+                'end-of-turn duration must match that effect without a per-member adjustment.',
+                observed=f'{clause!r}, per member={delta.per is not None}, '
+                f'target ids={[t.id for t in targets]}, subject={result.subject.model_dump(by_alias=True)}',
+            )
         return (ev.DurationRestriction(kind='duration', clause='until end of turn', until='end-of-turn'),)
     if isinstance(result, ev.TypeGrantResult):
         match = re.search(r'\bbecomes? [^.]*(until end of turn)\b', text, re.I)
@@ -141,7 +150,12 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
         # fields and the complete cited clause must still agree.
         rules = (rules[0].model_copy(update={'clause': expected[0].clause}),)
     if rules != expected:
-        raise ValueError('Restriction does not match its source action')
+        raise RuleViolation(
+            'Restriction does not match its source action',
+            code='action-restriction',
+            expected=f'Printed action restrictions (kind, clause): {[(r.kind, r.clause) for r in expected]}',
+            observed=f'Declared action restrictions (kind, clause): {[(r.kind, r.clause) for r in rules]}',
+        )
     if _paid_offer(action) and (prefix := body.partition(', ')[0]).casefold() == 'once during each of your turns':
         if prefix not in action.conditions:
             raise ValueError('Missing once-per-own-turn offer prefix')

@@ -10,6 +10,7 @@ from pipeline.transforms.strategy.ability_permissions import PermissionEffect, p
 from pipeline.transforms.strategy.ability_resolution import PlayerLink, Scope, Supply, participant
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, Endpoint, RedirectToSource
+from pipeline.transforms.strategy.compiler_diagnostics import AuthorOmission, RuleViolation
 from pipeline.transforms.strategy.corpus_actions import discover_limit
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import compile_fragment, covers_all_permanents, object_fragment
@@ -136,7 +137,18 @@ def _creation(
     value: ev.TokenResult, custom: dict[str, tuple[dict, TokenSpec]], extra: dict, link: PlayerLink | None
 ) -> dict:
     if bool(value.definition) == bool(value.rule) or not isinstance(value.subject, (p.Object, p.LinkedToken)):
-        raise ValueError('Identify one token rule or definition and its created object')
+        raise RuleViolation(
+            'Identify one token rule or definition and its created object',
+            code='token-creation',
+            expected=(
+                'Supply exactly one token rule or definition. The subject must describe the created object, '
+                'including its controller if linked, instead of referencing an existing object.'
+            ),
+            observed=(
+                f'rule={value.rule!r}, definition={value.definition!r}, '
+                f'subject={value.subject.model_dump(by_alias=True)}'
+            ),
+        )
     obj = value.subject
     if isinstance(obj, p.LinkedToken) and not link:
         raise ValueError('Unresolved token creator')
@@ -383,7 +395,18 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
         or not source.fields['fragment']
         or (source.receipt and (not source.selection or role != 'dealer'))
     ):
-        raise ValueError(f'Unsupported restriction on the {role} role')
+        raise RuleViolation(
+            f'Unsupported restriction on the {role} role',
+            code=f'{role}-restriction',
+            expected=(
+                'A nonempty source fragment with origin battlefield or null, no guards, token filter or destination. '
+                'A dealer requires snapshot=objects. Only a dealer selection may use a receipt.'
+            ),
+            observed=(
+                f'{role} from={getattr(value.source, "origin", None)!r}, selection={source.selection}, '
+                f'receipt={source.receipt!r}, fields={source.fields}'
+            ),
+        )
     actor = source.fields['actor']
     guards.append(
         Guard(
@@ -664,10 +687,15 @@ def lower(
     if isinstance(value, ev.ReplacementResult):
         raise ValueError('Replacement evidence requires the direct graph builder')
     if isinstance(value, ev.MissingResult):
-        raise ValueError(value.unavailable)
+        raise AuthorOmission(value.unavailable)
     if isinstance(value, ev.StaticProperty):
         if value.guards or value.result_id:
-            raise ValueError('Unsupported property restriction')
+            raise RuleViolation(
+                'Unsupported property restriction',
+                code='property-restriction',
+                expected='Static properties lack guards and result_id support. Preserve printed limits as gaps.',
+                observed=f'property={value.property!r}, guards={value.guards!r}, result_id={value.result_id!r}',
+            )
         return Effect(output=None, property=value.property, **extra), ()
     if isinstance(value, ev.KeywordEffect):
         return _keyword(value, scope, extra), ()
@@ -772,6 +800,8 @@ def lower(
             and not subject.via
             and all(s.selection and not s.receipt and s.kind == suppliers[0].kind for s in suppliers)
         )
+        # Keep the first mismatch without evaluating later suppliers after a rejection.
+        other = None
         if homogeneous:
             options = [s.transferred(event) for s in suppliers]
             common = {key: val for key, val in fields.items() if key not in ('fragment', 'guards')}
@@ -789,9 +819,18 @@ def lower(
             ]
             fields = {**common, 'fragment': '', 'guards': [Guard(any_of=alternatives)]}
         elif len(suppliers) > 1 and (
-            len(origins) != len(suppliers) or any(s.transferred(event) != fields for s in suppliers)
+            len(origins) != len(suppliers) or any((other := s.transferred(event)) != fields for s in suppliers)
         ):
-            raise ValueError('Alternatives need compatible output roles and a receipt each')
+            detail = 'missing receipt' if other is None else f'first={fields}, conflicting={other}'
+            raise RuleViolation(
+                'Alternatives need compatible output roles and a receipt each',
+                code='alternative-outputs',
+                expected='Each alternative needs a receipt and identical output fields for this event.',
+                observed=(
+                    f'event={event!r}, from={getattr(subject, "origin", None)!r}, '
+                    f'receipts={[s.receipt for s in suppliers]}, {detail}'
+                ),
+            )
         if isinstance(subject, p.Ref) and subject.origin == 'trigger' and suppliers[0].event:
             extra['relation'] = 'modify' if event == 'counter-modified' else 'same'
         if isinstance(value, (ev.ReturnToPlay, ev.ReturnToZone)):
@@ -836,7 +875,12 @@ def lower(
                 raise ValueError('Grant needs one supported definition and holder')
             if value.granted_ability:
                 if value.granted_ability not in grants:
-                    raise ValueError('Unverified granted activation')
+                    raise RuleViolation(
+                        'Unverified granted activation',
+                        code='grant-reference',
+                        expected='granted_ability must identify a unique verified grant definition.',
+                        observed=f'granted_ability={value.granted_ability!r}, available ids={sorted(grants)}',
+                    )
                 definition = grants[value.granted_ability]
                 if isinstance(definition, (ac.StaticAbility, ac.ActivatedAbility)):
                     extra['granted_definition'] = definition.id

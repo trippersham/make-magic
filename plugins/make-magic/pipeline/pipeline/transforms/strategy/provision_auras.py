@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, sorcery_timing
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -150,7 +151,15 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             raise ValueError('Aura subtype setting must refine this source type grant')
     else:
         if not isinstance(ability, ac.TriggeredAbility) or ability.created_by is not None:
-            raise ValueError('Cleanup depends on actual casting, not a permission action')
+            observed = f'kind={ability.kind}'
+            if isinstance(ability, ac.TriggeredAbility) and ability.created_by:
+                observed += f', created_by={ability.created_by.model_dump_json()}'
+            raise RuleViolation(
+                'Cleanup depends on actual casting, not a permission action',
+                code='cleanup-cast-dependency',
+                expected='kind=triggered, created_by=null. The actual cast timing establishes the cleanup trigger.',
+                observed=observed,
+            )
         if (
             len(ability.triggers) != 1
             or not isinstance(ability.triggers[0], ac.Step)

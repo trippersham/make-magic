@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Candidate. Adoption requires paired fresh evidence. |
+| Status | Accepted for development. Runtime promotion requires paired fresh evidence. |
 | Builds on | [0028](0028-conditional-event-edges.md), [0029](0029-shared-mechanics.md), [0030](0030-source-ability-identity.md) and [0031](0031-named-results.md) |
 | Producer | [Author](../../pipeline/pipeline/transforms/strategy/card_extraction.py), [declarations](../../pipeline/pipeline/transforms/strategy/ability_contract.py) and [compiler](../../pipeline/pipeline/transforms/strategy/ability_compiler.py) |
 | Consumer | [Observation](../../pipeline/pipeline/transforms/strategy/graph_observation.py) and [benchmark](../../pipeline/pipeline/transforms/strategy/benchmark_contract.py) |
@@ -302,6 +302,64 @@ recover a missing reference from prose. Test edited declarations separately
 and keep those results out of the scored replay. Require independent review
 of discrepancies and fresh paired corpus evidence before retiring the
 earlier path or relying on the results for Strategy work.
+
+## Development baseline and review
+
+Use the direct builder for new extraction work. Version 26 supplies the
+declarations and derivation 42 binds them. Keep the prior release's
+mechanical expectations as regression tests. Freeze its replies and
+labels so that a new author cannot change its own comparison.
+
+The runtime still defaults to the reader. Keep testing both paths on the
+same saved inputs, including historical records without a declaration.
+Before changing the runtime default, account for lost verified facts,
+check held-out interactions and replay the complete decks. An aggregate
+gain cannot excuse the loss of an established interaction.
+
+### Diagnose before asking for another answer
+
+Set `MAKE_MAGIC_GRAPH_BUILDER=direct` in the development process.
+[compile_card](../../pipeline/pipeline/transforms/strategy/direct_graph.py)
+returns the admitted abilities, source lines with gaps and diagnostics in
+one pass. Each diagnostic distinguishes the author's own omissions from
+compiler findings. Source lines start at one. JSON pointers use zero-based
+indices in the submitted document, even when paragraphs share a payment.
+A missing declaration can have a source line without a pointer.
+Preserve a failed predicate's expected and observed operands at the check
+that rejected it. Preserve the original gap reason for existing callers.
+
+[Repair](../../pipeline/pipeline/transforms/strategy/extraction_repair.py)
+is an explicit review operation. Pair the exact previous response bytes
+with their original card input using the capture receipt. Supply the
+corresponding stored CardRecord as `original` and the dictionary returned
+by `card_input` as `source`. The API verifies the source fingerprint, schema
+and typed document before dispatch. The response alone has no card ID.
+
+```python
+from pipeline.transforms.strategy.extraction_repair import propose_repair, repair_prompt
+
+prompt = repair_prompt(source, previous_bytes, record=original)
+proposal = propose_repair(source, previous_bytes, backend, record=original)
+```
+
+The first call builds the prompt locally. The second requests one complete
+proposal under the original response schema. It includes the failed document
+as untrusted data and only the compiler's findings. A clean card or a card
+with only declared omissions cannot trigger this request. A selection
+that still needs a joint assignment retains its distinctness guard. It
+provides no reason to rewrite the source. No normal cache read, graph
+build or initial extraction requests a retry.
+
+Review both packets, changed evidence, new gaps, new author omissions,
+ignored lines, changed token definitions and changes to the original
+triggers. Compare missing declarations by source and content because
+an inserted ability can move their pointers. Compare each admitted
+result with its selection counts and restrictions. A warning can reflect
+a rewritten reference. Clearing a gap can still remove a payment or
+change who controls a returned permanent. Inspect the original source
+and independently check the mechanics before accepting a change.
+Keep the original and the proposal separate. Score first answers and review
+attempts separately. Neither operation writes a replacement to the store.
 
 ## Early comparison before a full run
 

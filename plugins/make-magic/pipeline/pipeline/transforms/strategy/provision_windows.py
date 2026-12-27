@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, disjoint
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
@@ -96,7 +97,12 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             raise ValueError('Mandatory skip cannot depend on a sibling result or optional payment')
         return
     if ability.kind != 'static' or ability.modifies is not None:
-        raise ValueError('Pregame window requires an ordinary static declaration')
+        raise RuleViolation(
+            'Pregame window requires an ordinary static declaration',
+            code='pregame-owner',
+            expected='A pregame provision belongs to a static ability with no modification trigger.',
+            observed=f'kind={ability.kind!r}, modifies={getattr(ability, "modifies", None)!r}',
+        )
     entry = _result(ability, rule.entry, index)
     if not isinstance(entry, ev.EntryResult) or not isinstance(entry.subject, p.Ref):
         raise ValueError('Pregame entry must name the holder entering')
@@ -105,7 +111,12 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     _same_scope(owner, entry)
     if isinstance(rule, PregameOption):
         if not _intrinsic(rule.player, 'you') or not _intrinsic(rule.card, 'self'):
-            raise ValueError('Opening hand must belong to the option player and contain this holder')
+            raise RuleViolation(
+                'Opening hand must belong to the option player and contain this holder',
+                code='opening-hand-owner',
+                expected='player.from must be you and card.from self. Each needs role subject or null, and via null.',
+                observed=f'player={rule.player.model_dump(by_alias=True)}, card={rule.card.model_dump(by_alias=True)}',
+            )
         consequence = _result(ability, rule.consequence, index)
         if not isinstance(consequence, ev.ObjectResult) or consequence.event != 'card-exiled':
             raise ValueError('Pregame consequence must be the declared exile Event')

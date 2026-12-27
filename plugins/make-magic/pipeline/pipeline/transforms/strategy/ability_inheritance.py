@@ -14,6 +14,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, compile_fragment
 from pipeline.transforms.strategy.instructions import InheritedGrantEffect
 
@@ -85,7 +86,34 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
         or value.check
         or value.payment
     ):
-        raise ValueError('Require a continuous grant of linked activated abilities')
+        declaration = [key for key in ('modifies', 'requires', 'conditions') if getattr(action, key, None)]
+        fields = (
+            'granted_ability',
+            'granted_keyword',
+            'grant_amount',
+            'optional',
+            'guards',
+            'result_id',
+            'after',
+            'check',
+            'payment',
+        )
+        active = [key for key in fields if getattr(value, key)]
+        source = rule.source.model_dump_json() if rule else 'absent'
+        raise RuleViolation(
+            'Require a continuous grant of linked activated abilities',
+            code='inherited-grant-source',
+            expected=(
+                'kind=static with no declaration modifies, requires or conditions. inherit.kind=activated, '
+                'inherit.source.from=self (the exiling holder), inherit.source.role=null, inherit.source.via=null, '
+                'until=while-source-applies. granted_ability, granted_keyword, grant_amount, result_id and payment '
+                'are null, optional is false or null, guards, after and check are empty.'
+            ),
+            observed=(
+                f'kind={action.kind}, declaration fields={declaration}, inherit.kind={rule.kind if rule else None}, '
+                f'inherit.source={source}, until={value.until}, active effect fields={active}'
+            ),
+        )
     eligible = rule.eligible
     holder = value.subject
     if (
@@ -100,7 +128,33 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
         or not isinstance(value.requires[0], ev.RequiredEvent)
         or value.requires[0].window != 'on-holder'
     ):
-        raise ValueError('Require an exiled card and a counter on the recipient')
+        fields = {'kind', 'zone', 'controller', 'token', 'snapshot', 'origin', 'role', 'via'}
+        requires = 'requires=[]' if not value.requires else f'requires count={len(value.requires)}'
+        if len(value.requires) == 1:
+            req = value.requires[0]
+            requires = (
+                f'requires[0].window={req.window}'
+                if isinstance(req, ev.RequiredEvent)
+                else f'requires[0].kind={req.kind}'
+            )
+        raise RuleViolation(
+            'Require an exiled card and a counter on the recipient',
+            code='inherited-grant-recipient',
+            expected=(
+                'inherit.eligible.zone=exile, inherit.eligible.token=false, inherit.eligible.controller=either. '
+                'The recipient has subject.kind=object, subject.zone=battlefield, subject.token=null, '
+                'subject.controller=you. Both selectors use snapshot=objects and guards=[]. '
+                'The effect has exactly one requires entry with requires[0].window=on-holder, '
+                'requires[0].endpoint.event=counter-placed and requires[0].endpoint.subject=self.'
+            ),
+            observed=(
+                f'inherit.eligible={eligible.model_dump_json(include=fields)}, '
+                f'inherit.eligible.guards count={len(eligible.guards)}, '
+                f'subject={holder.model_dump_json(include=fields)}, '
+                f'subject.guards count={len(holder.guards) if isinstance(holder, p.Object) else "n/a"}, '
+                f'{requires}'
+            ),
+        )
     _card_type(holder)
     return InheritedGrantEffect(
         output=Endpoint(
@@ -134,7 +188,24 @@ def check_grant(effect: InheritedGrantEffect, text: str, card: dict | None) -> N
         or clause != f'{recipient} you control with {label} counters on them'
         or text.removesuffix('.') != f'{clause} have all activated abilities of {links[0]}'
     ):
-        raise ValueError('The recipient condition must qualify this grant')
+        guard = need.endpoint.guards[0]
+        extra = sorted(guard.model_dump(exclude={'bind'}, exclude_defaults=True))
+        complete = clause == f'{recipient} you control with {label} counters on them'
+        matches = len(links) == 1 and text.removesuffix('.') == f'{clause} have all activated abilities of {links[0]}'
+        raise RuleViolation(
+            'The recipient condition must qualify this grant',
+            code='inherited-grant-condition',
+            expected=(
+                'requires[0].clause covers the complete recipient, controller and counter condition. '
+                'requires[0].endpoint.guards[0].bind has only counter_kind. One other entry in conditions '
+                'cites the linked cards and completes the printed grant.'
+            ),
+            observed=(
+                f'requires[0].clause complete recipient={complete}, counter_kind present={bool(label)}, '
+                f'guard bindings={len(guard.bind)}, extra guard fields={extra}, '
+                f'other conditions={len(links)}, complete grant={matches}'
+            ),
+        )
     prefix = f'all {effect.eligible_type} cards exiled with '
     source = links[0].removeprefix(prefix)
     names = {card['name'].casefold(), *(f'this {t}' for t in card['type_line'].casefold().split() if t in _CARD_TYPES)}

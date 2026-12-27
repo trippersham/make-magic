@@ -13,6 +13,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, RESULT_ZONE, Endpoint
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
 
 
@@ -211,14 +212,42 @@ def qualified_trigger(
             or port.subject not in ('any', 'other', 'deck')
             or entry.role not in (('source', 'recipient') if damage else (None, 'subject'))
         ):
-            raise ValueError('Attachment needs an identifiable object on this trigger')
+            roles = 'source or recipient' if damage else 'null or subject'
+            creator = ability.created_by if isinstance(ability, ac.TriggeredAbility) else None
+            raise RuleViolation(
+                'Attachment needs an identifiable object on this trigger',
+                code='attachment-participant',
+                expected=(
+                    'An equipped or enchanted trigger needs kind=triggered, created_by=null, '
+                    'same_as.from=self, same_as.role=null or subject, match.subject=any, other or deck '
+                    f'and role={roles}. A player-only event cannot identify the attached object.'
+                ),
+                observed=(
+                    f'kind={ability.kind}, created_by.from={creator.origin if creator else None!r}, '
+                    f'match.event={port.event!r}, match.subject={port.subject!r}, role={entry.role!r}, '
+                    f'same_as={ref.model_dump_json(by_alias=True)}'
+                ),
+            )
         if entry.role != 'source':
             port = Endpoint.model_validate(
                 {**port.model_dump(), 'guards': [*port.guards, Guard(bind={'attached_to': '$object'})]}
             )
     if entry.role in ('source', 'copy', 'original'):
         if (entry.same_as and not attached) or not isinstance(ability, ac.TriggeredAbility) or ability.created_by:
-            raise ValueError('A secondary participant needs an independent creator assignment')
+            creator = ability.created_by if isinstance(ability, ac.TriggeredAbility) else None
+            raise RuleViolation(
+                'A secondary participant needs an independent creator assignment',
+                code='secondary-participant',
+                expected=(
+                    'A source, copy or original role requires kind=triggered and created_by=null. '
+                    'It needs same_as=null except for a verified equipped or enchanted damage source.'
+                ),
+                observed=(
+                    f'kind={ability.kind}, match.event={port.event!r}, role={entry.role!r}, '
+                    f'created_by.from={creator.origin if creator else None!r}, '
+                    f'same_as={ref.model_dump(by_alias=True) if ref else None!r}'
+                ),
+            )
         if entry.role == 'source':
             return _damage_source(port.for_trigger_holder(dealer=True), attached=attached)
         _copy_predicate(port, ability)
@@ -393,6 +422,8 @@ class Scope:
     spell_inputs: dict[str, Supply] = field(default_factory=dict)
     # A verified enchant transition retains its original selection until the move.
     initial_enchant: Supply | None = None
+    # Narrow suggestions only. A visible but ineligible name still needs its own scope error.
+    after_receipts: frozenset[str] | None = None
 
     def put(self, name: str, values: list[Supply]) -> None:
         if name in self.names:
@@ -406,23 +437,79 @@ class Scope:
             values = []
             for name in [value.origin] if isinstance(value.origin, str) else value.origin:
                 options = self.names.get(name)
-                if not options:
-                    raise ValueError(f'Unavailable earlier reference {name}')
                 requested = value.role or 'subject'
+                if not options:
+                    candidates = sorted(
+                        key
+                        for key, supplies in self.names.items()
+                        if any(
+                            s.kind in kinds
+                            and (s.role == requested or (requested == 'action' and s.receipt and not s.selection))
+                            and (
+                                self.after_receipts is None
+                                or (s.receipt in self.after_receipts and s.event and not s.selection)
+                            )
+                            and s.mode in (None, self.mode)
+                            and s.row in (None, self.row)
+                            for s in supplies
+                        )
+                    )
+                    raise RuleViolation(
+                        f'Unavailable earlier reference {name}',
+                        code='reference-unavailable',
+                        expected=(
+                            'Each from must name an earlier admitted participant or result_id on this route. '
+                            'A rejected result cannot supply a reference.'
+                        ),
+                        observed=(
+                            f'from={name!r} has no supply. Lookup role={requested!r}, kinds={sorted(kinds)}, '
+                            f'candidate names={candidates!r}'
+                        ),
+                    )
                 options = [option for option in options if option.role == requested]
                 if not options:
-                    raise ValueError(f'Reference needs an admitted {requested} role on {name}')
+                    roles = sorted({s.role for s in self.names[name]})
+                    raise RuleViolation(
+                        f'Reference needs an admitted {requested} role on {name}',
+                        code='reference-role',
+                        expected=f'For from={name!r}, role must be in {roles}. A null role means subject.',
+                        observed=f'from={name!r}, effective role={requested!r}, admitted roles={roles}',
+                    )
                 for option in options:
                     if (option.mode and option.mode != self.mode) or (option.row and option.row != self.row):
-                        raise ValueError('Reference crosses modes or roll outcomes')
+                        raise RuleViolation(
+                            'Reference crosses modes or roll outcomes',
+                            code='reference-scope',
+                            expected='A scoped from must stay in its declaring mode and roll outcome line.',
+                            observed=(
+                                f'from={name!r} declared mode={option.mode!r}, roll line={option.row!r}. '
+                                f'Use has mode={self.mode!r}, roll line={self.row!r}'
+                            ),
+                        )
                     if (value.role or 'subject') != option.role:
-                        raise ValueError(f'Reference needs role {option.role} on {name}')
+                        raise RuleViolation(
+                            f'Reference needs role {option.role} on {name}',
+                            code='reference-role',
+                            expected=f'For from={name!r}, role must be {option.role!r}.',
+                            observed=f'from={name!r}, effective role={requested!r}',
+                        )
                     if value.origin == 'trigger' and value.via == 'owner' and self.entry_owner and kinds == {'player'}:
                         values.append(self.entry_owner)
                         continue
                     if value.via:
                         if name != 'self' or value.via not in ('enchanted', 'equipped'):
-                            raise ValueError(f'Unsupported relationship {value.via} on {name}')
+                            raise RuleViolation(
+                                f'Unsupported relationship {value.via} on {name}',
+                                code='reference-relationship',
+                                expected=(
+                                    'Use via=null for a direct reference. Attachments require from=self and '
+                                    'via=enchanted or equipped. via=owner needs a trigger owner and a player slot.'
+                                ),
+                                observed=(
+                                    f'from={name!r}, via={value.via!r}, kinds={sorted(kinds)}, '
+                                    f'trigger owner available={self.entry_owner is not None}'
+                                ),
+                            )
                         if value.via == 'enchanted' and self.initial_enchant is not None:
                             fields = self.initial_enchant.fields.copy()
                             fields['guards'] = [*fields.get('guards', []), Guard(bind={'attached_to': '$object'})]
@@ -440,7 +527,12 @@ class Scope:
                         )
                     values.append(option)
         if any(v.kind not in kinds for v in values):
-            raise ValueError('Reference cannot supply the required participant kind')
+            raise RuleViolation(
+                'Reference cannot supply the required participant kind',
+                code='reference-kind',
+                expected=f'Every participant supplied to this field must have kind in {sorted(kinds)}.',
+                observed=f'from={getattr(value, "origin", None)!r}, supplied kinds={sorted({v.kind for v in values})}',
+            )
         return values
 
     def damage_source(self, ref: p.Ref) -> bool:
@@ -450,11 +542,19 @@ class Scope:
         options = self.names.get('trigger', [])
         return len(options) == 1 and options[0].event in _DAMAGE and options[0].role == 'recipient'
 
-    def selectors(self, ref: p.Ref) -> tuple[str, ...]:
+    def selectors(self, ref: p.Ref, *, player_link: bool = False) -> tuple[str, ...]:
         """Return the original selecting ports for each alternative, with mode and row checks."""
-        origins = self.resolve(ref, {'object'})
+        origins = self.resolve(ref.model_copy(update={'via': None}) if player_link else ref, {'object'})
         if not origins or any(not obj.selected_by for obj in origins):
-            raise ValueError('No selection witness for referenced object')
+            raise RuleViolation(
+                'No selection witness for referenced object',
+                code='selection-witness',
+                expected='Each from must identify a selected object or an earlier result that retains its selection.',
+                observed=(
+                    f'from={ref.origin!r}, role={ref.role!r}, via={ref.via!r}, '
+                    f'selection counts per object={[len(obj.selected_by) for obj in origins]!r}'
+                ),
+            )
         return tuple(dict.fromkeys(key for obj in origins for key in obj.selected_by))
 
     def project_group(self, ability: ac.Ability, effect: ev.Effect) -> ev.Effect:
@@ -504,7 +604,7 @@ class Scope:
             # The trigger checks ownership on the incoming permanent. There
             # is no target receipt and the player is not that permanent.
             return None
-        selectors = self.selectors(ref.model_copy(update={'via': None}))
+        selectors = self.selectors(ref, player_link=True)
         removed = [key in moved for key in selectors]
         if any(removed) != all(removed) or (ref.via == 'controller-before-move' and not all(removed)):
             raise ValueError('Missing or ambiguous participant before a move')

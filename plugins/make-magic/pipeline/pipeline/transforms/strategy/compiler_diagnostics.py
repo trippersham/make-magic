@@ -1,0 +1,56 @@
+"""Compiler feedback is separate from the model-authored unsupported declarations.
+
+Pointers address the submitted JSON (RFC 6901). Lines are one-based Oracle
+citations. Derivation can combine declarations, so a line alone cannot
+identify the failed operand.
+"""
+
+from dataclasses import dataclass
+from typing import Literal
+
+
+class AuthorOmission(ValueError):
+    """An explicit model-authored omission, never an independent compiler finding."""
+
+
+class RuleViolation(ValueError):
+    """Attach the failed predicate without changing existing rejection semantics."""
+
+    def __init__(self, reason: str, *, code: str, expected: str, observed: str) -> None:
+        super().__init__(reason)
+        self.code = code
+        self.expected = expected
+        self.observed = observed
+
+
+@dataclass(frozen=True, slots=True)
+class Diagnostic:
+    """A typed explanation of evidence that the compiler could not establish."""
+
+    code: str
+    line: int
+    pointer: str | None
+    reason: str
+    expected: str
+    observed: str
+    source: Literal['compiler', 'author'] = 'compiler'
+
+
+def describe(
+    line: int,
+    pointer: str | None,
+    reason: str,
+    *,
+    error: ValueError | None = None,
+    code: str = 'invalid-declaration',
+    expected: str = '',
+    observed: str = '',
+) -> Diagnostic:
+    """Preserve a validator's operands through a trigger or route wrapper."""
+    if isinstance(error, AuthorOmission):
+        return Diagnostic('declared-unavailable', line, pointer, reason, '', '', 'author')
+    if error is not None:
+        violation = error if isinstance(error, RuleViolation) else error.__cause__
+        if isinstance(violation, RuleViolation):
+            code, expected, observed = violation.code, violation.expected, violation.observed
+    return Diagnostic(code, line, pointer, reason, expected, observed)

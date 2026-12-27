@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.casting_costs import mana_symbols
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.result_references import ResultName
 
 if TYPE_CHECKING:
@@ -79,7 +80,12 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         raise ValueError('Price result must belong to its owning ability')
     if isinstance(rule, AlternativeManaPayment):
         if not isinstance(ability, ac.StaticAbility):
-            raise ValueError('An alternative price is a static casting option')
+            raise RuleViolation(
+                'An alternative price is a static casting option',
+                code='alternative-price-owner',
+                expected='The optional payment and its alternative-mana-payment provision share a static ability.',
+                observed=f'kind={ability.kind}, payment={rule.payment!r}',
+            )
         payments = [payment for payment in ability.payments if payment.id == rule.payment]
         if len(payments) != 1 or not payments[0].optional:
             raise ValueError('Alternative price must reference one existing optional payment')
@@ -103,7 +109,15 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             raise ValueError('The blitz modifier uses the payer commander-cast history')
     else:
         if not isinstance(ability, ac.StaticAbility) or rule.grant.role is not None:
-            raise ValueError('Starting price must reference its granted keyword result')
+            raise RuleViolation(
+                'Starting price must reference its granted keyword result',
+                code='granted-price-reference',
+                expected=(
+                    'kind=static. provision.grant.from names one earlier ability-granted result_id with '
+                    'granted_keyword=blitz on this declaration, provision.grant.role=null, provision.grant.via=null.'
+                ),
+                observed=f'kind={ability.kind}, provision.grant={rule.grant.model_dump_json()}',
+            )
         grants = [result for result in ability.effects[:index] if result.result_id == rule.grant.origin]
         if len(grants) != 1 or not isinstance(grants[0], ev.GrantResult) or grants[0].granted_keyword != 'blitz':
             raise ValueError('Starting price needs one earlier blitz grant on this declaration')

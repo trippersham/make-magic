@@ -11,6 +11,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import _DAMAGE, Scope, Supply
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
 from pipeline.transforms.strategy.participant_assignments import (
     AssignmentResult as AssignmentResult,
@@ -53,7 +54,18 @@ def population_slot(action: ac.Ability, size: ev.CollectionSize) -> p.NamedParti
                 and slot.eligible.controller == 'you'
             ):
                 return slot
-    raise ValueError('A population needs an exhaustive controlled battlefield collection')
+    targets = action.targets if isinstance(action, ac.Selecting) else []
+    matches = [s.model_dump(by_alias=True) for s in targets if s.id == name]
+    raise RuleViolation(
+        'A population needs an exhaustive controlled battlefield collection',
+        code='population-collection',
+        expected=(
+            'members.from must name one local each selection without targeting, grouping or exclusions. '
+            'Use one battlefield object filter with controller=you, destination=null and snapshot=resolution '
+            'unless the ability is static.'
+        ),
+        observed=f'kind={action.kind!r}, members.from={name!r}, ids={[s.id for s in targets]}, matching={matches}',
+    )
 
 
 def attached_population(action: ac.Ability, effect: ev.Effect, slot: p.NamedParticipant, card: dict, line: str) -> None:
@@ -144,7 +156,7 @@ def count_references(slot: p.Declaration) -> tuple[p.CountReference, ...]:
 
 
 def selection_slots(
-    slot: p.Declaration, options: list[Supply], scope: Scope, line: int, gap: Callable[[int, str], None]
+    slot: p.Declaration, options: list[Supply], scope: Scope, line: int, gap: Callable[[int, RuleViolation], None]
 ) -> list[Supply]:
     """Keep each alternative once. An exclusion can only cite an earlier slot on this route.
 
@@ -172,7 +184,15 @@ def selection_slots(
     for name in slot.distinct_from:
         if name == 'self':
             if any(option.kind != 'object' for option in options):
-                gap(line, f'Cannot apply a self exclusion to a mixed selection {slot.id}')
+                gap(
+                    line,
+                    RuleViolation(
+                        f'Cannot apply a self exclusion to a mixed selection {slot.id}',
+                        code='selection-self-exclusion',
+                        expected="A distinct_from entry of 'self' requires only object options.",
+                        observed=f'slot={slot.id!r}, excluded={name!r}, kinds={[o.kind for o in options]}',
+                    ),
+                )
                 return []
             continue
         previous = scope.names.get(name)
@@ -185,17 +205,50 @@ def selection_slots(
                     # Both ports bind the observed participant in the Event's object slot.
                     exclude_trigger = True
                     continue
-            gap(line, 'The exclusion requires one matching object subject or player damage recipient')
+            gap(
+                line,
+                RuleViolation(
+                    'The exclusion requires one matching object subject or player damage recipient',
+                    code='selection-trigger-exclusion',
+                    expected=(
+                        "For 'trigger' in distinct_from, every option must match the sole trigger participant, "
+                        'an object subject or a player recipient of damage.'
+                    ),
+                    observed=(
+                        f'slot={slot.id!r}, kinds={[o.kind for o in options]}, '
+                        f'trigger (kind, role, event)={[(s.kind, s.role, s.event) for s in previous or []]}'
+                    ),
+                ),
+            )
             return []
         if not previous or any(not s.selection or (s.mode and s.mode != slot.mode) for s in previous):
-            gap(line, f'Unavailable earlier selection {name} for {slot.id}')
+            gap(
+                line,
+                RuleViolation(
+                    f'Unavailable earlier selection {name} for {slot.id}',
+                    code='selection-unavailable',
+                    expected='A distinct_from name must select an earlier slot shared across modes or in this mode.',
+                    observed=(
+                        f'slot={slot.id!r}, mode={slot.mode!r}, excluded={name!r}, '
+                        f'prior (selection, mode)={[(s.selection, s.mode) for s in previous or []]}'
+                    ),
+                ),
+            )
             return []
         earlier[name] = previous
 
     supplies = []
     for i, option in enumerate(options):
         if option in options[:i]:
-            gap(line, f'Duplicate alternative on selection {slot.id}')
+            gap(
+                line,
+                RuleViolation(
+                    f'Duplicate alternative on selection {slot.id}',
+                    code='duplicate-alternative',
+                    expected='Each one_of alternative must supply a distinct option.',
+                    observed=f'slot={slot.id!r}, one_of[{i}] matches one_of[{options.index(option)}] ({option.kind})',
+                ),
+            )
             continue
         if option.kind == 'player' and option.fields['guards']:
             # A referenced destination belongs to this trigger alone. A player
@@ -210,7 +263,19 @@ def selection_slots(
                 and trigger[0].event in ('creature-attacks', 'player-is-attacked')
                 and option.fields['guards'] == [attack_destination_guard()]
             ):
-                raise ValueError('Unsupported player selection guards')
+                raise RuleViolation(
+                    'Unsupported player selection guards',
+                    code='guarded-player-selection',
+                    expected=(
+                        'One named, non-targeting each player option without grouping or exclusions. '
+                        'One creature-attacks or player-is-attacked trigger. The only guard must bind '
+                        'attack_target to $trigger_destination on the object at resolution.'
+                    ),
+                    observed=(
+                        f'slot={slot.model_dump(by_alias=True)}, options={len(options)}, '
+                        f'triggers={[t.event for t in trigger]}'
+                    ),
+                )
         exclusions = [
             Guard(bind={'object': {'ne': f'$selection_{name}'}})
             for name, previous in earlier.items()
@@ -233,7 +298,18 @@ def selection_slots(
             fields = {**option.fields, 'guards': [*option.fields['guards'], Guard(predicates=[identity])]}
             option = replace(option, fields=fields)
         if exclusions:
-            gap(line, f'Selection {slot.id} requires a distinct assignment to another target')
+            gap(
+                line,
+                RuleViolation(
+                    f'Selection {slot.id} requires a distinct assignment to another target',
+                    code='joint-assignment-required',
+                    expected=(
+                        'Preserve the existing distinct_from constraint. Only a joint assignment can verify '
+                        'that the selected participants are distinct.'
+                    ),
+                    observed=f'slot={slot.id!r}, distinct_from={slot.distinct_from}, kinds={[o.kind for o in options]}',
+                ),
+            )
             fields = {**option.fields, 'guards': [*option.fields['guards'], *exclusions]}
             option = replace(option, fields=fields)
         supplies.append(option)

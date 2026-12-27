@@ -27,6 +27,7 @@ from pipeline.transforms.strategy.ability_participants import (
     Side,
     Text,
 )
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.payment_expressions import AdditionalPayment
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
@@ -202,7 +203,12 @@ class Keyword(Citation):
         standalone on the cited line. Mention in an ability or reminder fails.
         """
         if self.requires or self.conditions:
-            raise ValueError('Unsupported restriction on a standalone keyword')
+            raise RuleViolation(
+                'Unsupported restriction on a standalone keyword',
+                code='keyword-scope',
+                expected='A standalone keyword declaration has empty requires and conditions.',
+                observed=f'{len(self.requires)} requirements and {len(self.conditions)} conditions.',
+            )
         return self.printed_use()
 
     def printed_use(self) -> keyword_rules.KeywordUse:

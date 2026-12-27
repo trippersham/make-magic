@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.provision_exile import CastOffer
 from pipeline.transforms.strategy.result_references import ResultName
@@ -96,7 +97,16 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     if not ability.id:
         raise ValueError('A linked mana producer requires an action identity')
     if not isinstance(rule.mana.origin, str) or rule.mana.role not in (None, 'subject') or rule.mana.via is not None:
-        raise ValueError('The mana receipt must identify one direct result')
+        raise RuleViolation(
+            'The mana receipt must identify one direct result',
+            code='mana-receipt-reference',
+            expected=(
+                'provision.mana.from names one earlier mana-produced result_id in this activation, '
+                'provision.mana.role=null or subject, provision.mana.via=null. '
+                'after[0].from names the same result with after[0].role=action.'
+            ),
+            observed=f'provision.mana={rule.mana.model_dump_json()}',
+        )
     prior = [e for e in ability.effects[:index] if e.result_id == rule.mana.origin]
     if len(prior) != 1 or not isinstance(prior[0], ev.ManaResult):
         raise ValueError('The receipt must name one earlier local mana output')
@@ -117,7 +127,15 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     ):
         raise ValueError('The mana output must belong to this holder')
     if rule.spell.controller != 'you' or rule.spell.zone != 'stack' or rule.spell.guards:
-        raise ValueError('The paid spell needs its caster and stack snapshot without unsupported guards')
+        raise RuleViolation(
+            'The paid spell needs its caster and stack snapshot without unsupported guards',
+            code='paid-spell-snapshot',
+            expected='provision.spell.controller=you, provision.spell.zone=stack, provision.spell.guards=[]',
+            observed=(
+                f'provision.spell.controller={rule.spell.controller}, provision.spell.zone={rule.spell.zone}, '
+                f'provision.spell.guards count={len(rule.spell.guards)}'
+            ),
+        )
     compile_fragment(rule.spell.fragment)
 
 
