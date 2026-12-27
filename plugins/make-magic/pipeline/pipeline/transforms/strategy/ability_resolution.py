@@ -315,6 +315,30 @@ def selector(supply: Supply) -> Endpoint:
     return Endpoint(event='became-target', **fields)
 
 
+def player_group(ability: ac.Ability, effect: ev.Effect) -> p.Player | None:
+    """Identify the player domain of this result, independently of other results on the action."""
+    if not isinstance(ability, ac.Selecting):
+        return None
+    if isinstance(effect, ev.TokenResult) and isinstance(effect.subject, p.LinkedToken):
+        ref = effect.subject.controller
+    elif isinstance(effect, ev.CountedResult) and isinstance(effect.subject, p.Ref):
+        ref = effect.subject
+    else:
+        return None
+    if ref.via or ref.role not in (None, 'subject') or not isinstance(ref.origin, str):
+        return None
+    for slot in ability.targets:
+        if (
+            isinstance(slot, p.NamedParticipant)
+            and slot.id == ref.origin
+            and isinstance(slot.eligible, p.Player)
+            and slot.count.kind == 'each'
+            and not (slot.targeting or slot.distinct_from or slot.group_by)
+        ):
+            return slot.eligible
+    return None
+
+
 class PlayerLink(p.Closed):
     """A player derived from a witnessed object, distinct from the object of this result."""
 
@@ -401,6 +425,28 @@ class Scope:
         if not origins or any(not obj.selected_by for obj in origins):
             raise ValueError('No selection witness for referenced object')
         return tuple(dict.fromkeys(key for obj in origins for key in obj.selected_by))
+
+    def project_group(self, ability: ac.Ability, effect: ev.Effect) -> ev.Effect:
+        """Bind a side for each selected player. The declaration retains the membership test.
+
+        A creation selects a new object. Only its controller comes from the
+        group. Applying a player guard to that object would test the token.
+        """
+        group = player_group(ability, effect)
+        if group is None:
+            return effect
+        if isinstance(effect, ev.TokenResult) and isinstance(effect.subject, p.LinkedToken):
+            player = self.single(effect.subject.controller, {'player'})
+            if not player.selection:
+                raise ValueError('A token creator needs an admitted player selection')
+            obj = p.Object.model_validate({**effect.subject.model_dump(), 'controller': player.fields['actor']})
+            return effect.model_copy(update={'subject': obj})
+        if isinstance(effect, ev.CountedResult) and group.guards:
+            player = self.single(effect.subject, {'player'})
+            if not player.selection:
+                raise ValueError('A group reward needs an admitted player selection')
+            return effect.model_copy(update={'subject': group.model_copy(update={'guards': []})})
+        return effect
 
     def player_link(self, effect: ev.Effect, moved: set[str]) -> PlayerLink | None:
         """Project the same selected participant for a player Event or a creation route."""

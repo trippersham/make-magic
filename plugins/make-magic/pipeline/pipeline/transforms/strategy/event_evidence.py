@@ -231,7 +231,17 @@ class Observation:
             self.cause,
             self.action,
             self.trigger.context() if self.trigger else None,
+            event=self.event,
         )
+
+    def _dealer_facts(self, facts: dict) -> dict:
+        """Resolve local source characteristics on the dealer alone, never on the holder."""
+        dealer = facts.get('dealer')
+        if not isinstance(dealer, str) or not dealer.strip():
+            return {**facts, 'controller': None, 'commander': None}
+        role = self.objects.get(dealer, {}).get('role')
+        commander = role == 'commander' if role in ('main', 'commander') else facts.get('dealer_commander')
+        return {**facts, 'controller': facts.get('dealer_controller'), 'commander': commander}
 
     def check(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
         """Return True only when all predicates hold on the same subject."""
@@ -242,6 +252,13 @@ class Observation:
 
         facts = {**self.facts, 'listener': holder}
         if producer and self.event == 'damage-dealt':
+            # Only the incoming occurrence can supply a referenced dealer.
+            if any(g.bind.get('dealer') == '$trigger_dealer' for g in port.guards):
+                if self.trigger and self.action and self.trigger.action and self.trigger.action != self.action:
+                    return False
+                dealer = self.trigger.facts.get('dealer') if self.trigger else None
+                facts['trigger_dealer'] = dealer if isinstance(dealer, str) else None
+                facts['trigger_event'] = self.trigger.event if self.trigger else None
             # An effect that deals damage never produces the combat damage Event (CR 120.2).
             if facts.get('combat') is True:
                 return False
@@ -313,6 +330,15 @@ class Observation:
             self.cause,
             self.action,
             self.trigger.context() if self.trigger else None,
+            event=self.event,
         )
-        results.extend(guard.check(facts, self.objects, self.resolution, context=context) for guard in port.guards)
+        for guard in port.guards:
+            bound = facts
+            if (
+                guard.slot == 'dealer'
+                and self.event in ('damage-dealt', 'combat-damage-dealt')
+                and ('commander' in guard.bind or 'controller' in guard.bind)
+            ):
+                bound = self._dealer_facts(facts)
+            results.append(guard.check(bound, self.objects, self.resolution, context=context))
         return conjunction(results)

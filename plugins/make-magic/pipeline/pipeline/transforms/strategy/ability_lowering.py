@@ -311,6 +311,12 @@ def _found_controller(actor: str, guards: list[Guard], text: str) -> str:
 
 def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, guards: list[Guard]) -> tuple[str, ...]:
     role = 'dealer' if isinstance(value, ev.DamageResult) else 'attachment'
+    if isinstance(value, ev.DamageResult) and isinstance(value.source, p.Ref) and scope.damage_source(value.source):
+        # The trigger supplies the dealer. Its primary participant is still the victim.
+        event = scope.names['trigger'][0].event
+        assert event is not None
+        guards.append(Guard(slot='dealer', bind={'dealer': '$trigger_dealer', 'trigger_event': event}))
+        return ()
     source = scope.single(value.source, {'object', 'spell'})
     if source.fields['subject'] == 'self':
         guards.append(Guard(bind={role: '$source'}))

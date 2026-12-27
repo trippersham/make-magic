@@ -33,6 +33,7 @@ from pipeline.transforms.strategy.ability_resolution import (
     Scope,
     Supply,
     participant,
+    player_group,
     qualified_trigger,
     route_scope,
     selector,
@@ -97,6 +98,13 @@ class Receipt(p.Closed):
     player_link: PlayerLink | None = None
     dealer_from: tuple[str, ...] = ()
 
+    def needs_player_assignment(self, ability: ac.Ability) -> bool:
+        """Traversal has no proposed group. Only participants() can prove guarded membership."""
+        if self.effect is None:
+            return False
+        group = player_group(ability, ability.effects[self.effect])
+        return bool(group and group.guards)
+
 
 def target_relative(evidence: dict[str, Receipt], branch: str, references: tuple[str, ...]) -> bool:
     """A side derived from a target is relative to the caster.
@@ -143,9 +151,11 @@ class ResolvedCard(p.Closed):
             owner = self.evidence.get(f'instruction-{action}-effect-1')
         if owner is None:  # Shared keyword expansion has its own rule citation.
             return bound
+        ability = self.declaration.abilities[owner.ability]
         return replace(
             bound,
-            declaration=self.declaration.abilities[owner.ability],
+            declaration=ability,
+            unresolved_actor=bound.unresolved_actor or bool(receipt and receipt.needs_player_assignment(ability)),
             payment_evidence=owner.bindings if not receipt else None,
             route_index=owner.route,
             result_index=receipt.effect if receipt else None,
@@ -1065,7 +1075,7 @@ class Routes(ABC):
                     effect, links = Effect(output=None, **extras), ()
                 else:
                     effect, links = lower(
-                        value,
+                        assignment.project_group(a, value),
                         assignment,
                         extras,
                         self.tokens,

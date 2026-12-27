@@ -117,6 +117,7 @@ class PredicateContext:
     cause: SourceAbilityId | None = None
     action: SourceAbilityId | None = None
     trigger: PredicateContext | None = None
+    event: str | None = None
 
 
 def _binding(origin: ObjectSource, context: PredicateContext) -> tuple[str, PredicateContext | None]:

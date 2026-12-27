@@ -20,6 +20,7 @@ from pipeline.transforms.strategy.cel_predicates import compare_values, covers, 
 from pipeline.transforms.strategy.cel_predicates import conjunction as _all
 from pipeline.transforms.strategy.cel_predicates import disjunction as _any
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
+from pipeline.transforms.strategy.player_bindings import attacking, trigger_player
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 if TYPE_CHECKING:
@@ -97,6 +98,8 @@ def _eligible(
         return False
     if not member.identity:
         return None
+    if isinstance(option, (p.Player, p.PlayerSelection)):
+        return _side(option.player, member.identity, actor)
     facts = {**(context.facts if context else {}), **member.facts, 'object': member.identity}
     # Exact identities belong to the occurrence, independent of printed card position.
     facts.update(object_controller=member.controller, object_owner=member.owner)
@@ -126,40 +129,35 @@ def _eligible(
         context.trigger if context else None,
     )
     tests: list[bool | None] = []
-    if isinstance(option, (p.Player, p.PlayerSelection)):
-        tests.append(_side(option.player, member.identity, actor))
-    else:
-        controller = option.controller
-        if isinstance(controller, p.Ref):
-            trigger = context.trigger if context else None
-            if controller.origin == 'trigger' and controller.role == 'destination' and not controller.via and trigger:
-                tests.append(compare_values('eq', member.controller, trigger.facts.get('attack_target')))
-                tests.append(compare_values('eq', trigger.facts.get('attack_target_kind'), 'player'))
-            elif isinstance(controller.origin, str) and controller.origin in assignments:
-                choices = assignments[controller.origin]
-                tests.append(
-                    _any(
-                        [
-                            compare_values('eq', member.controller, player.identity)
-                            if player.kind == 'player'
-                            else False
-                            for player in choices
-                        ]
-                    )
+    controller = option.controller
+    if isinstance(controller, p.Ref):
+        trigger = context.trigger if context else None
+        if controller.origin == 'trigger' and controller.role == 'destination' and not controller.via and trigger:
+            tests.append(compare_values('eq', member.controller, trigger.facts.get('attack_target')))
+            tests.append(compare_values('eq', trigger.facts.get('attack_target_kind'), 'player'))
+        elif isinstance(controller.origin, str) and controller.origin in assignments:
+            choices = assignments[controller.origin]
+            tests.append(
+                _any(
+                    [
+                        compare_values('eq', member.controller, player.identity) if player.kind == 'player' else False
+                        for player in choices
+                    ]
                 )
-            else:
-                tests.append(None)
+            )
         else:
-            tests.append(_side(controller, member.controller, actor))
-        fragment = object_fragment(option.fragment) if member.kind == 'object' else option.fragment
-        snapshot = resolution if getattr(option, 'snapshot', 'objects') == 'resolution' else objects
-        tests.append(compile_fragment(fragment)(snapshot.get(member.identity, {})))
-        zone = getattr(option, 'zone', None)
-        if zone is not None:
-            tests.append(None if member.zone is None else member.zone == zone)
-        token = getattr(option, 'token', None)
-        if token is not None:
-            tests.append(None if member.token is None else member.token is token)
+            tests.append(None)
+    else:
+        tests.append(_side(controller, member.controller, actor))
+    fragment = object_fragment(option.fragment) if member.kind == 'object' else option.fragment
+    snapshot = resolution if getattr(option, 'snapshot', 'objects') == 'resolution' else objects
+    tests.append(compile_fragment(fragment)(snapshot.get(member.identity, {})))
+    zone = getattr(option, 'zone', None)
+    if zone is not None:
+        tests.append(None if member.zone is None else member.zone == zone)
+    token = getattr(option, 'token', None)
+    if token is not None:
+        tests.append(None if member.token is None else member.token is token)
     tests.extend(g.as_guard().check(facts, objects, resolution, context=bound) for g in option.guards)
     return _all(tests)
 
@@ -379,6 +377,7 @@ def evaluate_participants(
     assignments: Mapping[str, tuple[Member, ...]],
     *,
     pools: Mapping[str, CandidatePool] | None = None,
+    attackers: CandidatePool | None = None,
     scalars: Mapping[tuple[str, str], int] | None = None,
     uses: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
     actor: str | None = None,
@@ -389,6 +388,8 @@ def evaluate_participants(
     Scalar keys are (announcement|result, supplier). Uses are (zero-based result
     index, role) -> occurrence identities. A supplied use must preserve the named
     binding; it may select members of a declared group but cannot replace them.
+    Attackers are proposed occurrences at resolution. One attacker must
+    supply both the selected controller and the triggering player destination.
     Missing assignments remain unknown. Unknown or out-of-scope names are errors.
     This result describes the participant constraints, not complete effect legality.
     """
@@ -405,6 +406,17 @@ def evaluate_participants(
     results: dict[str, bool | None] = {}
     reasons: list[str] = []
     pools, scalars = pools or {}, scalars or {}
+
+    def eligible(member: Member, slot: p.NamedParticipant, player: str | None) -> bool | None:
+        """Use the same trigger binding for proposals and for the pool counted by each."""
+        allowed = _any(_eligible(graph, edge, o, member, assignments, actor, context) for o in slot.options)
+        if isinstance(slot.eligible, p.Player):
+            if 'trigger' in slot.distinct_from:
+                return _all((allowed, compare_values('ne', member.identity, player)))
+            if slot.eligible.guards:
+                return _all((allowed, attacking(member.identity, player, attackers)))
+        return allowed
+
     for name, decl in slots.items():
         selected = assignments.get(name)
         if selected is None:
@@ -413,17 +425,19 @@ def evaluate_participants(
             continue
         ids = [m.identity for m in selected]
         tests: list[bool | None] = [None if None in ids else len(set(ids)) == len(ids)]
-        tests.extend(
-            _any([_eligible(graph, edge, o, m, assignments, actor, context) for o in decl.options]) for m in selected
-        )
+        player = None
+        if isinstance(decl.eligible, p.Player) and ('trigger' in decl.distinct_from or decl.eligible.guards):
+            exclude_victim = 'trigger' in decl.distinct_from
+            valid, player = trigger_player(edge, context, damage=exclude_victim)
+            tests.append(valid)
+            if exclude_victim and edge.trigger:
+                tests.append(_side(edge.trigger.actor, player, actor))
+        tests.extend(eligible(m, decl, player) for m in selected)
         pool = pools.get(name)
         # An exhaustive candidate pool must itself have established eligibility.
         # Ineligible or unknown members cannot prove absence or a known zero.
         if pool:
-            statuses = [
-                (m, _any([_eligible(graph, edge, o, m, assignments, actor, context) for o in decl.options]))
-                for m in pool.members
-            ]
+            statuses = [(m, eligible(m, decl, player)) for m in pool.members]
             pool = replace(
                 pool,
                 members=tuple(m for m, ok in statuses if ok is True),
@@ -461,6 +475,8 @@ def evaluate_participants(
         for other in decl.distinct_from:
             if other == 'self':
                 tests.extend(compare_values('ne', m.identity, edge.object_id) for m in selected)
+            elif other == 'trigger' and isinstance(decl.eligible, p.Player):
+                continue
             elif other == 'trigger' and edge.trigger:
                 observed = context.trigger.facts.get('object') if context and context.trigger else None
                 tests.extend(compare_values('ne', m.identity, observed) for m in selected)
@@ -481,12 +497,19 @@ def evaluate_participants(
         result = action.effects[ordinal]
         if result.mode not in (None, edge.mode):
             raise ValueError('Participant use crosses modes')
-        ref = getattr(result, role, None)
+        if role == 'controller' and isinstance(result, ev.TokenResult) and isinstance(result.subject, p.LinkedToken):
+            ref = result.subject.controller
+        else:
+            ref = getattr(result, role, None)
         if not isinstance(ref, p.Ref):
             raise ValueError('The result role has no participant reference')
         if ref.via or not isinstance(ref.origin, str) or ref.origin not in slots:
             role_tests.append(None)
             continue
+        slot = slots[ref.origin]
+        if isinstance(slot.eligible, p.Player) and slot.count.kind == 'each':
+            # A result can project a subset of the group, but uses it once per player.
+            role_tests.append(len(set(proposed)) == len(proposed))
         selected = assignments.get(ref.origin)
         if selected is None:
             role_tests.append(None)

@@ -7,7 +7,7 @@ from typing import Any
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.ability_resolution import Scope, Supply
+from pipeline.transforms.strategy.ability_resolution import _DAMAGE, Scope, Supply
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch
 from pipeline.transforms.strategy.participant_assignments import (
@@ -22,6 +22,7 @@ from pipeline.transforms.strategy.participant_assignments import (
 from pipeline.transforms.strategy.participant_assignments import (
     evaluate_participants as evaluate_participants,
 )
+from pipeline.transforms.strategy.player_bindings import attack_destination_guard
 
 
 def slot_options(slot: p.Declaration) -> list:
@@ -83,16 +84,15 @@ def selection_slots(
             continue
         previous = scope.names.get(name)
         if name == 'trigger' and isinstance(slot, p.NamedParticipant):
-            if (
-                previous
-                and len(previous) == 1
-                and previous[0].kind == 'object'
-                and previous[0].role == 'subject'
-                and all(o.kind == 'object' for o in options)
-            ):
-                exclude_trigger = True
-                continue
-            gap(line, 'The exclusion requires one object trigger')
+            if previous and len(previous) == 1:
+                observed = previous[0]
+                subject = observed.kind == 'object' and observed.role == 'subject'
+                recipient = observed.kind == 'player' and observed.role == 'recipient' and observed.event in _DAMAGE
+                if (subject or recipient) and all(o.kind == observed.kind for o in options):
+                    # Both ports bind the observed participant in the Event's object slot.
+                    exclude_trigger = True
+                    continue
+            gap(line, 'The exclusion requires one matching object subject or player damage recipient')
             return []
         if not previous or any(not s.selection or (s.mode and s.mode != slot.mode) for s in previous):
             gap(line, f'Unavailable earlier selection {name} for {slot.id}')
@@ -105,7 +105,19 @@ def selection_slots(
             gap(line, f'Duplicate alternative on selection {slot.id}')
             continue
         if option.kind == 'player' and option.fields['guards']:
-            raise ValueError('Unsupported player selection guards')
+            # A referenced destination belongs to this trigger alone. A player
+            # selection has no card snapshot on which to run a generic filter.
+            trigger = scope.names.get('trigger', [])
+            if not (
+                isinstance(slot, p.NamedParticipant)
+                and slot.count.kind == 'each'
+                and not (slot.targeting or slot.group_by or slot.distinct_from)
+                and len(options) == 1
+                and len(trigger) == 1
+                and trigger[0].event == 'creature-attacks'
+                and option.fields['guards'] == [attack_destination_guard()]
+            ):
+                raise ValueError('Unsupported player selection guards')
         exclusions = [
             Guard(bind={'object': {'ne': f'$selection_{name}'}})
             for name, previous in earlier.items()

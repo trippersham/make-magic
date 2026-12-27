@@ -108,6 +108,41 @@ ordering and distinguish missing evidence from a failed evaluation.
 A CEL error must surface explicitly. Leave game frequency and likely
 choices to later analysis.
 
+### Players supplied by the triggering Event
+
+Derivation 34 keeps extraction version 22. Resolve a named player's
+restrictions against the incoming Event on that ability. The same
+conditions govern proposed members and the eligible pool for `each`.
+A player role can stay symbolic. No game roster is required.
+
+- On damage to a player, `distinct_from: ["trigger"]` excludes that
+  recipient. A damage source with `{"from":"trigger","role":"source","via":null}`
+  follows the original dealer, independently of the recipient and
+  ability holder. This link does not make the next hit combat damage.
+- For each player attacking the same defender, bind the group to the
+  attack's player destination. Use a non-targeting named player
+  declaration with count `each` and this eligibility guard.
+
+```json
+{
+  "slot": "object",
+  "fragment": "",
+  "snapshot": "resolution",
+  "mv_above": null,
+  "bind": [{"fact": "attack_target", "op": "eq", "value": "$trigger_destination"}]
+}
+```
+
+Supply resolution attackers to `graph.participants` as a candidate pool.
+One occurrence must bind both its controller and the original defender.
+Several qualifying attackers still give one membership per controller.
+An enchantment's attachment restriction belongs on the incoming trigger.
+A token creator references the selected player through the token's
+`controller` role. A draw references that player as its `subject`.
+The ordinary walk leaves a guarded reward unresolved when it lacks
+the assignment. This also applies to effects of that token and any
+proposed multiplier. A separate reward for the holder remains independent.
+
 ### Replacement on an occurrence
 
 A [replacement](../../pipeline/pipeline/transforms/strategy/replacement_rules.py)

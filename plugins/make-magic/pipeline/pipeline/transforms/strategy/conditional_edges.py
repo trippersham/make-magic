@@ -140,13 +140,29 @@ class Path:
             return ('token', self.support.key)
         return None
 
+    @property
+    def follows_dealer(self) -> bool:
+        return self.producer.event == 'damage-dealt' and any(
+            g.bind.get('dealer') == '$trigger_dealer' for g in self.producer.guards
+        )
+
     def continues_to(self, step: Path) -> bool:
-        """Preserve either the affected object or the targeting player across this branch."""
+        """Keep the required participants and their provenance across this branch."""
         if not replacement_rules.compatible(self.target, step.source):
             return False
         if self.prerequisite or step.prerequisite:
             return False
         if step.targeting_action is not None and step.targeting_action != self.source.key:
+            return False
+        if step.follows_dealer and (
+            self.target.key != step.source.key
+            or not self.linked
+            or self.linked.role != 'dealer'
+            or self.linked != step.linked
+            or not step.trigger_observation
+            or step.trigger_observation.event != self.event
+            or step.trigger_observation.cause != self.source.source_id
+        ):
             return False
         if step.inherited is not None and step.inherited != self.linked:
             return False
@@ -495,7 +511,12 @@ def _qualifies(
     occurrence = _occurrence(path, subject)
     linked = path.linked
     if linked and linked.object_id not in objects:
-        objects[linked.object_id] = cards[int(linked.object_id)]
+        if linked.object_id.isdecimal():
+            objects[linked.object_id] = cards[int(linked.object_id)]
+        elif path.trigger_observation and linked.object_id in path.trigger_observation.objects:
+            objects[linked.object_id] = path.trigger_observation.objects[linked.object_id]
+        else:
+            return None
 
     def witness(actor: str) -> bool | None:
         if path.source.needs_trigger_witness and (
@@ -755,6 +776,9 @@ def _qualifies(
         if result and observations is not None:
             # Entry establishes control, independently of the card's owner.
             normalized = dict(facts)
+            if out.event == 'damage-dealt' and out.subject == 'player':
+                # The static player domain cannot establish a victim's identity.
+                normalized['object'] = None
             if out.is_battlefield_entry or path.targeting:
                 normalized['object_controller'] = controlling
             observations.append(replace(observed, facts=normalized))
@@ -1141,6 +1165,7 @@ class CompiledGraph:
         assignments: Mapping[str, tuple[Member, ...]],
         *,
         pools: Mapping[str, CandidatePool] | None = None,
+        attackers: CandidatePool | None = None,
         scalars: Mapping[tuple[str, str], int] | None = None,
         uses: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
         actor: str | None = None,
@@ -1150,7 +1175,15 @@ class CompiledGraph:
         from pipeline.transforms.strategy.participant_assignments import evaluate_participants
 
         return evaluate_participants(
-            self, edge, assignments, pools=pools, scalars=scalars, uses=uses, actor=actor, context=context
+            self,
+            edge,
+            assignments,
+            pools=pools,
+            attackers=attackers,
+            scalars=scalars,
+            uses=uses,
+            actor=actor,
+            context=context,
         )
 
     @cached_property
@@ -1193,6 +1226,8 @@ class CompiledGraph:
         occurrence = replace(pending, cause=producer.source_id, facts={**pending.facts, 'source': producer.object_id})
         return conjunction(
             (
+                # The pending object's side cannot establish a missing participant assignment.
+                None if producer.unresolved_actor else True,
                 occurrence.check(producer.output, holder=producer.object_id, producer=True),
                 replacement_rules.enabled(producer, occurrence),
                 replacement_rules.match_modifier(modifier, occurrence),
@@ -1596,7 +1631,7 @@ def _traverse(
     # A later action can consume a token even if no card listens for its
     # creation. Prove those routes first, independent of deck ordering.
     pending: dict[AbilityKey, set[str]] = {
-        k: set() for k, a in makers.items() if a.trigger_from or a.player_link or a.after
+        k: set() for k, a in makers.items() if a.trigger_from or a.player_link or a.after or a.unresolved_actor
     }
     selections: dict[_ResultKey, _Receipt | None] = {
         _result_key(a, branch): None for a in abilities for branch in (*a.from_results, *a.dealer_from, *a.after)
@@ -2084,6 +2119,60 @@ def _candidates(
                             yield bound, subject
 
 
+def _follow_dealers(
+    paths: list[Path],
+    unresolved: list[Path],
+    cards: list[dict],
+    subjects: dict[AbilityKey, dict],
+    observed: Observation | None,
+    rules: AttachmentRules,
+    receipts: _Receipts,
+) -> list[Path]:
+    """Carry the incoming dealer and its evidence independently of the new victim."""
+    follow: dict[AbilityKey, list[Path]] = defaultdict(list)
+    for step in unresolved:
+        if step.follows_dealer:
+            follow[step.source.key].append(step)
+    if not follow:
+        return unresolved
+
+    pending_dealers: list[Path] = []
+    supplied = set()
+    # Each new hit may supply another trigger. Reuse each assignment once
+    # so a cycle can neither start itself nor expand without bound.
+    for hit in paths:
+        if hit.target.key not in follow or not hit.linked or hit.linked.role != 'dealer':
+            continue
+        key = (hit.target.key, hit.source.key, hit.linked, hit.participant)
+        if key in supplied:
+            continue
+        subject = _path_subject(hit, cards, subjects)
+        if subject is None:
+            continue
+        occurrences: list[Observation] = []
+        _qualifies(hit, subject, cards, subjects, observed, rules, receipts=receipts, observations=occurrences)
+        if not occurrences:
+            continue
+        supplied.add(key)
+        for path in follow[hit.target.key]:
+            candidate = _path_subject(path, cards, subjects)
+            if candidate is None:
+                pending_dealers.append(path)
+                continue
+            for occurrence in occurrences:
+                step = replace(path, linked=hit.linked, trigger_observation=occurrence)
+                if not hit.continues_to(step):
+                    continue
+                evidence = []
+                result = _qualifies(step, candidate, cards, subjects, observed, rules, evidence, receipts)
+                if result is True:
+                    paths.append(_with_routes(step, evidence))
+                elif result is None:
+                    pending_dealers.append(step)
+    matched = {key[0] for key in supplied}
+    return [p for p in unresolved if not p.follows_dealer or p.source.key not in matched] + pending_dealers
+
+
 def _follow_participants(
     paths: list[Path],
     unresolved: list[Path],
@@ -2096,6 +2185,7 @@ def _follow_participants(
     """Admit follow-ups that require the particular dealer or attachment of their trigger."""
     if not any(p.linked for p in paths):
         return unresolved
+    unresolved = _follow_dealers(paths, unresolved, cards, subjects, observed, rules, receipts)
     incoming: dict[AbilityKey, set[Participant]] = defaultdict(set)
     for path in paths:
         if path.linked:

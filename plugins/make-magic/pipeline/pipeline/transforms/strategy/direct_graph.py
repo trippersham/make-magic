@@ -640,6 +640,7 @@ class _Graph(Routes):
                 edge = replace(
                     edge,
                     result_index=receipt.effect,
+                    unresolved_actor=receipt.needs_player_assignment(ability),
                     after=receipt.after,
                     after_filters=receipt.after_filters,
                     selection_id=receipt.slot,

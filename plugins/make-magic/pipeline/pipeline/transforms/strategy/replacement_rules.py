@@ -465,6 +465,7 @@ def apply_modifier(
         not evidence
         or not isinstance(evidence.declaration.replace, TokenMultiplier)
         or modifier.key in applied
+        or producer.unresolved_actor
         or not producer.output
         or producer.output.event != observation.event
         or observation.check(producer.output, holder=producer.object_id, producer=True) is not True
