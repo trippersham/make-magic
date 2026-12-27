@@ -36,6 +36,7 @@ class Supply:
     # A result alias changes the zone, never the identity of the original selection.
     selected_by: tuple[str, ...] = ()
     single_target: bool = False
+    single_selection: bool = False
 
     def transferred(self, event: str) -> dict[str, Any]:
         """Check the previous object through its receipt before assigning a new controller."""

@@ -10,6 +10,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import _DAMAGE, Scope, Supply
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch
+from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
 from pipeline.transforms.strategy.participant_assignments import (
     AssignmentResult as AssignmentResult,
 )
@@ -27,19 +28,23 @@ from pipeline.transforms.strategy.player_bindings import attack_destination_guar
 
 def slot_options(slot: p.Declaration) -> list:
     """Read both archived slots and the single provider declaration shape."""
-    return slot.options if isinstance(slot, (p.NamedParticipant, p.Alternatives)) else [slot]
+    return slot.options if isinstance(slot, (p.NamedParticipant, p.LibraryParticipant, p.Alternatives)) else [slot]
 
 
 def is_targeting(slot: p.Declaration) -> bool:
     """Only archived target slots imply targeting without an explicit operation flag."""
-    return slot.targeting if isinstance(slot, p.NamedParticipant) else True
+    return slot.targeting if isinstance(slot, p.NamedSlot) else True
 
 
 def slot_bounds(slot: p.Declaration) -> tuple[int | None, int | None]:
     """Return known bounds without guessing a value for a reference or unrestricted choice."""
-    if not isinstance(slot, p.NamedParticipant):
+    if not isinstance(slot, p.NamedSlot):
         return slot.minimum, slot.maximum
     count = slot.count
+    if isinstance(count, p.LibraryCount):
+        # Empty libraries are possible. Each-player bounds apply per owner,
+        # not to the combined assignment, and through counts have no fixed cap.
+        return 0, count.top if isinstance(count.top, int) and count.owner != 'each-player' else None
     if isinstance(count, p.CountRange):
         return count.minimum, count.maximum
     if isinstance(count, p.PossibleCount):
@@ -52,7 +57,7 @@ def slot_bounds(slot: p.Declaration) -> tuple[int | None, int | None]:
 
 def count_references(slot: p.Declaration) -> tuple[p.CountReference, ...]:
     """Keep each named bound visible for deterministic source and scope admission."""
-    if not isinstance(slot, p.NamedParticipant):
+    if not isinstance(slot, p.NamedSlot):
         return ()
     count = slot.count
     value = (
@@ -74,6 +79,21 @@ def selection_slots(
     slots. Keep the comparison unresolved in that case, including on uses
     of the selected participant, and expose the limitation to the caller.
     """
+    if isinstance(slot, p.LibraryParticipant):
+        if isinstance(slot.count.top, p.LibraryThrough):
+            if not slot.count.top.through.strip():
+                raise ValueError('A library stop requires a nonempty card predicate')
+            compile_fragment(object_fragment(slot.count.top.through))
+        owner = slot.count.owner
+        if isinstance(owner, p.LibraryOwner):
+            # Resolve the object before applying its controller relationship.
+            # Its later move is independent of selecting from that library.
+            reference = p.DirectRef.model_validate({'from': owner.origin, 'role': None, 'via': None})
+            prior = replace(scope, mode=slot.mode).resolve(reference, {'object'})
+            if len(prior) != 1 or not (
+                prior[0].selection and prior[0].single_selection and prior[0].fields.get('origin') == 'battlefield'
+            ):
+                raise ValueError('Library owner requires an earlier single battlefield object selection')
     earlier = {}
     exclude_trigger = False
     for name in slot.distinct_from:
@@ -83,7 +103,7 @@ def selection_slots(
                 return []
             continue
         previous = scope.names.get(name)
-        if name == 'trigger' and isinstance(slot, p.NamedParticipant):
+        if name == 'trigger' and isinstance(slot, p.NamedSlot):
             if previous and len(previous) == 1:
                 observed = previous[0]
                 subject = observed.kind == 'object' and observed.role == 'subject'
@@ -109,7 +129,7 @@ def selection_slots(
             # selection has no card snapshot on which to run a generic filter.
             trigger = scope.names.get('trigger', [])
             if not (
-                isinstance(slot, p.NamedParticipant)
+                isinstance(slot, p.NamedSlot)
                 and slot.count.kind == 'each'
                 and not (slot.targeting or slot.group_by or slot.distinct_from)
                 and len(options) == 1
@@ -153,7 +173,7 @@ def single_target(slots: list[p.Declaration]) -> bool | None:
     bounds = [slot_bounds(s) for s in slots]
     if not slots or any(lo is None or hi is None or lo != hi for lo, hi in bounds):
         return None
-    if any(isinstance(s, p.NamedParticipant) and s.group_by for s in slots):
+    if any(isinstance(s, p.NamedSlot) and s.group_by for s in slots):
         return None
     return len(slots) == 1 and bounds[0] == (1, 1)
 

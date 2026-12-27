@@ -1344,7 +1344,14 @@ def compile_graph(
                 branch = branch.model_copy(update={'output': port})
             primary = _bind(branch, pos, card, record.lines[branch.line - 1], trigger)
             if isinstance(record.raw, ResolvedCard):
+                from pipeline.transforms.strategy.library_evidence import qualify_ordered
+
                 primary = record.raw.cite(primary, branch.action)
+                try:
+                    primary = qualify_ordered(primary, abilities)
+                except ValueError:
+                    missing.append(Gap(pos, 'unsupported', (primary.line,)))
+                    continue
             abilities.append(primary)
             if record.replayed_branches:
                 continue

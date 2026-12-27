@@ -200,6 +200,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         'participant': either,
     }
     by_owner = {
+        'owner': {'LibraryCount': {'controller-before-move'}},
         'copy': {'SpellCopy': direct, 'CreatureCopy': attached},
         'original': {'SpellCopy': direct, 'CreatureCopy': attached},
         'source': {

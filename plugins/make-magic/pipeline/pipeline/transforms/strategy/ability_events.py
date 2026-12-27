@@ -4,9 +4,9 @@ The same name can be observed, required or produced. Each position has its
 own evidence. In particular, a prior observation never declares a quantity.
 """
 
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
-from pydantic import BeforeValidator, Field, model_validator
+from pydantic import Field, model_validator
 
 from pipeline.transforms.strategy import card_rules
 from pipeline.transforms.strategy.ability_participants import (
@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.ability_participants import (
     DirectRef,
     DiscardDestination,
     DiscardOrigin,
+    FalseFlag,
     Fragment,
     Guard,
     Guards,
@@ -32,6 +33,7 @@ from pipeline.transforms.strategy.ability_participants import (
     Snapshot,
     Spell,
     Text,
+    TrueFlag,
     Zone,
 )
 from pipeline.transforms.strategy.fragments import object_fragment
@@ -350,17 +352,6 @@ class SpellResult(Outcome, _Event[SpellEvent]):
 
 class ActivationResult(Outcome, _Event[AbilityEvent]):
     subject: AbilityParticipant | DirectRef
-
-
-def _boolean(value: object) -> object:
-    # Python equates 1 and True, while the wire schema distinguishes them.
-    if type(value) is not bool:
-        raise ValueError('Expected a boolean')
-    return value
-
-
-TrueFlag = Annotated[Literal[True], BeforeValidator(_boolean)]
-FalseFlag = Annotated[Literal[False], BeforeValidator(_boolean)]
 
 
 class CounterResult(Outcome):

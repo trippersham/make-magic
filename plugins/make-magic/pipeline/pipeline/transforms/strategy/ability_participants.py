@@ -6,7 +6,7 @@ role, possibly through a relationship such as the controller before a move.
 
 from typing import Annotated, Generic, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypeVar
 
@@ -294,7 +294,44 @@ class ManaValueBudget(Closed):
     snapshot: Snapshot
 
 
-type Count = BoundedCount | CountRange | UnboundedCount | PossibleCount | ManaValueBudget
+def _boolean(value: object) -> object:
+    # Python equates 1 and True, while the wire schema distinguishes them.
+    if type(value) is not bool:
+        raise ValueError('Expected a boolean')
+    return value
+
+
+TrueFlag = Annotated[Literal[True], BeforeValidator(_boolean)]
+FalseFlag = Annotated[Literal[False], BeforeValidator(_boolean)]
+
+
+class LibraryOwner(PlayerRef):
+    """One earlier battlefield object's controller supplies the library owner.
+
+    Closed freezes these fields, so their narrower relationship is immutable.
+    """
+
+    origin: ResultName = Field(alias='from')  # pyright: ignore[reportIncompatibleVariableOverride]
+    role: None  # pyright: ignore[reportIncompatibleVariableOverride]
+    via: Literal['controller-before-move']  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+class LibraryThrough(Closed):
+    """Select the prefix through the first matching card, including that card."""
+
+    through: Text
+
+
+class LibraryCount(Closed):
+    """An ordered prefix per library owner, bounded by available library evidence."""
+
+    kind: Literal['library']
+    owner: Literal['you', 'each-player'] | LibraryOwner
+    top: Annotated[int, Field(ge=1, strict=True)] | LibraryThrough
+
+
+type ChoiceCount = BoundedCount | CountRange | UnboundedCount | PossibleCount | ManaValueBudget
+type Count = ChoiceCount | LibraryCount
 
 
 type EligibleObject = Object[Zone | None, Zone | None, Side | PlayerRef | None]
@@ -324,7 +361,7 @@ class NamedParticipant(Closed):
 
     id: ResultName
     eligible: Eligible | EligibleAlternatives
-    count: Count
+    count: ChoiceCount
     targeting: bool
     mode: RuleId | None
     distinct_from: list[ResultName]
@@ -335,6 +372,38 @@ class NamedParticipant(Closed):
         return self.eligible.options if isinstance(self.eligible, EligibleAlternatives) else [self.eligible]
 
 
+class LibraryCard(Closed):
+    """A stopping predicate limits the prefix, never which preceding cards are taken."""
+
+    kind: Literal['object']
+    fragment: Literal['']
+    guards: list[Guard] = Field(max_length=0)
+    zone: Literal['library']
+    destination: Zone | None
+    token: FalseFlag
+    snapshot: Literal['objects']
+    controller: None
+
+
+class LibraryParticipant(Closed):
+    """An ordered prefix cannot also be targeted, filtered or independently grouped."""
+
+    id: ResultName
+    eligible: LibraryCard
+    count: LibraryCount
+    targeting: FalseFlag
+    mode: RuleId | None
+    distinct_from: list[ResultName] = Field(max_length=0)
+    group_by: None
+
+    @property
+    def options(self) -> list[Eligible]:
+        return [Object.model_validate(self.eligible.model_dump())]
+
+
+NamedSlot = NamedParticipant | LibraryParticipant
+
+
 # Archived slots retain their exact wire form for replay. Schema generation
 # exposes only named declarations to prevent new replies from losing count semantics.
-type Declaration = NamedParticipant | SkipJsonSchema[Slot]
+type Declaration = NamedSlot | SkipJsonSchema[Slot]

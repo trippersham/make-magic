@@ -20,6 +20,7 @@ from pipeline.transforms.strategy.cel_predicates import compare_values, covers, 
 from pipeline.transforms.strategy.cel_predicates import conjunction as _all
 from pipeline.transforms.strategy.cel_predicates import disjunction as _any
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
+from pipeline.transforms.strategy.library_selection import evaluate_library
 from pipeline.transforms.strategy.player_bindings import attacking, trigger_player
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
@@ -58,11 +59,12 @@ class CandidatePool:
 
 @dataclass(frozen=True)
 class AssignmentResult:
-    """Keep independently proven participants even when another binding stays unknown."""
+    """Keep proven participants and per-owner library prefixes when a binding stays unknown."""
 
     possible: bool | None
     participants: Mapping[str, bool | None]
     reasons: tuple[str, ...] = ()
+    library_groups: Mapping[str, Mapping[str, bool | None]] = field(default_factory=dict)
 
 
 def _side(wanted: p.Side | None, actual: str | None, actor: str | None) -> bool | None:
@@ -217,9 +219,9 @@ def _count(
     )
 
 
-def named_participant(slot: p.Declaration) -> p.NamedParticipant:
+def named_participant(slot: p.Declaration) -> p.NamedSlot:
     """Use one evaluator for old slots; preserve their authored numeric bounds exactly."""
-    if isinstance(slot, p.NamedParticipant):
+    if isinstance(slot, p.NamedSlot):
         return slot
     from pipeline.transforms.strategy.ability_selection import slot_options
 
@@ -239,7 +241,7 @@ def named_participant(slot: p.Declaration) -> p.NamedParticipant:
 
 
 def _group_count(
-    decl: p.NamedParticipant,
+    decl: p.NamedSlot,
     selected: tuple[Member, ...],
     pool: CandidatePool | None,
     scalars: Mapping[tuple[str, str], int],
@@ -293,7 +295,7 @@ def _group_count(
 def _attachment_uses(
     graph: CompiledGraph,
     action: ac.SpellAbility | ac.ActivatedAbility | ac.TriggeredAbility,
-    slots: Mapping[str, p.NamedParticipant],
+    slots: Mapping[str, p.NamedSlot],
     assignments: Mapping[str, tuple[Member, ...]],
     uses: Mapping[tuple[int, str], tuple[str, ...]],
     context: PredicateContext | None,
@@ -371,6 +373,30 @@ def _attachment_uses(
     return tests
 
 
+def _library_alias(
+    graph: CompiledGraph, edge: Ability, ordinal: int, result: str, slots: Mapping[str, p.NamedSlot]
+) -> str | None:
+    """Trace a later use to one admitted library move, without authorizing the use."""
+    if edge.action_id is None:
+        return None
+    matches = [
+        prior.selection_id
+        for prior in graph.abilities
+        if prior.action_id == edge.action_id
+        and prior.route_index == edge.route_index
+        and prior.mode in (None, edge.mode)
+        and prior.result_index is not None
+        and prior.result_index < ordinal
+        and prior.selection_id is not None
+        and prior.selection_id in slots
+        and isinstance(slots[prior.selection_id].count, p.LibraryCount)
+        and prior.output
+        and prior.output.origin == 'library'
+        and getattr(prior.printed_result, 'result_id', None) == result
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def evaluate_participants(
     graph: CompiledGraph,
     edge: Ability,
@@ -405,9 +431,10 @@ def evaluate_participants(
         raise ValueError('Unknown or out-of-scope participant declaration')
     results: dict[str, bool | None] = {}
     reasons: list[str] = []
+    library_groups: dict[str, Mapping[str, bool | None]] = {}
     pools, scalars = pools or {}, scalars or {}
 
-    def eligible(member: Member, slot: p.NamedParticipant, player: str | None) -> bool | None:
+    def eligible(member: Member, slot: p.NamedSlot, player: str | None) -> bool | None:
         """Use the same trigger binding for proposals and for the pool counted by each."""
         allowed = _any(_eligible(graph, edge, o, member, assignments, actor, context) for o in slot.options)
         if isinstance(slot.eligible, p.Player):
@@ -416,6 +443,15 @@ def evaluate_participants(
             if slot.eligible.guards:
                 return _all((allowed, attacking(member.identity, player, attackers)))
         return allowed
+
+    def library_card(member: Member) -> dict:
+        """Use supplied occurrence characteristics without borrowing the source card."""
+        return (
+            _member_card(graph, member)
+            or (context.objects.get(member.identity or '', {}) if context else {})
+            or member.resolution
+            or {}
+        )
 
     for name, decl in slots.items():
         selected = assignments.get(name)
@@ -432,11 +468,12 @@ def evaluate_participants(
             tests.append(valid)
             if exclude_victim and edge.trigger:
                 tests.append(_side(edge.trigger.actor, player, actor))
-        tests.extend(eligible(m, decl, player) for m in selected)
+        if not isinstance(decl, p.LibraryParticipant):
+            tests.extend(eligible(m, decl, player) for m in selected)
         pool = pools.get(name)
         # An exhaustive candidate pool must itself have established eligibility.
         # Ineligible or unknown members cannot prove absence or a known zero.
-        if pool:
+        if pool and not isinstance(decl, p.LibraryParticipant):
             statuses = [(m, eligible(m, decl, player)) for m in pool.members]
             pool = replace(
                 pool,
@@ -448,7 +485,22 @@ def evaluate_participants(
             if pool.complete:
                 tests.append(compare_values('lte', len(selected), len(pool.members)))
                 tests.append(covers((c.identity for c in pool.members), ids))
-        tests.append(_group_count(decl, selected, pool, scalars, graph, context, assignments))
+        if isinstance(decl, p.LibraryParticipant):
+            status, groups = evaluate_library(
+                decl.count,
+                selected,
+                pool,
+                actor=actor,
+                assignments=assignments,
+                slots=slots,
+                results=results,
+                eligible=lambda m, decl=decl, player=player: eligible(m, decl, player),
+                card=library_card,
+            )
+            library_groups[name] = groups
+            tests.append(status)
+        else:
+            tests.append(_group_count(decl, selected, pool, scalars, graph, context, assignments))
         printed = edge.printed_result
         role = 'recipient' if isinstance(printed, (ev.DamageResult, ev.AttachmentResult)) else 'subject'
         reference = getattr(printed, role, None)
@@ -503,14 +555,24 @@ def evaluate_participants(
             ref = getattr(result, role, None)
         if not isinstance(ref, p.Ref):
             raise ValueError('The result role has no participant reference')
-        if ref.via or not isinstance(ref.origin, str) or ref.origin not in slots:
+        if ref.via or not isinstance(ref.origin, str):
             role_tests.append(None)
             continue
-        slot = slots[ref.origin]
-        if isinstance(slot.eligible, p.Player) and slot.count.kind == 'each':
-            # A result can project a subset of the group, but uses it once per player.
+        name = ref.origin
+        if name not in slots and role == 'subject' and ref.role in (None, 'subject'):
+            alias = _library_alias(graph, edge, ordinal, name, slots)
+            if alias:
+                name = alias
+        if name not in slots:
+            role_tests.append(None)
+            continue
+        slot = slots[name]
+        if isinstance(slot.count, p.LibraryCount) or (
+            isinstance(slot.eligible, p.Player) and slot.count.kind == 'each'
+        ):
+            # A result can project a subset, but cannot repeat a selected occurrence.
             role_tests.append(len(set(proposed)) == len(proposed))
-        selected = assignments.get(ref.origin)
+        selected = assignments.get(name)
         if selected is None:
             role_tests.append(None)
         else:
@@ -520,4 +582,4 @@ def evaluate_participants(
         reasons.append(
             'Result role assignment is incompatible' if False in role_tests else 'Result role assignment is unresolved'
         )
-    return AssignmentResult(_all([*results.values(), *role_tests]), results, tuple(reasons))
+    return AssignmentResult(_all([*results.values(), *role_tests]), results, tuple(reasons), library_groups)

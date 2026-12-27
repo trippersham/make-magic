@@ -85,6 +85,23 @@ sibling. Never omit a restriction to make an operation representable.
   offset. Counts do not assert how many objects actually change zones.
   Set group_by only when the count applies separately per owner
   or controller. Never invent a bound or estimate a board state.
+- For an ordered library selection use count kind library. Set owner to
+  you, each-player, or {"from":"target_1","role":null,"via":"controller-before-move"}.
+  The reference must name an earlier single battlefield object in scope.
+  Its controller before movement supplies the library owner, even if that
+  object has a different owner. No successful move is required.
+  Set top to a positive integer for the top N cards, or {"through":"-t:land"}
+  for the prefix through the first matching card, inclusive. Use a supported
+  Scryfall fragment in through. Include every preceding card in that prefix.
+  Use eligible object with zone library, destination as printed or null,
+  controller null, token false, fragment empty, guards empty, snapshot objects.
+  Set targeting false, distinct_from empty and group_by null. The owner
+  partitions each-player selections. Do not add a separate search or target.
+  For example, exile the top five cards of your library:
+{"id":"selected","eligible":{"kind":"object","zone":"library","destination":"exile","controller":null,"token":false,"fragment":"","guards":[],"snapshot":"objects"},"count":{"kind":"library","owner":"you","top":5},"targeting":false,"mode":null,"distinct_from":[],"group_by":null}
+  Results use {"from":"selected","role":null,"via":null}. Preserve that
+  result's identity for later uses. Keep casting permissions, restrictions
+  and costs on their own results. Selection alone grants no permission.
 - Refer to a slot, self, trigger, or an earlier result via "from". Declare
   result_id before referencing a result. A collection of references in one
   role means alternatives. Use role to select one participant of a compound

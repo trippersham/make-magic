@@ -778,6 +778,7 @@ class _Graph(Routes):
                 and edge.output
                 and edge.output.origin == 'library'
                 and edge.output.event == 'card-manifested'
+                and not edge.selection_id
                 and not edge.player_link
             ):
                 # A controller label cannot prove a dependency on the

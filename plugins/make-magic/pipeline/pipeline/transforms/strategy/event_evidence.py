@@ -300,6 +300,11 @@ class Observation:
                     return False
                 facts['owner'] = facts['object_owner'] = object_owner
         results: list[bool | None] = []
+        if producer and port.origin == 'library':
+            from pipeline.transforms.strategy.library_evidence import LibraryEndpoint
+
+            if isinstance(port, LibraryEndpoint):
+                results.append(port.position_matches(facts.get('library_rank')))
         if port.subject in ('self', 'other'):
             owner = facts.get('source') if producer else holder
             results.append(

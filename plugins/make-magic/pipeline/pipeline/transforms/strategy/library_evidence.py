@@ -7,12 +7,87 @@ for the selection and keep the acting player separate.
 
 from dataclasses import replace
 
+from pipeline.transforms.strategy.ability_contract import Selecting
 from pipeline.transforms.strategy.ability_events import ObjectResult, RevealResult
-from pipeline.transforms.strategy.ability_participants import Object, Ref
+from pipeline.transforms.strategy.ability_participants import (
+    LibraryCount,
+    LibraryOwner,
+    LibraryParticipant,
+    Object,
+    Ref,
+)
 from pipeline.transforms.strategy.ability_permissions import cites_look
+from pipeline.transforms.strategy.ability_resolution import PlayerLink
+from pipeline.transforms.strategy.ability_selection import is_targeting
 from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.event_evidence import Ability
+
+
+class LibraryEndpoint(Endpoint):
+    """A projected move retains its declaration even outside the group evaluator."""
+
+    selection: LibraryCount
+
+    def position_matches(self, rank: object) -> bool | None:
+        """One occurrence cannot establish a prior controller or an earlier stopping card."""
+        if rank is None:
+            return None
+        if type(rank) is not int or rank < 1:
+            return False
+        if isinstance(self.selection.top, int):
+            if rank > self.selection.top:
+                return False
+        elif rank > 1:
+            return None
+        return None if isinstance(self.selection.owner, LibraryOwner) else True
+
+
+def qualify_ordered(edge: Ability, earlier: list[Ability]) -> Ability:
+    """Bind the declared library, using only selectors admitted on this action's route."""
+    out = edge.output
+    if not out or out.origin != 'library' or not isinstance(edge.declaration, Selecting):
+        return edge
+    subject = getattr(edge.printed_result, 'subject', None)
+    if not isinstance(subject, Ref):
+        return edge
+    for slot in edge.declaration.targets:
+        if slot.id == subject.origin and isinstance(slot, LibraryParticipant):
+            count = slot.count
+            break
+    else:
+        return edge
+    if subject.via or subject.role not in (None, 'subject') or slot.mode not in (None, edge.mode):
+        raise ValueError('Library move requires a direct selection in scope')
+    actor = 'you' if count.owner == 'you' else 'either'
+    if out.actor not in ('either', actor):
+        raise ValueError('Conflicting actor for the library operation')
+    if isinstance(count.owner, LibraryOwner):
+        supplier = next((s for s in edge.declaration.targets if s.id == count.owner.origin), None)
+        if not supplier:
+            raise ValueError('Missing library owner selection')
+        # A non-targeting choice has an assignment, but no became-target receipt.
+        # Never supply one on the strength of a later move.
+        selectors = tuple(
+            prior.branch
+            for prior in earlier
+            if prior.selection_id == count.owner.origin
+            and prior.action_id == edge.action_id
+            and prior.route_index == edge.route_index
+            and prior.mode in (None, edge.mode)
+            and prior.output
+            and prior.output.event == 'became-target'
+            and prior.output.origin == 'battlefield'
+        )
+        if len(selectors) != int(is_targeting(supplier)) or edge.from_results or edge.player_link:
+            raise ValueError('Missing or ambiguous prior controller for the library selection')
+        if selectors:
+            link = PlayerLink(role=count.owner.via, selectors=selectors, moved=True)
+            edge = replace(edge, player_link=link, from_results=selectors)
+    guards = [*out.guards, Guard(bind={'object_owner': '$actor'})]
+    port = LibraryEndpoint.model_validate({**out.model_dump(), 'actor': actor, 'guards': guards, 'selection': count})
+    return replace(edge, output=port, selection_id=slot.id)
 
 
 def _own_exile(edge: Ability) -> bool:
@@ -115,6 +190,9 @@ def qualify_library(edge: Ability, earlier: list[Ability]) -> Ability:
     out = edge.output
     if not out or not edge.printed_result:
         return edge
+    ordered = qualify_ordered(edge, earlier)
+    if ordered is not edge:
+        return ordered
     if actor := _library_actor(edge, earlier):
         if out.actor not in ('either', actor):
             raise ValueError('Conflicting actor for the library operation')

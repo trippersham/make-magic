@@ -209,8 +209,9 @@ def test_wire_selects_participant_kind_before_the_fields_specific_to_it():
         'DiscardObject',
     } <= participants.keys()
     assert 'ObjectSelection' not in definitions
-    named = definitions['NamedParticipant']['properties']
-    assert set(named) == {'id', 'eligible', 'count', 'targeting', 'group_by', 'distinct_from', 'mode'}
+    for declaration in ('NamedParticipant', 'LibraryParticipant'):
+        named = definitions[declaration]['properties']
+        assert set(named) == {'id', 'eligible', 'count', 'targeting', 'group_by', 'distinct_from', 'mode'}
     assert all(keys[0] == 'kind' for keys in participants.values()), participants
 
 
@@ -296,12 +297,13 @@ def test_return_effect_cannot_supply_grounding_for_an_activation_price():
 
 def test_new_author_examples_are_closed_and_executable():
     from pipeline.transforms.strategy.ability_events import LocalReplacement
-    from pipeline.transforms.strategy.ability_participants import Guard, NamedParticipant
+    from pipeline.transforms.strategy.ability_participants import Guard, LibraryParticipant, NamedParticipant
 
     lines = author.ability_prompt(author.card_input(SOURCE)).splitlines()
     for prefix, model in (
         ('{"id":"chosen"', NamedParticipant),
         ('{"id":"target_1"', NamedParticipant),
+        ('{"id":"selected"', LibraryParticipant),
         ('{"kind":"local"', LocalReplacement),
         ('{"fragment":"","bind":[{"left"', Guard),
     ):

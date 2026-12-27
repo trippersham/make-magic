@@ -1021,6 +1021,8 @@ class Routes(ABC):
                             mode=slot.mode,
                             selected_by=(key,) if key else (),
                             single_target=single_target([slot]) is True,
+                            single_selection=minimum == maximum == 1
+                            and not (isinstance(slot, p.NamedParticipant) and slot.group_by),
                         )
                     )
                 scope.put(slot.id, supplies)
