@@ -245,6 +245,54 @@ sibling. Never omit a restriction to make an operation representable.
   entrant. None independently creates a token, produces mana or triggers
   on a completed Event. Keep the normal counter placement modifier below.
 
+## Rules on an action or object
+
+- A provision is a result in effects. Use it for a rule about an action,
+  price, holder or affected object. Keep actual changes such as exile,
+  creation or sacrifice in their usual positions. A permission to cast
+  does not mean a spell was cast. Keep the granting ability even if its
+  only effect is this rule. Cite a contiguous clause from its own line
+  in clause, excluding reminder text. Retain the surrounding mode,
+  requirements and payments. Do not invent a result_id for a participant
+  that the rule does not create.
+- Choose the narrowest permitted rule. A prohibition and a timing
+  permission can both apply. Specify the action, controller, duration
+  and source scope independently. Paying mana as any color does not
+  remove other restrictions. A later opportunity to cast exiled cards
+  must identify the earlier exile by name and require its success
+  via after with role action. Use card_filter at resolution, spell_filter
+  when casting and the empty string for an unrestricted face. Set
+  mana_cost to waived only when printed. Additional costs still apply.
+- For an emblem give the creating ability an id and the emblem result
+  a result_id. Cite the quoted triggered ability separately, with
+  created_by identifying the action and the named emblem as its source.
+  Its creation does not depend on using an independent cast permission.
+- Keep the full activation cost even when a generic reduction applies.
+  Link alternative-mana-payment to the same optional payment named by
+  the result. Use the announced X for a repeated payment, signed change
+  or event quantity when printed. A target upper bound is independent
+  of how many targets are chosen. Result indices count from zero.
+- For a paid-spell resolution replacement, identify the mana production
+  by name and with after. Link the later offer to the same producer
+  and exile group. Preserve the resolution condition and optionality.
+- Apply a characteristics change to one selected group or an earlier
+  returned object. For the latter cite the return in after. Use one
+  named one_of for alternatives that feed the same downstream effects.
+  On a graveyard return to the battlefield under your control, set
+  entry_controller to you on the return. Keep lasting characteristics
+  separate. Static selectors are evaluated on each proposed observation.
+  Keep the original, copy and granted ability distinct. Link a copy's
+  optional new targets to the original target selections. Record the
+  printed condition for entering as a copy and its copiable exceptions.
+- Keep pregame selection, counters placed during entry and mandatory
+  skips separate from ordinary outputs. A skipped turn can be independent
+  of successful placement. For an enchant transition, preserve the two
+  source checks, old restriction loss, linked new restriction and any
+  subtype change. Attach the delayed sacrifice to the printed timing
+  condition. Permission alone cannot prove a particular casting time.
+- When a restriction cannot be represented, record the specific gap.
+  Never assume that a named payment, participant or earlier action exists.
+
 ## Source shapes
 
 - Use numbered keyword values only for crew, fabricate and firebending.
@@ -264,14 +312,14 @@ sibling. Never omit a restriction to make an operation representable.
   A new placement is different. Leave placer null for the default actor.
 - A modal header owns its effects. Preserve an extra permission to choose
   both instead in conditions. Keep selections local to their mode.
-- Use one_of only for different kinds. For example a target player OR
+- Use one_of for distinct eligible alternatives. For example a target player OR
   planeswalker takes these two distinct alternatives in the same slot
   {"player":{"kind":"player","player":"either","guards":[]},
    "permanent":{"kind":"object","zone":"battlefield","destination":null,
     "fragment":"t:planeswalker","controller":"either","token":null,
     "snapshot":"objects","guards":[]}}.
-  Use an array of two alternatives only for other unions such as a spell
-  or ability on the stack.
+  Use an array for other unions such as a spell or ability on the stack,
+  or different whole sets of conditions on one selected object.
   Do not duplicate one option. For any target use the full permanent filter.
 - A spell or ability that changes a target to this card references self in
   replacement. Give the selected stack action its own slot. Preserve the

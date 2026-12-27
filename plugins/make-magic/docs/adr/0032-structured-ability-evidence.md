@@ -317,3 +317,43 @@ cards, partial answers and rejections. Report both gained and lost claims
 and the subset where both arms admitted an answer. A paired draw can
 detect a large regression early. It cannot replace full replay, held-out
 tests, fresh paired extraction and graph checks for adoption.
+
+## Rules carried by an ability
+
+A spell can give permission to cast an exiled card without requiring anyone
+to cast it. Emitting a second spell-cast Event would let a downstream trigger
+fire on that permission alone. A cost reduction presents the same problem
+if represented as mana production.
+
+Use a [typed provision](../../pipeline/pipeline/transforms/strategy/provision_schema.py)
+in the owning ability's effects for these rules. Cite its own printed
+clause. Keep ordinary Events and payments on the same declaration. A rule
+may narrow an existing Event, describe a change to a selected object, or
+enable a proposed action. It supplies no occurrence on its own.
+
+The direct builder exposes surviving rules through
+[CompiledGraph.provisions](../../pipeline/pipeline/transforms/strategy/conditional_edges.py).
+Each [bound result](../../pipeline/pipeline/transforms/strategy/ability_provisions.py)
+retains the exact edge, declaration, source position, result index and
+line. Use the corresponding domain query with explicit participant and
+action evidence. An affirmative answer is conditional on the owning
+route being available. Missing facts stay unknown. The legacy reader
+cannot establish these rules.
+
+For a permission linked to a prior exile, distinguish three questions.
+
+1. Does a surviving declaration define that group on the same card?
+2. Does the proposed card belong to that group for this source occurrence?
+3. Does this proposed cast satisfy the window, card and spell restrictions?
+
+A missing definition is a construction gap. A defined group can be empty.
+A mana cost waiver leaves additional payments intact. The
+[paid-spell tests](../../pipeline/pipeline/transforms/strategy/tests/test_provision_foundry.py)
+exercise incorrect producers and unrelated exile occurrences. The
+[selection tests](../../pipeline/pipeline/transforms/strategy/tests/test_provision_exile.py)
+distinguish characteristics of a card from characteristics of its spell.
+
+Evaluate reference fidelity independently from graph execution. A
+faithful reference may still expose a missing graph consumer. A graph
+with no reported gaps can still omit a mechanic. Preserve both results
+and challenge the exact witness for each claim.

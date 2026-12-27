@@ -64,6 +64,7 @@ from pipeline.transforms.strategy.trigger_links import result_key as _result_key
 from pipeline.transforms.strategy.typed_guards import needs_trigger
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.graph_observation import Selector
     from pipeline.transforms.strategy.participant_assignments import AssignmentResult, CandidatePool, Member
     from pipeline.transforms.strategy.target_responses import ResponseResult
@@ -313,7 +314,13 @@ class ConditionalGraph:
 
 def _reads_trigger(path: Path) -> bool:
     """Defer only the typed predicates with an explicit incoming supplier."""
-    return any(needs_trigger(predicate) for guard in path.producer.guards for predicate in guard.predicates)
+
+    def reads(guard: Guard) -> bool:
+        return any(needs_trigger(predicate) for predicate in guard.predicates) or any(
+            reads(nested) for branch in guard.any_of for nested in branch
+        )
+
+    return any(reads(guard) for guard in path.producer.guards)
 
 
 def _path_subject(path: Path, cards: list[dict], subjects: dict[AbilityKey, dict]) -> dict | None:
@@ -1107,6 +1114,13 @@ class CompiledGraph:
     def cards(self) -> tuple[dict, ...]:
         """Return isolated effective characteristics so inspection cannot change traversal."""
         return deepcopy(self._cards)
+
+    @property
+    def provisions(self) -> tuple[BoundProvision, ...]:
+        """Admitted changes to actions or objects with exact owning route and source."""
+        from pipeline.transforms.strategy.ability_provisions import bound
+
+        return bound(self.abilities)
 
     @property
     def incomplete(self) -> tuple[int, ...]:

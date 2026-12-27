@@ -531,7 +531,9 @@ def _check_direction(edge: Branch | Ability) -> None:
 
             permission = isinstance(edge, PermissionBranch)
         else:
-            permission = edge.permission is not None
+            from pipeline.transforms.strategy.ability_events import ProvisionResult
+
+            permission = edge.permission is not None or isinstance(edge.printed_result, ProvisionResult)
         if not permission:
             raise ValueError('A branch needs an input or an output')
     if edge.trigger and edge.trigger.subject in ('deck', 'created'):

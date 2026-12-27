@@ -70,6 +70,7 @@ class Ability:
     ability_line: int | None = None
     mode: str | None = None
     holder: AbilityKey | None = None
+    command_source: AbilityKey | None = None
     template: AbilityKey | None = None
     # A granted instruction belongs to the recipient. Its cited line belongs to the grantor.
     granted_by: AbilityKey | None = None
@@ -134,6 +135,14 @@ class Ability:
             return None
         return self.declaration.effects[self.result_index]
 
+    def controller_on_entry(self, actor: str | None) -> str | None:
+        """Resolve an explicit entry controller without asserting who controls the object later."""
+        from pipeline.transforms.strategy.ability_events import ControlledReturnToPlay
+
+        if isinstance(self.printed_result, ControlledReturnToPlay) and actor and actor != 'either':
+            return actor
+        return None
+
     @property
     def dealer_from(self) -> tuple[str, ...]:
         """A damage source can require its own selection in addition to the victim's."""
@@ -150,16 +159,25 @@ class Ability:
         if self.declaration and not self.casting:
             header = self.declaration.line
         return SourceAbilityId(
-            self.position, self.holder, self.granted_by, header or self.line, self.source_clause, self.occurrence
+            self.position,
+            self.holder or self.command_source,
+            self.granted_by,
+            header or self.line,
+            self.source_clause,
+            self.occurrence,
         )
 
     @property
     def object_id(self) -> str:
         """The object with this ability can be distinct from the printed source."""
+        if self.command_source:
+            return f'command:{self.command_source}'
         return f'token:{self.holder}' if self.holder else str(self.position)
 
     def subject(self, cards: list[dict], tokens: dict[AbilityKey, dict]) -> dict:
         """Use the same effective characteristics for Event guards and supporting actions."""
+        if self.command_source:
+            return {}
         return tokens[self.holder] if self.holder else cards[self.position]
 
     @property

@@ -69,6 +69,7 @@ class Effect(_Input):
     requires: RequiredEvent | None = None
     sacrifice_filter: str | None = Field(default=None, min_length=1)
     mana: Mana | None = None
+    granted_definition: ResultName | None = None
     symbol: Symbol | None = None
     spell_filter: str = ''
 
@@ -108,8 +109,10 @@ class Effect(_Input):
             raise ValueError('A result reference needs a card participant')
         if out and out.event in {'investigate', 'card-cycled'}:
             raise ValueError('This Event requires a verified keyword or Clue production')
-        if out and out.event == 'ability-granted' and not (out.granted_keyword or self.mana):
+        if out and out.event == 'ability-granted' and not (out.granted_keyword or self.mana or self.granted_definition):
             raise ValueError('Identify the granted keyword or activation')
+        if self.granted_definition and (not out or out.event != 'ability-granted' or out.granted_keyword or self.mana):
+            raise ValueError('A named static grant needs its own recipient')
         if self.mana and (not out or out.event != 'ability-granted' or out.granted_keyword):
             raise ValueError('A granted mana ability belongs to a separate recipient')
         if out and out.event == 'recursion-from-graveyard' and not out.destination:

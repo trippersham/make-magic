@@ -8,7 +8,7 @@ from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
-from pipeline.transforms.strategy import card_rules
+from pipeline.transforms.strategy import card_rules, provision_schema
 from pipeline.transforms.strategy.ability_participants import (
     AbilityParticipant,
     Closed,
@@ -383,6 +383,12 @@ class ReturnToPlay(Outcome, _Event[Literal['recursion-from-graveyard']]):
     tapped: bool | None
 
 
+class ControlledReturnToPlay(ReturnToPlay):
+    """The receiving player at entry, independent of later control changes."""
+
+    entry_controller: Literal['you']
+
+
 class ReturnToZone(Outcome, _Event[Literal['recursion-from-graveyard']]):
     subject: Object | ObjectRef
     destination: Literal['hand', 'library', 'exile']
@@ -514,6 +520,7 @@ type EventResult = (
     | CounterAbility
     | CounterEither
     | EntryResult
+    | ControlledReturnToPlay
     | ReturnToPlay
     | ReturnToZone
     | SearchResult
@@ -639,4 +646,12 @@ class ReplacementResult(Outcome):
     replace: Replacement
 
 
-type Effect = EventResult | StaticProperty | ResponseOnly | KeywordEffect | MissingResult | ReplacementResult
+class ProvisionResult(Outcome):
+    """Change an eligible action or participant without declaring a new occurrence."""
+
+    provision: provision_schema.Rule
+
+
+type Effect = (
+    EventResult | StaticProperty | ResponseOnly | KeywordEffect | MissingResult | ReplacementResult | ProvisionResult
+)

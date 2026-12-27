@@ -1,0 +1,488 @@
+"""Static source-linked Aura restrictions and actual-cast cleanup dependencies.
+
+These provisions refine existing Events. They never emit a return, grant,
+attachment or sacrifice, and their queries do not simulate a game.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pipeline.transforms.strategy.ability_compiler import Receipt
+    from pipeline.transforms.strategy.ability_contract import Ability, Extraction
+    from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.ability_resolution import Supply
+
+
+class AuraSourceRecheck(p.Closed):
+    """An intervening source-presence condition gates the whole owning ability."""
+
+    kind: Literal['aura-source-recheck']
+    clause: p.Text
+    source: p.DirectRef
+    zone: Literal['battlefield']
+    boundaries: list[Literal['trigger', 'resolution']]
+
+
+class AuraLinkedEnchant(p.Closed):
+    """Restrict an existing enchant grant to its own source's returned creature.
+
+    The optional removal describes the original enchant restriction independently
+    of the new grant. The selected creature card and returned permanent remain
+    distinct identities across the move.
+    """
+
+    kind: Literal['aura-linked-enchant']
+    clause: p.Text
+    source: p.DirectRef
+    returned: p.Operation[Literal['subject']]
+    grant: p.Operation[Literal['action']]
+
+
+class AuraEnchantLoss(p.Closed):
+    """Remove exactly the original enchant restriction, independently of a return."""
+
+    kind: Literal['aura-enchant-loss']
+    clause: p.Text
+    source: p.DirectRef
+    removed: p.Object
+
+
+class AuraSubtypeSetting(p.Closed):
+    """Refine a type-granted Event as replacing only enchantment subtypes."""
+
+    kind: Literal['aura-subtype-setting']
+    clause: p.Text
+    grant: p.Operation[Literal['action']]
+    subtype: Literal['Aura']
+    operation: Literal['set-enchantment-subtypes']
+    preserve_other_types: Literal[True]
+
+
+class AuraOffTimingCleanup(p.Closed):
+    """Actual cast circumstances, rather than permission used, create the delay."""
+
+    kind: Literal['aura-off-timing-cleanup']
+    clause: p.Text
+    sacrifice: p.Operation[Literal['action']]
+    baseline: Literal['sorcery']
+    schedule: Literal['next-cleanup']
+    identifies: Literal['permanent-that-spell-became']
+
+
+type Rule = AuraSourceRecheck | AuraLinkedEnchant | AuraEnchantLoss | AuraSubtypeSetting | AuraOffTimingCleanup
+
+
+def _self(ref: p.Ref) -> bool:
+    """No source-relative claim may silently bind a player or transformed object."""
+    return ref.origin == 'self' and ref.role in (None, 'subject', 'source') and ref.via is None
+
+
+def _result(ability: Ability, name: str):
+    """Require exactly one executable named result in the owning declaration."""
+    found = [e for e in ability.effects if e.result_id == name]
+    if len(found) != 1:
+        raise ValueError('Aura relation needs one named result in this ability')
+    return found[0]
+
+
+def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
+    """Check typed relationships without interpreting the cited English clause."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+
+    if not 0 <= index < len(ability.effects):
+        raise ValueError('Aura provision result index is outside its ability')
+    effect = ability.effects[index]
+    if getattr(effect, 'provision', None) != rule:
+        raise ValueError('Aura rule does not belong to its claimed effect')
+    if not 0 < ability.line <= len(lines):
+        raise ValueError('Aura provision has no source line')
+    if isinstance(rule, AuraSourceRecheck):
+        if not isinstance(ability, ac.TriggeredAbility) or not _self(rule.source):
+            raise ValueError('Source recheck belongs to a source-triggered ability')
+        if rule.boundaries != ['trigger', 'resolution']:
+            raise ValueError('Intervening source condition must check both boundaries')
+        if not all(
+            isinstance(t, ac.Trigger) and t.match.subject == 'self' and t.match.event.endswith('enters-battlefield')
+            for t in ability.triggers
+        ):
+            raise ValueError('Source recheck needs the source entry trigger')
+    elif isinstance(rule, AuraLinkedEnchant):
+        if not isinstance(ability, ac.TriggeredAbility) or not ability.id or not _self(rule.source):
+            raise ValueError('Linked enchant requires its named source entry ability')
+        returned = _result(ability, rule.returned.origin)
+        grant = _result(ability, rule.grant.origin)
+        if not isinstance(returned, ev.ReturnToPlay) or not isinstance(grant, ev.GrantResult):
+            raise ValueError('Enchant relation needs a battlefield return and ability grant')
+        if grant.granted_keyword != 'enchant' or not isinstance(grant.subject, p.Ref) or not _self(grant.subject):
+            raise ValueError('Linked enchant must grant enchant to this source')
+        if not any(
+            isinstance(e, ev.AttachmentResult)
+            and isinstance(e.source, p.Ref)
+            and _self(e.source)
+            and isinstance(e.recipient, p.Ref)
+            and e.recipient.origin == returned.result_id
+            for e in ability.effects
+        ):
+            raise ValueError('Linked enchant requires attachment to that same returned creature')
+    elif isinstance(rule, AuraEnchantLoss):
+        from pipeline.transforms.strategy.fragments import object_fragment
+
+        if not isinstance(ability, ac.TriggeredAbility) or not _self(rule.source):
+            raise ValueError('Enchant loss needs a source-triggered ability')
+        object_fragment(rule.removed.fragment)
+    elif isinstance(rule, AuraSubtypeSetting):
+        grant = _result(ability, rule.grant.origin)
+        if (
+            not isinstance(grant, ev.TypeGrantResult)
+            or (grant.granted_type or '').casefold() != 'aura'
+            or not isinstance(grant.subject, p.Ref)
+            or not _self(grant.subject)
+        ):
+            raise ValueError('Aura subtype setting must refine this source type grant')
+    else:
+        if not isinstance(ability, ac.TriggeredAbility) or ability.created_by is not None:
+            raise ValueError('Cleanup depends on actual casting, not a permission action')
+        if (
+            len(ability.triggers) != 1
+            or not isinstance(ability.triggers[0], ac.Step)
+            or ability.triggers[0].step != 'cleanup'
+        ):
+            raise ValueError('Off-timing sacrifice needs a cleanup schedule')
+        sacrifice = _result(ability, rule.sacrifice.origin)
+        if (
+            not isinstance(sacrifice, ev.ObjectResult)
+            or sacrifice.event != 'permanent-sacrificed'
+            or not isinstance(sacrifice.subject, p.Ref)
+            or not _self(sacrifice.subject)
+        ):
+            raise ValueError('Cleanup must sacrifice the permanent this spell became')
+
+
+@dataclass(frozen=True)
+class AuraSourceWitness:
+    """Occurrence identity survives neither leaving nor reentering the battlefield."""
+
+    source: str | None
+    observed_source: str | None
+    at_trigger: bool | None
+    at_resolution: bool | None
+    source_position: int | None = None
+
+
+@dataclass(frozen=True)
+class AuraReturnWitness:
+    """A witnessed result route binds its producing occurrence and named action."""
+
+    source: str | None
+    returning_source: str | None
+    returning_ability: str | None
+    return_result: str | None
+    returned: str | None
+    candidate: str | None
+    return_succeeded: bool | None
+    source_position: int | None = None
+    candidate_type_line: str | None = None
+    candidate_zone: p.Zone | None = None
+    at_trigger: bool | None = None
+    at_resolution: bool | None = None
+
+
+@dataclass(frozen=True)
+class AuraCastWitness:
+    """Actual casting and spell-to-permanent lineage are independent of flash."""
+
+    spell: str | None
+    observed_spell: str | None
+    permanent: str | None
+    source_permanent: str | None
+    was_cast: bool | None
+    present: bool | None
+    had_priority: bool | None
+    own_main_phase: bool | None
+    empty_stack: bool | None
+    source_position: int | None = None
+    cast_by_you: bool | None = None
+
+
+@dataclass(frozen=True)
+class AuraDecision:
+    """A conditional static answer keeps the exact declaration and dependencies."""
+
+    bound: BoundProvision
+    possible: bool | None
+    dependencies: tuple[str, ...]
+
+
+def _owning(bound: BoundProvision) -> Rule:
+    """An intrinsic declaration and its compiled branch must own this exact rule."""
+    if not 0 <= bound.result_index < len(bound.declaration.effects):
+        raise ValueError('Aura provision does not belong to its claimed result')
+    effect = bound.declaration.effects[bound.result_index]
+    if getattr(effect, 'provision', None) != bound.rule:
+        raise ValueError('Aura provision does not match its owning effect')
+    if (
+        bound.edge.position != bound.position
+        or bound.line != bound.edge.line
+        or bound.edge.declaration != bound.declaration
+        or bound.edge.result_index != bound.result_index
+    ):
+        raise ValueError('Aura provision does not match its compiled source route')
+    rule = bound.rule
+    if not isinstance(
+        rule, (AuraSourceRecheck, AuraLinkedEnchant, AuraEnchantLoss, AuraSubtypeSetting, AuraOffTimingCleanup)
+    ):
+        raise ValueError('Expected a bound Aura provision')
+    return rule
+
+
+def _same(a: str | None, b: str | None) -> bool | None:
+    return None if not a or not b else compare_values('eq', a, b)
+
+
+def _all(values: tuple[bool | None, ...]) -> bool | None:
+    return conjunction(values)
+
+
+def _position(expected: int, observed: int | None) -> bool | None:
+    return None if observed is None else expected == observed
+
+
+def _creature(type_line: str | None) -> bool | None:
+    if type_line is None:
+        return None
+    from pipeline.transforms.strategy.fragments import compile_fragment
+
+    return compile_fragment('t:creature')({'type_line': type_line})
+
+
+def remaining_enchants(bound: BoundProvision, restrictions: tuple[p.Object, ...]) -> tuple[p.Object, ...]:
+    """Project the conditional ability loss; this does not establish resolution."""
+    rule = _owning(bound)
+    if not isinstance(rule, AuraEnchantLoss):
+        raise ValueError('Enchant removal needs its own bound loss provision')
+    return tuple(r for r in restrictions if r != rule.removed)
+
+
+def evaluate(
+    bound: BoundProvision,
+    witness: AuraSourceWitness | AuraReturnWitness | AuraCastWitness,
+    *,
+    result_eligible: bool | None = None,
+) -> AuraDecision:
+    """Evaluate only supplied facts on this bound declaration; missing facts stay unknown.
+
+    True means conditional eligibility, never evidence that an ability resolved,
+    a payment occurred or a delayed trigger actually fired.
+    """
+    rule = _owning(bound)
+    if isinstance(rule, AuraSourceRecheck) and isinstance(witness, AuraSourceWitness):
+        checks = (
+            _position(bound.position, witness.source_position),
+            _same(witness.source, witness.observed_source),
+            witness.at_trigger,
+            witness.at_resolution,
+        )
+        dependencies = ('source-at-trigger', 'same-source-at-resolution')
+    elif isinstance(rule, AuraLinkedEnchant) and isinstance(witness, AuraReturnWitness):
+        checks = (
+            _position(bound.position, witness.source_position),
+            _creature(witness.candidate_type_line),
+            _same('battlefield', witness.candidate_zone),
+            witness.at_trigger,
+            witness.at_resolution,
+            _same(witness.source, witness.returning_source),
+            _same(bound.declaration.id, witness.returning_ability),
+            _same(rule.returned.origin, witness.return_result),
+            _same(witness.returned, witness.candidate),
+            witness.return_succeeded,
+        )
+        dependencies = (
+            'source-at-trigger',
+            'same-source-at-resolution',
+            rule.returned.origin,
+            rule.grant.origin,
+        )
+    elif isinstance(rule, AuraOffTimingCleanup) and isinstance(witness, AuraCastWitness):
+        normal = _all((witness.had_priority, witness.own_main_phase, witness.empty_stack))
+        outside = None if normal is None else not normal
+        checks = (
+            _position(bound.position, witness.source_position),
+            witness.cast_by_you,
+            _same(witness.spell, witness.observed_spell),
+            _same(witness.permanent, witness.source_permanent),
+            witness.was_cast,
+            witness.present,
+            outside,
+        )
+        dependencies = (
+            'actual-cast',
+            'spell-became-permanent',
+            'next-cleanup',
+            rule.sacrifice.origin,
+        )
+    else:
+        raise ValueError('Aura witness does not match the bound provision')
+    return AuraDecision(bound, _all((*checks, result_eligible)), ('owning-result-eligible', *dependencies))
+
+
+def set_subtypes(
+    bound: BoundProvision,
+    types: tuple[str, ...],
+    subtypes: tuple[str, ...],
+    *,
+    enchantment_subtypes: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Project the conditional subtype change; this does not establish resolution."""
+    rule = _owning(bound)
+    if not isinstance(rule, AuraSubtypeSetting):
+        raise ValueError('Subtype setting requires a bound Aura subtype provision')
+    from pipeline.transforms.strategy.fragments import _SOURCES
+
+    known = {s.casefold() for s in _SOURCES['enchantment_types']}
+    actual = {s.casefold() for s in subtypes if s.casefold() in known}
+    supplied = {s.casefold() for s in enchantment_subtypes}
+    if 'enchantment' not in {t.casefold() for t in types} or supplied != actual:
+        raise ValueError('Subtype setting needs the complete enchantment subtype classification')
+    return types, (*tuple(s for s in subtypes if s.casefold() not in actual), 'Aura')
+
+
+def entry_link(ability: Ability, lines: tuple[str, ...]) -> AuraLinkedEnchant | None:
+    """Authorize only a fully typed source-entry enchant transition, before lowering."""
+    links = [
+        (n, rule)
+        for n, e in enumerate(ability.effects)
+        if isinstance(rule := getattr(e, 'provision', None), AuraLinkedEnchant)
+    ]
+    if not links:
+        return None
+    if len(links) != 1:
+        raise ValueError('An Aura entry needs one linked enchant restriction')
+    rechecks = [
+        (n, rule)
+        for n, e in enumerate(ability.effects)
+        if isinstance(rule := getattr(e, 'provision', None), AuraSourceRecheck)
+    ]
+    if len(rechecks) != 1:
+        raise ValueError('An Aura entry needs its whole-action source recheck')
+    for n, rule in [*links, *rechecks]:
+        validate(rule, ability, n, lines)
+        source = ability.source_clause or lines[(ability.effects[n].line or ability.line) - 1]
+        if rule.clause not in source:
+            raise ValueError('Aura relation needs its exact source citation')
+    return links[0][1]
+
+
+def initial_enchant(ability: Ability, lines: tuple[str, ...]) -> Supply | None:
+    """The removed restriction selects the original enchanted object before its move."""
+    if entry_link(ability, lines) is None:
+        return None
+    losses = [
+        (n, rule)
+        for n, e in enumerate(ability.effects)
+        if isinstance(rule := getattr(e, 'provision', None), AuraEnchantLoss)
+    ]
+    if not losses:
+        return None
+    if len(losses) != 1:
+        raise ValueError('The original enchant restriction must be unambiguous')
+    n, rule = losses[0]
+    validate(rule, ability, n, lines)
+    if rule.clause not in (ability.source_clause or lines[(ability.effects[n].line or ability.line) - 1]):
+        raise ValueError('Enchant loss needs its exact source citation')
+    from pipeline.transforms.strategy.ability_resolution import participant
+
+    return participant(rule.removed)
+
+
+def cleanup_clause(ability: Ability, text: str) -> str | None:
+    """Recognize the explicit actual-cast dependency, never a generic embedded schedule."""
+    rules = [
+        (n, rule)
+        for n, e in enumerate(ability.effects)
+        if isinstance(rule := getattr(e, 'provision', None), AuraOffTimingCleanup)
+    ]
+    if not rules:
+        return None
+    if len(rules) != 1:
+        raise ValueError('An actual-cast cleanup has one timing dependency')
+    from pipeline.transforms.strategy.corpus_rules import _printed
+
+    printed = _printed(text)
+    clause = ability.source_clause
+    n, rule = rules[0]
+    validate(rule, ability, n, ('',) * (ability.line - 1) + (text,))
+    if not clause or not printed.endswith('. ' + clause) or rule.clause not in clause:
+        raise ValueError('Actual-cast cleanup needs its complete trailing source clause')
+    return clause
+
+
+def departure_creator(
+    ability: Ability,
+    index: int,
+    document: Extraction,
+    visible: dict[str, list[Supply]],
+    evidence: Mapping[str, Receipt],
+    lines: tuple[str, ...],
+) -> str | None:
+    """Bind a source-departure delayed sacrifice to the creating Aura return receipt."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.corpus_rules import _printed
+
+    if not isinstance(ability, ac.TriggeredAbility) or not ability.created_by:
+        return None
+    creators = [(i, a) for i, a in enumerate(document.abilities[:index]) if a.id == ability.created_by.origin]
+    if len(creators) != 1:
+        return None
+    creator_index, creator = creators[0]
+    link = entry_link(creator, lines)
+    if link is None:
+        return None
+    if ability.line != creator.line or ability.created_by.role not in (None, 'action') or ability.created_by.via:
+        raise ValueError('An Aura departure trigger needs its same-line creating action')
+    if len(ability.triggers) != 1 or not isinstance(ability.triggers[0], ac.Trigger):
+        raise ValueError('Aura departure needs one source-leaves trigger')
+    trigger = ability.triggers[0]
+    if trigger.match.event != 'permanent-leaves-battlefield' or trigger.match.subject != 'self' or trigger.same_as:
+        raise ValueError('Aura departure observes this source, not the returned creature')
+    if not ability.source_clause or not _printed(lines[ability.line - 1]).endswith('. ' + ability.source_clause):
+        raise ValueError('Aura departure needs its complete trailing source clause')
+    if len(ability.effects) != 1:
+        raise ValueError('Aura departure must preserve its one linked sacrifice')
+    sacrifice = ability.effects[0]
+    if (
+        not isinstance(sacrifice, ev.ObjectResult)
+        or sacrifice.event != 'permanent-sacrificed'
+        or not isinstance(sacrifice.subject, p.Ref)
+        or sacrifice.subject.origin != link.returned.origin
+        or sacrifice.subject.role not in (None, 'subject')
+        or sacrifice.subject.via
+    ):
+        raise ValueError('Aura departure must sacrifice its own returned occurrence')
+    supplies = visible.get(link.returned.origin, [])
+    if len(supplies) != 1:
+        raise ValueError('Aura departure requires its admitted return result')
+    supply = supplies[0]
+    if not supply.receipt:
+        raise ValueError('Aura departure requires a bound return receipt')
+    receipt = evidence.get(supply.receipt)
+    if (
+        supply.event != 'recursion-from-graveyard'
+        or not supply.receipt
+        or not receipt
+        or receipt.ability != creator_index
+        or receipt.effect is None
+        or not 0 <= receipt.effect < len(creator.effects)
+        or creator.effects[receipt.effect].result_id != link.returned.origin
+    ):
+        raise ValueError('Aura departure cannot borrow another action return')
+    return supply.receipt

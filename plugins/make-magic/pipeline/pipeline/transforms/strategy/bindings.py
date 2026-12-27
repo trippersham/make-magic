@@ -84,6 +84,16 @@ class Guard(BaseModel):
     snapshot: Literal['objects', 'resolution'] = 'objects'
     mv_above: _Role | None = None
     predicates: list[Predicate] = Field(default_factory=list, max_length=32)
+    # Each branch is a conjunction on the same occurrence. The compiler creates
+    # this grouping for homogeneous selection alternatives; inference cannot.
+    any_of: list[list['Guard']] = Field(default_factory=list, max_length=64)
+
+    @field_validator('any_of')
+    @classmethod
+    def nonempty_branches(cls, branches: list[list['Guard']]) -> list[list['Guard']]:
+        if any(not branch for branch in branches):
+            raise ValueError('A guard alternative needs its complete predicate')
+        return branches
 
     @field_validator('fragment')
     @classmethod
@@ -116,4 +126,11 @@ class Guard(BaseModel):
         results.extend(_bound_test(facts, role, rule) for role, rule in self.bind.items())
         bound = context or PredicateContext(facts, objects, resolution)
         results.extend(evaluate(predicate, bound) for predicate in self.predicates)
+        if self.any_of:
+            results.append(
+                disjunction(
+                    conjunction(guard.check(facts, objects, resolution, context=bound) for guard in branch)
+                    for branch in self.any_of
+                )
+            )
         return conjunction(results)

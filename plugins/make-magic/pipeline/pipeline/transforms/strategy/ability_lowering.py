@@ -583,7 +583,7 @@ def prerequisite(value: ev.Effect, scope: Scope, *, independent: bool) -> tuple[
     # Success belongs to the operation. A draw can authorize a discard
     # without making the drawing player the card that gets discarded.
     prior = scope.single(
-        p.DirectRef.model_validate({'from': ref.origin, 'role': role, 'via': None}), {'object', 'player'}
+        p.DirectRef.model_validate({'from': ref.origin, 'role': role, 'via': None}), {'object', 'player', 'spell'}
     )
     if not prior.receipt or prior.selection or not prior.event:
         raise ValueError('Only an earlier result can satisfy an ordered prerequisite')
@@ -595,13 +595,19 @@ def lower(
     scope: Scope,
     extra: dict[str, Any],
     custom: dict[str, tuple[dict, TokenSpec]],
-    grants: dict[str, Mana],
+    grants: dict[str, Mana | ac.StaticAbility],
     *,
     text: str,
     kind: str,
     player_link: PlayerLink | None = None,
 ) -> tuple[Effect, tuple[str, ...]]:
     """Only alternatives of the primary role can enter the shared OR receipt list."""
+    if isinstance(value, (ev.CreatureCopy, ev.SpellCopy)):
+        from pipeline.transforms.strategy.provision_copies import lower_copy
+
+        return lower_copy(value, scope, extra)
+    if isinstance(value, ev.ProvisionResult):
+        raise ValueError('Non-Event results require dedicated admission')
     if isinstance(value, ev.ReplacementResult):
         raise ValueError('Replacement evidence requires the direct graph builder')
     if isinstance(value, ev.MissingResult):
@@ -699,8 +705,32 @@ def lower(
             and event in ('card-exiled', 'recursion-from-graveyard', 'spell-cast')
         ):
             scope.spell_inputs[value.result_id] = suppliers[0]
-        # Each original selector must pass independently. Never pool their filters.
-        if len(suppliers) > 1 and (
+        # A single homogeneous selection has one identity, with whole predicates
+        # in disjunction. Result-receipt alternatives keep their original checks.
+        homogeneous = (
+            len(suppliers) > 1
+            and isinstance(subject, p.Ref)
+            and isinstance(subject.origin, str)
+            and not subject.via
+            and all(s.selection and not s.receipt and s.kind == suppliers[0].kind for s in suppliers)
+        )
+        if homogeneous:
+            options = [s.transferred(event) for s in suppliers]
+            common = {key: val for key, val in fields.items() if key not in ('fragment', 'guards')}
+            if any(
+                {key: val for key, val in option.items() if key not in ('fragment', 'guards')} != common
+                for option in options
+            ):
+                raise ValueError('Homogeneous alternatives need compatible roles and occurrence qualifiers')
+            alternatives = [
+                [
+                    Guard(fragment=option.get('fragment', ''), snapshot=option.get('snapshot', 'objects')),
+                    *option.get('guards', []),
+                ]
+                for option in options
+            ]
+            fields = {**common, 'fragment': '', 'guards': [Guard(any_of=alternatives)]}
+        elif len(suppliers) > 1 and (
             len(origins) != len(suppliers) or any(s.transferred(event) != fields for s in suppliers)
         ):
             raise ValueError('Alternatives need compatible output roles and a receipt each')
@@ -747,7 +777,11 @@ def lower(
             if value.granted_ability:
                 if value.granted_ability not in grants:
                     raise ValueError('Unverified granted activation')
-                extra['mana'] = grants[value.granted_ability]
+                definition = grants[value.granted_ability]
+                if isinstance(definition, ac.StaticAbility):
+                    extra['granted_definition'] = definition.id
+                else:
+                    extra['mana'] = definition
             fields.update(granted_keyword=value.granted_keyword, grant_amount=value.grant_amount)
         if isinstance(value, ev.TypeGrantResult):
             fields['granted_type'] = value.granted_type

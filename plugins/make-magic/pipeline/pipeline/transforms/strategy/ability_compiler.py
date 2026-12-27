@@ -435,7 +435,11 @@ def simple_mana(row: ac.Ability, e: ev.Effect | None) -> ev.ManaResult | None:
     return e
 
 
-def _grant(row: ac.Ability, lines: list[str]) -> Mana:
+def _grant(row: ac.Ability, lines: list[str]) -> Mana | ac.StaticAbility:
+    from pipeline.transforms.strategy.provision_copies import static_definition
+
+    if isinstance(row, ac.StaticAbility) and static_definition(row, lines):
+        return row
     if not isinstance(row, ac.ActivatedAbility) or len(row.effects) != 1:
         raise ValueError('Unsupported granted action')
     e = simple_mana(row, row.effects[0])
@@ -504,6 +508,18 @@ def _checks(
         and {'returned', 'enters'}.intersection(c.casefold().split())
     ]
     for test in value.check:
+        if isinstance(value, ev.ProvisionResult):
+            from pipeline.transforms.strategy.provision_permissions import BlockingProhibition
+
+            if (
+                isinstance(value.provision, BlockingProhibition)
+                and test.participant == value.provision.subject
+                and test.guard.snapshot == 'resolution'
+                and test.guard.slot == 'object'
+            ):
+                scope.single(test.participant, {'object'})
+                continue
+            raise ValueError('A rule requires an executable participant check')
         ref = test.participant
         guard = test.guard.as_guard()
         if ref.origin == 'trigger' and not ref.via and ref.role in (None, 'subject') and guard.slot == 'object':
@@ -537,6 +553,21 @@ def _checks(
             elif guard != Guard(fragment=guard.fragment, snapshot=guard.snapshot):
                 raise ValueError('Unsupported check on entry')
             filters.append(guard)
+        elif (
+            isinstance(value, ev.SpellCopy)
+            and ref.origin == 'self'
+            and ref.role in (None, 'subject')
+            and not ref.via
+            and not guard.fragment
+            and guard.slot == 'object'
+            and not guard.mv_above
+            and not guard.predicates
+            and set(guard.bind) <= {'cast', 'cast_origin'}
+        ):
+            source_guard = guard.model_copy(
+                update={'slot': 'source', 'bind': {f'source_{fact}': operand for fact, operand in guard.bind.items()}}
+            )
+            base.setdefault('_copy_source_guards', []).append(source_guard)
         else:
             raise ValueError('Unsupported check on a separate participant')
     if clauses and not filters:
@@ -620,6 +651,10 @@ def _modes(ability: ac.Ability, lines: list[str]) -> dict[str, ac.Mode]:
 
 def _schedule(a: ac.TriggeredAbility, text: str) -> str:
     """Corroborate the declared step against its own unquoted instruction."""
+    from pipeline.transforms.strategy.provision_auras import cleanup_clause
+
+    if clause := cleanup_clause(a, text):
+        return clause
     printed = _printed(text).partition('"')[0].strip()
     clause = a.source_clause or printed
     if a.created_by:
@@ -707,7 +742,7 @@ class Routes(ABC):
         self.empty_lines: set[int] = set()
         self.exports: dict[str, list[Supply]] = {}
         self.tokens: dict[str, tuple[dict, TokenSpec]] = {}
-        self.grants: dict[str, Mana] = {}
+        self.grants: dict[str, Mana | ac.StaticAbility] = {}
         self.casts = casting_scope(lines)
         self.owners: dict[tuple[int, int], tuple[int, int]] = {}
         self.results = Counter(e.result_id for a in doc.abilities for e in a.effects if e.result_id)
@@ -748,6 +783,10 @@ class Routes(ABC):
         return a
 
     def check_price(self, a: ac.Ability, paid: ac.Payment, cost: Cost) -> None:
+        from pipeline.transforms.strategy.provision_prices import owns_alternative_payment
+
+        if owns_alternative_payment(a, paid):
+            return
         verify_price(a, paid, cost, self.lines[a.line - 1], self.name)
 
     def base(
@@ -842,6 +881,10 @@ class Routes(ABC):
             )
             if a.targets:
                 base['single_target'] = single_target(a.targets)
+        from pipeline.transforms.strategy.provision_auras import entry_link
+
+        if entry_link(a, tuple(self.lines)) is not None:
+            base['_aura_outer_targets'] = True
         return base, bindings
 
     def route(
@@ -896,8 +939,17 @@ class Routes(ABC):
                 for item in options
             )
         }
-        creator = None
-        if isinstance(a, ac.TriggeredAbility) and a.created_by:
+        from pipeline.transforms.strategy.provision_auras import departure_creator, initial_enchant
+
+        holder = base.pop('_command_holder', None)
+        creator = (
+            holder[0] if holder else departure_creator(a, index, self.doc, visible, self.evidence, tuple(self.lines))
+        )
+        if creator:
+            if not holder:
+                base['_aura_departure'] = True
+                base['source_clause'] = None
+        elif isinstance(a, ac.TriggeredAbility) and a.created_by:
             if isinstance(entry, ac.Step):
                 creator = scheduled_transfer(index, self.doc, visible, self.evidence) or self.creator(a, a.line)
             elif isinstance(entry, ac.Trigger) and upkeep_continuation(a, entry, _printed(self.lines[a.line - 1])):
@@ -922,6 +974,9 @@ class Routes(ABC):
         # export an identity to dependent uses or discard unrelated results.
         predicate_only = isinstance(entry, ac.Trigger) and entry.role in ('copy', 'original')
         scope = route_scope(visible, a.kind, None if predicate_only else base['trigger'])
+        if holder:
+            scope.put(holder[1], scope.names['self'])
+        scope.initial_enchant = initial_enchant(a, tuple(self.lines))
         if isinstance(entry, ac.Step):
             scope.put('trigger', [Supply('player', {'subject': 'player', 'actor': entry.player, 'fragment': ''})])
         receipts: dict[str, Receipt] = {}
@@ -1060,7 +1115,11 @@ class Routes(ABC):
                     command = _printed(a.source_clause or self.lines[a.line - 1]).partition('"')[0].partition(', ')[2]
                     if len(value.symbol) == 1 and '{' + value.symbol + '}' not in command:
                         raise ValueError('Mana symbol absent from the scheduled command')
-                if (
+                if isinstance(value, ev.ProvisionResult):
+                    from pipeline.transforms.strategy.ability_provisions import admit
+
+                    effect, links = admit(a, ordinal, self.lines, extras), ()
+                elif (
                     isinstance(value, ev.MissingResult)
                     and paid
                     and paid['cost'].mana
@@ -1087,7 +1146,7 @@ class Routes(ABC):
                         player_link=player_link,
                     )
                 output = effect.output
-                if after and not output:
+                if after and not output and not isinstance(value, ev.ProvisionResult):
                     raise ValueError('An ordered prerequisite requires an executable output')
                 dealer = output.dealer_from if isinstance(output, DealerEndpoint) else ()
                 self.check(selection_base(a, value.mode, base), effect, number)
@@ -1119,7 +1178,14 @@ class Routes(ABC):
                 ):
                     moved.update(selectors)
                 roots[key] = selectors
-                if value.result_id and output:
+                if value.result_id and output and isinstance(value, (ev.CreatureCopy, ev.SpellCopy)):
+                    from pipeline.transforms.strategy.provision_copies import copy_supplies
+
+                    supplies = copy_supplies(value, assignment, key)
+                    scope.put(value.result_id, supplies)
+                    if not value.mode and not scope.row:
+                        exports[value.result_id] = supplies
+                elif value.result_id and output:
                     role = 'found' if isinstance(value, ev.SearchResult) and value.found else 'subject'
                     if isinstance(value, (ev.DamageResult, ev.AttachmentResult)):
                         role = 'recipient'
@@ -1285,7 +1351,7 @@ class Routes(ABC):
             if a.id and ids[a.id] > 1:
                 self.gap(a.line, 'Duplicate ability identifier')
                 continue
-            if a.id in granted:
+            if a.id in granted and not isinstance(self.grants.get(a.id), ac.StaticAbility):
                 continue
             if identities[a.line, a.source_clause, a.occurrence] != 1:
                 self.gap(a.line, 'Ambiguous ability citation')
@@ -1411,6 +1477,8 @@ class _Compiler(Routes):
         self.rows: list[Action] = []
 
     def prepare(self, a: ac.Ability) -> ac.Ability:
+        if any(isinstance(effect, ev.ProvisionResult) for effect in a.effects):
+            raise ValueError('A typed provision requires the direct graph builder')
         # The archived instruction reader cannot suppress a displaced result.
         # Do not present the original and replacement as independent actions.
         if any(isinstance(effect, ev.ReplacementResult) for effect in a.effects):

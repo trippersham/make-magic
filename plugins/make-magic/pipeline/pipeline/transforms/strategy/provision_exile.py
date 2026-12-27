@@ -1,0 +1,187 @@
+"""Permissions supplied by a specific exile and independent command-zone holders."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.fragments import compile_fragment
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_contract import Ability
+    from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Ability as Edge
+    from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member
+
+
+class ExileCast(p.Closed):
+    """The actor may cast any subset once. Card and spell faces can differ."""
+
+    kind: Literal['cast-from-exile']
+    clause: p.Text
+    exiled: p.ResultName
+    window: Literal['resolution', 'turn']
+    mana_cost: Literal['ordinary', 'waived']
+    card_filter: p.Fragment
+    spell_filter: p.Fragment
+
+
+class Emblem(p.Closed):
+    """A player gets an emblem in the command zone, with its own quoted ability."""
+
+    kind: Literal['emblem']
+    clause: p.Text
+    zone: Literal['command']
+    owner: Literal['you']
+    controller: Literal['you']
+
+
+type Rule = ExileCast | Emblem
+
+
+def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+
+    effect = ability.effects[index]
+    if isinstance(rule, Emblem):
+        if (
+            not ability.id
+            or not effect.result_id
+            or not isinstance(ability, (ac.ActivatedAbility, ac.SpellAbility, ac.TriggeredAbility))
+        ):
+            raise ValueError('A created holder requires both its creator and its result name')
+        return
+    if len(effect.after) != 1 or effect.after[0].origin != rule.exiled or effect.after[0].role != 'action':
+        raise ValueError('A cast offer requires its own successful exile')
+    suppliers = [e for e in ability.effects[:index] if e.result_id == rule.exiled]
+    if len(suppliers) != 1 or not isinstance(src := suppliers[0], ev.ObjectResult) or src.event != 'card-exiled':
+        raise ValueError('Expected one earlier exile on this action')
+    if (
+        not isinstance(src.subject, p.Ref)
+        or not isinstance(ability, ac.Selecting)
+        or not any(
+            slot.id == src.subject.origin and isinstance(getattr(slot, 'count', None), p.LibraryCount)
+            for slot in ability.targets
+        )
+    ):
+        raise ValueError('The exiled group needs a named, ordered selection')
+    for expr in (rule.card_filter, rule.spell_filter):
+        compile_fragment(expr)
+
+
+@dataclass(frozen=True)
+class CastRequest:
+    """One proposed spell and the exile receipt that makes its card available."""
+
+    identity: str
+    exiled_by: Edge
+    caster: str | None
+    zone: str | None
+    spell: dict | None
+
+
+@dataclass(frozen=True)
+class CastOffer:
+    possible: bool | None
+    mana_cost_waived: bool
+    additional_costs_waived: Literal[False] = False
+
+
+def offers(
+    graph: CompiledGraph,
+    bound: BoundProvision,
+    members: tuple[Member, ...],
+    choices: tuple[CastRequest, ...],
+    *,
+    actor: str | None,
+    during_resolution: bool | None,
+    same_turn: bool | None,
+    pool: CandidatePool | None = None,
+) -> CastOffer:
+    """Evaluate a proposed subset against this route, without asserting any cast occurred."""
+    rule = bound.rule
+    if not isinstance(rule, ExileCast) or not bound.belongs_to(graph):
+        raise ValueError('Use a cast permission from this graph')
+    (supplier,) = [
+        edge
+        for edge in graph.abilities
+        if edge.declaration is bound.declaration
+        and edge.position == bound.position
+        and edge.action_id == bound.edge.action_id
+        and edge.branch in bound.edge.after
+        and edge.output
+        and edge.output.event == 'card-exiled'
+    ]
+    slot = supplier.selection_id
+    if slot is None:
+        raise ValueError('Missing library selection receipt')
+    assignment = graph.participants(supplier, {slot: members}, actor=actor, pools={slot: pool} if pool else None)
+    known = {m.identity: m for m in members if m.identity}
+    allowed = [assignment.possible]
+    chosen = set()
+    for request in choices:
+        allowed.extend(
+            (
+                request.exiled_by is supplier,
+                request.identity not in chosen,
+                compare_values('eq', request.caster, actor),
+                compare_values('eq', request.zone, 'exile'),
+                during_resolution if rule.window == 'resolution' else same_turn,
+            )
+        )
+        chosen.add(request.identity)
+        if not (member := known.get(request.identity)):
+            allowed.append(False if all(m.identity for m in members) else None)
+            continue
+        allowed.extend(
+            (
+                compile_fragment(rule.card_filter)(member.resolution or {}),
+                compile_fragment(rule.spell_filter)(request.spell or {}),
+            )
+        )
+    return CastOffer(conjunction(allowed), rule.mana_cost == 'waived')
+
+
+def holder_trigger(ability: Ability, edges: list[Edge], lines: list[str]) -> tuple[str, str] | None:
+    """Resolve the quoted ability against a surviving command-zone creation receipt."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+
+    if not isinstance(ability, ac.TriggeredAbility) or not ability.created_by or not ability.source_clause:
+        return None
+    creators = [
+        e
+        for e in edges
+        if e.line == ability.line
+        and e.declaration
+        and e.declaration.id == ability.created_by.origin
+        and isinstance(e.printed_result, ev.ProvisionResult)
+        and isinstance(e.printed_result.provision, Emblem)
+    ]
+    if not creators:
+        return None
+    creator = creators[0]
+    result = creator.printed_result
+    assert isinstance(result, ev.ProvisionResult)
+    quoted = f'"{ability.source_clause}"'
+    if (
+        len(creators) != 1
+        or not result.result_id
+        or ability.created_by.role != 'action'
+        or ability.created_by.via
+        or quoted not in lines[ability.line - 1]
+        or not any(
+            isinstance(e, ev.DamageResult)
+            and isinstance(e.source, p.Ref)
+            and e.source.origin == result.result_id
+            and not e.source.via
+            and e.source.role is None
+            for e in ability.effects
+        )
+    ):
+        raise ValueError('A command-zone trigger must identify its own quoted source')
+    return creator.branch, result.result_id

@@ -426,6 +426,14 @@ class _Graph(Routes):
             for e in action.effects
         )
 
+    def base(self, a, entry, modes):
+        from pipeline.transforms.strategy.provision_exile import holder_trigger
+
+        base, bindings = super().base(a, entry, modes)
+        if holder := holder_trigger(a, self.edges, self.lines):
+            base['_command_holder'] = holder
+        return base, bindings
+
     def prepare(self, a: ac.Ability) -> ac.Ability:
         from pipeline.transforms.strategy import direct_cost
         from pipeline.transforms.strategy.direct_participants import participants
@@ -552,7 +560,7 @@ class _Graph(Routes):
         action = self.actions.get(key, number)
         check_scope(
             base['line'],
-            base.get('kind'),
+            'static' if source.id and isinstance(self.grants.get(source.id), ac.StaticAbility) else base.get('kind'),
             base.get('source_clause'),
             base.get('missing_trigger'),
             base.get('trigger'),
@@ -641,12 +649,26 @@ class _Graph(Routes):
                     edge,
                     result_index=receipt.effect,
                     unresolved_actor=receipt.needs_player_assignment(ability),
-                    after=receipt.after,
+                    after=(*receipt.after, receipt.creator)
+                    if base.get('_aura_departure') and receipt.creator
+                    else receipt.after,
                     after_filters=receipt.after_filters,
                     selection_id=receipt.slot,
                     player_link=receipt.player_link,
                     from_results=receipt.player_link.selectors if receipt.player_link else edge.from_results,
                 )
+            if ability.id and isinstance(self.grants.get(ability.id), ac.StaticAbility):
+                from pipeline.transforms.strategy.provision_copies import grant_origin
+
+                grant = grant_origin(self.doc, ability, self.edges)
+                edge = replace(edge, granted_by=grant.key, after=(*edge.after, grant.branch))
+            if origin.creator:
+                grant = next((e for e in self.edges if e.branch == origin.creator), None)
+                if grant and isinstance(grant.printed_result, ev.ProvisionResult):
+                    from pipeline.transforms.strategy.provision_exile import Emblem
+
+                    if isinstance(grant.printed_result.provision, Emblem):
+                        edge = replace(edge, command_source=grant.key, after=(*edge.after, grant.branch))
             card_rules.validate_edge(edge, self.lines)
             pending.append(qualify_branch(edge, edge.evidence))
         card_rules.validate_sources(
@@ -739,6 +761,8 @@ class _Graph(Routes):
                     partial.add(e.branch)
         disputed = {e.payment_id for e in edges if e.kind == 'activated' and (e.line in gaps or e.ability_line in gaps)}
         kept = card_rules.supported_edges(edges, self.lines, gaps, partial=partial)
+        from pipeline.transforms.strategy.provision_foundry import LinkedPaidExileOffer, has_producer
+
         valid = set()
         result = []
         exhaust: set[ActionId] = set()
@@ -753,7 +777,7 @@ class _Graph(Routes):
                 exhaust.add(payment)
             try:
                 if edge.declaration:
-                    edge = qualify_participants(edge)
+                    edge = qualify_participants(edge, result)
                     if edge.counted_exile and not edge.after:
                         gaps.add(edge.line)
                 edge = qualify_library(edge, result)
@@ -762,6 +786,13 @@ class _Graph(Routes):
                 continue
             if edge.payment_id and edge.payment_id in disputed:
                 edge = replace(edge, is_mana_ability=None)
+            if (
+                isinstance(effect := edge.printed_result, ev.ProvisionResult)
+                and isinstance(effect.provision, LinkedPaidExileOffer)
+                and not has_producer(effect.provision, result)
+            ):
+                gaps.add(edge.line)
+                continue
             refs = (*edge.from_results, *edge.trigger_from, *edge.dealer_from, *edge.after)
             if any(ref not in valid for ref in refs):
                 gaps.add(edge.line)

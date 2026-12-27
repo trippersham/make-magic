@@ -73,7 +73,9 @@ class Supply:
         placement = self.role == 'found' and event in BATTLEFIELD_ENTRY_EVENTS
         # A named entry of the holder still denotes the holder on the
         # battlefield. Retain its receipt as well as that identity.
-        self_entry = self.event in BATTLEFIELD_ENTRY_EVENTS and self.fields.get('subject') == 'self'
+        self_entry = (
+            self.event in (*BATTLEFIELD_ENTRY_EVENTS, 'creature-copied') and self.fields.get('subject') == 'self'
+        )
         return {
             'subject': 'self' if self_entry else 'deck',
             'actor': self.fields['actor'] if origin == 'battlefield' or placement else 'either',
@@ -372,6 +374,8 @@ class Scope:
     # A receipt retains the move's zones but the original selector owns
     # the filters. Keep that input local to the route which declared it.
     spell_inputs: dict[str, Supply] = field(default_factory=dict)
+    # A verified enchant transition retains its original selection until the move.
+    initial_enchant: Supply | None = None
 
     def put(self, name: str, values: list[Supply]) -> None:
         if name in self.names:
@@ -387,6 +391,10 @@ class Scope:
                 options = self.names.get(name)
                 if not options:
                     raise ValueError(f'Unavailable earlier reference {name}')
+                requested = value.role or 'subject'
+                options = [option for option in options if option.role == requested]
+                if not options:
+                    raise ValueError(f'Reference needs an admitted {requested} role on {name}')
                 for option in options:
                     if (option.mode and option.mode != self.mode) or (option.row and option.row != self.row):
                         raise ValueError('Reference crosses modes or roll outcomes')
@@ -398,6 +406,11 @@ class Scope:
                     if value.via:
                         if name != 'self' or value.via not in ('enchanted', 'equipped'):
                             raise ValueError(f'Unsupported relationship {value.via} on {name}')
+                        if value.via == 'enchanted' and self.initial_enchant is not None:
+                            fields = self.initial_enchant.fields.copy()
+                            fields['guards'] = [*fields.get('guards', []), Guard(bind={'attached_to': '$object'})]
+                            values.append(Supply('object', fields))
+                            continue
                         option = Supply(
                             'object',
                             {

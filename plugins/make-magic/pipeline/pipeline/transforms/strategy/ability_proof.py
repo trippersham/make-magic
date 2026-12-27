@@ -224,14 +224,29 @@ def payment_events(
 
 
 def check_targets(
-    line: int, source_clause: str | None, target_player: TargetPlayer | None, effects: list[Effect], lines: list[str]
+    line: int,
+    source_clause: str | None,
+    target_player: TargetPlayer | None,
+    effects: list[Effect],
+    lines: list[str],
+    *,
+    aura_outer: bool = False,
 ) -> None:
     """An affected participant or a quoted target cannot attest to the action's selection."""
     refs = {line, *(effect.line for effect in effects if effect.line)}
     if max(refs) > len(lines):
         raise ValueError('Target details need a numbered source')
     sources = [source_clause] if source_clause else [lines[n - 1] for n in refs]
-    text = ' '.join(_printed(s).split('"')[0].casefold() for s in sources)
+
+    def outer(source: str) -> str:
+        parts = _printed(source).split('"')
+        if aura_outer:
+            if len(parts) % 2 == 0:
+                raise ValueError('Aura selection requires balanced quoted abilities')
+            return ' '.join(parts[::2]).casefold()
+        return parts[0].casefold()
+
+    text = ' '.join(outer(s) for s in sources)
     if 'target' not in text and not any(e.earthbend for e in effects):
         raise ValueError('Target details need a printed selection')
     if target_player and not any(term in text for term in ('target player', 'any target', f'target {target_player}')):
@@ -345,13 +360,33 @@ def _prior_selection(edge: Ability, body: str, required: RequiredEvent, fact: st
     return replace(edge, output=out.model_copy(update={'actor': 'you'}))
 
 
-def qualify_participants(edge: Ability) -> Ability:
+def qualify_participants(edge: Ability, prior: list[Ability] | None = None) -> Ability:
     """Check the precise source clause of a resolved declaration, including reflexive triggers."""
     body = _printed(edge.source_clause or edge.evidence).partition('"')[0].casefold()
     _check_participants(body, edge.trigger, edge.output)
     for required in edge.requires:
         if fact := _selection_fact(required):
-            edge = _prior_selection(edge, body, required, fact)
+            from pipeline.transforms.strategy.ability_events import ProvisionResult
+            from pipeline.transforms.strategy.provision_characteristics import ParticipantChange
+
+            if isinstance(change := edge.printed_result, ProvisionResult) and isinstance(
+                change.provision, ParticipantChange
+            ):
+                # A later setter qualifies through the actual guarded return. Never
+                # borrow a movement from a sibling action, even on the same line.
+                matches = [
+                    e
+                    for e in prior or ()
+                    if e.branch in edge.after
+                    and e.action_id == edge.action_id
+                    and e.declaration is edge.declaration
+                    and required in e.requires
+                ]
+                if len(matches) != 1:
+                    raise ValueError('Missing qualified movement for the characteristic change')
+                _prior_selection(matches[0], body, required, fact)
+            else:
+                edge = _prior_selection(edge, body, required, fact)
     if (
         edge.output
         and edge.output.event == 'token-created'
@@ -579,7 +614,13 @@ def check_requirements(
     for effect in effects:
         if not (requires or effect.requires):
             continue
-        if not effect.earthbend and (not effect.output or effect.output.event == 'ability-activated'):
+        from pipeline.transforms.strategy.ability_provisions import ProvisionEffect
+
+        if (
+            not isinstance(effect, ProvisionEffect)
+            and not effect.earthbend
+            and (not effect.output or effect.output.event == 'ability-activated')
+        ):
             raise ValueError('A prior Event must qualify an outcome')
         if effect.requires:
             cite(effect.requires, effect.conditions, body(effect.line or line))
@@ -590,7 +631,14 @@ def validate_effects(base: dict, effects: list[Effect], lines: list[str], *, sou
     line = base['line']
     source_clause = base.get('source_clause')
     if base.get('single_target') is not None or base.get('target_player'):
-        check_targets(line, source_clause, base.get('target_player'), effects, lines)
+        check_targets(
+            line,
+            source_clause,
+            base.get('target_player'),
+            effects,
+            lines,
+            aura_outer=base.get('_aura_outer_targets', False),
+        )
     if base.get('requires') or any(e.requires for e in effects):
         check_requirements(
             line,
@@ -638,7 +686,7 @@ def check_scope(
     if line > len(lines):
         raise ValueError('Missing source for the ability')
     body = lines[line - 1].rpartition(' | ')[2]
-    if source_clause and (kind != 'activated' or f'"{source_clause}"' not in body):
+    if source_clause and (kind not in ('activated', 'static', 'triggered') or f'"{source_clause}"' not in body):
         raise ValueError('Cite the complete quoted ability')
     if missing_trigger:
         header, comma, command = body.partition(', ')

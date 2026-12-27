@@ -1,0 +1,324 @@
+"""Bind a consumed mana occurrence to a spell's optional resolution replacement.
+
+These queries compare supplied occurrences. They do not spend mana, schedule a
+trigger, resolve a spell, or emit an exile or cast without its required action.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.provision_exile import CastOffer
+from pipeline.transforms.strategy.result_references import ResultName
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_contract import Ability, Cost
+    from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.event_evidence import Ability as Edge
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+
+class PaidSpellResolutionExile(p.Closed):
+    """A mana activation installs a payment-bound, optional delayed replacement."""
+
+    kind: Literal['paid-spell-resolution-exile']
+    clause: p.Text
+    mana: p.DirectRef
+    spell: p.Spell
+    exile_group: ResultName
+    optional: p.TrueFlag
+    displacement: Literal['resolution-owner-graveyard']
+
+
+class LinkedPaidExileOffer(p.Closed):
+    """A later activation offers the same holder's still-linked cards for casting."""
+
+    kind: Literal['linked-paid-exile-offer']
+    clause: p.Text
+    producer: p.Operation[Literal['action']]
+    exile_group: ResultName
+    optional: p.TrueFlag
+    window: Literal['during-resolution']
+    mana_cost: Literal['waived']
+
+
+type Rule = PaidSpellResolutionExile | LinkedPaidExileOffer
+
+
+def has_producer(offer: LinkedPaidExileOffer, earlier: list[Edge]) -> bool:
+    """The linked group must have a surviving definition on the same card.
+
+    This is a reference between declarations, not a prerequisite on activating
+    the second ability. A player may activate it with nothing in exile.
+    """
+    from pipeline.transforms.strategy.ability_events import ProvisionResult
+
+    return (
+        sum(
+            1
+            for edge in earlier
+            if edge.declaration
+            and edge.declaration.id == offer.producer.origin
+            and isinstance(effect := edge.printed_result, ProvisionResult)
+            and isinstance(effect.provision, PaidSpellResolutionExile)
+            and effect.provision.exile_group == offer.exile_group
+        )
+        == 1
+    )
+
+
+def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
+    """Only a prior local mana output can install this replacement.
+
+    Citation and common Outcome fields belong to the shared admission layer.
+    The later offer resolves its producer against another bound provision.
+    """
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+
+    if not isinstance(ability, ac.ActivatedAbility):
+        raise ValueError('A paid-spell replacement or linked offer requires an activation')
+    if not 0 <= index < len(ability.effects):
+        raise ValueError('Provision result index is outside its ability')
+    effect = ability.effects[index]
+    if getattr(effect, 'provision', None) != rule:
+        raise ValueError('Provision does not belong to the selected result')
+    if isinstance(rule, LinkedPaidExileOffer):
+        if rule.producer.role not in (None, 'action') or rule.producer.via is not None:
+            raise ValueError('A linked offer requires a producer action')
+        if rule.producer.origin == ability.id:
+            raise ValueError('A linked offer cannot install its own earlier exile')
+        return
+    if not ability.id:
+        raise ValueError('A linked mana producer requires an action identity')
+    if not isinstance(rule.mana.origin, str) or rule.mana.role not in (None, 'subject') or rule.mana.via is not None:
+        raise ValueError('The mana receipt must identify one direct result')
+    prior = [e for e in ability.effects[:index] if e.result_id == rule.mana.origin]
+    if len(prior) != 1 or not isinstance(prior[0], ev.ManaResult):
+        raise ValueError('The receipt must name one earlier local mana output')
+    if (
+        len(effect.after) != 1
+        or effect.after[0].origin != rule.mana.origin
+        or effect.after[0].role != 'action'
+        or effect.after[0].via is not None
+        or prior[0].mode != effect.mode
+    ):
+        raise ValueError('The replacement requires the same successful mana result and mode')
+    subject = prior[0].subject
+    if (
+        not isinstance(subject, p.Ref)
+        or subject.origin != 'self'
+        or subject.role not in (None, 'subject')
+        or subject.via is not None
+    ):
+        raise ValueError('The mana output must belong to this holder')
+    if rule.spell.controller != 'you' or rule.spell.zone != 'stack' or rule.spell.guards:
+        raise ValueError('The paid spell needs its caster and stack snapshot without unsupported guards')
+    compile_fragment(rule.spell.fragment)
+
+
+@dataclass(frozen=True)
+class ProductionIdentity:
+    """Printed origin and runtime occurrence both identify the consumed mana."""
+
+    holder: str | None
+    action: str | None
+    result: str | None
+    position: int | None
+
+
+@dataclass(frozen=True)
+class CastPayment:
+    """This identity belongs to the consuming cast, before it becomes cast."""
+
+    mana: ProductionIdentity
+    spell: str | None
+    caster: str | None
+    paid: bool | None
+    purpose: Literal['casting', 'activation'] | None
+    stage: Literal['payment', 'cast'] | None
+
+
+@dataclass(frozen=True)
+class ResolutionMove:
+    """One proposed default move, including whose graveyard receives the card."""
+
+    spell: str | None
+    owner: str | None
+    destination_owner: str | None
+    origin: str | None
+    destination: str | None
+    is_card: bool | None
+    cause: Literal['resolution', 'counter', 'other'] | None
+    trigger_resolved: bool | None
+    choose_exile: bool | None
+    exile_occurrence: str | None = None
+
+
+@dataclass(frozen=True)
+class PaymentResolution:
+    """Preserve the paid spell, exact producer, owning result, and dependencies."""
+
+    bound: BoundProvision
+    source: ProductionIdentity
+    spell: str | None
+    payment_linked: bool | None
+    trigger_created: bool | None
+    replacement: bool | None
+    destination: str | None
+    exile_occurrence: str | None
+    dependencies: tuple[str, ...] = ('casting-payment', 'delayed-trigger-resolution', 'optional-choice')
+
+
+def _identity(left: ProductionIdentity, right: ProductionIdentity) -> bool | None:
+    return conjunction(
+        compare_values('eq', getattr(left, key), getattr(right, key))
+        for key in ('holder', 'action', 'result', 'position')
+    )
+
+
+def payment_resolution(
+    bound: BoundProvision,
+    *,
+    source: ProductionIdentity,
+    payment: CastPayment,
+    move: ResolutionMove,
+    spell: Member,
+    actor: str | None,
+) -> PaymentResolution:
+    """Check payment and replacement separately; declining does not undo the trigger.
+
+    The caller supplies the paid spell's stack characteristics. A missing fact
+    stays unknown. Contradictory known evidence rejects the proposed use.
+    """
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+    if not isinstance(spell, Member):
+        raise ValueError('A payment requires a typed spell occurrence')
+    rule = bound.rule
+    if not isinstance(rule, PaidSpellResolutionExile):
+        raise ValueError('Expected a bound paid-spell replacement')
+    validate(rule, bound.declaration, bound.result_index, ())
+    linked = conjunction(
+        (
+            bound.authentic(),
+            compare_values('eq', source.position, bound.position),
+            compare_values('eq', source.result, rule.mana.origin),
+            _identity(source, payment.mana),
+            compare_values('eq', payment.paid, True),
+            compare_values('eq', payment.purpose, 'casting'),
+            compare_values('eq', payment.stage, 'payment'),
+            compare_values('eq', payment.caster, actor),
+            compare_values('eq', payment.spell, payment.spell),
+            compare_values('eq', spell.kind, 'spell'),
+            compare_values('eq', spell.zone, 'stack'),
+            compare_values('eq', spell.identity, payment.spell),
+            compare_values('eq', spell.controller, payment.caster),
+            compile_fragment(rule.spell.fragment)(spell.resolution or {}),
+        )
+    )
+    applied = conjunction(
+        (
+            linked,
+            compare_values('eq', payment.spell, move.spell),
+            compare_values('eq', move.origin, 'stack'),
+            compare_values('eq', move.destination, 'graveyard'),
+            compare_values('eq', move.owner, move.destination_owner),
+            compare_values('eq', move.is_card, True),
+            compare_values('eq', move.cause, 'resolution'),
+            compare_values('eq', move.trigger_resolved, True),
+            compare_values('eq', move.choose_exile, True),
+        )
+    )
+    destination = 'exile' if applied is True else move.destination if applied is False else None
+    return PaymentResolution(bound, source, payment.spell, linked, linked, applied, destination, move.exile_occurrence)
+
+
+@dataclass(frozen=True)
+class LinkedExile:
+    """An occurrence must still occupy the exile produced by this replacement."""
+
+    spell: str | None
+    source_holder: str | None
+    source_group: str | None
+    exile_occurrence: str | None
+    zone: str | None
+
+
+def linked_exile(
+    applied: PaymentResolution,
+    exile: LinkedExile,
+    *,
+    holder: str | None,
+    group: str | None,
+    occurrence: str | None,
+) -> bool | None:
+    """Check one linked occurrence; multiple activations may populate one group."""
+    rule = applied.bound.rule
+    if not isinstance(rule, PaidSpellResolutionExile):
+        raise ValueError('A linked exile requires a payment-bound replacement')
+    return conjunction(
+        (
+            applied.replacement,
+            compare_values('eq', applied.spell, exile.spell),
+            compare_values('eq', applied.source.holder, exile.source_holder),
+            compare_values('eq', holder, exile.source_holder),
+            compare_values('eq', rule.exile_group, exile.source_group),
+            compare_values('eq', group, rule.exile_group),
+            compare_values('eq', applied.exile_occurrence, exile.exile_occurrence),
+            compare_values('eq', occurrence, exile.exile_occurrence),
+            compare_values('eq', exile.zone, 'exile'),
+        )
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class LinkedCastOffer(CastOffer):
+    """The offer waives only the selected spell's mana cost, conditional on activation."""
+
+    bound: BoundProvision
+    activation_cost: Cost
+    dependencies: tuple[str, ...] = ('activation-payment', 'same-holder-linked-exile', 'during-resolution')
+
+
+def cast_offer(
+    bound: BoundProvision,
+    applied: PaymentResolution,
+    exile: LinkedExile,
+    *,
+    holder: str | None,
+    occurrence: str | None,
+    activated: bool | None,
+    resolving: bool | None,
+) -> LinkedCastOffer:
+    """Check one proposed free cast against its exact holder and surviving exile.
+
+    This permission adds no type, ownership, or mana-value filter to the linked
+    group. Activation and additional spell costs remain separate dependencies.
+    """
+    from pipeline.transforms.strategy.ability_contract import ActivatedAbility
+
+    rule = bound.rule
+    if not isinstance(rule, LinkedPaidExileOffer):
+        raise ValueError('Expected a bound linked-exile casting offer')
+    validate(rule, bound.declaration, bound.result_index, ())
+    if not isinstance(bound.declaration, ActivatedAbility):
+        raise ValueError('A linked offer requires its original activation price')
+    possible = conjunction(
+        (
+            compare_values('eq', bound.position, applied.bound.position),
+            bound.authentic(),
+            applied.bound.authentic(),
+            compare_values('eq', bound.edge.oracle_id, applied.bound.edge.oracle_id),
+            compare_values('eq', bound.edge.object_id, applied.bound.edge.object_id),
+            compare_values('eq', rule.producer.origin, applied.bound.declaration.id),
+            linked_exile(applied, exile, holder=holder, group=rule.exile_group, occurrence=occurrence),
+            compare_values('eq', activated, True),
+            compare_values('eq', resolving, True),
+        )
+    )
+    return LinkedCastOffer(possible, True, bound=bound, activation_cost=bound.declaration.cost)
