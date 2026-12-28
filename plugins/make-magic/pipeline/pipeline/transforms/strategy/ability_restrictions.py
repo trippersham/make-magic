@@ -156,6 +156,15 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
     action = edge.declaration
     body = _body(lines[action.line - 1], action.source_clause)
     declared = action.restrictions
+    limits = tuple(r for r in declared if isinstance(r, ev.ActivationLimit))
+    if limits and (not isinstance(action, ac.ActivatedAbility) or len(limits) != 1 or limits[0].clause not in body):
+        raise RuleViolation(
+            'An activation cap must cite its owning activation',
+            code='action-restriction',
+            expected='One limit on the activated Ability',
+            observed=str(limits),
+        )
+    declared = tuple(r for r in declared if not isinstance(r, ev.ActivationLimit))
     expected = printed_limits(action, lines)
     if (
         len(declared) == len(expected) == 1
@@ -174,7 +183,7 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
             expected=f'Printed action restrictions {[r.model_dump() for r in expected]}',
             observed=f'Declared action restrictions {[r.model_dump() for r in declared]}',
         )
-    rules: tuple[ev.Restriction | OnceOwnTurn, ...] = declared
+    rules: tuple[ev.Restriction | OnceOwnTurn, ...] = (*declared, *limits)
     if _paid_offer(action) and (prefix := body.partition(', ')[0]).casefold() == 'once during each of your turns':
         if prefix not in action.conditions:
             raise ValueError('Missing once-per-own-turn offer prefix')
@@ -272,9 +281,12 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
                 checks.append(compare_values('eq', facts.cleanup_reached, False))
             else:
                 checks.append(compare_values('eq', facts.source_remained, True))
-        elif isinstance(rule, OnceOwnTurn):
+        elif isinstance(rule, (OnceOwnTurn, ev.ActivationLimit)):
+            from pipeline.transforms.strategy.provision_regulation import under_limit
+
             uses = facts.uses
-            checks.append(own_turn)
+            if isinstance(rule, OnceOwnTurn):
+                checks.append(own_turn)
             if uses is None:
                 checks.append(None)
             else:
@@ -282,7 +294,7 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
                     (
                         uses.source == edge.source_id,
                         compare_values('eq', uses.turn, facts.turn),
-                        compare_values('eq', _count(uses.count), 0),
+                        under_limit(_count(uses.count), rule.maximum if isinstance(rule, ev.ActivationLimit) else 1),
                     )
                 )
         elif rule.kind == 'sorcery-timing':

@@ -27,7 +27,11 @@ def test_guard_operands_match_live_admission_even_in_unreachable_arms():
         try:
             Guard(fragment='', slot='object', snapshot='objects', condition=f'false && {name} == {name}')
         except ValidationError:
-            assert name.startswith('history.') or name in {'event.selected_object', 'event.selected_controller'}
+            assert (
+                name == 'announcement.X'
+                or name.startswith('history.')
+                or name in {'event.selected_object', 'event.selected_controller'}
+            )
             assert name not in prompt
         else:
             admitted[name] = domain
@@ -89,3 +93,26 @@ def test_whole_example_distinguishes_two_activations_on_the_same_holder(monkeypa
     guard['condition'] = original + ' || (false && event.selected_controller == event.actor)'
     with pytest.raises(ValidationError):
         Extraction.model_validate(bad)
+
+
+def test_pair_binding_examples_are_supplied_to_the_author():
+    from pipeline.transforms.strategy.joint_selection import JointParticipant
+
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    examples = JointParticipant.model_fields['joint_condition'].examples
+    assert examples and 'joint_with' in prompt
+    for condition in examples:
+        assert json.dumps(condition) in prompt
+
+
+def test_specialized_examples_round_trip_through_the_real_prompt():
+    from pipeline.transforms.strategy import provision_copies, provision_exchange
+
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    for model in (provision_copies.CopyTargets, provision_copies.ReturnOriginal, provision_exchange.ExchangeControl):
+        examples = model.model_json_schema().get('examples')
+        assert examples, model
+        for raw in examples:
+            canonical = model.model_validate(raw).model_dump_json(by_alias=True)
+            assert canonical in prompt
+            assert json.loads(canonical) == raw

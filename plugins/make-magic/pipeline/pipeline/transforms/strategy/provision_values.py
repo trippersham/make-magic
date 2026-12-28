@@ -6,7 +6,7 @@ Event owns its participant and dependencies; the annotation only supplies a scal
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.action_values import ActionValues
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
     from pipeline.transforms.strategy.event_evidence import SourceAbilityId
@@ -33,7 +34,7 @@ class SacrificeValue(p.Closed):
 
     kind: Literal['activation-sacrifice-count']
     clause: p.Text
-    amount: p.Announcement = Field(description='Use X as announced for this action, even if fewer results succeed.')
+    amount: p.ChosenX = Field(description='Use the original choice for the locked sacrifice price.')
 
 
 class StatValue(p.Closed):
@@ -41,7 +42,7 @@ class StatValue(p.Closed):
 
     kind: Literal['signed-stat-value']
     clause: p.Text
-    amount: p.Announcement = Field(description='Use X as announced for this action, even if fewer results succeed.')
+    amount: p.EffectiveX = Field(description='Use effective X for this result, even if fewer results succeed.')
     result_index: Annotated[int, Field(ge=0)]
     power: Literal[-1, 1]
     toughness: Literal[-1, 1]
@@ -53,7 +54,7 @@ class QuantityValue(p.Closed):
 
     kind: Literal['event-quantity']
     clause: p.Text
-    amount: p.Announcement = Field(description='Use X as announced for this action, even if fewer results succeed.')
+    amount: p.EffectiveX = Field(description='Use effective X for this result, even if fewer results succeed.')
     result_index: Annotated[int, Field(ge=0)]
 
 
@@ -86,9 +87,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             prices = [
                 (i, e.provision)
                 for i, e in enumerate(ability.effects[:index])
-                if isinstance(e, ev.ProvisionResult)
-                and isinstance(e.provision, SacrificeValue)
-                and e.provision.amount == rule.amount
+                if isinstance(e, ev.ProvisionResult) and isinstance(e.provision, SacrificeValue)
             ]
             if len(prices) != 1:
                 raise ValueError('A shared variable sacrifice needs one earlier exact price annotation')
@@ -153,6 +152,17 @@ class ValueContext:
     announced_x: int | None = None
     sacrificed: int | None = None
     resolves: bool | None = None
+    action: ActionValues | None = None
+
+    def amount(self, edge: Edge, *, effective: bool) -> int | None:
+        """A legacy scalar can never overwrite an occurrence or establish a modifier."""
+        legacy = signed_amount(self.announced_x, 1)
+        use = self.action
+        if use is None:
+            return None
+        if not use.owns(use.graph, edge) or (legacy is not None and legacy != use.chosen_x):
+            raise ValueError('Value evidence must belong to one action and choice')
+        return use.effective_x if effective else use.chosen_x
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,7 +195,7 @@ def evaluate(bound: BoundProvision, context: ValueContext) -> ValueProof:
     if not bound.authentic():
         raise ValueError('Bound value does not match its owning result')
     validate(rule, bound.declaration, bound.result_index, ())
-    amount = signed_amount(context.announced_x, 1)
+    amount = context.amount(bound.edge, effective=rule.amount.property == 'effective_x')
     if isinstance(rule, SacrificeValue):
         paid = signed_amount(context.sacrificed, 1)
         possible = compare_values('eq', amount, paid)
@@ -236,10 +246,29 @@ def propose(
         raise ValueError('The action must be an admitted route of the proposed source')
     if edge.declaration is None:
         raise ValueError('An announcement needs its owning declaration')
-    amount = signed_amount(proposal.announced_x, 1)
-    scalars = {} if amount is None else {('announcement', 'X'): amount}
+
+    use = proposal.action
+    if use is not None:
+        if not use.owns(graph, edge) or actor not in (None, use.actor):
+            raise ValueError('This choice belongs to a different action or actor')
+        actor = use.actor
+        expected_context = use.context()
+        if context is None:
+            context = expected_context
+        else:
+            if (
+                context.action not in (None, use.source)
+                or context.announcement not in (None, use)
+                or any(context.facts.get(k, v) != v for k, v in expected_context.facts.items())
+            ):
+                raise ValueError('The guard must check the same action occurrence')
+            context = replace(
+                context, action=use.source, announcement=use, facts={**context.facts, **expected_context.facts}
+            )
+    elif context and context.announcement is not None:
+        raise ValueError('Pass the action receipt on the proposal')
     if isinstance(edge.declaration, ac.Selecting) and edge.declaration.targets:
-        selection = graph.participants(edge, assignments, actor=actor, pools=pools, scalars=scalars, context=context)
+        selection = graph.participants(edge, assignments, actor=actor, pools=pools, context=context)
     elif assignments or pools:
         raise ValueError('No selections on this action')
     else:

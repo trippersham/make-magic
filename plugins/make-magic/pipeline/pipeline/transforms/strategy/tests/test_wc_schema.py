@@ -102,3 +102,35 @@ def test_unused_branch_cannot_contain_a_broken_reference():
     schema['$defs']['Capture']['properties']['binding'] = {'$ref': '#/$defs/Unknown'}
     with pytest.raises(ValueError, match=r'Capture\.binding'):
         gate._validate(schema)
+
+
+def test_an_arm_cannot_silently_drop_its_guidance():
+    schema = Extraction.model_json_schema()
+    del schema['$defs']['Cost']['examples']
+    with pytest.raises(ValueError, match='Cost'):
+        gate._validate(schema)
+
+
+@pytest.mark.parametrize(
+    'shape, field',
+    [
+        ('SpellAbility', 'targets'),
+        ('JointParticipant', 'joint_condition'),
+        ('TriggeredAbility', 'triggers'),
+        ('PendingReplacement', 'disposition'),
+        ('multiply-x', None),
+    ],
+)
+def test_author_contract_rejects_missing_guidance(shape, field):
+    schema = Extraction.model_json_schema()
+    if field:
+        node = schema['$defs'][shape]['properties'][field]
+    else:
+        node = next(
+            node
+            for node in schema['$defs'].values()
+            if node.get('properties', {}).get('kind', {}).get('const') == shape
+        )
+    del node['examples']
+    with pytest.raises(ValueError, match='guidance'):
+        gate._validate(schema)

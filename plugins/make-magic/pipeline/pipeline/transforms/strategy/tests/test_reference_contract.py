@@ -175,7 +175,10 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         ('trigger', ('amount', 'mana-spent'), False),
         ('SelectionName', 'count', False),
         power,
-        *(('announcement', 'X', plus) for plus in (True, False)),
+        # Price consumes the chosen X. A result may consume a different value after modifiers.
+        ('action', 'chosen_x', False),
+        ('action', 'effective_x', False),
+        ('action', ('chosen_x', 'effective_x'), True),
         *((('announcement', 'result', 'payment'), 'ScalarName', plus) for plus in (True, False)),
     }
 
@@ -238,7 +241,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         'from': {values[power]: attached},
         'owner': {'LibraryCount': {'controller-before-move'}},
         'copy': {'SpellCopy': direct, 'CreatureCopy': attached},
-        'original': {'SpellCopy': direct, 'CreatureCopy': attached},
+        'original': {'SpellCopy': direct, 'CreatureCopy': attached, 'ReturnOriginal': direct},
         'source': {
             'InheritedGrant': either,
             'AuraSourceRecheck': direct,
@@ -297,3 +300,26 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
                 via = validator.evolve(schema=target['properties']['via'])
                 assert {v for v in [*either, 'invalid'] if via.is_valid(v)} == expected, (owner, field)
     assert observed == by_field.keys() | by_owner.keys()
+
+
+@pytest.mark.parametrize('field', ['original', 'copied'])
+def test_selected_copy_references_one_specific_role(field):
+    from pipeline.transforms.strategy.provision_copies import CopyTargets, ReturnOriginal
+
+    model = ReturnOriginal if field == 'original' else CopyTargets
+    schema = model.model_json_schema()
+    valid = Draft202012Validator(schema)
+    example = schema['examples'][0]
+    assert valid.is_valid(example)
+    model.model_validate(example)
+    crossed = 'copy' if field == 'original' else 'original'
+    for wrong in (
+        ref('duplicate', crossed),
+        ref('duplicate', 'recipient'),
+        ref('duplicate'),
+        ref(['one', 'two'], example[field]['role']),
+    ):
+        changed = {**example, field: wrong}
+        assert not valid.is_valid(changed)
+        with pytest.raises(ValidationError):
+            model.model_validate(changed)

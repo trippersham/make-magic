@@ -18,6 +18,7 @@ from cel_expr_python import cel
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.action_values import ActionValues
     from pipeline.transforms.strategy.event_evidence import SourceAbilityId
 
 
@@ -31,7 +32,7 @@ class ValueRef[Supplier, Property](Closed):
     """One value on a bound supplier. The enclosing field limits the available properties."""
 
     origin: Supplier = Field(
-        alias='from', description='Which Event, Participant, announcement or payment supplies the value.'
+        alias='from', description='Which action, Event, Participant or payment supplies the value.'
     )
     property: Property = Field(description='Read this property on that exact binding. Never write an expression.')
 
@@ -56,7 +57,7 @@ class PredicateContext:
     action: SourceAbilityId | None = None
     trigger: PredicateContext | None = None
     event: str | None = None
-    announcement: AnnouncedValue | None = None
+    announcement: AnnouncedValue | ActionValues | None = None
     # Observation can scope controller/commander to a damage dealer and rebind
     # source to a listener for typed reads. Keep the original Event roles here.
     event_facts: Mapping[str, Any] | None = None
@@ -182,7 +183,7 @@ class _Event(Closed):
     poison_counters: _Count
     rad_counters: _Count
     target_count: _Count
-    x: _Count = Field(description='Variable sacrifice payment count. Use announcement.X for announced X.')
+    x: _Count = Field(description='Variable sacrifice payment count. Use action.chosen_x for a choice.')
 
     another_aura: bool
     attacking: bool
@@ -304,6 +305,8 @@ class _Actor(Closed):
 
 
 class _Action(Closed):
+    chosen_x: _Count = Field(description='Original X chosen for this cast or activation.')
+    effective_x: _Count = Field(description='X after the applicable rules on this occurrence.')
     source_ability: _Ability = Field(description='Full identity of the ability being checked.')
 
 
@@ -350,12 +353,20 @@ CHOICES = {'zone': get_args(Zone.__value__), 'targeting kind': get_args(Targetin
 
 def types(*, replay: bool = False) -> dict[str, cel.Type]:
     """Every CEL variable is a complete dotted leaf. No map accepts undeclared keys."""
-    return {name: leaf.kind for name, leaf in _FIELDS.items() if replay or not name.startswith('history.')}
+    return {
+        name: leaf.kind
+        for name, leaf in _FIELDS.items()
+        if replay or not name.startswith(('history.', 'announcement.'))
+    }
 
 
 def domains(*, replay: bool = False) -> dict[str, str]:
     """Return the semantic domain of each declared input for condition admission."""
-    return {name: leaf.domain for name, leaf in _FIELDS.items() if replay or not name.startswith('history.')}
+    return {
+        name: leaf.domain
+        for name, leaf in _FIELDS.items()
+        if replay or not name.startswith(('history.', 'announcement.'))
+    }
 
 
 def domain(name: str) -> str | None:
@@ -376,7 +387,8 @@ def guidance() -> str:
         'Read each snapshot independently. A participant can be a player or an object.',
         'actor.identity is the acting player. Compare identities only within their own domain.',
         'event.source_ability is the immediate cause. action.source_ability identifies the checked ability.',
-        'announcement.X is the integer announced for this action and cast. event.x counts sacrifices paid.',
+        'action.chosen_x is the original choice on this cast or activation. event.x counts sacrifices paid.',
+        'action.effective_x includes the applicable rules. Use it for X at resolution.',
     ]
     grouped: dict[str, list[str]] = {}
     for name, label in domains().items():
@@ -420,8 +432,20 @@ def _citation(value: object) -> SourceAbilityId | None:
         return None
 
 
-def _announcement(context: PredicateContext) -> int | None:
+def _action_value(context: PredicateContext, path: str) -> int | None:
+    from pipeline.transforms.strategy.action_values import ActionValues
+
     evidence = context.announcement
+    if isinstance(evidence, ActionValues):
+        if (
+            _citation(context.action) != evidence.source
+            or context.facts.get(evidence.identity_field) != evidence.identity
+            or context.facts.get('actor') != evidence.actor
+        ):
+            return None
+        return evidence.effective_x if path == 'effective_x' else evidence.chosen_x
+    if path != 'X':
+        return None
     if not isinstance(evidence, AnnouncedValue):
         return None
     action = _citation(context.action)
@@ -502,8 +526,8 @@ def _read(name: str, context: PredicateContext) -> object:
             raise ValueError('Archived facts require a single flat observation field')
         evidence = context.event_facts if context.event_facts is not None else context.facts
         return evidence.get(key)
-    if role == 'announcement':
-        return _announcement(context)
+    if role in ('announcement', 'action'):
+        return _action_value(context, path)
     if role == 'event':
         return _event_value(path, context)
     if role == 'actor':

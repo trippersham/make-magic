@@ -206,7 +206,7 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
 
 @dataclass(frozen=True)
 class EntryEvidence:
-    """The creature can enter even if it can no longer attack the original player."""
+    """A permanent can enter even if it cannot attack the original player."""
 
     enters: bool | None
     attacking: bool | None
@@ -238,6 +238,7 @@ def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry:
     actual destination and declared flag. Only that attack binds the player.
     """
     from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.conditional_edges import event_accepts
     from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.participant_assignments import _member_card
     from pipeline.transforms.strategy.player_bindings import trigger_player
@@ -253,6 +254,19 @@ def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry:
     ):
         raise ValueError('Expected an entry attacking the triggering player destination')
     selected = graph.participants(edge, {result.subject.origin: (entrant,)}, actor='you').possible
+    # An observed entry needs its own characteristics. A symbolic query may
+    # use the selected card only when the selection uses the objects snapshot.
+    objects = {}
+    current = entrant.resolution
+    if entry is not None:
+        current = (entry.resolution or {}).get(entrant.identity) if entrant.identity else None
+    elif entrant.identity:
+        objects[entrant.identity] = _member_card(graph, entrant)
+        if current is None and edge.output.snapshot == 'objects':
+            current = objects[entrant.identity]
+    entry_type = event_accepts(edge.output.event, current or {})
+    # CR 506.3. A noncreature or a battle can enter without attacking.
+    can_attack = compile_fragment('t:creature -t:battle')(current or {})
     if entry is None:
         # Test the required relation, without inventing a particular seat,
         # an occurrence ID, a blocker count or a resolution snapshot.
@@ -280,22 +294,22 @@ def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry:
             'declared': False,
         }
         snapshot = {entrant.identity: entrant.resolution} if entrant.identity and entrant.resolution else None
-        # Use the same object as the participant check. Only the caller supplies resolution characteristics.
-        objects = {entrant.identity: _member_card(graph, entrant)} if entrant.identity else {}
         candidate = Observation(edge.output.event, facts, objects, snapshot, trigger=trigger)
-        eligible = conjunction(
+        enters = conjunction(
             (
                 selected,
+                entry_type,
                 trigger.check(edge.trigger, holder=source),
                 candidate.check(edge.output, holder=source, producer=True),
             )
         )
-        return EntryEvidence(eligible, eligible, None, entrant.identity, None)
+        return EntryEvidence(enters, conjunction((enters, can_attack)), None, entrant.identity, None)
 
     valid, defender = trigger_player(edge, entry.context(), damage=False)
     facts = entry.facts
     checks = [
         selected,
+        entry_type,
         valid,
         entry.check(edge.output, holder=edge.object_id, producer=True),
         compare_values('eq', facts.get('object'), entrant.identity),
@@ -310,6 +324,9 @@ def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry:
     attacking = conjunction(
         (
             enters,
+            can_attack,
+            compare_values('eq', facts.get('actor'), 'you'),
+            compare_values('eq', facts.get('object_controller', facts.get('actor')), 'you'),
             compare_values('eq', facts.get('defender_present', True), True),
             compare_values('eq', facts.get('attacking', True), True),
             compare_values('eq', facts.get('declared'), False),

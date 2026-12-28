@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from hashlib import sha256
 from pathlib import Path
 
@@ -33,7 +34,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     stages = parser.add_subparsers(dest='stage', required=True)
     stages.add_parser('inventory')
-    stages.add_parser('calibrate', allow_abbrev=False).add_argument('--baseline', required=True, action='store_true')
+    stages.add_parser('behavior', allow_abbrev=False).add_argument('--all', action='store_true', required=True)
+    scope = stages.add_parser('calibrate', allow_abbrev=False).add_mutually_exclusive_group(required=True)
+    scope.add_argument('--baseline', action='store_true')
+    scope.add_argument('--case')
+    scope.add_argument('--all', action='store_true')
     stages.add_parser('prepare', allow_abbrev=False).add_argument('--dry-run', required=True, action='store_true')
     capture = stages.add_parser('capture', allow_abbrev=False)
     capture.add_argument('--live', action='store_true', required=True)
@@ -129,6 +134,37 @@ def main(argv: list[str] | None = None) -> None:
             'evidence_records': len(index),
         }
         record(work / 'inventory.json', result)
+    elif args.stage == 'behavior':
+        from tools.whole_card_behavior import replay
+        from tools.whole_card_calibration import current, production_digest
+
+        proof = (root / 'behavior.json').read_bytes()
+        pin = sha256(proof).hexdigest()
+        if pin != os.getenv('MAKE_MAGIC_BEHAVIOR_SHA256'):
+            raise ValueError('Expected independent behavior pin in MAKE_MAGIC_BEHAVIOR_SHA256')
+        manifest = study_object(proof)
+        if sealed(root, manifest['study']) != study:
+            raise ValueError('Behavior replay belongs to another study')
+        code = production_digest()
+        controls = current(root, study, panel, None)
+        frames = replay(root, panel, catalogs=manifest['catalogs'], linked_document=manifest['linked_document'])
+        if code != production_digest():
+            raise ValueError('Graph implementation changed during replay')
+        result = {
+            'production': code,
+            'evidence': pin,
+            'controls': controls,
+            'certified': len(frames.certified),
+            'held': len(frames.held),
+            'questions': len(index),
+        }
+        record(work / 'behavior-operational.json', frames.report())
+        record(work / 'behavior.json', result)
+    elif args.stage == 'calibrate' and not args.baseline:
+        from tools.whole_card_calibration import current
+
+        result = current(root, study, panel, args.case)
+        record(work / f'calibration-current-{args.case or "all"}.json', result)
     elif args.stage == 'calibrate':
         controls = sealed(root, study['baseline'])
         replays = verify_replays(study['probes'], controls['replays'])

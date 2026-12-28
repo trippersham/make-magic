@@ -76,7 +76,9 @@ def test_delayed_trigger_uses_legal_target_even_if_counter_fails():
     from pipeline.transforms.strategy.delayed_draws import Upkeep
 
     spell = Member('stack-a', 'spell', controller='opponent', owner='you', zone='stack', facts={'counterable': False})
-    proposal = Upkeep(creator, turn_offset=1, number=1, resolved=True, target=spell, legal=True)
+    proposal = Upkeep(
+        creator, turn_offset=1, number=1, resolved=True, target=spell, legal=True, stack_identity='creator'
+    )
     assert not [p for p in graph.traverse().paths if p.source is offer]
     for player in ('you', 'opponent'):
         proposed = replace(proposal, target=replace(spell, controller=player))
@@ -175,7 +177,7 @@ def test_delayed_missing_controller_does_not_cancel_trigger_or_other_draw():
     graph = scheduled(watcher_side='you')
     (creator,) = graph.select(Selector(0, 'spell-countered'))
     target = Member('stack', 'spell', owner='opponent', zone='stack')
-    proposal = Upkeep(creator, 1, 1, True, target, True)
+    proposal = Upkeep(creator, 1, 1, True, target, True, stack_identity='creator')
     offer, own = graph.delayed_draws(proposal)
     assert offer.triggers is True and offer.possible is None and offer.player is None
     assert own.triggers is True and own.possible is True and own.player == 'you'
@@ -240,7 +242,7 @@ def test_delayed_path_keeps_target_and_player_even_for_an_unrestricted_listener(
     graph = scheduled(watcher_side='either')
     (creator,) = graph.select(Selector(0, 'spell-countered'))
     target = Member('stack-a', 'spell', controller='opponent', zone='stack')
-    proposed = Upkeep(creator, 1, 1, True, target, True)
+    proposed = Upkeep(creator, 1, 1, True, target, True, stack_identity='creator')
     paths = [p for p in graph.traverse(upkeep=proposed).paths if not p.source.position]
     assert [p.participant for p in paths] == [('player', 'opponent'), ('player', 'you')]
     assert [p.delayed_draw for p in paths] == list(graph.delayed_draws(proposed))

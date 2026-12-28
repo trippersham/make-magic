@@ -170,14 +170,43 @@ def _whole_card_example(condition: str) -> str:
     ).model_dump_json(by_alias=True)
 
 
+def _action_examples() -> str:
+    """Render checked examples from the very same models that accept the provider answer."""
+    from pipeline.transforms.strategy import provision_copies, provision_exchange, provision_x
+    from pipeline.transforms.strategy import provision_regulation as rules
+
+    guidance: list[str] = []
+    for model in (
+        rules.ActivationLimit,
+        rules.CastRule,
+        rules.ActivationRule,
+        provision_x.Rule,
+        provision_exchange.ExchangeControl,
+        provision_copies.CopyTargets,
+        provision_copies.ReturnOriginal,
+    ):
+        annotations = model.model_config.get('json_schema_extra')
+        examples = annotations.get('examples') if isinstance(annotations, dict) else None
+        if not isinstance(examples, list) or not examples:
+            raise ValueError(f'Missing author examples for {model.__name__}')
+        guidance.append(inspect.getdoc(model) or '')
+        for field in ('eligibility', 'timing'):
+            if field in model.model_fields:
+                guidance.append(f'{field} — {model.model_fields[field].description}')
+        guidance.extend(model.model_validate(example).model_dump_json(by_alias=True) for example in examples)
+    return '\n'.join(guidance)
+
+
 def ability_prompt(data: dict[str, Any]) -> str:
     """Supply grounding separately from the provider-enforced response shape."""
     CardSource.model_validate(data)
     from pipeline.transforms.strategy.ability_participants import GUARD_EXAMPLES, BoundedCount, Guard, Object
     from pipeline.transforms.strategy.cel_program import compile_condition
+    from pipeline.transforms.strategy.joint_selection import JointParticipant
     from pipeline.transforms.strategy.provision_meld import Meld
 
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
+    rules = rules.replace('{{action_examples}}', _action_examples())
     for marker, model in (
         ('pending_rule', ability_events.PendingReplacement),
         ('linked_placement', ability_events.ReplacementPlacement),
@@ -189,6 +218,7 @@ def ability_prompt(data: dict[str, Any]) -> str:
     # Render from the fields so example keys retain their intended order in the prompt.
     for marker, info in (
         ('damage_source', ability_events.DamageMatch.model_fields['guards']),
+        ('joint', JointParticipant.model_fields['joint_condition']),
         ('bounds', BoundedCount.model_fields['amount']),
         ('quantity', ability_events.CountedResult.model_fields['quantity']),
         ('population', ability_events.TokenResult.model_fields['quantity']),

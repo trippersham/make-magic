@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 
 from pipeline.transforms.strategy import direct_graph
 from pipeline.transforms.strategy.ability_contract import Extraction
+from pipeline.transforms.strategy.compiler_diagnostics import GRAPH_LIMITATIONS
 from pipeline.transforms.strategy.extraction_repair import _omissions
 from pipeline.transforms.strategy.structured_author import GenerationError, checked_document, decode_document
 from tools.codex_receipt import ready
@@ -133,7 +134,7 @@ def assess(data: dict, reply: Response | None, *, model: str, effort: str, seen:
     findings = tuple(Finding(source=d.source, code=d.code, line=d.line, pointer=d.pointer) for d in graph.diagnostics)
     findings += tuple(d for d in omissions if d not in findings)
     status: Status = 'admitted'
-    if any(d.source == 'compiler' for d in findings):
+    if any(d.source == 'compiler' and d.code not in GRAPH_LIMITATIONS for d in findings):
         status = 'compiler'
     elif findings or graph.gaps:
         status = 'unsupported'

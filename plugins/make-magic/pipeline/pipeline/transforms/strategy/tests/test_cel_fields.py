@@ -21,7 +21,7 @@ def test_closed_fields_and_slot_domains():
     declared = fields.types()
     assert declared['event.cast'] == cel.Type.BOOL
     assert declared['event.counter_kind'] == cel.Type.STRING
-    assert declared['candidate.resolution.mana_value'] == declared['announcement.X'] == cel.Type.INT
+    assert declared['candidate.resolution.mana_value'] == declared['action.effective_x'] == cel.Type.INT
     assert fields.domain('event.target') == fields.domain('listener.identity') == 'object'
     assert fields.domain('event.controller') == fields.domain('event.object_controller') == 'player'
     assert fields.domain('actor.identity') == fields.domain('source.controller_before_move') == 'player'
@@ -32,7 +32,9 @@ def test_closed_fields_and_slot_domains():
     assert slots.validate_python('dealer') == 'dealer'
     with pytest.raises(ValidationError):
         slots.validate_python('unknown')
-    assert 'announcement.X' in fields.guidance()
+    assert 'action.effective_x' in fields.guidance()
+    assert 'announcement.X' not in fields.guidance()
+    assert fields.types(replay=True)['announcement.X'] == cel.Type.INT
     assert 'counter_kind' in fields.guidance()
 
 

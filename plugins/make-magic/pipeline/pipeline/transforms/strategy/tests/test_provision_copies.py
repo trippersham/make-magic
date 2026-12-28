@@ -1,5 +1,7 @@
 """Copy provisions preserve identity and reuse the owning selection."""
 
+from typing import Literal
+
 import pytest
 
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
@@ -93,7 +95,7 @@ def test_copy_targets_reuses_original_target_restriction():
     rule = c.CopyTargets(
         kind='copy-targets',
         clause='choose new targets',
-        copied=c.p.DirectRef.model_validate(ref('duplicate', 'action')),
+        copied=c.p.DirectRole[Literal['copy', 'action']].model_validate(ref('duplicate', 'action')),
         targets=['target'],
         optional=True,
     )

@@ -15,7 +15,7 @@ from pipeline.transforms.strategy.ability_contract import Ability as Declaration
 from pipeline.transforms.strategy.ability_contract import Extraction, Selecting, TriggeredAbility
 from pipeline.transforms.strategy.ability_events import MissingResult
 from pipeline.transforms.strategy.benchmark_continuity import compare_graphs, snapshot
-from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic
+from pipeline.transforms.strategy.compiler_diagnostics import GRAPH_LIMITATIONS, Diagnostic
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.graph_builder import direct_enabled
@@ -189,9 +189,7 @@ def _prepare(data: dict, previous: bytes, record: CardRecord) -> tuple[str, Extr
         raise ValueError('Previous response does not match the source record')
     # An unresolved comparison across selections is a traversal requirement.
     # Asking the author to remove it could turn a correct exclusion into a false link.
-    findings = [
-        asdict(d) for d in before.diagnostics if d.source == 'compiler' and d.code != 'joint-assignment-required'
-    ]
+    findings = [asdict(d) for d in before.diagnostics if d.source == 'compiler' and d.code not in GRAPH_LIMITATIONS]
     if not before.gaps or not findings:
         raise ValueError('Repair requires a compiler finding')
     # Embed the validated JSON verbatim. Strings cannot introduce a literal newline and end the block.

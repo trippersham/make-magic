@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from pipeline.transforms.strategy.action_values import action_values
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.participant_assignments import Member
@@ -91,17 +92,23 @@ def test_modifier_belongs_to_the_producers_occurrence_and_never_supplies_an_even
 
 
 def test_exact_count_is_an_assignment_constraint_and_never_implies_targeting():
-    amount = {'from': 'announcement', 'property': 'X'}
+    amount = {'from': 'action', 'property': 'effective_x'}
     slot = named(count={'kind': 'exact', 'amount': amount})
     result = dict(RESULT, event='untap', subject=ref('chosen'))
-    source = card('Many', 'Instant', 'Choose X creatures. Untap them.')
+    source = card('Many', 'Instant', 'Choose X creatures. Untap them.', mana_cost='{X}{U}') | {'cmc': 1}
     view = deck((source, packet(dict(SPELL, targets=[slot], effects=[result]))), (card('Body', 'Creature'), packet()))
     assert not view.gaps and not view.select(Selector(0, 'became-target'))
     (untap,) = view.select(Selector(0, 'untap'))
     members = {'chosen': (Member('a', 'object', position=1, zone='battlefield'),)}
     assert view.participants(untap, members).possible is None
-    assert view.participants(untap, members, scalars={('announcement', 'X'): 1}).possible is True
-    assert view.participants(untap, members, scalars={('announcement', 'X'): 2}).possible is False
+    use = action_values(view, untap, identity='first', actor='you', chosen_x=1)
+    other = action_values(view, untap, identity='second', actor='you', chosen_x=2)
+    assert view.participants(untap, members, context=use.context()).possible is True
+    assert view.participants(untap, members, context=other.context()).possible is False
+    assert view.participants(untap, members, context=replace(use, resolved=None).context()).possible is None
+    assert view.participants(untap, members, actor='opponent', context=use.context()).possible is None
+    assert view.participants(untap, members, scalars={('action', 'effective_x'): 1}).possible is None
+    assert view.participants(untap, members, context=use.context()).possible is True
 
 
 def scute_pair():

@@ -13,7 +13,6 @@ from pipeline.transforms.strategy import card_extraction as author
 from pipeline.transforms.strategy import typed_guards
 from pipeline.transforms.strategy.ability_compiler import compile_abilities
 from pipeline.transforms.strategy.ability_participants import Guard, Object
-from pipeline.transforms.strategy.event_evidence import SourceAbilityId
 from pipeline.transforms.strategy.structured_author import GenerationError
 from pipeline.transforms.strategy.tests.test_ability_author import EFFECT, REPLY, SOURCE, Author
 from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ, RESULT, SPELL, packet, ref
@@ -193,9 +192,15 @@ def test_prompt_separates_typed_cel_from_printed_evidence():
         Guard(fragment='', slot='object', snapshot='objects', condition=expression)
 
 
-def test_provider_search_guard_uses_only_x_announced_for_this_cast():
+def test_provider_search_guard_uses_only_x_announced_for_this_cast(monkeypatch):
+    from pipeline.transforms.strategy.action_values import action_values
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.tests.test_ability_compiler import card
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
     ([example],) = Object.model_fields['guards'].examples or []
-    assert example['condition'] == 'candidate.resolution.mana_value <= announcement.X'
+    assert example['condition'] == 'candidate.resolution.mana_value <= action.effective_x'
     line = 'Search your library for an artifact card with mana value X or less.'
     found = dict(OBJ, zone='library', snapshot='resolution', fragment='t:artifact', guards=[example])
     search = dict(RESULT, event='search-library', subject=ref('you'), library_owner=None, maximum=1, found=found)
@@ -207,14 +212,21 @@ def test_provider_search_guard_uses_only_x_announced_for_this_cast():
     assert port and port.fragment == 't:artifact' and port.snapshot == 'resolution'
     (rule,) = port.guards
     assert rule == Guard.model_validate(example).as_guard()
-    source = SourceAbilityId(0, None, None, 1, None)
-    facts = {'object': 'card', 'cast_id': 'cast', 'announced_x': 99}
+    graph = deck((card('Search', 'Sorcery', line, mana_cost='{X}{U}'), doc))
+    assert not graph.gaps
+    (search_edge,) = graph.select(Selector(0, 'search-library'))
+    source = search_edge.source_id
+    facts = {'object': 'card', 'cast_id': 'cast', 'actor': 'you', 'announced_x': 99}
     objects = {'card': {'cmc': 1}}
     resolution = {'card': {'cmc': 5}}
 
     def check(x, *, cast='cast', action=source, snapshot=resolution):
         context = PredicateContext(
-            facts, objects, snapshot, action=action, announcement=typed_guards.AnnouncedValue(source, cast, x)
+            facts,
+            objects,
+            snapshot,
+            action=action,
+            announcement=action_values(graph, search_edge, identity=cast, actor='you', chosen_x=x),
         )
         return rule.check(facts, objects, snapshot, context=context)
 

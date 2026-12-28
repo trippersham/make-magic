@@ -885,6 +885,16 @@ class ReplacementOutcome:
     consequences: tuple[Observation, ...] = ()
 
 
+def _improvise_tap(component: Ability) -> bool:
+    """CR 702.126a permits a separate tap per generic unit on this price."""
+    return (
+        component.keyword_rule == 'improvise'
+        and component.payment_component is not None
+        and component.output is not None
+        and component.output.event == 'became-tapped'
+    )
+
+
 def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
     from pipeline.transforms.strategy.named_counters import placement_alias
@@ -908,8 +918,27 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
         None if producer.unresolved_actor else True,
     ]
+    if port.event == 'spell-cast' and pending.cast_payment is not None:
+        from pipeline.transforms.strategy.event_evidence import CastPaymentTotal
+
+        paid = pending.cast_payment
+        if not isinstance(paid, CastPaymentTotal) or not paid.matches(
+            spell=obj, cast_id=facts.get('cast_id'), caster=facts.get('caster')
+        ):
+            return False, pending
+        facts.update(cast_id=paid.cast_id, caster=paid.caster)
     if port.subject == 'player' and obj in ('you', 'opponent'):
         checks.append(compare_values('eq', obj, facts.get('actor')))
+    improvise = _improvise_tap(producer)
+    if improvise:
+        # A proposed tap needs the artifact's state before payment. The
+        # caster alone cannot establish control or that it is still untapped.
+        checks.append(compare_values('eq', facts.get('actor'), facts.get('object_controller')))
+        if facts.get('controller') is not None:
+            checks.append(compare_values('eq', facts.get('actor'), facts['controller']))
+        checks.append(compare_values('eq', facts.get('tapped'), False, strict=True))
+        if facts.get('origin') is not None:
+            checks.append(compare_values('eq', facts['origin'], 'battlefield'))
     if port.event == 'counter-placed' or producer.counter_kind is not None:
         if port.subject != 'player' and facts.get('object_controller') is not None:
             checks.append(compare_values('eq', facts.get('actor'), facts['object_controller']))
@@ -932,6 +961,8 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
             continue
         if type(supplied) is not int or supplied < 0:
             return False, pending
+        if improvise and supplied != 1:
+            return False, pending
         if amount is not None:
             checks.append(compare_values('eq', supplied, amount, strict=True))
         elif producer.trigger_amount:
@@ -943,7 +974,9 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         if 'quantity' in facts:
             facts['quantity'] = amount
     checks.extend((occurrence.check(port, holder=producer.object_id, producer=True), enabled(producer, occurrence)))
-    return conjunction(checks), occurrence
+    from pipeline.transforms.strategy.action_values import bind_selection
+
+    return bind_selection(graph, producer, occurrence, conjunction(checks))
 
 
 def _disposition(modifier: Ability):
@@ -999,7 +1032,8 @@ def payment_permission(
 
     An operation on self can use the printed holder. A selected payment
     needs its own proposal, never the object receiving the effect. Each
-    proposal names its exact graph component. Do not assume affordability.
+    proposal names its exact graph component. Distinct Improvise taps
+    can share one component, but cannot span casts. Do not assume affordability.
     """
     from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.named_counters import placement_alias
@@ -1007,9 +1041,29 @@ def payment_permission(
     if not effect.payment_id or effect.payment_component:
         return not proposals, ()
     components = {p.key: p for p in graph.payment_components if p.payment_id == effect.payment_id}
-    supplied = {p.producer_key: p for p in proposals}
-    if len(supplied) != len(proposals) or not supplied.keys() <= components.keys():
-        return False, ()
+    supplied: dict[AbilityKey, list[Observation]] = {key: [] for key in components}
+    tapped: set[str] = set()
+    cast_id = occurrence.facts.get('cast_id')
+    for proposal in proposals:
+        key = proposal.producer_key
+        if key is None or key not in components:
+            return False, ()
+        if _improvise_tap(components[key]):
+            # A possibility query need not name a particular cast. When
+            # supplied, all occurrence identities must agree.
+            identity = proposal.facts.get('cast_id')
+            if identity is not None:
+                if cast_id is not None and identity != cast_id:
+                    return False, ()
+                cast_id = identity
+            obj = proposal.facts.get('object')
+            if isinstance(obj, str) and obj.strip():
+                if obj in tapped:
+                    return False, ()
+                tapped.add(obj)
+        elif supplied[key]:
+            return False, ()
+        supplied[key].append(proposal)
     possible = True
     for key, component in components.items():
         port = component.output
@@ -1024,8 +1078,8 @@ def payment_permission(
             and m.replacement.pending.event in events
             and isinstance(_disposition(m), ev.Prohibit)
         ]
-        proposal = supplied.get(key)
-        if proposal is None:
+        contributions = supplied[key]
+        if not contributions:
             if not bans:
                 continue
             if port.subject not in ('self', 'player') or port.actor == 'either':
@@ -1039,18 +1093,19 @@ def payment_permission(
                 facts['object_controller'] = port.actor
                 if recipient not in objects and not component.holder:
                     objects = {**objects, recipient: graph._cards[component.position]}
-            proposal = Observation(port.event, facts, objects)
-        valid, receipt = graph.bind_pending(component, proposal)
-        if valid is False:
-            return False, ()
-        if valid is None:
-            possible = None
-            continue
-        allowed, blocked = _prohibition(bans, receipt, component)
-        if blocked:
-            return False, blocked
-        if allowed is None:
-            possible = None
+            contributions = [Observation(port.event, facts, objects)]
+        for proposal in contributions:
+            valid, receipt = graph.bind_pending(component, proposal)
+            if valid is False:
+                return False, ()
+            if valid is None:
+                possible = None
+                continue
+            allowed, blocked = _prohibition(bans, receipt, component)
+            if blocked:
+                return False, blocked
+            if allowed is None:
+                possible = None
     return possible, ()
 
 

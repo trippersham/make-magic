@@ -12,11 +12,11 @@ from pipeline.transforms.strategy.tests.test_scoped_participant_declarations imp
 from pipeline.transforms.strategy.tests.test_trigger_links import record
 
 
-def built(monkeypatch, slot=None, *, slots=None, effects=None):
+def built(monkeypatch, slot=None, *, slots=None, effects=None, mana_cost=''):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
     selected = slots or [slot or named()]
     effects = effects or [dict(RESULT, event='untap', subject=ref(selected[0]['id']))]
-    source = card('Choice', 'Instant', 'Choose creatures. Untap them.')
+    source = card('Choice', 'Instant', 'Choose creatures. Untap them.', mana_cost=mana_cost)
     bodies = [card('First', 'Creature — Dwarf'), card('Second', 'Creature — Dwarf'), card('Third', 'Creature')]
     docs = [packet(dict(SPELL, targets=selected, effects=effects)), packet(), packet(), packet()]
     cards = [source, *bodies]
@@ -38,20 +38,20 @@ C = Member('c', 'object', 3, controller='p2', owner='p2', zone='battlefield')
         ({'kind': 'any'}, (A, B, C), {}, True),
         ({'kind': 'any'}, (), {}, True),
         (
-            {'kind': 'exact', 'amount': {'from': 'announcement', 'property': 'X'}},
+            {'kind': 'exact', 'amount': {'from': 'action', 'property': 'effective_x'}},
             (A,),
             {('announcement', 'X'): 2},
             False,
         ),
         (
-            {'kind': 'exact', 'amount': {'from': 'announcement', 'property': 'X'}},
+            {'kind': 'exact', 'amount': {'from': 'action', 'property': 'effective_x'}},
             (A, B),
             {('announcement', 'X'): 2},
             True,
         ),
-        ({'kind': 'exact', 'amount': {'from': 'announcement', 'property': 'X'}}, (A,), {}, None),
+        ({'kind': 'exact', 'amount': {'from': 'action', 'property': 'effective_x'}}, (A,), {}, None),
         (
-            {'kind': 'up-to', 'amount': {'from': 'announcement', 'property': 'X'}},
+            {'kind': 'up-to', 'amount': {'from': 'action', 'property': 'effective_x'}},
             (A, B),
             {('announcement', 'X'): 1},
             False,
@@ -61,8 +61,16 @@ C = Member('c', 'object', 3, controller='p2', owner='p2', zone='battlefield')
     ],
 )
 def test_counts_use_exact_suppliers_without_invented_maxima(monkeypatch, count, members, scalars, expected):
-    deck, edge = built(monkeypatch, named(count=count))
-    result = evaluate_participants(deck, edge, {'chosen': members}, scalars=scalars)
+    from pipeline.transforms.strategy.action_values import action_values
+
+    deck, edge = built(monkeypatch, named(count=count), mana_cost='{X}{U}')
+    # Legacy scalars and guessed effective values cannot stand in for the selected action.
+    x = scalars.get(('announcement', 'X'))
+    use = action_values(deck, edge, identity='one', actor='p1', chosen_x=x)
+    if x is not None:
+        loose = {**scalars, ('action', 'effective_x'): x}
+        assert evaluate_participants(deck, edge, {'chosen': members}, scalars=loose).possible is None
+    result = evaluate_participants(deck, edge, {'chosen': members}, context=use.context())
     assert result.possible is expected
 
 
@@ -377,3 +385,15 @@ def test_budget_never_rounds_or_overflows_before_comparison(monkeypatch, limit):
     b = replace(B, resolution={'cmc': 1.0})
     assert graph.participants(edge, {'chosen': (a, b)}).possible is False
     assert graph.participants(edge, {'chosen': (a, replace(b, resolution={'cmc': 0.0}))}).possible is True
+
+
+def test_result_subset_cannot_double_one_occurrence_even_with_an_unused_member(monkeypatch):
+    deck, edge = built(monkeypatch, named(count={'kind': 'exact', 'amount': 2}))
+
+    def result(*ids):
+        return deck.participants(edge, {'chosen': (A, B)}, uses={(0, 'subject'): ids}).possible
+
+    assert result('a', 'b') is True
+    assert result('b') is True
+    assert result('b', 'b') is False
+    assert result('b', 'a') is True

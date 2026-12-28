@@ -95,6 +95,10 @@ sibling. Never omit a restriction to make an operation representable.
 ## Participants
 
 - {{selection_guidance}}
+- When two selections must share a permanent type or color, put joint_with on the
+  second, naming the first. Require one object in each and include the first
+  in distinct_from. For joint_condition, left is the first and right is the
+  second. {{joint}}
   Set targeting true for a target, false for a choice without targeting.
   Put alternatives for the same selection together in eligible.one_of.
   Do not redeclare self, the trigger, or a created result.
@@ -296,7 +300,7 @@ a field, a supplier or a value for missing evidence.
 {{guard_examples}}
 - {{search_guard_guidance}}
   For an artifact card with mana value X or less, set found.fragment to
-  t:artifact and found.snapshot to resolution. Use the announced X from
+  t:artifact and found.snapshot to resolution. Read action.effective_x from
   this exact source and cast. Keep the payment count event.x separate.
   Put this guard in found.guards.
 {{search_guard_examples}}
@@ -355,6 +359,16 @@ The guard qualifies the incoming activation. The draw is mandatory.
 
 ## Rules on an action or object
 
+- Put a printed activation cap in the owning Ability's requires. Keep any
+  sorcery timing restriction separate. Count the activation once, regardless
+  of its number of effects. Never supply a current turn or prior use count.
+- A cast or activation regulation belongs to the granting Ability as a
+  provision. Its duration governs the grant. Eligibility and timing
+  govern a proposed use. Keep genuine prerequisites on the granting
+  effect. Do not invent a cast, an activation or a reverse requirement.
+- Use the chosen X for a price or locked choice. Use effective X on
+  resolution. Cite an explicit modifier on its own supplying Ability.
+{{action_examples}}
 - A provision is a result in effects. Use it for a rule about an action,
   price, holder or affected object. Keep actual changes such as exile,
   creation or sacrifice in their usual positions. A permission to cast
@@ -377,8 +391,8 @@ The guard qualifies the incoming activation. The draw is mandatory.
   Its creation does not depend on using an independent cast permission.
 - Keep the full activation cost even when a generic reduction applies.
   Link alternative-mana-payment to the same optional payment named by
-  the result. Use the announced X for a repeated payment, signed change
-  or event quantity when printed. A target upper bound is independent
+  the result. Use action.chosen_x for a price or target count.
+  Use action.effective_x for a signed change or result quantity. A target upper bound is independent
   of how many targets are chosen. Result indices count from zero.
 - For a paid-spell resolution replacement, identify the mana production
   by name and with after. Link the later offer to the same producer

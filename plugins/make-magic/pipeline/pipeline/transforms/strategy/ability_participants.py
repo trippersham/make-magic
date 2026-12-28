@@ -88,12 +88,16 @@ ObjectRef = Ref[Attachment | None]
 PlayerRef = Ref[Ownership | Literal['enchanted'] | None]
 
 
-class Operation[Name: Role](Closed):
-    """Identify one action or result directly. The field using this reference determines the dependency."""
+class DirectRole[Name: Role | None](Closed):
+    """Select the indicated role of exactly one earlier result, without changing participants."""
 
     origin: ResultName = Field(alias='from', description='Name one earlier ability or result in scope.')
-    role: Name | None = Field(description='Use action for the operation itself.')
-    via: None = Field(description='An operation cannot be transformed into a related participant.')
+    role: Name = Field(description='Use action for the operation itself. Otherwise name the supplied participant.')
+    via: None = Field(description='A direct reference cannot follow a relationship.')
+
+
+class Operation[Name: Role](DirectRole[Name | None]):
+    """Identify one action or result. Null selects the default role of the dependency."""
 
 
 # Stable template names keep each example beside the right binding in the prompt.
@@ -181,7 +185,7 @@ class Object(_Object[OriginT, DestinationT], Generic[OriginT, DestinationT, Cont
                     'fragment': '',
                     'slot': 'object',
                     'snapshot': 'resolution',
-                    'condition': 'candidate.resolution.mana_value <= announcement.X',
+                    'condition': 'candidate.resolution.mana_value <= action.effective_x',
                 }
             ]
         ],
@@ -274,9 +278,10 @@ class Alternatives(Selection):
 type Slot = ObjectSelection | PlayerSelection | SpellSelection | AbilitySelection | Alternatives
 
 
-# These are field-specific domains of the same reference. An announcement
-# can supply X. Other named scalars are scoped by their supplying operation.
-Announcement = ValueRef[Literal['announcement'], Literal['X']]
+# Targets are chosen at announcement. A selection at resolution can instead
+# use the modified value. Other scalars stay with their own named supplier.
+ChosenX = ValueRef[Literal['action'], Literal['chosen_x']]
+EffectiveX = ValueRef[Literal['action'], Literal['effective_x']]
 type ScalarName = ResultName
 
 
@@ -287,9 +292,10 @@ class Offset[Supplier, Property](ValueRef[Supplier, Property]):
 
 
 type NamedValue = (
-    Announcement
+    ChosenX
+    | EffectiveX
     | ValueRef[Literal['announcement', 'result', 'payment'], ScalarName]
-    | Offset[Literal['announcement'], Literal['X']]
+    | Offset[Literal['action'], Literal['chosen_x', 'effective_x']]
     | Offset[Literal['announcement', 'result', 'payment'], ScalarName]
 )
 type CountOperand = Annotated[int, Field(ge=0)] | NamedValue
@@ -300,8 +306,11 @@ class BoundedCount(Closed):
 
     kind: Literal['exact', 'up-to'] = Field(description='Use up-to when zero through the bound are legal.')
     amount: CountOperand = Field(
-        description='Printed count or the value of a named announcement, result or payment.',
-        examples=[1, {'from': 'announcement', 'property': 'X'}, {'from': 'payment', 'property': 'action', 'plus': 1}],
+        description=(
+            'Use action.chosen_x for targets locked on the stack and action.effective_x for X at resolution. '
+            'Other counts name their own supplier.'
+        ),
+        examples=[1, {'from': 'action', 'property': 'chosen_x'}, {'from': 'payment', 'property': 'action', 'plus': 1}],
     )
 
 

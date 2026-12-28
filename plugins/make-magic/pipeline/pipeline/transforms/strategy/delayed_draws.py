@@ -69,6 +69,7 @@ class Upkeep:
     resolved: bool | None
     target: Member | None = None
     legal: bool | None = None
+    stack_identity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -107,7 +108,8 @@ def delayed_draws(graph: CompiledGraph, upkeep: Upkeep) -> tuple[DelayedDraw, ..
     if creator.declaration.targets:
         slot = creator.declaration.targets[0]
         assignment = {slot.id: (target,)} if target else {}
-        tests.append(graph.participants(creator, assignment, actor='you').possible)
+        selection = graph.participants(creator, assignment, actor='you', stack_identity=upkeep.stack_identity)
+        tests.append(selection.possible)
         tests.append(compare_values('eq', upkeep.legal, True))
     elif target:
         raise ValueError('An untargeted spell cannot supply a target')

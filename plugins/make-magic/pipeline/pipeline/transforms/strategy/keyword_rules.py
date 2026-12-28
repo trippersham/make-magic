@@ -13,6 +13,7 @@ from pipeline.transforms.strategy.casting_costs import mana_symbols
 from pipeline.transforms.strategy.token_rules import Cost, RuleId, definitions, verification
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_contract import Keyword, StaticAbility
     from pipeline.transforms.strategy.instructions import Action
 
 _DATA = Path(__file__).parent / 'data'
@@ -179,6 +180,51 @@ class KeywordUse(BaseModel):
             'trigger': rule['trigger'],
             'effects': [{**rule['effect'], 'quantity': self.value}],
         }
+
+
+def property_regulation(citation: Keyword, name: str, occurrence: int) -> StaticAbility | None:
+    """CR 702.61a gives one verified Split second occurrence two prohibitions on the stack."""
+    if name != 'split-second':
+        return None
+    from pipeline.transforms.strategy.ability_contract import StaticAbility
+
+    clause = citation.keyword.clause
+    ban = {
+        'kind': 'regulate',
+        'clause': clause,
+        'duration': 'while-on-stack',
+        'timing': None,
+        'limit': None,
+        'consequence': {'kind': 'prohibit'},
+    }
+    return StaticAbility.model_validate(
+        {
+            **citation.model_dump(exclude={'keyword'}),
+            'source_clause': clause,
+            'occurrence': occurrence,
+            'kind': 'static',
+            'payments': [],
+            'choices': None,
+            'moves_library': None,
+            'modifies': None,
+            'effects': [
+                {
+                    'conditions': [],
+                    'requires': [],
+                    'line': None,
+                    'result_id': None,
+                    'mode': None,
+                    'payment': None,
+                    'guards': [],
+                    'after': [],
+                    'check': [],
+                    'optional': None,
+                    'provision': dict(ban, operation=operation, eligibility=guard),
+                }
+                for operation, guard in [('cast', None), ('activate', '!mana_ability')]
+            ],
+        }
+    )
 
 
 def printed_cycling(text: str) -> KeywordUse | None:

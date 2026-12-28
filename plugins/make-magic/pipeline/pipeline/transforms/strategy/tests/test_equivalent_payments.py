@@ -3,6 +3,7 @@
 import pytest
 
 from pipeline.transforms.strategy import provision_values as values
+from pipeline.transforms.strategy.action_values import action_values
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
     ACT,
@@ -22,7 +23,11 @@ def direct(monkeypatch):
 
 def variable(*, fragment='t:artifact', mana='{R}', clause='Sacrifice X artifacts', copies=1, conditions=(), **fields):
     cost = Cost(mana=mana, sacrifice=fragment)
-    rule = {'kind': 'activation-sacrifice-count', 'clause': clause, 'amount': {'from': 'announcement', 'property': 'X'}}
+    rule = {
+        'kind': 'activation-sacrifice-count',
+        'clause': clause,
+        'amount': {'from': 'action', 'property': 'chosen_x'},
+    }
     annotation = dict(RESULT, provision=rule) | fields
     action = dict(ACT, conditions=list(conditions), cost=cost.model_dump(), effects=[DRAW, *([annotation] * copies)])
     return deck((card('Device', 'Artifact', '{R}, Sacrifice X artifacts: Draw a card.'), packet(action)))
@@ -37,8 +42,12 @@ def test_exact_price_annotation_supplies_the_variable_count_citation():
     assert paid.payment_id == draw.payment_id == price.edge.payment_id is not None
     assert paid.cost and paid.cost.mana == '{R}' and paid.cost.sacrifice == 't:artifact'
     assert paid.output and any(g.condition == 'event.x >= 1' for g in paid.output.guards)
-    for x, n, expected in [(None, 1, None), (0, 0, True), (2, 1, False)]:
-        assert values.evaluate(price, values.ValueContext(paid.source_id, x, n, True)).possible is expected
+    for x, n, expected in [(None, 1, None), (0, 0, True), (2, 1, False), (2, 2, True)]:
+        use = action_values(graph, paid, identity=f'activate-{x}-{n}', actor='you', chosen_x=x)
+        context = values.ValueContext(source=paid.source_id, action=use, sacrificed=n, resolves=True)
+        proof = values.evaluate(price, context)
+        assert proof.possible is expected
+        assert proof.amount == x
     for bad in (
         variable(copies=0),
         variable(copies=2),

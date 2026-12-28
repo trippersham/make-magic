@@ -71,10 +71,16 @@ def test_cel_distinguishes_incomplete_evidence_from_a_decisive_result():
 
 
 def test_whir_guard_uses_the_proposed_cast_and_the_resolution_snapshot():
+    from pipeline.transforms.strategy.cel_program import HISTORICAL_INPUT
     from pipeline.transforms.strategy.typed_guards import AnnouncedValue
 
     condition = 'candidate.resolution.mana_value <= announcement.X'
-    guard = authored(condition)
+    with pytest.raises(ValidationError):
+        authored(condition)
+    guard = Guard.model_validate(
+        {'condition': condition, 'slot': 'object', 'fragment': '', 'snapshot': 'objects'},
+        context=HISTORICAL_INPUT,
+    )
     assert json.loads(guard.model_dump_json())['condition'] == condition
     port = Endpoint(
         event='search-library',
@@ -170,7 +176,7 @@ def test_searching_does_not_discard_the_source_guard_with_the_card_filter():
         fragment='t:land',
         guards=[
             authored('event.source_ability == action.source_ability').as_guard(),
-            authored('candidate.resolution.mana_value <= announcement.X').as_guard(),
+            authored('candidate.resolution.mana_value <= action.effective_x').as_guard(),
         ],
     )
     search = _searcher(selected)

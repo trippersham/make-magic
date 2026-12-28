@@ -9,10 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.cel_predicates import conjunction
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
@@ -47,14 +47,56 @@ class SharedName(p.Closed):
 class CopyTargets(p.Closed):
     """A copy can keep or replace the listed original target selections."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'kind': 'copy-targets',
+                    'clause': 'You may choose new targets for the copy.',
+                    'copied': {'from': 'duplicate', 'role': 'copy', 'via': None},
+                    'targets': 'inherited',
+                    'optional': True,
+                }
+            ]
+        }
+    )
     kind: Literal['copy-targets']
     clause: p.Text
-    copied: p.DirectRef
-    targets: Annotated[list[p.ResultName], Field(min_length=1)]
+    copied: p.DirectRole[Literal['copy', 'action']] = Field(
+        description='Name the copy role of spell-copied. Use the same result with role action in after.'
+    )
+    targets: Annotated[list[p.ResultName], Field(min_length=1)] | Literal['inherited'] = Field(
+        description="Use inherited for a selected spell. For a self-copy list the original spell's own target ids."
+    )
     optional: bool
 
 
-type Rule = EntryCopyValues | SharedName | CopyTargets
+class ReturnOriginal(p.Closed):
+    """After a spell copy, return the original stack object to its owner's hand."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'kind': 'return-original',
+                    'clause': "return it to its owner's hand",
+                    'original': {'from': 'duplicate', 'role': 'original', 'via': None},
+                    'destination': 'hand',
+                    'recipient': 'owner',
+                }
+            ]
+        }
+    )
+    kind: Literal['return-original']
+    clause: p.Text
+    original: p.DirectRole[Literal['original']] = Field(
+        description='Name the original role of spell-copied. Use that same result with role action in after.'
+    )
+    destination: Literal['hand']
+    recipient: Literal['owner']
+
+
+type Rule = EntryCopyValues | SharedName | CopyTargets | ReturnOriginal
 
 
 def _self(value: object) -> bool:
@@ -151,6 +193,25 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
                 ),
                 observed=f'provision.result={rule.result}, event={getattr(result, "event", None)}, subject={shape}',
             )
+    elif isinstance(rule, ReturnOriginal) or rule.targets == 'inherited':
+        port = rule.original if isinstance(rule, ReturnOriginal) else rule.copied
+        role = 'original' if isinstance(rule, ReturnOriginal) else 'copy'
+        if port.role != role or not isinstance(port.origin, str) or port.via:
+            raise ValueError('Expected the corresponding stack object of the copy action')
+        copied = _result(ability, port.origin, index)
+        owner = ability.effects[index]
+        if (
+            not isinstance(copied, ev.SpellCopy)
+            or not isinstance(copied.original, p.Ref)
+            or _self(copied.original)
+            or not isinstance(owner, ev.ProvisionResult)
+            or owner.provision != rule
+            or owner.mode != copied.mode
+            or len(owner.after) != 1
+            or owner.after[0].origin != port.origin
+            or owner.after[0].role != 'action'
+        ):
+            raise ValueError('Inherited choices and return require the selected spell copy action')
     else:
         if not isinstance(ability, ac.SpellAbility):
             raise ValueError('Copy targets require the original spell declaration')
@@ -387,6 +448,268 @@ class CopyTargetChoice:
     changed: bool
 
 
+type Targets = dict[str, tuple[Member, ...]]
+type Division = dict[str, tuple[int, ...]]
+
+
+def stack_member(edge: Edge, identity: str | None) -> Member:
+    """Bind the acting occurrence independently of the spell whose targets may change."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+    kind = 'spell' if isinstance(edge.declaration, ac.SpellAbility) else 'ability'
+    return Member(identity, kind, edge.position, zone='stack')
+
+
+def _bind_targets(
+    targets: Targets, known: dict[str, Member], *, previous: Targets | None = None, peer: Member | None = None
+) -> Targets | None:
+    """Keep occurrence identity across choices, even if a later snapshot omits the printing.
+
+    Learn positions in selection order. A replacement cannot supply the
+    original's evidence. Only a newly chosen peer needs its current zone
+    and controller. A retained target can have left the battlefield.
+    """
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy.combat_events import _identity
+
+    bound = {}
+    for name, group in targets.items():
+        members = []
+        old = previous.get(name, ()) if previous is not None else ()
+        for index, member in enumerate(group):
+            if identity := _identity(member.identity):
+                prior = known.get(identity)
+                if prior is not None:
+                    if prior.kind != member.kind:
+                        return None
+                    if prior.position is not None:
+                        if member.position is None:
+                            member = replace(member, position=prior.position)
+                        elif member.position != prior.position:
+                            return None
+                retained = index < len(old) and old[index].identity == identity
+                if peer is not None and identity == peer.identity and not retained:
+                    if peer.zone is not None and member.zone not in (None, peer.zone):
+                        return None
+                    if peer.controller is not None and member.controller not in (None, peer.controller):
+                        return None
+                    member = replace(
+                        member,
+                        zone=peer.zone,
+                        controller=peer.controller,
+                        resolution=peer.resolution if peer.resolution is not None else member.resolution,
+                    )
+                known[identity] = member
+            members.append(member)
+        bound[name] = tuple(members)
+    return bound
+
+
+def check_retarget(
+    graph: CompiledGraph,
+    spell: Edge,
+    *,
+    original_identity: str | None,
+    stack_identity: str | None,
+    old: Targets,
+    new: Targets | None,
+    actor: str | None,
+    original_actor: str | None,
+    known: tuple[Member, ...] = (),
+    current_peer: Member | None = None,
+    division: Division | None = None,
+    new_division: Division | None = None,
+    context: PredicateContext | None = None,
+    original_context: PredicateContext | None = None,
+) -> bool | None:
+    """Check changes against the original spell, preserving its mode, count and division.
+
+    Use selection-time evidence for old targets, including targets that have
+    since become illegal. Amounts follow their original slot and ordinal.
+    """
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.ability_selection import is_targeting
+    from pipeline.transforms.strategy.participant_assignments import PriorTargets, evaluate_participants
+
+    if not isinstance(spell.declaration, ac.SpellAbility):
+        raise ValueError('Target changes require an admitted spell')
+    # The new controller can choose targets, never a replacement cast or X.
+    if (
+        context
+        and context.announcement is not None
+        and (not original_context or context.announcement is not original_context.announcement)
+    ):
+        return False
+    slots = {slot.id for slot in spell.declaration.targets if slot.mode in (None, spell.mode) and is_targeting(slot)}
+    if new is not None and (not slots or new.keys() != old.keys()):
+        return False
+    occurrences = (*known, stack_member(spell, original_identity), stack_member(spell, stack_identity))
+    bindings = {m.identity: m for m in occurrences if m.identity}
+    if current_peer is not None and current_peer.identity:
+        bindings[current_peer.identity] = current_peer
+    previous = _bind_targets(old, bindings)
+    if previous is None:
+        return False
+    proposed = previous if new is None else _bind_targets(new, bindings, previous=previous, peer=current_peer)
+    if proposed is None:
+        return False
+    if new_division is not None and new_division != division:
+        return False
+    for amounts in (division, new_division):
+        for name, values in (amounts or {}).items():
+            if name not in slots or name not in old or len(values) != len(old[name]):
+                return False
+            if any(type(amount) is not int or amount <= 0 for amount in values):
+                return False
+    # Only a literal amount directed to this divided group establishes its total.
+    result = spell.printed_result
+    if (
+        division
+        and isinstance(result, ev.DamageResult)
+        and isinstance(result.amount, int)
+        and isinstance(result.recipient, p.Ref)
+        and not result.recipient.via
+        and result.recipient.role in (None, 'subject')
+        and isinstance(name := result.recipient.origin, str)
+        and name in division
+        and sum(division[name]) != result.amount
+    ):
+        return False
+    return evaluate_participants(
+        graph,
+        spell,
+        proposed,
+        actor=actor,
+        context=context,
+        stack_identity=stack_identity,
+        prior=PriorTargets(previous, original_identity, original_actor, original_context),
+    ).possible
+
+
+@dataclass(frozen=True)
+class SelectedCopy:
+    """A possible stack copy, optional target choice and separate original movement."""
+
+    possible: bool | None
+    copied: Edge
+    spell: Edge
+    copy: Member | None
+    targets_valid: bool | None
+    targets: Targets | None
+    division: Division | None
+    returned: str | None
+    hand_owner: str | None
+    card_in_hand: bool | None
+
+
+def selected_copy(
+    graph: CompiledGraph,
+    copied: Edge,
+    *,
+    spell: Edge,
+    original: Member,
+    actor: str | None,
+    stack_identity: str | None,
+    copy_identity: str | None,
+    old: Targets,
+    new: Targets | None = None,
+    division: Division | None = None,
+    new_division: Division | None = None,
+    original_is_card: bool | None = None,
+    original_context: PredicateContext | None = None,
+    context: PredicateContext | None = None,
+) -> SelectedCopy:
+    """Bind one selected spell to its actual action. No new cast or payment.
+
+    The controller of the copying effect owns the new spell. The selected
+    spell retains its own owner. Missing owner evidence affects only the
+    recipient, and a returned spell copy leaves no card in hand (CR 707.10a).
+    """
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+    result = copied.printed_result
+    if (
+        not any(edge is copied for edge in graph.abilities)
+        or not copied.output
+        or copied.output.event != 'spell-copied'
+        or not isinstance(result, ev.SpellCopy)
+        or not isinstance(result.original, p.Ref)
+        or _self(result.original)
+        or not isinstance(result.original.origin, str)
+        or not any(edge is spell for edge in graph.abilities)
+        or not isinstance(spell.declaration, ac.SpellAbility)
+    ):
+        raise ValueError('Expected an admitted copy and the selected spell action in this graph')
+    selection = graph.participants(
+        copied, {result.original.origin: (original,)}, actor=actor, context=context, stack_identity=stack_identity
+    )
+    controller = _identity(actor)
+    identity = _identity(copy_identity)
+    possible = conjunction(
+        (
+            selection.possible,
+            compare_values('eq', original.position, spell.position),
+            compare_values('ne', identity, _identity(original.identity)),
+            compare_values('ne', identity, _identity(stack_identity)),
+            True if controller else None,
+        )
+    )
+    if possible is not True:
+        return SelectedCopy(possible, copied, spell, None, possible, None, None, None, None, None)
+    duplicate = Member(identity, 'spell', spell.position, controller, controller, 'stack')
+    choice = None
+    move = None
+    for bound in graph.provisions:
+        if (
+            bound.declaration is not copied.declaration
+            or bound.position != copied.position
+            or bound.edge.after != (copied.branch,)
+            or bound.edge.source_id != copied.source_id
+            or bound.edge.route_index != copied.route_index
+        ):
+            continue
+        if isinstance(bound.rule, CopyTargets) and bound.rule.targets == 'inherited':
+            choice = _bound(bound, graph, CopyTargets)
+        if isinstance(bound.rule, ReturnOriginal):
+            move = _bound(bound, graph, ReturnOriginal)
+    valid = check_retarget(
+        graph,
+        spell,
+        original_identity=original.identity,
+        stack_identity=identity,
+        old=old,
+        new=new,
+        actor=controller,
+        original_actor=original.controller,
+        known=(stack_member(copied, stack_identity),),
+        division=division,
+        new_division=new_division,
+        original_context=original_context,
+        context=context,
+    )
+    if (new is not None and choice is None) or (new is None and choice is not None and not choice.optional):
+        valid = False
+    targets = old if new is None else new
+    return SelectedCopy(
+        possible,
+        copied,
+        spell,
+        duplicate,
+        valid,
+        targets if valid is True else None,
+        division if valid is True else None,
+        original.identity if move else None,
+        _identity(original.owner) if move else None,
+        original_is_card if move else None,
+    )
+
+
 def retarget(
     bound: BoundProvision,
     graph: CompiledGraph,
@@ -405,8 +728,8 @@ def retarget(
     does not reselect it, so this query does not recheck an old target's legality.
     """
     rule = _bound(bound, graph, CopyTargets)
-    if not isinstance(rule, CopyTargets):
-        raise ValueError('Wrong copy provision kind')
+    if not isinstance(rule, CopyTargets) or rule.targets == 'inherited':
+        raise ValueError('Use the selected spell to check inherited targets')
     if (
         not any(edge is copied for edge in graph.abilities)
         or copied.position != bound.position
@@ -418,15 +741,11 @@ def retarget(
     ):
         raise ValueError('Retargeting requires the admitted copy of this spell')
     changed = new is not None
-    verdict: bool | None = True
-    if not original_identity or not copy_identity:
-        verdict = None
-    elif original_identity == copy_identity:
-        verdict = False
+    verdict = compare_values('ne', original_identity, copy_identity)
     if set(old) != set(rule.targets) or (new is not None and set(new) != set(rule.targets)):
         raise ValueError('Target assignment must identify every referenced selection')
     from pipeline.transforms.strategy import ability_contract as ac
-    from pipeline.transforms.strategy.participant_assignments import _count
+    from pipeline.transforms.strategy.participant_assignments import _count, stack_target
 
     if not isinstance(bound.declaration, ac.SpellAbility):
         raise ValueError('Copy targets require the original spell')
@@ -435,6 +754,12 @@ def retarget(
     }
     for name, members in old.items():
         verdict = conjunction((verdict, _count(selections[name].count, members, None, {}, graph, context)))
+        # Check the recorded target's identity and kind without rechecking its current eligibility.
+        kinds = {option.kind for option in selections[name].options}
+        for member in members:
+            verdict = conjunction((verdict, member.kind in kinds, stack_target(original_identity, member)))
+            if new is None:
+                verdict = conjunction((verdict, stack_target(copy_identity, member)))
         if new is not None and len(members) != len(new[name]):
             verdict = False
     if any(not member.identity for members in old.values() for member in members):
@@ -443,7 +768,8 @@ def retarget(
         verdict = conjunction((verdict, rule.optional))
     else:
         # Reuse the production participant evaluator. No selector is restated.
-        verdict = conjunction((verdict, graph.participants(copied, new, actor=actor, context=context).possible))
+        selection = graph.participants(copied, new, actor=actor, context=context, stack_identity=copy_identity)
+        verdict = conjunction((verdict, selection.possible))
     return CopyTargetChoice(verdict, bound, copied, original_identity, copy_identity, changed)
 
 
@@ -483,16 +809,31 @@ def lower_copy(value, scope, extra):
             or value.original.zone != 'battlefield'
         ):
             raise ValueError('Entry copying requires this entrant and a battlefield original selector')
-    elif not _self(value.original) or not isinstance(value.copy_result, p.Spell) or value.copy_result.zone != 'stack':
-        raise ValueError('Spell copying requires this spell and a separate stack copy')
+    elif not isinstance(value.copy_result, p.Spell) or value.copy_result.zone != 'stack':
+        raise ValueError('Spell copying requires a separate stack copy')
     kinds = {'object'} if isinstance(value, ev.CreatureCopy) else {'object', 'spell'}
-    scope.single(value.original, kinds)
+    original = scope.single(value.original, kinds)
     copy = scope.single(value.copy_result, kinds)
     fields = copy.fields.copy()
     fields.pop('destination', None)
     guards = [*fields.pop('guards', ()), *(g.as_guard() for g in value.guards)]
     guards.extend(extra.pop('_copy_source_guards', ()))
     if isinstance(value, ev.SpellCopy):
+        if not _self(value.original):
+            # The original supplies characteristics. Its controller is independent
+            # of the player who puts the new spell on the stack (CR 707.10).
+            if (
+                not isinstance(value.original, p.Ref)
+                or not isinstance(value.original.origin, str)
+                or not original.selection
+                or not original.single_target
+                or original.kind != 'spell'
+                or original.fields.get('origin') != 'stack'
+                or fields['actor'] != 'you'
+                or fields['fragment'] not in ('', original.fields['fragment'])
+            ):
+                raise ValueError('Expected one selected stack spell and a copy under your control')
+            fields['fragment'] = original.fields['fragment']
         fields['origin'] = 'stack'
     fields['guards'] = guards
     return Effect(output=Endpoint(event=value.event, **fields), **extra), ()

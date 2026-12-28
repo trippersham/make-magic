@@ -116,9 +116,6 @@ def test_every_event_result_has_a_binding_example():
         elif event in ('investigate', 'card-cycled'):
             with pytest.raises(ValueError, match='verified keyword or Clue production'):
                 bind(value)
-        elif isinstance(value, ev.AttackingEntryResult) and event != 'creature-enters-battlefield':
-            with pytest.raises(ValueError, match='Attacking entry needs a selected creature'):
-                bind(value)
         else:
             effect = bind(value)
             assert effect.output and effect.output.event == event
@@ -173,7 +170,13 @@ def test_unbound_joint_results_preserve_an_independent_draw():
         text = '{1}: ' + JOINT[event] + ' Draw a card.'
         report = compile_card(packet(action), [text], card('Study', kind, text), 0)
         (issue,) = report.diagnostics
-        assert issue.pointer == '/abilities/0/effects/0' and issue.code == 'invalid-effect'
+        assert issue.pointer == '/abilities/0/effects/0'
+        assert issue.code == (
+            'joint-result-unsupported'
+            if event in ('creature-fought', 'equipment-unattached')
+            else 'invalid-event-producer'
+        )
+        assert issue.expected and event in issue.observed
         assert f'No joint assignment for {event}' in issue.reason
         (draw,) = report.abilities
         assert draw.output and draw.output.event == 'draw-a-card' and draw.quantity == 1

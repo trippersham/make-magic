@@ -66,6 +66,35 @@ def _validate(schema: dict) -> dict:
     from jsonschema import Draft202012Validator
 
     definitions = schema['$defs']
+    for name in (
+        'Cost',
+        'ActionRestriction',
+        'ActivationLimit',
+        'ActivationRule',
+        'CastRule',
+        'CopyTargets',
+        'ReturnOriginal',
+        'ExchangeControl',
+    ):
+        if not definitions.get(name, {}).get('examples'):
+            raise ValueError(f'{name} lost its author guidance examples')
+    for name, field in (
+        ('SpellAbility', 'targets'),
+        ('TriggeredAbility', 'targets'),
+        ('ActivatedAbility', 'targets'),
+        ('TriggeredAbility', 'triggers'),
+        ('JointParticipant', 'joint_condition'),
+        ('PendingReplacement', 'disposition'),
+    ):
+        declaration = definitions.get(name, {}).get('properties', {}).get(field, {})
+        if not declaration.get('examples'):
+            raise ValueError(f'{name}.{field} lost its author guidance examples')
+    # Pydantic may qualify a definition name to disambiguate modules. Use its wire discriminator.
+    multipliers = [
+        node for node in definitions.values() if node.get('properties', {}).get('kind', {}).get('const') == 'multiply-x'
+    ]
+    if len(multipliers) != 1 or not multipliers[0].get('examples'):
+        raise ValueError('multiply-x lost its author guidance examples')
     abilities = {arm['$ref'] for arm in definitions['Ability']['anyOf']}
     seen: set[str] = set()
     event_order: set[tuple[str, str]] = set()

@@ -49,7 +49,7 @@ from pipeline.transforms.strategy.casting_costs import (
 from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, describe
 from pipeline.transforms.strategy.event_evidence import Ability, ActionId
 from pipeline.transforms.strategy.instructions import Effect
-from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword
+from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword, property_regulation
 from pipeline.transforms.strategy.library_evidence import qualify_library
 from pipeline.transforms.strategy.mana_rules import ManaProduction, classify
 from pipeline.transforms.strategy.result_references import bind_result
@@ -572,6 +572,25 @@ class _Graph(Routes):
                     occurrence=occurrence,
                 )
             )
+        # Only an admitted standalone property can supply rules for this occurrence.
+        from pipeline.transforms.strategy.ability_provisions import admit
+
+        for edge in tuple(edges):
+            if not edge.property_name or not (
+                ability := property_regulation(citation, edge.property_name, edge.occurrence)
+            ):
+                continue
+            for index in range(len(ability.effects)):
+                admit(ability, index, self.lines, {})
+                edges.append(
+                    replace(
+                        edge,
+                        branch=f'{edge.branch}-regulate-{index + 1}',
+                        property_name=None,
+                        declaration=ability,
+                        result_index=index,
+                    )
+                )
         if citation.conditions:
             if len(edges) != 1 or edges[0].property_name != use.name:
                 raise ValueError('A face property needs one standalone keyword')

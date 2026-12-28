@@ -8,10 +8,11 @@ establish it.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, TypeAliasType, get_args, get_origin
 
 from cel_expr_python import cel
 from google.protobuf import (
@@ -24,7 +25,7 @@ from google.protobuf import (
     struct_pb2,
     timestamp_pb2,
 )
-from pydantic import AfterValidator, Field, ValidationInfo
+from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, ValidationInfo
 
 from pipeline.transforms.strategy import typed_guards as fields
 
@@ -102,53 +103,125 @@ def _bounded(root: Any) -> None:
                 raise ValueError('Use CEL comparisons, membership and Boolean logic on declared fields')
 
 
-def _validate(node: Any, names: set[str], domains: dict[str, str]) -> str:
+@dataclass(frozen=True)
+class _Bindings:
+    """Keep the native environment and its semantic refinements together."""
+
+    env: cel.Env
+    domains: dict[str, str]
+    choices: Mapping[str, tuple[str, ...]]
+    identities: set[str]
+    adapters: dict[str, TypeAdapter]
+
+
+@lru_cache(maxsize=128)
+def _scope(model: type[BaseModel]) -> _Bindings:
+    """Derive flat operands and strict partial-evidence validators from one model."""
+    variables = {}
+    domains = {}
+    choices = {}
+    identities = set()
+    adapters = {}
+    for name, field in model.model_fields.items():
+        if not field.is_required():
+            raise ValueError(f'CEL field {name} must be required')
+        annotation = field.annotation
+        if isinstance(annotation, TypeAliasType):
+            annotation = annotation.__value__
+        if annotation is bool:
+            kind, domain = cel.Type.BOOL, 'bool'
+        elif annotation is int:
+            if not any(hasattr(m, key) for m in field.metadata for key in ('ge', 'gt', 'le', 'lt')):
+                raise ValueError(f'CEL integer {name} needs a bound')
+            kind, domain = cel.Type.INT, 'int'
+        elif annotation is str:
+            extra = field.json_schema_extra
+            label = extra.get('domain') if isinstance(extra, dict) else None
+            if not isinstance(label, str) or not label.strip():
+                raise ValueError(f'CEL identity {name} needs a domain')
+            kind, domain = cel.Type.STRING, label
+            identities.add(domain)
+        elif get_origin(annotation) is list and get_origin(item := get_args(annotation)[0]) is Literal:
+            values = get_args(item)
+            if not all(type(v) is str for v in values) or not any(
+                getattr(m, 'max_length', None) == len(values) for m in field.metadata
+            ):
+                raise ValueError(f'CEL list {name} requires a finite string domain and its size bound')
+            kind, domain = cel.Type.List(cel.Type.STRING), f'membership {name}'
+            choices[domain] = values
+        elif get_origin(annotation) is Literal and all(type(v) is str for v in get_args(annotation)):
+            kind, domain = cel.Type.STRING, f'choice {name}'
+            choices[domain] = get_args(annotation)
+        else:
+            raise ValueError(f'Unsupported CEL field {name}')
+        variables[name] = kind
+        domains[name] = domain
+        adapters[name] = TypeAdapter(field.rebuild_annotation())
+    return _Bindings(cel.NewEnv(variables=variables), domains, choices, identities, adapters)
+
+
+def _alternatives(node: Any) -> list[Any]:
+    """Check every possible literal in a scoped comparison, including skipped arms."""
+    if node.call_expr.function == '_?_:_':
+        return _alternatives(node.call_expr.args[1]) + _alternatives(node.call_expr.args[2])
+    if node.HasField('list_expr'):
+        return [value for item in node.list_expr.elements for value in _alternatives(item)]
+    return [node]
+
+
+def _validate(node: Any, names: set[str], bindings: _Bindings) -> str:
     """Refine CEL scalar types for opaque identities, including both arms of a choice."""
     kind = node.WhichOneof('expr_kind')
     if kind == 'ident_expr':
         name = node.ident_expr.name
-        if name not in domains:
+        if name not in bindings.domains:
             raise ValueError(f'Unknown CEL field {name}')
         names.add(name)
-        return domains[name]
+        return bindings.domains[name]
     if kind == 'const_expr':
         return 'literal'
     if kind == 'list_expr':
         kinds = {n.const_expr.WhichOneof('constant_kind') for n in node.list_expr.elements if n.HasField('const_expr')}
         if len(kinds) > 1:
             raise ValueError('CEL membership cannot mix literal types')
-        items = {_validate(n, names, domains) for n in node.list_expr.elements}
+        items = {_validate(n, names, bindings) for n in node.list_expr.elements}
         if not items or len(items) != 1:
             raise ValueError('CEL membership needs one nonempty typed list')
         return items.pop()
     if kind != 'call_expr':
         raise ValueError('CEL field must resolve to one declared binding')
     call = node.call_expr
-    args = [_validate(n, names, domains) for n in call.args]
+    args = [_validate(n, names, bindings) for n in call.args]
     if call.function == '_?_:_':
-        if args[1] != args[2] and (_IDENTITIES | {'participant'}).intersection(args[1:]):
+        if args[1] != args[2] and (bindings.identities | {'participant'}).intersection(args[1:]):
             raise ValueError('CEL alternatives must identify the same kind of participant')
+        if bindings.adapters and args[1] != args[2] and any(d in bindings.choices for d in args[1:]):
+            raise ValueError('CEL alternatives must use the same choice domain')
         return args[1]
     if call.function in _RELATIONS or call.function == '@in':
         for i, domain in enumerate(args):
-            if domain not in fields.CHOICES:
+            if domain not in bindings.choices:
                 continue
             if call.function not in {'_==_', '_!=_', '@in'} or args[1 - i] not in (domain, 'literal'):
                 raise ValueError(f'Compare {domain} only with another {domain}')
             if args[1 - i] == 'literal':
                 other = call.args[1 - i]
                 choices = other.list_expr.elements if other.HasField('list_expr') else [other]
-                if any(value.const_expr.string_value not in fields.CHOICES[domain] for value in choices):
-                    raise ValueError(f'Expected {domain} from {fields.CHOICES[domain]}')
+                if bindings.adapters:
+                    choices = _alternatives(other)
+                if any(value.const_expr.string_value not in bindings.choices[domain] for value in choices):
+                    raise ValueError(f'Expected {domain} from {bindings.choices[domain]}')
         if 'bool' in args and call.function not in {'_==_', '_!=_', '@in'}:
             raise ValueError('Boolean values cannot be ordered')
         if 'participant' in args and call.function not in {'_==_', '_!=_', '@in'}:
             raise ValueError('Participant identity cannot be ordered')
-        if _IDENTITIES.intersection(args) and any(
-            n.const_expr.HasField('string_value') and not n.const_expr.string_value.strip() for n in call.args
+        identities = bindings.identities.intersection(args)
+        if identities and any(
+            n.const_expr.HasField('string_value') and not n.const_expr.string_value.strip()
+            for arg in call.args
+            for n in (_alternatives(arg) if bindings.adapters else [arg])
         ):
             raise ValueError('A participant identity must not be empty')
-        identities = _IDENTITIES.intersection(args)
         if identities and (
             call.function not in {'_==_', '_!=_', '@in'}
             or len(identities) != 1
@@ -199,7 +272,9 @@ def _mandatory(node: Any) -> tuple[frozenset[tuple[str, str, object]], bool]:
     return frozenset(), False
 
 
-def _exact_order(expression: cel.Expression, data: dict[str, Any]) -> tuple[cel.Expression, dict[str, Any]]:
+def _exact_order(
+    expression: cel.Expression, data: dict[str, Any], env: cel.Env | None
+) -> tuple[cel.Expression, dict[str, Any]]:
     """Preserve the order of fractional characteristics and wide integers.
 
     CEL does not mix double and int. For a comparison-only expression, dense
@@ -228,7 +303,7 @@ def _exact_order(expression: cel.Expression, data: dict[str, Any]) -> tuple[cel.
             literal.int64_value = ranks[literal.int64_value]
         packet = any_pb2.Any()
         packet.Pack(checked)
-        expression = _environment().deserialize(packet.SerializeToString())
+        expression = (env or _environment()).deserialize(packet.SerializeToString())
     return expression, evidence
 
 
@@ -264,8 +339,11 @@ class Program:
         return source
 
     def evaluate(self, context: fields.PredicateContext) -> bool | None:
-        data = fields.supply(self.names, context)
-        expression, data = _exact_order(self.expression, data)
+        return self._evaluate(fields.supply(self.names, context))
+
+    def _evaluate(self, data: dict[str, Any], env: cel.Env | None = None) -> bool | None:
+        """Evaluate only validated evidence, leaving missing names unbound."""
+        expression, data = _exact_order(self.expression, data, env)
         result = expression.eval(data=data)
         if result.type() == cel.Type.BOOL:
             return result.plain_value() is True
@@ -282,9 +360,60 @@ class Program:
 @lru_cache(maxsize=1024)
 def compile_condition(source: str, *, replay: bool = False) -> Program:
     """Validate every branch, including branches skipped at evaluation time."""
+    return _compile(
+        source, _Bindings(_environment(replay), fields.domains(replay=replay), fields.CHOICES, _IDENTITIES, {})
+    )
+
+
+@lru_cache(maxsize=1024)
+def compile_scoped(source: str, scope: type[BaseModel]) -> Program:
+    """Check a condition against only the operands declared by this scope class."""
+    return _compile(source, _scope(scope))
+
+
+def evaluate_scoped(source: str, scope: type[BaseModel], values: Mapping[str, object]) -> bool | None:
+    """Supply a partial assignment. Only omission represents missing evidence."""
+    program = compile_scoped(source, scope)
+    bindings = _scope(scope)
+    data = {}
+    for name, raw in values.items():
+        if name not in bindings.adapters:
+            raise ValueError(f'Unknown CEL field {name}')
+        value = bindings.adapters[name].validate_python(raw, strict=True)
+        data[name] = fields._transport(value) if isinstance(value, str) else value
+    return program._evaluate(data, bindings.env)
+
+
+def membership_pair(program: Program) -> tuple[str, str]:
+    """Check paired literal membership on the resolved tree, independent of source spelling."""
+    if len(program.names) != 2:
+        raise ValueError('Use two scoped operands for paired membership')
+    left, right = sorted(program.names)
+    if not left.startswith('left.') or right != 'right.' + left.removeprefix('left.'):
+        raise ValueError('Use the same snapshot and characteristic on each side')
+    pending = [_unpack(program.expression, 'CheckedExpr').expr]
+    while pending:
+        call = pending.pop().call_expr
+        if call.function == '_||_':
+            pending.extend(call.args)
+            continue
+        if call.function != '_&&_' or len(call.args) != 2:
+            raise ValueError('Use a disjunction of paired membership checks')
+        tests = [arg.call_expr for arg in call.args]
+        if any(test.function != '@in' or not test.args[0].const_expr.HasField('string_value') for test in tests):
+            raise ValueError('Use literal membership on each side')
+        if {test.args[1].ident_expr.name for test in tests} != program.names or len(
+            {test.args[0].const_expr.string_value for test in tests}
+        ) != 1:
+            raise ValueError('Check the same literal on both sides')
+    _, snapshot, field = left.split('.')
+    return snapshot, field
+
+
+def _compile(source: str, bindings: _Bindings) -> Program:
     if not source.strip() or len(source.encode()) > _MAX_BYTES or '\x00' in source:
         raise ValueError('Use one nonempty CEL condition of at most 2048 bytes')
-    env = _environment(replay)
+    env = bindings.env
     try:
         parsed = env.compile(source, disable_check=True)
         _bounded(_unpack(parsed, 'ParsedExpr').expr)
@@ -295,7 +424,7 @@ def compile_condition(source: str, *, replay: bool = False) -> Program:
         raise ValueError('A CEL condition must return bool')
     root = _unpack(expression, 'CheckedExpr').expr
     names: set[str] = set()
-    _validate(root, names, fields.domains(replay=replay))
+    _validate(root, names, bindings)
     if not names:
         raise ValueError('A CEL condition must reference bound evidence')
     claims, exact = _mandatory(root)

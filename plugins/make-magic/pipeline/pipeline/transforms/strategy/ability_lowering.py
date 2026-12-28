@@ -759,10 +759,25 @@ def lower(
         guards.append(Guard(condition='event.subject_player == event.trigger_destination'))
     elif isinstance(value, ev.SearchResult):
         fields = _search(value, scope, player_link, text)
-    elif isinstance(
-        value, (ev.Fight, ev.Exploit, ev.DetachmentResult, ev.CreatureCopy, ev.SpellCopy, ev.CombatDamageResult)
-    ):
-        raise ValueError(f'No joint assignment for {event}')
+    elif isinstance(value, (ev.Fight, ev.DetachmentResult)):
+        raise RuleViolation(
+            f'No joint assignment for {event}',
+            code='joint-result-unsupported',
+            expected='Graph resolution of the two participants together. Preserve the declared relationship.',
+            observed=f'{event} lacks a joint consumer',
+        )
+    elif isinstance(value, (ev.Exploit, ev.CombatDamageResult)):
+        expected = (
+            'Declare exploit as a keyword. The shared rule supplies the Event from its sacrifice.'
+            if isinstance(value, ev.Exploit)
+            else 'Combat supplies combat damage. An effect dealing damage during resolution uses damage-dealt.'
+        )
+        raise RuleViolation(
+            f'No joint assignment for {event} as a standalone effect',
+            code='invalid-event-producer',
+            expected=expected,
+            observed=f'{event} authored directly as an effect',
+        )
     else:
         if isinstance(value, (ev.DamageResult, ev.AttachmentResult)):
             subject = value.recipient
@@ -809,19 +824,31 @@ def lower(
             and event in ('card-exiled', 'recursion-from-graveyard', 'spell-cast')
         ):
             scope.spell_inputs[value.result_id] = suppliers[0]
-        # A single homogeneous selection has one identity, with whole predicates
-        # in disjunction. Result-receipt alternatives keep their original checks.
-        homogeneous = (
+        # One selection can have alternative predicates. A counter can also
+        # select from two stack domains. Keep each restriction inside its arm.
+        stack = isinstance(value, ev.CounterEither)
+        single_selection = (
             len(suppliers) > 1
             and isinstance(subject, p.Ref)
             and isinstance(subject.origin, str)
             and not subject.via
-            and all(s.selection and not s.receipt and s.kind == suppliers[0].kind for s in suppliers)
+            and all(s.selection and not s.receipt and (stack or s.kind == suppliers[0].kind) for s in suppliers)
         )
         # Keep the first mismatch without evaluating later suppliers after a rejection.
         other = None
-        if homogeneous:
+        if single_selection:
             options = [s.transferred(event) for s in suppliers]
+            if stack:
+                for supply, option in zip(suppliers, options, strict=True):
+                    if option.get('origin') not in (None, 'stack'):
+                        raise ValueError('A counter must select a stack object')
+                    option['origin'] = 'stack'
+                    predicates = [Guard.equals('kind', supply.kind), *option.get('guards', [])]
+                    if option['actor'] != 'either':
+                        predicates.append(Guard.equals('object_controller', option['actor']))
+                        option['actor'] = 'either'
+                    option['guards'] = predicates
+                fields = options[0]
             common = {key: val for key, val in fields.items() if key not in ('fragment', 'guards')}
             if any(
                 {key: val for key, val in option.items() if key not in ('fragment', 'guards')} != common
@@ -872,12 +899,8 @@ def lower(
             extra['tapped'] = value.tapped
         if isinstance(value, ev.AttackingEntryResult):
             scope.attack_destination(value.attacking, 'creature-attacks')
-            if (
-                event != 'creature-enters-battlefield'
-                or not isinstance(subject, p.Ref)
-                or not all(s.selection for s in suppliers)
-            ):
-                raise ValueError('Attacking entry needs a selected creature')
+            if not isinstance(subject, p.Ref) or not all(s.selection for s in suppliers):
+                raise ValueError('Attacking entry needs a selected object')
         if isinstance(value, ev.EntryResult):
             extra['tapped'] = value.tapped
             if isinstance(subject, p.Ref) and subject.role == 'found':

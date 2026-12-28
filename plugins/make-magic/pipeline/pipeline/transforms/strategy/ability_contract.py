@@ -5,9 +5,9 @@ for intake. The caller owns card identity and numbered lines across faces. The
 compiler resolves references, checks citations and derives the qualified results.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import ConfigDict, Field, RootModel
+from pydantic import ConfigDict, Field, RootModel, model_validator
 from pydantic.json_schema import DEFAULT_REF_TEMPLATE, GenerateJsonSchema, JsonSchemaMode, JsonSchemaValue
 
 from pipeline.transforms.strategy import ability_events as ev
@@ -29,6 +29,7 @@ from pipeline.transforms.strategy.ability_participants import (
     Text,
 )
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.joint_selection import JointParticipant, validate_pairs
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
 
@@ -213,7 +214,7 @@ class Shared[LibraryMove: bool | None](Citation):
 
 
 class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
-    targets: list[Declaration] = Field(
+    targets: list[JointParticipant | Declaration] = Field(
         description='In targets declare each selection once. Reuse its id for results affecting that selection.',
         examples=[
             [
@@ -256,6 +257,11 @@ class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
             ]
         ],
     )
+
+    @model_validator(mode='after')
+    def joint_references(self) -> Self:
+        validate_pairs(self.targets)
+        return self
 
 
 class _AbilityKind[K](Closed):

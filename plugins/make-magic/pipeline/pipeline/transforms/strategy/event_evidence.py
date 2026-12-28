@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_permissions import Permission
     from pipeline.transforms.strategy.ability_resolution import PlayerLink
     from pipeline.transforms.strategy.ability_restrictions import OnceOwnTurn
+    from pipeline.transforms.strategy.action_values import ActionValues, SearchWitness
     from pipeline.transforms.strategy.typed_guards import AnnouncedValue
 from pipeline.transforms.strategy.replacement_rules import ReplacementEvidence
 
@@ -299,6 +300,20 @@ class CastPaymentTotal:
     caster: str
     mana_spent: int | None
 
+    def matches(self, *, spell: str | None, cast_id: str | None, caster: str | None) -> bool:
+        """The receipt can supply omitted occurrence IDs, never override conflicting evidence.
+
+        The caster is a player identity. An actor such as 'you' expresses a
+        relation to the source and is not itself a player identity.
+        """
+        return (
+            all(isinstance(value, str) and value.strip() for value in (self.cast_id, self.caster, self.spell))
+            and spell in (None, self.spell)
+            and cast_id in (None, self.cast_id)
+            and caster in (None, self.caster)
+            and (self.mana_spent is None or (type(self.mana_spent) is int and self.mana_spent >= 0))
+        )
+
 
 @dataclass
 class Observation:
@@ -324,7 +339,8 @@ class Observation:
     # Supplied damage can have no producer key. Keep its pending form
     # distinct from a separately supplied observation even after rebinding.
     pending_damage: bool = False
-    announcement: AnnouncedValue | None = None
+    announcement: AnnouncedValue | ActionValues | None = None
+    selection: SearchWitness | None = None
 
     def context(self):
         """Keep the incoming occurrence and both snapshots together."""

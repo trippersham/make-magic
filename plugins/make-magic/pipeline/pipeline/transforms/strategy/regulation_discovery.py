@@ -1,0 +1,168 @@
+"""Find action rules without treating a grant, quote or linked offer as a use.
+
+The executor still needs its own evidence. A cast proposal alone cannot supply
+an exile receipt, a turn window, a price count or an activation payment.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from pipeline.transforms.strategy import provision_permissions as permissions
+from pipeline.transforms.strategy import provision_prices as prices
+from pipeline.transforms.strategy.ability_events import PlayResult
+from pipeline.transforms.strategy.cel_predicates import conjunction
+from pipeline.transforms.strategy.provision_exile import ExileCast
+from pipeline.transforms.strategy.provision_foundry import LinkedPaidExileOffer
+from pipeline.transforms.strategy.provision_regulation import ActivationLimit
+from pipeline.transforms.strategy.regulations import Action, Activate, BanEvidence, Cast, Regulation
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Ability
+    from pipeline.transforms.strategy.provision_schema import Rule
+
+type Proposal = Action | permissions.ProposedAction
+type Operation = Literal['cast', 'activate', 'attack', 'block', 'assign-combat-damage']
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisionRegulation:
+    """Pass the original bound result to evaluate, quote, offers or cast_offer."""
+
+    bound: BoundProvision
+    operation: Operation
+    verb: Literal['regulate'] = 'regulate'
+
+    @property
+    def edge(self) -> Ability:
+        return self.bound.edge
+
+
+@dataclass(frozen=True, slots=True)
+class LandRegulation:
+    """The printed play permission stays on its own edge, including its exact land selector."""
+
+    edge: Ability
+    operation: Literal['play-land'] = 'play-land'
+    verb: Literal['regulate'] = 'regulate'
+
+
+type Route = Regulation | ProvisionRegulation | LandRegulation
+
+
+def _operation(rule: Rule) -> Operation | None:
+    if isinstance(rule, (permissions.ActivationProhibition, permissions.ActivationManaAnyColor)):
+        return 'activate'
+    if isinstance(rule, permissions.BlockingProhibition):
+        return 'block'
+    if isinstance(rule, permissions.AttackAlone):
+        return 'attack'
+    if isinstance(rule, permissions.CombatAssignmentProhibition):
+        return 'assign-combat-damage'
+    if isinstance(rule, prices.GenericPriceReduction):
+        return 'activate' if rule.scope == 'activation' else 'cast'
+    if isinstance(
+        rule,
+        (
+            permissions.CastingAsFlash,
+            permissions.CastProhibition,
+            permissions.CastManaValueProhibition,
+            prices.AlternativeManaPayment,
+            prices.GrantedKeywordPrice,
+            ExileCast,
+            LinkedPaidExileOffer,
+        ),
+    ):
+        return 'cast'
+    return None
+
+
+def _candidates(graph: CompiledGraph, action: Proposal | None) -> Iterator[Route]:
+    if isinstance(action, (Cast, Activate)):
+        yield from graph.regulations_for(action)
+    else:
+        for route in graph.regulations:
+            if action is None or (not isinstance(route.rule, ActivationLimit) and route.rule.operation == action.kind):
+                yield route
+
+    if action is None or action.kind == 'play-land':
+        for edge in graph.abilities:
+            if isinstance(edge.permission, PlayResult):
+                yield LandRegulation(edge)
+    for item in graph.provisions:
+        operation = _operation(item.rule)
+        if not operation or (action and operation != action.kind):
+            continue
+        if (
+            isinstance(action, Cast)
+            and isinstance(item.rule, (ExileCast, LinkedPaidExileOffer))
+            and action.origin not in (None, 'exile')
+        ):
+            continue
+        if (
+            isinstance(action, Activate)
+            and isinstance(item.rule, prices.GenericPriceReduction)
+            and action.ability is not None
+            and action.ability != item.edge.source_id
+        ):
+            continue
+        yield ProvisionRegulation(item, operation)
+
+
+def discover(graph: CompiledGraph, action: Proposal | None, source: Ability | None) -> tuple[Route, ...]:
+    """Filter the same admitted edges by proposal, issuing Ability or both."""
+    if source is not None and not any(edge is source for edge in graph.abilities):
+        raise ValueError('Unbound regulation source')
+    return tuple(
+        route for route in _candidates(graph, action) if source is None or route.edge.source_id == source.source_id
+    )
+
+
+def _proposal(action: Action) -> permissions.ProposedAction:
+    """Carry the exact proposal into the permission evaluator without a second caller-supplied identity."""
+    if isinstance(action, Cast):
+        return permissions.ProposedAction(
+            action.kind, action.actor, action.subject, source_zone=action.origin, mana_value=action.mana_value
+        )
+    return permissions.ProposedAction(
+        action.kind,
+        action.actor,
+        action.subject,
+        source_zone=action.source_zone,
+        source_types=action.source_types,
+        mana_ability=action.mana_ability,
+    )
+
+
+def check_prohibitions(graph: CompiledGraph, actions: Sequence[Action], bans: Sequence[BanEvidence]) -> bool | None:
+    """Only the admitted edge can supply a rule. Missing facts can still exclude a nonmatching ban."""
+    evidence: dict[tuple[int, int], permissions.PermissionFacts] = {}
+    for action, edge, facts in bans:
+        key = id(action), id(edge)
+        if key in evidence:
+            raise ValueError('Supply at most one set of facts per proposal and prohibition')
+        evidence[key] = facts
+
+    allowed = []
+    for action in actions:
+        for route in graph.discover_regulations(action):
+            if not isinstance(route, ProvisionRegulation) or not isinstance(
+                route.bound.rule,
+                (permissions.CastProhibition, permissions.CastManaValueProhibition, permissions.ActivationProhibition),
+            ):
+                continue
+            edge = route.edge
+            facts = evidence.pop((id(action), id(edge)), None)
+            if facts is None:
+                facts = permissions.PermissionFacts(edge.position, None, None)
+            elif facts.source is not None and facts.source != edge.object_id:
+                raise ValueError('Prohibition evidence belongs to another holder')
+            decision = permissions.evaluate(route.bound, _proposal(action), facts)
+            allowed.append(None if decision.applies is None else not decision.applies)
+    if evidence:
+        raise ValueError('Prohibition evidence needs this proposal and its admitted prohibition edge')
+    return conjunction(allowed)

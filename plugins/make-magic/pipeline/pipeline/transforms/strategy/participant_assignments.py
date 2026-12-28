@@ -22,9 +22,11 @@ from pipeline.transforms.strategy.cel_predicates import conjunction as _all
 from pipeline.transforms.strategy.cel_predicates import disjunction as _any
 from pipeline.transforms.strategy.combat_events import _identity
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
+from pipeline.transforms.strategy.joint_selection import JointParticipant, operands
+from pipeline.transforms.strategy.joint_selection import evaluate as evaluate_joint
 from pipeline.transforms.strategy.library_selection import evaluate_library
 from pipeline.transforms.strategy.player_bindings import attacking, trigger_player
-from pipeline.transforms.strategy.typed_guards import PredicateContext
+from pipeline.transforms.strategy.typed_guards import PredicateContext, supply
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
@@ -99,6 +101,8 @@ def _eligible(
     assignments: Mapping[str, tuple[Member, ...]],
     actor: str | None,
     context: PredicateContext | None,
+    *,
+    retargeting: bool = False,
 ) -> bool | None:
     if option.kind != member.kind:
         return False
@@ -107,11 +111,21 @@ def _eligible(
     if isinstance(option, (p.Player, p.PlayerSelection)):
         return _side(option.player, member.identity, actor)
     facts = {**(context.facts if context else {}), **member.facts, 'object': member.identity}
+    # A candidate cannot choose the action occurrence that checks it.
+    for key in ('cast_id', 'activation_id', 'actor'):
+        if context and key in context.facts:
+            facts[key] = context.facts[key]
+        elif key != 'actor':
+            facts.pop(key, None)
     # Exact identities belong to the occurrence, independent of printed card position.
     facts.update(object_controller=member.controller, object_owner=member.owner)
     objects = dict(context.objects) if context else {}
     candidate = _member_card(graph, member)
-    if candidate:
+    if retargeting and member.resolution is not None:
+        # A newly selected target must be legal now. An incomplete
+        # snapshot cannot borrow missing properties from its printed face.
+        objects[member.identity] = member.resolution
+    elif candidate:
         objects[member.identity] = candidate
     # The checked holder owns source characteristics, including custom tokens.
     # A caller context cannot substitute an unrelated source or the maker.
@@ -403,6 +417,30 @@ def _library_alias(
     return matches[0] if len(matches) == 1 else None
 
 
+def stack_ability(facts: Mapping[str, Any]) -> bool:
+    """A stack object may omit its subtype. Static and mana abilities cannot be stack objects."""
+    return facts.get('ability_kind') in (None, 'activated', 'triggered') and facts.get('mana_ability') is not True
+
+
+def stack_target(stack_identity: str | None, member: Member) -> bool | None:
+    """CR 115.5 compares exact stack occurrences, never an ability's source permanent."""
+    if member.kind not in ('spell', 'ability'):
+        return True
+    if member.kind == 'ability' and not stack_ability(member.facts):
+        return False
+    return compare_values('ne', _identity(stack_identity), _identity(member.identity))
+
+
+@dataclass(frozen=True)
+class PriorTargets:
+    """Selection-time evidence. Recheck it on the same admitted action and mode."""
+
+    assignments: Mapping[str, tuple[Member, ...]]
+    stack_identity: str | None
+    actor: str | None
+    context: PredicateContext | None = None
+
+
 def evaluate_participants(
     graph: CompiledGraph,
     edge: Ability,
@@ -414,6 +452,8 @@ def evaluate_participants(
     uses: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
     actor: str | None = None,
     context: PredicateContext | None = None,
+    stack_identity: str | None = None,
+    prior: PriorTargets | None = None,
 ) -> AssignmentResult:
     """Check declarations and supplied role uses on one actual action and mode.
 
@@ -425,7 +465,7 @@ def evaluate_participants(
     Missing assignments remain unknown. Unknown or out-of-scope names are errors.
     This result describes the participant constraints, not complete effect legality.
     """
-    if edge not in graph.abilities:
+    if not any(candidate is edge for candidate in graph.abilities):
         raise ValueError('The ability must belong to this graph')
     action = edge.declaration
     if not isinstance(action, ac.Selecting):
@@ -435,20 +475,59 @@ def evaluate_participants(
         raise ValueError('Duplicate participant declaration')
     if (set(assignments) | set(pools or {})) - slots.keys():
         raise ValueError('Unknown or out-of-scope participant declaration')
+    approved = None
+    if prior is not None:
+        approved = graph.participants(
+            edge, prior.assignments, stack_identity=prior.stack_identity, actor=prior.actor, context=prior.context
+        )
     results: dict[str, bool | None] = {}
     reasons: list[str] = []
     library_groups: dict[str, Mapping[str, bool | None]] = {}
-    pools, scalars = pools or {}, scalars or {}
+    pools, scalars = pools or {}, dict(scalars or {})
+    # A loose scalar is never proof of an action occurrence or a computed X.
+    scalars.pop(('action', 'chosen_x'), None)
+    scalars.pop(('action', 'effective_x'), None)
+    if context and context.announcement is not None:
+        from pipeline.transforms.strategy.action_values import ActionValues
+
+        evidence = context.announcement
+        scalars.pop(('announcement', 'X'), None)
+        if context.action != edge.source_id or (
+            isinstance(evidence, ActionValues)
+            and (not evidence.owns(graph, edge) or actor not in (None, evidence.actor))
+        ):
+            context = replace(context, announcement=None)
+        else:
+            names = frozenset(('announcement.X', 'action.chosen_x', 'action.effective_x'))
+            for name, value in supply(names, context).items():
+                if type(value) is int:
+                    origin, prop = name.split('.')
+                    scalars[origin, prop] = value
 
     def eligible(member: Member, slot: p.NamedSlot, player: str | None) -> bool | None:
         """Use the same trigger binding for proposals and for the pool counted by each."""
-        allowed = _any(_eligible(graph, edge, o, member, assignments, actor, context) for o in slot.options)
+        allowed = _any(
+            _eligible(graph, edge, o, member, assignments, actor, context, retargeting=prior is not None)
+            for o in slot.options
+        )
+        if slot.targeting and (distinct := stack_target(stack_identity, member)) is not True:
+            return _all((allowed, distinct))
         if isinstance(slot.eligible, p.Player):
             if 'trigger' in slot.distinct_from:
                 return _all((allowed, compare_values('ne', member.identity, player)))
             if slot.eligible.guards:
                 return _all((allowed, attacking(member.identity, player, attackers)))
         return allowed
+
+    def effective(member: Member, snapshot: str) -> dict:
+        """Match eligibility precedence. A resolution read cannot borrow the printed face."""
+        if not member.identity:
+            return {}
+        if snapshot == 'resolution' or (prior is not None and member.resolution is not None):
+            if member.resolution is not None:
+                return member.resolution
+            return (context.resolution or {}).get(member.identity, {}) if context else {}
+        return _member_card(graph, member) or (context.objects.get(member.identity, {}) if context else {})
 
     def library_card(member: Member) -> dict:
         """Use supplied occurrence characteristics without borrowing the source card."""
@@ -474,7 +553,28 @@ def evaluate_participants(
             tests.append(valid)
             if exclude_victim and edge.trigger:
                 tests.append(_side(edge.trigger.actor, player, actor))
-        if not isinstance(decl, p.LibraryParticipant):
+        retained = set()
+        if prior is not None and approved is not None:
+            # CR 115.7d-f. Only replacements are selected again. Keep the
+            # original count and enforce cross-slot exclusions on the final set.
+            previous = prior.assignments.get(name)
+            tests.append(approved.participants.get(name))
+            if previous is not None:
+                tests.append(len(previous) == len(selected))
+                if not decl.targeting:
+                    tests.append(previous == selected)
+                else:
+                    for before, after in zip(previous, selected, strict=False):
+                        if _identity(before.identity) is None or _identity(after.identity) is None:
+                            tests.append(None)
+                        elif before.identity == after.identity:
+                            retained.add(after.identity)
+                            tests.extend((before.kind == after.kind, stack_target(stack_identity, after)))
+                            if before.position is not None and after.position is not None:
+                                tests.append(before.position == after.position)
+                        else:
+                            tests.append(eligible(after, decl, player))
+        elif not isinstance(decl, p.LibraryParticipant):
             tests.extend(eligible(m, decl, player) for m in selected)
         pool = pools.get(name)
         # An exhaustive candidate pool must itself have established eligibility.
@@ -505,7 +605,7 @@ def evaluate_participants(
             )
             library_groups[name] = groups
             tests.append(status)
-        else:
+        elif prior is None:
             tests.append(_group_count(decl, selected, pool, scalars, graph, context, assignments))
         printed = edge.printed_result
         role = 'recipient' if isinstance(printed, (ev.DamageResult, ev.AttachmentResult)) else 'subject'
@@ -525,7 +625,12 @@ def evaluate_participants(
             )
             proposed = (uses or {}).get((edge.result_index, role)) if edge.result_index is not None else None
             # An empty use cannot make a player-only group supply an object edge.
-            members = [m.identity for m in selected if m.kind == expected]
+            if isinstance(printed, ev.CounterEither):
+                members = [m.identity for m in selected if m.kind in ('ability', 'spell')]
+                # The original assignment proves the stack zone for retained targets.
+                tests.extend(compare_values('eq', m.zone, 'stack') for m in selected if m.identity not in retained)
+            else:
+                members = [m.identity for m in selected if m.kind == expected]
             if selected:
                 tests.append(bool(members))
             if proposed is not None:
@@ -545,10 +650,18 @@ def evaluate_participants(
             else:
                 excluded = [m.identity for m in assignments[other]]
                 tests.append(disjoint(ids, excluded))
+        if isinstance(decl, JointParticipant):
+            left = assignments.get(decl.joint_with, ())
+            if len(left) == len(selected) == 1:
+                snapshot, _ = operands(decl.joint_condition)
+
+                tests.append(
+                    evaluate_joint(decl.joint_condition, effective(left[0], snapshot), effective(selected[0], snapshot))
+                )
         results[name] = _all(tests)
         if results[name] is not True:
             reasons.append(f'Participant {name} is {"incompatible" if results[name] is False else "unresolved"}')
-    role_tests: list[bool | None] = []
+    role_tests: list[bool | None] = [approved.possible] if approved is not None else []
     for (ordinal, role), proposed in (uses or {}).items():
         if not 0 <= ordinal < len(action.effects):
             raise ValueError('Unknown result for participant use')
@@ -582,12 +695,9 @@ def evaluate_participants(
         if name not in slots:
             role_tests.append(None)
             continue
-        slot = slots[name]
-        if isinstance(slot.count, p.LibraryCount) or (
-            isinstance(slot.eligible, p.Player) and slot.count.kind == 'each'
-        ):
-            # A result can project a subset, but cannot repeat a selected occurrence.
-            role_tests.append(len(set(proposed)) == len(proposed))
+        # One role can use a subset of the selection, once per occurrence.
+        # A different role or result may use the same participants again.
+        role_tests.append(len(set(proposed)) == len(proposed))
         selected = assignments.get(name)
         if selected is None:
             role_tests.append(None)

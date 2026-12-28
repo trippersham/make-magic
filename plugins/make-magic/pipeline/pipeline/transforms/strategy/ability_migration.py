@@ -197,6 +197,42 @@ def migrate_restrictions(document: Extraction, lines: list[str]) -> Extraction:
     return packet
 
 
+def _upgrade_action_values(node: dict, *, announced: bool) -> None:
+    """Migrate only reviewed uses of X, including selections on nested token abilities."""
+
+    def rebind(parent: dict, field: str, chosen: bool) -> None:
+        ref = parent.get(field)
+        if (
+            isinstance(ref, dict)
+            and ref.get('from') == 'announcement'
+            and ref.get('property') == 'X'
+            and ref.keys() <= {'from', 'property', 'plus'}
+        ):
+            parent[field] = {**ref, 'from': 'action', 'property': 'chosen_x' if chosen else 'effective_x'}
+
+    kind = node.get('kind')
+    if kind in ('activation-sacrifice-count', 'signed-stat-value', 'event-quantity'):
+        rebind(node, 'amount', kind == 'activation-sacrifice-count')
+    count = node.get('count')
+    if isinstance(count, dict) and type(node.get('targeting')) is bool:
+        for field in ('amount', 'maximum'):
+            # A trigger may refer to a derived amount without any choice of X.
+            # Its value remains unresolved until the action has a supplier.
+            rebind(count, field, announced and node['targeting'])
+    condition = node.get('condition')
+    if isinstance(condition, str) and 'announcement' in condition and 'slot' in node:
+        from pipeline.transforms.strategy.action_values import migrate_condition
+        from pipeline.transforms.strategy.cel_program import compile_condition
+
+        if 'announcement.X' not in compile_condition(condition, replay=True).names:
+            return
+        # Only the old resolution snapshot has reviewed semantics for this CEL field.
+        # Never guess for a guard with an unspecified window.
+        if node.get('snapshot') != 'resolution':
+            raise ValueError('Review the evidence window before migrating this X reference')
+        node['condition'] = migrate_condition(condition, property='effective_x')
+
+
 def migrate_guards(payload: dict, *, pre_v25: bool = False) -> dict:
     """Upgrade guards and restrictions on verified v28 declarations, including tokens and payments.
 
@@ -204,11 +240,14 @@ def migrate_guards(payload: dict, *, pre_v25: bool = False) -> dict:
     enclosing evidence and any already migrated guards without regrouping.
     """
 
-    def visit(node: object) -> None:
+    def visit(node: object, announced: bool = True) -> None:
         if isinstance(node, list):
             for child in node:
-                visit(child)
+                visit(child, announced)
         elif isinstance(node, dict):
+            if node.get('kind') in ('triggered', 'static', 'spell', 'activated'):
+                announced = node['kind'] in ('spell', 'activated')
+            _upgrade_action_values(node, announced=announced)
             current = (
                 upgrade_guard(node, replay=pre_v25)
                 if 'bind' in node or 'mv_above' in node
@@ -219,7 +258,7 @@ def migrate_guards(payload: dict, *, pre_v25: bool = False) -> dict:
                 node.update(current)
             else:
                 for child in node.values():
-                    visit(child)
+                    visit(child, announced)
 
     copy = deepcopy(payload)
     visit(copy)
@@ -263,6 +302,6 @@ def migrate_values(payload: dict) -> dict:
                 visit(value)
 
     # Older replay entry points parse the result as a current declaration.
-    copy = migrate_guards(payload, pre_v25=True)
+    copy = deepcopy(payload)
     visit(copy)
-    return copy
+    return migrate_guards(copy, pre_v25=True)

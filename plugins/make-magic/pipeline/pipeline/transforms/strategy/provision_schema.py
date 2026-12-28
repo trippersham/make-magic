@@ -8,13 +8,16 @@ from pipeline.transforms.strategy import (
     provision_auras,
     provision_characteristics,
     provision_copies,
+    provision_exchange,
     provision_exile,
     provision_foundry,
     provision_meld,
     provision_permissions,
     provision_prices,
+    provision_regulation,
     provision_values,
     provision_windows,
+    provision_x,
 )
 
 if TYPE_CHECKING:
@@ -24,18 +27,28 @@ type Rule = (
     provision_auras.Rule
     | provision_characteristics.Rule
     | provision_copies.Rule
+    | provision_exchange.ExchangeControl
     | provision_exile.Rule
     | provision_foundry.Rule
     | provision_meld.Meld
     | provision_permissions.Rule
     | provision_prices.Rule
+    | provision_regulation.CastRule
+    | provision_regulation.ActivationRule
     | provision_values.Rule
     | provision_windows.Rule
+    | provision_x.Rule
 )
 
 
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     """Resolve semantic references after the provider has enforced the closed union."""
+    if isinstance(rule, provision_exchange.ExchangeControl):
+        return provision_exchange.validate(rule, ability, index)
+    if isinstance(rule, provision_x.Rule):
+        return provision_x.validate(rule, ability, index, lines)
+    if isinstance(rule, (provision_regulation.CastRule, provision_regulation.ActivationRule)):
+        return
     if isinstance(
         rule,
         (
@@ -49,7 +62,15 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         return provision_auras.validate(rule, ability, index, lines)
     if isinstance(rule, (provision_characteristics.Rule)):
         return provision_characteristics.validate(rule, ability, index, lines)
-    if isinstance(rule, (provision_copies.EntryCopyValues, provision_copies.SharedName, provision_copies.CopyTargets)):
+    if isinstance(
+        rule,
+        (
+            provision_copies.EntryCopyValues,
+            provision_copies.SharedName,
+            provision_copies.CopyTargets,
+            provision_copies.ReturnOriginal,
+        ),
+    ):
         return provision_copies.validate(rule, ability, index, lines)
     if isinstance(rule, provision_meld.Meld):
         return provision_meld.validate(rule, ability, index, lines)

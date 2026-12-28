@@ -32,7 +32,6 @@ from pipeline.transforms.strategy.branch_coverage import counter_kind, entry_sta
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS, card_input, fresh
 from pipeline.transforms.strategy.card_rules import (
     BATTLEFIELD_ENTRY_EVENTS,
-    TYPED_ENTRY_EVENTS,
     Branch,
     Endpoint,
     RequiredEvent,
@@ -78,6 +77,8 @@ if TYPE_CHECKING:
         Population,
         PopulationValue,
     )
+    from pipeline.transforms.strategy.regulation_discovery import Proposal, Route
+    from pipeline.transforms.strategy.regulations import Action, Regulation
     from pipeline.transforms.strategy.target_responses import ResponseResult
     from pipeline.transforms.strategy.trigger_quantities import QuantityEvidence
     from pipeline.transforms.strategy.typed_guards import PredicateContext
@@ -379,7 +380,7 @@ def _native(card: dict, position: int) -> Iterator[tuple[Ability, Endpoint]]:
             )
 
 
-def candidate_events(output: Endpoint) -> tuple[str, ...]:
+def candidate_events(output: Endpoint, *, native: bool = False) -> tuple[str, ...]:
     """Identify potential listeners. Each projection still needs its own participant evidence."""
     if projection := COMBAT_PROJECTIONS.get(output.event):
         return output.event, projection
@@ -395,10 +396,13 @@ def candidate_events(output: Endpoint) -> tuple[str, ...]:
         return output.event, 'power-toughness-changed'
     if output.event in _FACE_DOWN:
         return output.event, 'creature-enters-battlefield', 'permanent-enters-battlefield'
-    if output.event in TYPED_ENTRY_EVENTS:
-        return output.event, 'permanent-enters-battlefield'
-    if output.event == 'permanent-enters-battlefield':
-        return BATTLEFIELD_ENTRY_EVENTS
+    if output.event in BATTLEFIELD_ENTRY_EVENTS:
+        # Native play already supplies one port per printed type. A placement
+        # supplies one port and can satisfy several listeners on the same object.
+        if native:
+            return (output.event,)
+        # Visit the declared event first to retain the order of existing witnesses.
+        return (output.event, *(event for event in BATTLEFIELD_ENTRY_EVENTS if event != output.event))
     if output.event == 'token-created' or output.is_battlefield_entry:
         return (output.event, *BATTLEFIELD_ENTRY_EVENTS)
     return (output.event,)
@@ -1093,7 +1097,9 @@ def _searcher(selection: Endpoint) -> Endpoint:
         if (
             guard.condition
             and all(
-                n.startswith('candidate.') or n == 'event.object_name' or n == 'announcement.X' for n in guard.names
+                n.startswith('candidate.')
+                or n in ('event.object_name', 'announcement.X', 'action.chosen_x', 'action.effective_x')
+                for n in guard.names
             )
             and any(n.startswith('candidate.') or n == 'event.object_name' for n in guard.names)
             and not guard.any_of
@@ -1211,6 +1217,42 @@ class CompiledGraph:
         from pipeline.transforms.strategy.ability_provisions import bound
 
         return bound(self.abilities)
+
+    @property
+    def regulations(self) -> tuple[Regulation, ...]:
+        """Discover rules without exercising a grant or producing a cast."""
+        from pipeline.transforms.strategy.regulations import bound
+
+        return bound(self)
+
+    def discover_regulations(
+        self, action: Proposal | None = None, *, source: Ability | None = None
+    ) -> tuple[Route, ...]:
+        """Find all candidates. Use regulations_for for rules that accept the common decision inputs."""
+        from pipeline.transforms.strategy.regulation_discovery import discover
+
+        return discover(self, action, source)
+
+    def regulations_for(self, action: Action) -> tuple[Regulation, ...]:
+        """Read the same rules from the side of the proposed action."""
+        from pipeline.transforms.strategy.provision_regulation import ActivationLimit
+        from pipeline.transforms.strategy.regulations import Activate
+
+        return tuple(
+            r
+            for r in self.regulations
+            if (
+                isinstance(action, Activate) and r.edge.source_id == action.ability
+                if isinstance(r.rule, ActivationLimit)
+                else r.rule.operation == action.kind
+            )
+        )
+
+    def regulations_on(self, edge: Ability) -> tuple[Regulation, ...]:
+        """Payments and effects inherit their own Ability's activation limit."""
+        if not any(e is edge for e in self.abilities):
+            raise ValueError('Unbound regulation source')
+        return tuple(r for r in self.regulations if r.edge.source_id == edge.source_id)
 
     @property
     def incomplete(self) -> tuple[int, ...]:
@@ -1369,8 +1411,13 @@ class CompiledGraph:
         uses: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
         actor: str | None = None,
         context: PredicateContext | None = None,
+        stack_identity: str | None = None,
     ) -> AssignmentResult:
-        """Verify one proposed binding in this action's scope, preserving unknown requirements."""
+        """Check original or changed targets against the stack occurrence choosing them.
+
+        Supply the spell or ability's own occurrence ID, including for copies.
+        The holder, cast and player identities are separate evidence.
+        """
         from pipeline.transforms.strategy.participant_assignments import evaluate_participants
 
         return evaluate_participants(
@@ -1381,6 +1428,7 @@ class CompiledGraph:
             attackers=attackers,
             scalars=scalars,
             uses=uses,
+            stack_identity=stack_identity,
             actor=actor,
             context=context,
         )
@@ -1418,6 +1466,13 @@ class CompiledGraph:
                         return False, pending
                 elif str(observed_value) != str(expected):
                     return False, pending
+        if pending.event == 'ability-countered' or (
+            pending.event == 'spell-or-ability-countered' and pending.facts.get('kind') == 'ability'
+        ):
+            from pipeline.transforms.strategy.participant_assignments import stack_ability
+
+            if not stack_ability(pending.facts):
+                return False, pending
         valid, occurrence = replacement_rules.bind_pending(self, producer, pending)
         if occurrence.event in ('damage-dealt', 'combat-damage-dealt'):
             from pipeline.transforms.strategy.damage_rules import qualify, selections
@@ -1841,12 +1896,7 @@ def _joins(
         if out is source.output and _result_key(source, source.branch) in receipts.selections:
             receipt = _Receipt(source)
             listeners = {**consumers, out.event: [*consumers.get(out.event, ()), (_RECEIPT, _receipt_port(out))]}
-        relevant = [
-            event
-            for event in candidate_events(out)
-            if event in listeners
-            and (source.line or event == out.event or ('permanent-enters-battlefield' not in (event, out.event)))
-        ]
+        relevant = [event for event in candidate_events(out, native=source.line == 0) if event in listeners]
         if not relevant:
             continue
         controller = holders[source.holder].actor if source.holder and not source.linked_face else 'you'
@@ -2056,9 +2106,8 @@ def _requirements(
         return ()
     by_event = defaultdict(list)
     for source, out in supplies:
-        for event in candidate_events(out):
-            if source.line or event == out.event or 'permanent-enters-battlefield' not in (event, out.event):
-                by_event[event].append((source, out))
+        for event in candidate_events(out, native=source.line == 0):
+            by_event[event].append((source, out))
     results = []
     for target, requirement in required:
         need = damage_listener(target, requirement, death)

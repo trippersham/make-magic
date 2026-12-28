@@ -40,6 +40,7 @@ from pipeline.transforms.strategy.ability_participants import (
 from pipeline.transforms.strategy.cel_program import Condition
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.mana_rules import Symbol
+from pipeline.transforms.strategy.provision_regulation import ActivationLimit
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
 from pipeline.transforms.strategy.typed_guards import ValueRef
@@ -406,7 +407,7 @@ class DurationRestriction(Closed):
     until: Literal['end-of-turn', 'while-source-on-battlefield'] = Field(description='When the result expires.')
 
 
-type Restriction = ActionRestriction | DurationRestriction
+type Restriction = ActionRestriction | DurationRestriction | ActivationLimit
 
 
 class Evidence(Closed):

@@ -1,0 +1,262 @@
+"""Bind a choice to one admitted action. A price, a payment and an effect have separate evidence."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal
+
+from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy.casting_costs import SelectedCost, mana_symbols
+from pipeline.transforms.strategy.event_evidence import Ability, CastPaymentTotal, Observation, SourceAbilityId
+from pipeline.transforms.strategy.typed_guards import AnnouncedValue, PredicateContext
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.provision_x import Resolution
+
+
+def migrate_condition(source: str, *, property: Literal['chosen_x', 'effective_x']) -> str:
+    """Rebind checked archive references only. The reviewed use determines which X it needs."""
+    from pipeline.transforms.strategy.cel_program import compile_condition
+
+    if property not in ('chosen_x', 'effective_x'):
+        raise ValueError('Select the original choice or the effective value')
+    program = compile_condition(source, replay=True)
+    if 'announcement.X' not in program.names:
+        return source
+    return program.rebind(source, {'announcement.X': f'action.{property}'})
+
+
+def _cast(graph: CompiledGraph, edge: Ability) -> Ability:
+    """Match a spell result to the native cast on its selected face, excluding granted and token actions."""
+    casts = [
+        candidate
+        for candidate, port in graph.supplies
+        if candidate.position == edge.position and port.event == 'spell-cast' and candidate.line == 0
+    ]
+    if len(casts) != 1:
+        raise ValueError('Expected one native cast on the selected face')
+    cast = casts[0]
+    if edge is not cast and not (
+        isinstance(edge.declaration, ac.SpellAbility)
+        and edge.object_id == cast.object_id
+        and edge.oracle_id == cast.oracle_id
+        and edge.granted_by is None
+        and any(edge is admitted for admitted in graph.abilities)
+    ):
+        raise ValueError('Expected an admitted spell action on this graph')
+    return cast
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ActionValues:
+    """One occurrence. Only a selected price with an X component can bind a choice."""
+
+    graph: CompiledGraph = field(repr=False)
+    edge: Ability
+    identity: str
+    actor: str
+    chosen_x: int | None
+    payment: CastPaymentTotal | None = None
+    resolved: tuple[Resolution, ...] | None = ()
+    additional_index: int | None = None
+    modes: tuple[str, ...] = ()
+    pay_optional: bool | None = None
+    choice: str | None = None
+    price: SelectedCost = field(init=False)
+    effective_x: int | None = field(init=False)
+    modifiers: tuple[BoundProvision, ...] = field(init=False)
+
+    def __post_init__(self) -> None:
+        from pipeline.transforms.strategy.provision_values import SacrificeValue, signed_amount
+
+        if not all(isinstance(s, str) and s.strip() for s in (self.actor, self.identity)) or self.actor == 'either':
+            raise ValueError('X needs an exact actor and occurrence')
+        if self.resolved is not None and not isinstance(self.resolved, tuple):
+            raise ValueError('Expected an ordered sequence of resolutions')
+        value = signed_amount(self.chosen_x, 1)
+        modifiers = ()
+        edge, graph = self.edge, self.graph
+        index = self.additional_index
+        if isinstance(edge.declaration, ac.ActivatedAbility):
+            if (
+                not any(edge is other for other in graph.abilities)
+                or self.payment
+                or index is not None
+                or self.resolved
+            ):
+                raise ValueError('An activation needs its own graph action and cost')
+            cost = edge.declaration.cost
+            price = SelectedCost(base_mana=cost.mana, modes=(), additional=())
+            sacrifice = any(
+                isinstance(bound.rule, SacrificeValue) and self.owns(graph, bound.edge) for bound in graph.provisions
+            )
+            if not sacrifice and not _has_x(cost.mana):
+                raise ValueError('No variable component on this activation')
+        else:
+            cast = _cast(graph, edge)
+            if self.payment is not None:
+                paid = self.payment
+                if not isinstance(paid, CastPaymentTotal) or not paid.matches(
+                    cast_id=self.identity, spell=cast.object_id, caster=self.actor
+                ):
+                    raise ValueError('Payment must belong to this cast, spell and actor')
+                signed_amount(paid.mana_spent, 1)
+            mana = graph._cards[edge.position].get('mana_cost')
+            # Select the price on the admitted spell, before any listener joins.
+            # A card may offer other casts, so a position alone is insufficient.
+            terms = edge.casting
+            if terms is None:
+                for port in graph.abilities:
+                    if (
+                        port.casting is None
+                        or port.holder
+                        or (port.position, port.oracle_id, port.object_id)
+                        != (cast.position, cast.oracle_id, cast.object_id)
+                    ):
+                        continue
+                    if terms is not None and terms != port.casting:
+                        raise ValueError('Select the spell route before binding its price')
+                    terms = port.casting
+            if terms is not None:
+                price = terms.select(mana, self.modes, pay_optional=self.pay_optional, choice=self.choice)
+            else:
+                if self.modes or self.pay_optional is not None or self.choice is not None:
+                    raise ValueError('No matching additional price on this cast')
+                price = SelectedCost(base_mana=mana, modes=(), additional=())
+            if index is not None:
+                if (
+                    type(index) is not int
+                    or not 0 <= index < len(price.additional)
+                    or not _has_x(price.additional[index].mana)
+                    or self.resolved
+                ):
+                    raise ValueError('Expected an exact additional cost with X')
+            elif not _has_x(mana) or price.base_mana != mana:
+                raise ValueError('No printed X on this selected price')
+            elif self.resolved:
+                from pipeline.transforms.strategy.provision_x import apply
+
+                value, modifiers = apply(
+                    graph, cast, identity=self.identity, actor=self.actor, chosen_x=value, resolved=self.resolved
+                )
+        object.__setattr__(self, 'price', price)
+        object.__setattr__(self, 'effective_x', None if self.resolved is None else value)
+        object.__setattr__(self, 'modifiers', modifiers)
+
+    @property
+    def source(self) -> SourceAbilityId:
+        return self.edge.source_id
+
+    @property
+    def identity_field(self) -> str:
+        return 'activation_id' if isinstance(self.edge.declaration, ac.ActivatedAbility) else 'cast_id'
+
+    def owns(self, graph: CompiledGraph, edge: Ability) -> bool:
+        """Only sibling results on the same admitted route can share this occurrence."""
+        owner = self.edge
+        return graph is self.graph and (
+            edge is owner
+            or (
+                owner.action_id is not None
+                and edge.action_id == owner.action_id
+                and edge.declaration is owner.declaration
+                and edge.source_id == self.source
+                and edge.route_index == owner.route_index
+                and edge.mode in (None, owner.mode)
+                and any(edge is candidate for candidate in graph.abilities)
+            )
+        )
+
+    def context(self, *, object_id: str | None = None, resolution: dict[str, dict] | None = None) -> PredicateContext:
+        facts = {self.identity_field: self.identity, 'actor': self.actor}
+        if object_id is not None:
+            facts['object'] = object_id
+        return PredicateContext(facts, {}, resolution, action=self.source, announcement=self)
+
+
+def _has_x(mana: str | None) -> bool:
+    return bool(mana and 'X' in mana_symbols(mana))
+
+
+def action_values(
+    graph: CompiledGraph,
+    edge: Ability,
+    *,
+    identity: str,
+    actor: str,
+    chosen_x: int | None,
+    payment: CastPaymentTotal | None = None,
+    resolved: tuple[Resolution, ...] | None = (),
+    additional_index: int | None = None,
+    modes: tuple[str, ...] = (),
+    pay_optional: bool | None = None,
+    choice: str | None = None,
+) -> ActionValues:
+    """Bind a graph use without inferring affordability or a successful resolution."""
+    return ActionValues(
+        graph, edge, identity, actor, chosen_x, payment, resolved, additional_index, modes, pay_optional, choice
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SearchWitness:
+    """Retain the member checked at selection, before the pending entry can rebind its facts."""
+
+    search: Ability
+    member: str
+    actor: str
+    identity: str
+    evidence: AnnouncedValue | ActionValues
+    snapshot: dict | None
+
+
+def _reads_x(edge: Ability) -> bool:
+    return bool(
+        edge.output
+        and edge.output.event == 'search-library'
+        and any(
+            g.names.intersection(('action.effective_x', 'action.chosen_x', 'announcement.X'))
+            for g in edge.output.guards
+        )
+    )
+
+
+def bind_selection(
+    graph: CompiledGraph, edge: Ability, occurrence: Observation, valid: bool | None
+) -> tuple[bool | None, Observation]:
+    """Keep a named X search attached to this object and use. Independent operations need no receipt."""
+    evidence = occurrence.announcement
+    if isinstance(evidence, ActionValues) and (
+        not evidence.owns(graph, edge) or occurrence.cast_payment not in (None, evidence.payment)
+    ):
+        return (False if valid is False else None), replace(occurrence, selection=None)
+    if valid is not True:
+        return valid, replace(occurrence, selection=None)
+    facts = occurrence.facts
+    member, actor = facts.get('object'), facts.get('actor')
+    snapshot = (occurrence.resolution or {}).get(member) if isinstance(member, str) else None
+    key = evidence.identity_field if isinstance(evidence, ActionValues) else 'cast_id'
+    identity = facts.get(key)
+    if _reads_x(edge):
+        if not evidence or not actor or not identity or not member:
+            return True, replace(occurrence, selection=None)
+        witness = SearchWitness(edge, member, actor, identity, evidence, deepcopy(snapshot))
+        return True, replace(occurrence, selection=witness)
+    if edge.from_results:
+        sources = graph.dependency_roles(edge).get('subject', ())
+        if any(source and _reads_x(source) for source in sources):
+            receipt = occurrence.selection
+            if (
+                not isinstance(receipt, SearchWitness)
+                or not any(source is receipt.search for source in sources)
+                or receipt.search.action_id != edge.action_id
+                or receipt.search.source_id != edge.source_id
+                or receipt.evidence is not evidence
+                or (identity, actor, member, snapshot)
+                != (receipt.identity, receipt.actor, receipt.member, receipt.snapshot)
+            ):
+                return None, occurrence
+    return True, occurrence
