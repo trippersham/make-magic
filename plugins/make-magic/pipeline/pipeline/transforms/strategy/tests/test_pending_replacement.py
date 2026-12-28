@@ -10,6 +10,7 @@ from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
     ACTION,
+    BASE,
     DRAW,
     OBJ,
     RESULT,
@@ -138,6 +139,51 @@ def test_object_ban_never_targets_a_player_and_needs_type_evidence(body, eligibl
     _, players, objects = graph.modifiers
     assert graph.matches_replacement(objects, edge, proposed(2, body=body)) is eligible
     assert graph.matches_replacement(players, edge, proposed(2, body=body)) is False
+
+
+def test_suspended_creature_gets_time_counters_unless_the_modifier_selects_cards_in_exile():
+    clause = 'Suspend 2—{G}'
+    keyword = dict(BASE, keyword={'name': 'suspend', 'clause': clause, 'mana': None, 'land_type': None, 'value': None})
+    source = card('Waiting', 'Creature', clause)
+    selector = trigger('counter-placed', actor='either', fragment='t:creature', origin='exile')
+    cards = modifier('Cards', "Counters can't be put on creature cards in exile.", selector['match'], BAN)
+    graph = deck((source, packet(keywords=[keyword])), prohibitions(), cards)
+    (edge,) = graph.select(Selector(0, 'counter-placed'))
+    _, permanents, exiled = graph.modifiers
+    facts = {'object': edge.object_id, 'actor': 'you', 'origin': 'exile'}
+    pending = Observation('counter-placed', facts, {edge.object_id: dict(source, zone='exile')})
+    result = graph.replace_pending(edge, pending, [permanents])
+    assert result.status == 'unchanged' and result.observed
+    assert result.observed.producer_key == edge.key and result.observed.cause == edge.source_id
+    assert result.observed.facts['counter_kind'] == 'time' and result.observed.facts['amount'] == 2
+    assert graph.replace_pending(edge, pending, [exiled]).status == 'prohibited'
+    wrong = replace(pending, facts=dict(facts, origin='hand'))
+    assert graph.replace_pending(edge, wrong, [permanents]).status == 'rejected'
+
+
+@pytest.mark.parametrize(
+    ('zone', 'destination', 'expected'),
+    [
+        ('exile', None, False),
+        ('hand', None, False),
+        (None, 'graveyard', False),
+        ('exile', 'battlefield', True),
+        ('battlefield', None, True),
+        (None, None, None),
+    ],
+)
+def test_counter_modifier_checks_the_recipient_at_placement(zone, destination, expected):
+    from pipeline.transforms.strategy.replacement_rules import match_modifier
+
+    graph, _ = placement()
+    adjust, _, prohibit = graph.modifiers
+    proposal = proposed(2, origin='exile', destination=destination, source='spell')
+    objects = {'body': {'type_line': 'Creature'}, 'spell': {'zone': 'stack'}}
+    if zone:
+        objects['body']['zone'] = zone
+    pending = replace(proposal, objects=objects)
+    assert match_modifier(prohibit, pending) is expected
+    assert match_modifier(adjust, pending) is expected
 
 
 def test_player_ban_stays_on_the_player_and_blocks_the_named_resource_too():

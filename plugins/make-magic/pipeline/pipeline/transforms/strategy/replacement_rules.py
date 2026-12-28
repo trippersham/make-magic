@@ -686,6 +686,25 @@ def enabled(edge: Ability, observation: Observation) -> bool | None:
     return verdict
 
 
+def _counter_zone(port: Endpoint, observation: Observation) -> bool | None:
+    """Unqualified types select permanents, including entrants (CR 109.2, 122.6)."""
+    from pipeline.transforms.strategy.fragments import _tokens
+
+    if port.origin is not None or not any(t.startswith(('t:', 'type:')) for t in _tokens(port.fragment)):
+        return True
+    # An entry destination supersedes the card's starting zone (CR 614.17d).
+    zone = observation.facts.get('destination')
+    obj = observation.facts.get('object')
+    if zone is None and isinstance(obj, str):
+        snapshot = observation.resolution if port.snapshot == 'resolution' else observation.objects
+        zone = (snapshot or {}).get(obj, {}).get('zone')
+    if zone is not None:
+        return zone == 'battlefield'
+    # A prospective permanent can have no recorded move. A different origin
+    # alone leaves open whether the card stays there or enters.
+    return True if observation.facts.get('origin') in (None, 'battlefield') else None
+
+
 def match_modifier(modifier: Ability, observation: Observation, *, player: bool | None = None) -> bool | None:
     """Require a pending occurrence of the right kind, actor and participant."""
     evidence = modifier.replacement
@@ -739,7 +758,8 @@ def match_modifier(modifier: Ability, observation: Observation, *, player: bool 
         extra = [_damage_guard(g) for g in extra]
     pending = port.model_copy(update={'guards': [*port.guards, *extra]})
     bound = replace(observation, action=modifier.source_id)
-    verdict = conjunction((amount, bound.check(pending, holder=modifier.object_id)))
+    zone = _counter_zone(port, bound) if port.event == 'counter-placed' else True
+    verdict = conjunction((amount, zone, bound.check(pending, holder=modifier.object_id)))
     # Supplying a verified temporary modifier asserts its resolution and
     # current window for this proposal alone. Other conditions stay open.
     temporary = modifier.kind in ('spell', 'triggered') and modifier.conditions == ('this turn',)
