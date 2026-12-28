@@ -1,0 +1,106 @@
+"""Join the sealed reference panel and challenge set without promoting drafts."""
+
+import shutil
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
+from tools.verify_mechanics import source_rows, study_object
+
+RESERVE = 2600 * 1024**2
+
+
+def require_storage(workspace: Path, outstanding: int) -> None:
+    """Budget for all outstanding writes, including other concurrent deliveries."""
+    if outstanding < 0 or shutil.disk_usage(workspace).free < RESERVE + outstanding:
+        raise ValueError('insufficient space after outstanding writes')
+
+
+@dataclass(frozen=True)
+class Panel:
+    inputs: dict[str, dict[str, Any]]
+    certified: tuple[str, ...]
+    held: tuple[str, ...]
+    overlap: tuple[str, ...]
+    linked: str
+    digest: str
+
+
+def sealed(root: Path, pin: dict[str, str]) -> dict[str, Any]:
+    raw = (root / pin['path']).read_bytes()
+    if sha256(raw).hexdigest() != pin['sha256']:
+        raise ValueError(f'stale digest for {pin["path"]}')
+    return study_object(raw)
+
+
+def inventory(root: Path) -> Panel:
+    raw = (root / 'inventory.json').read_bytes()
+    files = study_object(raw)
+    certified = source_rows(sealed(root, files['certified']))
+    supplement = source_rows(sealed(root, files['supplement']))
+    overlap = tuple(key for key in supplement if key in certified)
+    for key in overlap:
+        if certified[key] != supplement[key]:
+            raise ValueError(f'{key} source changed between cohorts')
+    inputs = source_rows(certified | supplement)
+    linked = sealed(root, files['linked'])
+    fields = card_input({'name': 'sample'}).keys()
+    for card in [*inputs.values(), linked]:
+        if card.keys() != fields or not isinstance(card['oracle_id'], str) or not card['oracle_id']:
+            raise ValueError('expected only intrinsic card fields and a valid identity')
+    if linked['oracle_id'] in {card['oracle_id'] for card in inputs.values()}:
+        raise ValueError('linked definition cannot occupy a roster position')
+    if sealed(root, files['documents']).keys() != certified.keys():
+        raise ValueError('answer keys must match the certified sources')
+    held = tuple(key for key in supplement if key not in certified)
+    if sealed(root, files['drafts']).keys() != set(held):
+        raise ValueError('draft keys must cover only the held sources')
+    decisions = sealed(root, files['decisions'])
+    expected = {key: 'Gold reference' if key in certified else 'Hold' for key in supplement}
+    if {key: row['status'] for key, row in decisions.items()} != expected:
+        raise ValueError('disposition does not match the sealed cohorts')
+    return Panel(inputs, tuple(certified), held, overlap, linked['oracle_id'], sha256(raw).hexdigest())
+
+
+def question_index(panel: Panel, root: Path, pin: dict[str, str], ids: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    """Tie signed questions to their inputs. Exposure to a hold never certifies it."""
+    document = sealed(root, pin)
+    if document.get('format') != 'whole-card-questions-v2':
+        raise ValueError('unsupported question format')
+    subjects = document.get('subjects', {})
+    if subjects.keys() != panel.inputs.keys():
+        raise ValueError('question roster differs from source panel')
+    citations = document['citations']
+    for key, card in panel.inputs.items():
+        subject = subjects[key]
+        expected = 'certified' if key in panel.certified else 'held'
+        if (
+            subject['oracle_id'] != card['oracle_id']
+            or subject['fingerprint'] != fingerprint(card)
+            or subject['status'] != expected
+        ):
+            raise ValueError(f'{key} source or certification drift')
+        for i, (ref, line) in enumerate(zip(subject['lines'], card['lines'], strict=True), 1):
+            citation = citations[ref]
+            if (citation['oracle_id'], citation['line'], citation['quote']) != (card['oracle_id'], i, line):
+                raise ValueError(f'{ref} citation drift')
+    index = {}
+    cited = set()
+    for question in document['questions']:
+        key, uid, refs = question['key'], question['id'], question['citations']
+        expected = 'reviewed' if key in panel.certified else 'pending'
+        if not uid or uid in index or question['review'] != expected or not question['evidence']:
+            raise ValueError(f'{uid} duplicate or changed review status')
+        if (
+            key not in subjects
+            or not set(refs).intersection(subjects[key]['lines'])
+            or not set(refs) <= citations.keys()
+        ):
+            raise ValueError(f'{uid} missing source citation')
+        index[uid] = question
+        cited.update(refs)
+    if not ids or tuple(index) != ids or cited != citations.keys():
+        raise ValueError('incomplete question set')
+    return index

@@ -19,8 +19,18 @@ def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def read_sources(path: Path) -> dict[str, dict[str, Any]]:
     """Reject duplicate identities even if the caller assigned different row keys."""
-    with path.open(encoding='utf-8') as stream:
-        cards = json.load(stream, object_pairs_hook=_unique)
+    return source_rows(study_object(path.read_bytes()))
+
+
+def study_object(raw: bytes) -> dict[str, Any]:
+    """Decode the exact bytes checked against the study digest."""
+    value = json.loads(raw, object_pairs_hook=_unique)
+    if not isinstance(value, dict):
+        raise ValueError('expected study object')
+    return value
+
+
+def source_rows(cards: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     identities = [card.get('oracle_id') for card in cards.values()]
     if not identities or not all(identities) or len(set(identities)) != len(identities):
         raise ValueError('missing or duplicate card identity')
