@@ -1,0 +1,91 @@
+"""Exercise the CEL guidance from the live request through the direct graph."""
+
+import json
+import re
+
+import pytest
+from pydantic import ValidationError
+
+from pipeline.transforms.strategy import card_extraction as author
+from pipeline.transforms.strategy import typed_guards
+from pipeline.transforms.strategy.ability_contract import Extraction
+from pipeline.transforms.strategy.ability_participants import Guard
+from pipeline.transforms.strategy.graph_observation import Selector, observe
+from pipeline.transforms.strategy.structured_author import checked_document
+from pipeline.transforms.strategy.tests.test_ability_author import SOURCE
+from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, card, packet
+from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+from pipeline.transforms.strategy.tests.test_direct_siblings import ACTIVATE, ADD, MANA
+
+
+def test_guard_operands_match_live_admission_even_in_unreachable_arms():
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    fields = typed_guards.guidance()
+    assert fields in prompt
+    admitted = {}
+    for name, domain in typed_guards.domains(replay=True).items():
+        try:
+            Guard(fragment='', slot='object', snapshot='objects', condition=f'false && {name} == {name}')
+        except ValidationError:
+            assert name.startswith('history.') or name in {'event.selected_object', 'event.selected_controller'}
+            assert name not in prompt
+        else:
+            admitted[name] = domain
+    assert set(admitted) == typed_guards.types().keys() - {'event.selected_object', 'event.selected_controller'}
+    rows = re.findall(r'^- Guard \(([^)]+)\) — (.+)$', fields, re.M)
+    assert {name: domain for domain, names in rows for name in names.split(', ')} == admitted
+
+
+def test_action_windows_only_teach_the_operands_the_graph_supplies():
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    rows = re.findall(r'^- ActionRestriction \(([^)]+)\) — (.+)$', prompt, re.M)
+    assert {kind: set(names.split(', ')) for kind, names in rows} == {
+        'sorcery-timing': {'event.priority', 'event.own_main_phase', 'event.empty_stack'},
+        'players-lost': {'event.players_lost'},
+        'unspent-mana': {'event.unspent_mana'},
+        'charge-counters': {'event.charge_counters'},
+    }
+
+
+def test_guard_examples_come_from_the_author_schema():
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    pattern = r'`(!?event\.[^`]+)`'
+    inline = re.findall(pattern, prompt)
+    definitions = Extraction.model_json_schema()['$defs']
+    examples = definitions['Guard']['properties']['condition'].get('examples')
+    pending = re.findall(pattern, definitions['PendingReplacement']['description'])
+    assert examples and set(inline) == set(examples + pending)
+    for expression in inline:
+        Guard(fragment='', slot='object', snapshot='objects', condition=expression)
+    assert '{{' not in prompt
+
+
+def test_whole_example_distinguishes_two_activations_on_the_same_holder(monkeypatch):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    (raw,) = [line for line in prompt.splitlines() if line.startswith('{"abilities":')]
+    checked_document(raw.encode(), Extraction.model_json_schema())
+    doc = Extraction.model_validate_json(raw)
+    assert doc.model_dump(mode='json', by_alias=True) == json.loads(raw)
+    text = 'Whenever you activate a nonmana ability, draw a card.'
+    assert text in prompt
+    listener = card('Listener', 'Enchantment', text)
+    supplier = card('Supplier', 'Artifact', '{T}: Draw a card.\n' + ADD)
+    draw = dict(ACTIVATE, moves_library=True, effects=[DRAW])
+    mana = dict(ACTIVATE, line=2, effects=[MANA])
+    graph = deck((listener, doc), (supplier, packet(draw, mana)))
+    assert not graph.gaps
+    target = Selector(0, 'draw-a-card', line=1, trigger='ability-activated')
+    for line, expected in ((1, 'supported'), (2, 'incompatible'), (1, 'supported')):
+        source = Selector(1, 'ability-activated', line=line)
+        assert observe(graph, source, target, participant=1).status == expected
+    bad = json.loads(raw)
+    guard = bad['abilities'][0]['triggers'][0]['match']['guards'][0]
+    original = guard['condition']
+    guard['condition'] = None
+    unguarded = deck((listener, Extraction.model_validate(bad)), (supplier, packet(draw, mana)))
+    assert not unguarded.gaps
+    assert observe(unguarded, Selector(1, 'ability-activated', line=2), target, participant=1).status == 'supported'
+    guard['condition'] = original + ' || (false && event.selected_controller == event.actor)'
+    with pytest.raises(ValidationError):
+        Extraction.model_validate(bad)

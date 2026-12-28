@@ -96,6 +96,18 @@ class Operation[Name: Role](Closed):
     via: None = Field(description='An operation cannot be transformed into a related participant.')
 
 
+# Stable template names keep each example beside the right binding in the prompt.
+GUARD_EXAMPLES = {
+    'player_recipient': 'event.kind == "player"',
+    'hand_entry': 'event.cast && event.caster == "you" && event.cast_origin == "hand"',
+    'nonmana': '!event.mana_ability',
+    'tap_mana': 'event.tapped_for_mana',
+    'other_cause': 'event.source_ability != action.source_ability',
+    'other_object': 'event.object != event.source',
+    'player_destination': 'event.attack_target_kind == "player"',
+}
+
+
 class Guard(Closed):
     """Apply the filter and the CEL condition to one binding. Missing evidence leaves a comparison unknown."""
 
@@ -111,6 +123,7 @@ class Guard(Closed):
             'Write one Boolean CEL expression using only the listed fields on this occurrence. '
             'Use null when the filter alone suffices. Never put Oracle prose here.'
         ),
+        examples=list(GUARD_EXAMPLES.values()),
     )
 
     @model_validator(mode='after')

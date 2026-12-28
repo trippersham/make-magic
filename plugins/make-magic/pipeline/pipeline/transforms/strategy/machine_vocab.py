@@ -73,7 +73,7 @@ from pipeline.transforms.strategy.structured_author import GenerationError, deco
 #: Bump when text-to-features extraction logic or prompt changes.
 #: This is the only layer that can trigger a haiku re-run (and then only for
 #: candidate cards whose text could carry a newly-added concept).
-EXTRACTION_VERSION: int = 29
+EXTRACTION_VERSION: int = 30
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
@@ -357,7 +357,7 @@ def card_record_path(store_dir: Path | str | None, oracle_id: str) -> Path:
 
 @cache
 def author_contract() -> str:
-    """Tie the wire format to the schema actually sent to the author."""
+    """Identify only the ordered wire schema. Each source has its own rendered prompt."""
     schema = ability_contract.Extraction.model_json_schema()
     return sha256(json.dumps(schema, separators=(',', ':')).encode()).hexdigest()
 
@@ -386,7 +386,7 @@ def read_card(path: Path) -> CardRecord:
         raise IncompatibleRecord(
             f'Card {path.stem} uses an incompatible author schema. Refresh explicitly to replace it.'
         )
-    if stamp is not None and not typed:
+    if (stamp is not None or data.get('author_prompt') is not None) and not typed:
         raise ValueError('A structured record must contain the original declaration')
     return CardRecord.model_validate_json(raw)
 

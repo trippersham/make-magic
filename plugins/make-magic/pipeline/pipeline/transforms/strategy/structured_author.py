@@ -1,5 +1,6 @@
 """Transport for card extraction. A prompt-only backend cannot author a card."""
 
+import errno
 import json
 import re
 import subprocess
@@ -13,6 +14,18 @@ from jsonschema import Draft202012Validator
 
 class GenerationError(RuntimeError):
     """No reliable structured response was available for admission."""
+
+
+class AuthorLaunchError(GenerationError):
+    """The OS rejected the executable before the author could receive the prompt."""
+
+
+class AuthorInterrupted(GenerationError):
+    """Keep any reply bytes when communication fails without an exit status."""
+
+    def __init__(self, raw: bytes):
+        super().__init__('Structured author interrupted')
+        self.raw = raw
 
 
 @runtime_checkable
@@ -113,7 +126,17 @@ class CodexAuthor:
             except subprocess.TimeoutExpired as exc:
                 status, log = None, exc.stderr or b''
             except OSError as exc:
-                raise GenerationError('Could not run the structured author') from exc
+                # run() also communicates with the child. A pipe failure cannot prove
+                # non-delivery. Even a launch error is inconclusive if a reply exists.
+                if out.exists():
+                    raise AuthorInterrupted(out.read_bytes()) from exc
+                if isinstance(exc, (FileNotFoundError, PermissionError, NotADirectoryError)) or exc.errno in (
+                    errno.ENOEXEC,
+                    errno.E2BIG,
+                    errno.ETXTBSY,
+                ):
+                    raise AuthorLaunchError('Could not launch the structured author') from exc
+                raise AuthorInterrupted(b'') from exc
             return Delivery(out.read_bytes() if out.is_file() else b'', log.decode(errors='replace'), status)
 
     def generate(self, prompt: str, *, schema: dict[str, Any]) -> str:

@@ -210,8 +210,10 @@ class Capture:
         _validate(reply, model, effort)
         return reply
 
-    def audit(self, requests: Iterable[Request]) -> dict[tuple[str, str], Response]:
-        """Require complete first deliveries, including refusals, with unique sessions."""
+    def reconcile(
+        self, requests: Iterable[Request], *, settings: tuple[str, str] | None = None, check_transport: bool = True
+    ) -> dict[tuple[str, str], list[Response]]:
+        """Verify the whole ledger before resume. A missing reply does not release a claim."""
         frozen = _manifest(requests)
         results = {}
         sessions = set()
@@ -220,15 +222,33 @@ class Capture:
                 raise CaptureError('Found orphan attempt')
             if {(a, k): d for a, k, d in db.execute('SELECT arm,key,digest FROM inputs')} != frozen:
                 raise CaptureError('Campaign manifest mismatch')
-            model, effort, _ = db.execute('SELECT * FROM campaign').fetchone()
+            campaign = db.execute('SELECT model,effort FROM campaign').fetchall()
+            if len(campaign) != 1 or (settings is not None and campaign[0] != settings):
+                raise CaptureError('Unexpected campaign settings')
+            model, effort = campaign[0]
             for pair in frozen:
                 history, _ = self._read(db, pair)
-                last = history[-1] if history else None
-                if not last or last.status not in ('delivered', 'refused'):
-                    raise CaptureError(f'Incomplete capture for {pair}')
-                _validate(last, model, effort)
-                if last.session in sessions:
-                    raise CaptureError('Duplicate session')
-                sessions.add(last.session)
-                results[pair] = last
+                checked: list[Response] = []
+                for i, reply in enumerate(history):
+                    if reply is None:
+                        raise CaptureError(f'Delivery pending or interrupted for {pair}')
+                    if check_transport:
+                        _validate(reply, model, effort)
+                    if reply.status not in ('nondelivery', 'quota') and i != len(history) - 1:
+                        raise CaptureError('Multiple attempts after possible delivery')
+                    if reply.session:
+                        if reply.session in sessions:
+                            raise CaptureError('Duplicate session')
+                        sessions.add(reply.session)
+                    checked.append(reply)
+                results[pair] = checked
+        return results
+
+    def audit(self, requests: Iterable[Request]) -> dict[tuple[str, str], Response]:
+        """Require complete first deliveries, including refusals, with unique sessions."""
+        results = {}
+        for pair, history in self.reconcile(requests).items():
+            if not history or history[-1].status not in ('delivered', 'refused'):
+                raise CaptureError(f'Incomplete capture for {pair}')
+            results[pair] = history[-1]
         return results

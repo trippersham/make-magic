@@ -16,6 +16,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict
+
 from pipeline.transforms.strategy import ability_contract, ability_events, machine_vocab, typed_guards
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Extraction, return_filters
@@ -54,6 +56,18 @@ _ORIGINAL_EVENTS = frozenset(
 EXTRA_EVENTS = _ORIGINAL_EVENTS.union(event_kinds(), {'damage-prevented'})
 
 
+class CardSource(BaseModel):
+    """Only the six fields that card_input supplies may enter the author prompt."""
+
+    model_config = ConfigDict(extra='forbid', strict=True)
+    oracle_id: str
+    name: str
+    type_line: str | None
+    keywords: list[str]
+    otags: list[str]
+    lines: list[str]
+
+
 def card_input(card: dict[str, Any]) -> dict[str, Any]:
     """Whitelist intrinsic fields. A role, deck name or build order must never affect extraction."""
     lines: list[str] = []
@@ -77,7 +91,8 @@ def fingerprint(data: dict) -> str:
     return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def fresh(record: CardRecord, data: dict) -> bool:
+def same_source(record: CardRecord, data: dict) -> bool:
+    """Keep correction safeguards in force even when the guidance changes."""
     return (
         record.extraction_version == machine_vocab.EXTRACTION_VERSION
         and record.oracle_id == data['oracle_id']
@@ -88,9 +103,78 @@ def fresh(record: CardRecord, data: dict) -> bool:
     )
 
 
+def prompt_digest(prompt: str) -> str:
+    """Bind the exact rendered request, including source-specific grounding."""
+    return sha256(prompt.encode()).hexdigest()
+
+
+def fresh(record: CardRecord, data: dict) -> bool:
+    if not same_source(record, data):
+        return False
+    # In-memory replay declarations have no author contract. read_card requires
+    # the ordered schema for every typed record admitted from a live store.
+    if record.author_contract is None and record.author_prompt is None:
+        return True
+    return record.author_contract == machine_vocab.author_contract() and record.author_prompt == prompt_digest(
+        ability_prompt(data)
+    )
+
+
+def _whole_card_example(condition: str) -> str:
+    """Use the live wire model to order the synthetic trigger and its mandatory result."""
+    match = {
+        'event': 'ability-activated',
+        'actor': 'you',
+        'subject': 'any',
+        'fragment': '',
+        'origin': None,
+        'token': None,
+        'snapshot': 'objects',
+        'guards': [{'fragment': '', 'slot': 'object', 'snapshot': 'objects', 'condition': condition}],
+        'ordinal': None,
+    }
+    draw = {
+        'event': 'draw-a-card',
+        'conditions': [],
+        'requires': [],
+        'line': None,
+        'result_id': None,
+        'mode': None,
+        'payment': None,
+        'guards': [],
+        'after': [],
+        'check': [],
+        'optional': False,
+        'subject': {'from': 'you', 'role': None, 'via': None},
+        'quantity': 1,
+    }
+    ability = {
+        'kind': 'triggered',
+        'conditions': [],
+        'requires': [],
+        'line': 1,
+        'source_clause': None,
+        'occurrence': 1,
+        'id': None,
+        'payments': [],
+        'choices': None,
+        'moves_library': True,
+        'targets': [],
+        'triggers': [{'match': match, 'role': None, 'same_as': None}],
+        'missing_trigger': None,
+        'created_by': None,
+        'effects': [draw],
+    }
+    return ability_contract.Extraction.model_validate(
+        {'abilities': [ability], 'keywords': [], 'tokens': [], 'unsupported': [], 'ignored': []}
+    ).model_dump_json(by_alias=True)
+
+
 def ability_prompt(data: dict[str, Any]) -> str:
     """Supply grounding separately from the provider-enforced response shape."""
-    from pipeline.transforms.strategy.ability_participants import BoundedCount, Guard, Object
+    CardSource.model_validate(data)
+    from pipeline.transforms.strategy.ability_participants import GUARD_EXAMPLES, BoundedCount, Guard, Object
+    from pipeline.transforms.strategy.cel_program import compile_condition
     from pipeline.transforms.strategy.provision_meld import Meld
 
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
@@ -115,10 +199,13 @@ def ability_prompt(data: dict[str, Any]) -> str:
         rules = rules.replace('{{' + marker + '}}', f'{info.description} {examples}')
     limits = ability_events.ActionRestriction.model_config.get('json_schema_extra')
     assert isinstance(limits, dict) and isinstance(limits['examples'], list)
-    rules = rules.replace(
-        '{{restriction_examples}}',
-        '\n'.join(json.dumps(example, separators=(',', ':')) for example in limits['examples']),
-    )
+    restrictions = []
+    for example in limits['examples']:
+        rule = ability_events.ActionRestriction.model_validate(example)
+        operands = sorted(compile_condition(rule.condition).names)
+        restrictions.append(f'- ActionRestriction ({rule.kind}) — ' + ', '.join(operands))
+        restrictions.append(rule.model_dump_json(by_alias=True))
+    rules = rules.replace('{{restriction_examples}}', '\n'.join(restrictions))
     cost_examples = ability_contract.Cost.model_config.get('json_schema_extra')
     dispositions = ability_events.PendingReplacement.model_fields['disposition'].examples
     assert isinstance(cost_examples, dict) and dispositions
@@ -141,6 +228,13 @@ def ability_prompt(data: dict[str, Any]) -> str:
         rules = rules.replace('{{' + marker + '_examples}}', rows)
     fields = '\n'.join(f'- **{name}** {info.description}' for name, info in Guard.model_fields.items())
     rules = rules.replace('{{guard_fields}}', fields)
+    examples = Guard.model_fields['condition'].examples
+    assert examples
+    conditions = dict(zip(GUARD_EXAMPLES, examples, strict=True))
+    for marker, condition in conditions.items():
+        Guard(fragment='', slot='object', snapshot='objects', condition=condition)
+        rules = rules.replace('{{' + marker + '}}', condition)
+    rules = rules.replace('{{whole_card_example}}', _whole_card_example(conditions['nonmana']))
     rules = rules.replace('{{cel_fields}}', typed_guards.guidance())
     trigger = ability_contract.TriggeredAbility.model_fields
     links = {}
@@ -164,10 +258,15 @@ def ability_prompt(data: dict[str, Any]) -> str:
 
 def author_card(data: dict[str, Any], backend: object) -> ability_contract.Extraction:
     """Reject the entire invalid envelope before attempting any semantic recovery."""
+    return _generate(ability_prompt(data), backend)
+
+
+def _generate(prompt: str, backend: object) -> ability_contract.Extraction:
+    """Send the same text that identifies the cache entry."""
     if not isinstance(backend, StructuredAuthor):
         raise GenerationError('Card extraction requires a structured output backend')
     schema = ability_contract.Extraction.model_json_schema()
-    reply = backend.generate(ability_prompt(data), schema=schema)
+    reply = backend.generate(prompt, schema=schema)
     checked_document(reply.encode(), schema)
     return ability_contract.Extraction.model_validate_json(reply)
 
@@ -270,6 +369,10 @@ def _materialize(
             raise
         incompatible = True
         record = None
+    lines = data['lines']
+    prompt = ability_prompt(data) if lines and not archived else None
+    digest = prompt_digest(prompt) if prompt is not None else None
+    current_source = record is not None and same_source(record, data)
     if record is not None:
         if replay_branches and not record.replayed_branches:
             raise ValueError('Use an isolated store for archived branches')
@@ -278,7 +381,11 @@ def _materialize(
         structured = isinstance(record.packet, ability_contract.Extraction)
         if record.lines and structured == archived:
             raise ValueError('Use an isolated store for archived instructions')
-        if not force and fresh(record, data) and record.replayed_branches == replay_branches:
+        if structured and (record.author_prompt is None or (current_source and record.author_prompt != digest)):
+            if not force:
+                raise machine_vocab.IncompatibleRecord('Incompatible author prompt. Refresh explicitly to replace it.')
+            incompatible = True
+        if not force and current_source and record.replayed_branches == replay_branches:
             if direct:
                 # Older records can recover the intrinsic type from the fingerprinted input.
                 if record.source_type_line is None and data.get('type_line'):
@@ -288,13 +395,12 @@ def _materialize(
                 record.extraction.validate_source(data['lines'], set(load_assets().events) | EXTRA_EVENTS)
             return record
 
-    lines = data['lines']
     result: Extraction | Instructions | ability_contract.Extraction
     if not lines:
         result = Extraction(branches=[], unsupported=[])
         author = 'native'
-    elif not archived:
-        result = author_card(data, backend)
+    elif prompt is not None:
+        result = _generate(prompt, backend)
         author = model_id
     else:
         if isinstance(backend, StructuredAuthor):
@@ -316,6 +422,7 @@ def _materialize(
         model_id=author,
         extraction_version=machine_vocab.EXTRACTION_VERSION,
         author_contract=machine_vocab.author_contract() if isinstance(result, ability_contract.Extraction) else None,
+        author_prompt=digest,
         extraction=result,
         replayed_branches=replay_branches,
     )
@@ -328,7 +435,7 @@ def _materialize(
             validated.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
             gaps = set(validated.unsupported)
             has_results = bool(validated.branches)
-        if previous is not None and fresh(previous, data):
+        if previous is not None and current_source:
             if gaps or (not has_results and previous.has_results):
                 raise ValueError('Incomplete evidence cannot replace the current record')
             if (

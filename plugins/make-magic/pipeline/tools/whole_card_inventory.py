@@ -1,15 +1,28 @@
 """Join the sealed reference panel and challenge set without promoting drafts."""
 
+import json
 import shutil
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
+from pipeline.transforms.strategy import card_extraction, machine_vocab
+from pipeline.transforms.strategy.card_extraction import fingerprint
 from tools.verify_mechanics import source_rows, study_object
 
 RESERVE = 2600 * 1024**2
+
+
+def validate_source(card: dict) -> None:
+    """Use the source validator from the installed producer, including the read-only v29 control."""
+    if machine_vocab.EXTRACTION_VERSION == 29:
+        from pipeline.transforms.strategy import extraction_repair
+
+        validator = vars(extraction_repair)['_Source']
+    else:
+        validator = card_extraction.CardSource
+    validator.model_validate(card)
 
 
 def require_storage(workspace: Path, outstanding: int) -> None:
@@ -46,9 +59,12 @@ def inventory(root: Path) -> Panel:
             raise ValueError(f'{key} source changed between cohorts')
     inputs = source_rows(certified | supplement)
     linked = sealed(root, files['linked'])
-    fields = card_input({'name': 'sample'}).keys()
     for card in [*inputs.values(), linked]:
-        if card.keys() != fields or not isinstance(card['oracle_id'], str) or not card['oracle_id']:
+        try:
+            validate_source(card)
+        except ValueError as error:
+            raise ValueError('expected only intrinsic card fields') from error
+        if not card['oracle_id']:
             raise ValueError('expected only intrinsic card fields and a valid identity')
     if linked['oracle_id'] in {card['oracle_id'] for card in inputs.values()}:
         raise ValueError('linked definition cannot occupy a roster position')
@@ -104,3 +120,19 @@ def question_index(panel: Panel, root: Path, pin: dict[str, str], ids: tuple[str
     if not ids or tuple(index) != ids or cited != citations.keys():
         raise ValueError('incomplete question set')
     return index
+
+
+def record(path: Path, data: dict) -> None:
+    """Resume an identical checkpoint. Never overwrite an earlier study."""
+    raw = json.dumps(data, ensure_ascii=False, indent=2).encode() + b'\n'
+    store_bytes(path, raw)
+
+
+def store_bytes(path: Path, raw: bytes) -> None:
+    if path.exists():
+        if path.read_bytes() != raw:
+            raise ValueError(f'{path.name} changed. Use a separate workspace')
+        return
+    require_storage(path.parent, len(raw))
+    with path.open('xb') as stream:
+        stream.write(raw)

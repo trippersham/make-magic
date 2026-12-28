@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import asdict
+from hashlib import sha256
 from unittest.mock import Mock
 
 import pytest
@@ -9,7 +10,13 @@ from pydantic import ValidationError
 
 from pipeline.transforms.strategy import direct_graph, machine_vocab
 from pipeline.transforms.strategy.ability_contract import Extraction
-from pipeline.transforms.strategy.card_extraction import ability_prompt, card_input, fingerprint, materialize_card_edges
+from pipeline.transforms.strategy.card_extraction import (
+    CardSource,
+    ability_prompt,
+    card_input,
+    fingerprint,
+    materialize_card_edges,
+)
 from pipeline.transforms.strategy.extraction_repair import propose_repair, repair_prompt
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.structured_author import CodexAuthor, Delivery, GenerationError, StructuredAuthor
@@ -34,6 +41,13 @@ CLEAN = wire(draw(1), draw(2), draw(3))
 
 
 def saved(data=DATA, raw=FAILED) -> CardRecord:
+    # Invalid source controls must reach the repair boundary without a fabricated prompt.
+    try:
+        CardSource.model_validate(data)
+    except ValidationError:
+        digest = None
+    else:
+        digest = sha256(ability_prompt(data).encode()).hexdigest()
     return CardRecord(
         oracle_id=data['oracle_id'],
         source_name=data['name'],
@@ -41,6 +55,7 @@ def saved(data=DATA, raw=FAILED) -> CardRecord:
         fingerprint=fingerprint(data),
         extraction_version=machine_vocab.EXTRACTION_VERSION,
         author_contract=machine_vocab.author_contract(),
+        author_prompt=digest,
         model_id='offline',
         lines=data['lines'],
         extraction=Extraction.model_validate_json(raw),

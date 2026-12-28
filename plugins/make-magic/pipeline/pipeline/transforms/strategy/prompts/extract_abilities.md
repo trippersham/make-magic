@@ -69,16 +69,18 @@ sibling. Never omit a restriction to make an operation representable.
   Prose cannot establish eligibility. Encode each supported restriction in
   its own structured field. Report a gap for an unsupported restriction.
 - Put printed action restrictions in requires. Cite the exact clause.
-  Use all three CEL tests for sorcery timing on the whole activation.
-  Check players-lost at trigger and resolution, unspent-mana on the
-  controller's pool, and charge-counters on the Station for a paid casting
-  offer. Use the printed number in the matching comparison. Include the
-  plus sign in a Station band. Examples follow.
+  Use only the operands for the matching kind below. Keep every timing
+  test together. For a threshold use the printed number. Cite the entire
+  band including its plus sign. Check intervening conditions at both
+  trigger and resolution. Read unspent mana from the controller’s pool
+  and charge counters from the Station making the paid casting offer.
 
 {{restriction_examples}}
 
-- Keep a once-per-turn prefix in conditions. Qualify only the affected
-  goad or type change with kind duration, the exact clause and until
+- Cite a once-per-turn prefix in conditions. If the rule cannot
+  express its limit, report that gap. A citation alone cannot enforce it.
+- Qualify only the affected goad or type change with kind duration,
+  the exact clause and until
   while-source-on-battlefield or end-of-turn, respectively.
 - For prior Events cite the full condition verbatim in both conditions and
   requires. Preserve the actual trigger. Never turn an input into an output.
@@ -173,7 +175,7 @@ sibling. Never omit a restriction to make an operation representable.
 - An ordinary trigger observes the Event subject (role null). For damage,
   prefer the recipient as subject, with restrictions on the dealer in a
   source guard. When observing a damage source instead, use role source.
-  If the victim must be a player, use `event.kind == "player"` on the
+  If the victim must be a player, use `{{player_recipient}}` on the
   recipient slot. Keep the spell causing damage separate from the dealer.
   {{damage_source}}
   A copy trigger can share a spell type filter with a cast trigger. Never
@@ -282,12 +284,12 @@ a field, a supplier or a value for missing evidence.
 {{cel_fields}}
 
 - Keep guards on the incoming participant. For "cast from your hand" on
-  an entry, use `event.cast && event.caster == "you" && event.cast_origin == "hand"`
-  on the entrant. For nonmana activations use `!event.mana_ability` on
-  ability-activated. For "tap for mana" use `event.tapped_for_mana` on
+  an entry, use `{{hand_entry}}` on the entrant.
+  For nonmana activations use `{{nonmana}}` on
+  ability-activated. For "tap for mana" use `{{tap_mana}}` on
   mana-produced. Keep a valid trigger even if its effect is unavailable.
 - To exclude an Event caused by this same ability, use
-  `event.source_ability != action.source_ability`.
+  `{{other_cause}}`.
 - {{guard_guidance}}
   For example, at resolution a candidate with mana value at most that of
   the triggering object uses this guard.
@@ -298,6 +300,13 @@ a field, a supplier or a value for missing evidence.
   this exact source and cast. Keep the payment count event.x separate.
   Put this guard in found.guards.
 {{search_guard_examples}}
+
+## Complete synthetic example
+
+Enchantment, line 1 — Whenever you activate a nonmana ability, draw a card.
+The guard qualifies the incoming activation. The draw is mandatory.
+
+{{whole_card_example}}
 
 ## Replacement effects
 
@@ -333,12 +342,12 @@ a field, a supplier or a value for missing evidence.
 - {{meld_rule}}
 - For any other target, exclude the source only on the permanent arm of
   a mixed player/permanent selection. Use an object guard there with
-  `event.object != event.source`. Keep distinct_from for same-domain selections.
+  `{{other_object}}`. Keep distinct_from for same-domain selections.
   A separate unquoted reflexive sentence on the same line has its own
   occurrence and source_clause null.
 - Entering tapped and attacking is an entry with attacking referencing
   the trigger destination. It does not declare another attacker. Filter
-  with `event.attack_target_kind == "player"` and use event.attack_target_actor
+  with `{{player_destination}}` and use event.attack_target_actor
   for the defending player's relationship. Distinguish creature-unblocked
   from creature-attacks. Use life-total-set for an exact total. Keep
   attack-alone and combat-assignment-prohibition as restrictions on the

@@ -369,30 +369,23 @@ SELECTION_FIELDS = frozenset({'event.selected_object', 'event.selected_controlle
 
 
 def guidance() -> str:
-    """Describe the same closed field vocabulary the evaluator can consume."""
+    """Group live Guard operands by their CEL domain in declaration order."""
     lines = [
-        'Use only these bound fields. Missing evidence stays unknown.',
+        'Guard.condition reads only supplied evidence. Missing evidence stays unknown.',
         'candidate = Event object, source = checked holder, listener = listener, trigger = incoming object.',
-        'Each has '
-        + ', '.join(f'.{key}' for key in _Participant.model_fields)
-        + ' and numeric '
-        + ', '.join(f'.{snap}.{key}' for snap in ('objects', 'resolution') for key in _Snapshot.model_fields)
-        + '. Snapshots are independent.',
+        'Read each snapshot independently. A participant can be a player or an object.',
         'actor.identity is the acting player. Compare identities only within their own domain.',
         'event.source_ability is the immediate cause. action.source_ability identifies the checked ability.',
         'announcement.X is the integer announced for this action and cast. event.x counts sacrifices paid.',
-        'Use the event. prefix for the fields below. A participant can be a player or an object.',
     ]
-    for label in ('object', 'player', 'participant', 'text', 'int', 'bool'):
-        keys = [
-            key
-            for key in _Event.model_fields
-            if f'event.{key}' not in SELECTION_FIELDS and _FIELDS[f'event.{key}'].domain == label
-        ]
-        lines.append(f'  {label} fields — ' + ', '.join(keys))
-    for label, options in CHOICES.items():
-        keys = ', '.join(k for k, v in _FIELDS.items() if v.domain == label)
-        lines.append(f'  {keys} use {label} values: ' + ', '.join(options))
+    grouped: dict[str, list[str]] = {}
+    for name, label in domains().items():
+        if name not in SELECTION_FIELDS:
+            grouped.setdefault(label, []).append(name)
+    for label, names in grouped.items():
+        lines.append(f'- Guard ({label}) — ' + ', '.join(names))
+        if label in CHOICES:
+            lines.append(f'  Allowed {label} values — ' + ', '.join(CHOICES[label]))
     return '\n'.join(lines)
 
 

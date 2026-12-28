@@ -75,3 +75,10 @@ def test_claude_never_accepts_a_plain_result(monkeypatch):
     monkeypatch.setattr(subprocess, 'run', provider)
     with pytest.raises(GenerationError, match='structured'):
         ClaudeAuthor('fixture').generate('public source', schema=SCHEMA)
+
+
+def test_missing_executable_is_a_distinct_launch_failure(tmp_path):
+    author = CodexAuthor('fixture', executable=str(tmp_path / 'absent'))
+    with pytest.raises(GenerationError, match='launch') as error:
+        author.request('one full source', schema=SCHEMA)
+    assert isinstance(error.value.__cause__, FileNotFoundError)

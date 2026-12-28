@@ -770,6 +770,8 @@ class CardRecord(_Input):
     fingerprint: str
     extraction_version: int
     author_contract: str | None = None
+    # A historical record cannot attest to guidance it never captured.
+    author_prompt: str | None = Field(default=None, exclude_if=lambda value: value is None)
     model_id: str = Field(min_length=1)
     lines: list[str]
     packet: Instructions | Extraction | ability_contract.Extraction = Field(alias='extraction')
