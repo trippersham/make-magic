@@ -64,7 +64,7 @@
     {"rule": "701.39", "name": "Bolster", "disposition": "unsupported", "limit": "No minimum toughness comparison across controlled creatures."},
     {"rule": "701.40", "name": "Manifest", "disposition": "partial", "limit": "Manifest. Requires a typed instruction with its participant and conditions. A mention alone supplies no Event.", "via": ["card-manifested"]},
     {"rule": "701.41", "name": "Support", "disposition": "unsupported", "limit": "No shared rule binds the target count and exclusion of the supporting permanent."},
-    {"rule": "701.42", "name": "Meld", "disposition": "unsupported", "limit": "No union of two exiled meld components into one permanent."},
+    {"rule": "701.42", "name": "Meld", "disposition": "partial", "limit": "The direct graph requires a cited ability, ownership and control, and two confirmed exiles. Only a catalog-linked pair enters as one nontoken permanent. A failed meld preserves successful exiles.", "via": ["card-exiled", "permanent-enters-battlefield"]},
     {"rule": "701.43", "name": "Exert", "disposition": "partial", "limit": "Exert. Requires a typed instruction with its participant and conditions. A mention alone supplies no Event.", "via": ["permanent-exerted"]},
     {"rule": "701.44", "name": "Explore", "disposition": "partial", "limit": "Explore. Requires a typed instruction with its participant and conditions. A mention alone supplies no Event.", "via": ["explore", "card-revealed", "counter-placed", "card-enters-graveyard"]},
     {"rule": "701.45", "name": "Assemble", "disposition": "unsupported", "limit": "No Contraption deck or assignment to a sprocket."},

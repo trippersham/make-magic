@@ -281,6 +281,7 @@ def test_only_exercised_routes_claim_support(inventory):
         expected[name] = 'expansion', (via,)
     expected['Cycling'] = 'partial', ('keyword_rules.cycling',)
     expected['Investigate'] = 'partial', ('token_rules.clue',)
+    expected['Meld'] = 'partial', ('card-exiled', 'permanent-enters-battlefield')
     expected['Spree'] = 'partial', ('casting.spree',)
     from pipeline.transforms.strategy.corpus_rules import routes
 
@@ -400,6 +401,109 @@ def test_keyword_requires_a_matching_printed_receipt_and_detects_omissions(name)
     else:
         [selection] = branches
         assert selection.rule == 'populate' and selection.output is None
+
+
+def test_meld_requires_both_exiles_and_the_linked_pair(monkeypatch):
+    """A matching name permits exile. Only the genuine pair supplies the combined face."""
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.meld_rules import Exile, MeldFacts, Pair, resolve_meld
+    from pipeline.transforms.strategy.participant_assignments import Member
+    from pipeline.transforms.strategy.tests.test_ability_compiler import ACT, OBJ, RESULT, packet, ref, watcher
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+    from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+    from pipeline.transforms.strategy.tests.test_trigger_links import record
+    from pipeline.transforms.strategy.token_rules import Cost
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    condition = 'If you both own and control Wing and a creature named Tail'
+    command = 'meld them into Glider.'
+    parts = [
+        {'id': 'left', 'name': 'Wing', 'component': 'meld_part'},
+        {'id': 'right', 'name': 'Tail', 'component': 'meld_part'},
+        {'id': 'back', 'name': 'Glider', 'component': 'meld_result'},
+    ]
+    source = card('Wing', 'Creature', f'{{T}}: {condition}, exile them, then {command}', id='left')
+    partner = card('Tail', 'Creature', id='right')
+    face = card('Glider', 'Artifact Creature — Construct', id='back')
+    catalog = [source, partner, face]
+    for row in catalog:
+        row.update(layout='meld', all_parts=parts)
+
+    eligible = dict(OBJ, zone='battlefield', controller='you', snapshot='resolution', fragment='t:creature !"Tail"')
+    meld = {
+        'kind': 'meld',
+        'clause': command,
+        'condition': 'resolution',
+        'source_exile': ref('left', 'action'),
+        'partner_exile': ref('right', 'action'),
+    }
+    ability = dict(
+        ACT,
+        cost=Cost(tap=True).model_dump(),
+        conditions=[condition],
+        targets=[named('partner', eligible=eligible)],
+        effects=[
+            dict(RESULT, event='card-exiled', subject=ref('self'), result_id='left', optional=False),
+            dict(RESULT, event='card-exiled', subject=ref('partner'), result_id='right', optional=False),
+            dict(RESULT, provision=meld),
+        ],
+    )
+    listener = watcher('creature-enters-battlefield', fragment='t:construct', token=False, origin='exile')
+    _, exiled = watcher('card-exiled', origin='battlefield')
+    exile_listener = card('Observer', 'Enchantment', 'Whenever a card is exiled from the battlefield, draw a card.')
+    graph = deck((source, packet(ability)), (partner, packet()), listener, (exile_listener, exiled))
+    assert not graph.gaps
+    (bound,) = graph.provisions
+    left, right = graph.select(Selector(0, 'card-exiled'))
+
+    def member(i):
+        return Member(
+            f'card-{i}',
+            'object',
+            i,
+            controller='alice',
+            owner='alice',
+            zone='battlefield',
+            token=False,
+            resolution=graph.cards[i],
+        )
+
+    def exile(edge, obj):
+        after = replace(obj, identity=f'exiled-{obj.position}', zone='exile', controller=None, resolution=None)
+        return Exile(edge, 'activation', obj.identity, after, True)
+
+    pair = Pair(member(0), member(1))
+    second = exile(right, pair.partner)
+    facts = MeldFacts(
+        actor='alice',
+        action='activation',
+        step=None,
+        step_player=None,
+        trigger=None,
+        resolution=pair,
+        source_exile=exile(left, pair.source),
+        partner_exile=second,
+    )
+    records = {'Glider': record(face, packet())}
+    result = resolve_meld(graph, bound, facts, catalog=catalog, records=records)
+    assert result.possible is True and result.exiles == (True, True)
+    entry = Selector(0, 'permanent-enters-battlefield')
+    (joined,) = result.graph.select(entry)
+    assert joined.quantity == 1 and result.graph.dependencies(joined) == (left, right)
+    paths = result.graph.traverse().paths
+    assert {p.position for p in paths if p.target.card == 'Observer'} == {0, 1}
+    (path,) = [p for p in paths if p.source == joined]
+    assert path.subject == 'Glider' and path.target.card == 'Listener'
+
+    impostor = dict(partner, oracle_id='different-card')
+    failed = replace(facts, partner_exile=replace(second, succeeded=False))
+    for evidence, rows, positions in [(facts, [source, impostor, face], {0, 1}), (failed, catalog, {0})]:
+        rejected = resolve_meld(graph, bound, evidence, catalog=rows, records=records)
+        assert rejected.possible is False and not rejected.graph.select(entry)
+        remaining = rejected.graph.traverse().paths
+        assert {p.position for p in remaining if p.target.card == 'Observer'} == positions
 
 
 def test_spree_needs_each_selected_price_and_a_nonempty_selection():
