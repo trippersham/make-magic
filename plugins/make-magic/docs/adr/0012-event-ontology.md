@@ -363,6 +363,24 @@ Jaccard-dedup filter.
 | Strategy        | —                    | —                               | the substantive sub-graph itself (admitted nodes + event edges + engine units); `archetype_identity` is its quotient into the shared archetype vocabulary — a compatibility projection, not the Strategy |
 | Engine unit     | —                    | —                               | connected cluster (producer ∪ consumer per event) |
 
+## Amendment — grouped observations in direct construction
+
+Preserve distinct Events when a listener observes a different unit of activity.
+Three creatures attacking one player together provide three `creature-attacks`
+observations and one `player-is-attacked` group for that defender. Attacking
+a planeswalker does not establish an attack on its controller. Likewise,
+`combat-damage-dealt` retains individual hits while `player-takes-combat-damage`
+groups qualifying hits to the same player in one damage step.
+
+[Combat grouping](../../pipeline/pipeline/transforms/strategy/combat_events.py)
+requires shared occurrence evidence from the caller. Keep the original
+members and their roles. A common source, amount or phase cannot establish
+simultaneity. The group supplies no unique dealer or hit amount. Counting
+both views as independent production would count the same activity twice.
+These projections leave the catalog node schema unchanged. See
+[granularity](0025-event-granularity-grant-vs-use.md) and
+[grouped combat controls](../../pipeline/pipeline/transforms/strategy/tests/test_grouped_combat.py).
+
 ## Related records
 
 - 0002 — Substantiveness: the determiner through which promiscuity-scaled Requirements flow.

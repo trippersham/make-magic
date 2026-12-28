@@ -48,6 +48,23 @@ It is independent of how many identical tokens an effect produces. This cannot
 answer questions about simultaneous objects, resolving copies in layers, objects
 stolen from an unknown opponent or the order of play.
 
+### Direct construction can follow a holder through another creation
+
+The [direct builder](../../pipeline/pipeline/transforms/strategy/direct_tokens.py)
+can follow a custom holder to a predefined token it creates. In There and
+Back Again, Smaug’s death can create fourteen Treasures. Keep the quantity on that
+creation route. Bind the Treasure's tap and sacrifice price to its own holder.
+This describes a possible activation. It neither creates fourteen deck entries
+nor predicts that the player can spend fourteen mana.
+
+A second maker of the same token cannot supply the missing death or grant.
+Require a supported chain back to the original maker. For a self-copy, keep
+the source type through cache reload. For an [inherited activation](../../pipeline/pipeline/transforms/strategy/ability_inheritance.py),
+keep the donor, grant and recipient distinct. A missing or ambiguous link
+leaves the dependent route unresolved. See the controls for
+[nested creation](../../pipeline/pipeline/transforms/strategy/tests/test_nested_token_creation.py)
+and [inherited abilities](../../pipeline/pipeline/transforms/strategy/tests/test_inherited_activations.py).
+
 ## A single payment per action
 
 Model additional costs explicitly on the original spell. For Harrow the sacrifice
@@ -94,8 +111,9 @@ reviewed implementation.
 The 22 predefined tokens have 12 static expansions and 10 partial definitions.
 Incubator lacks its transformed face, Roles lack attached effects, Map lacks
 Explore, and Junk lacks the play permission. Custom tokens can carry supported
-abilities with source text. Unresolved text requires a gap. Nested creation is
-unsupported. Preserve the separate bounded evidence for Populate and death copies.
+abilities with source text. Unresolved text requires a gap. The instruction
+reader cannot express nested creation. Preserve the separate bounded evidence
+for Populate and death copies.
 Apply source checks to contradict an unsupported claim. Avoid inferring missing
 semantics with a second Oracle parser.
 

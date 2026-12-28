@@ -53,6 +53,11 @@ No agent chooses the outcome of an edge during traversal.
    The aggregated engine view and its SCCs describe topology. They cannot prove an
    executable combo. The frozen `compute_facts` and `resolve` path remains independent.
 
+[0033](0033-card-filters-and-bound-predicates.md) assigns each restriction
+to its evaluator. The graph binds the land that entered, a fragment checks
+its Desert subtype, and a controller comparison uses the bound player.
+Both checks must hold for the same entry.
+
 ### Attachment roles and evidence
 
 Keep CardAttributes and Events as the two kinds of node in the engine graph.

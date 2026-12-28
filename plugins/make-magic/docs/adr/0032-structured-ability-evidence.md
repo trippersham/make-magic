@@ -21,6 +21,9 @@ ability kinds carry their own inputs. Named declarations and result references
 identify participants. One ability can have several triggers and several
 effects. Preserve the original ability and its cited lines through each
 projection. Ability identity belongs on the edges of the existing graph.
+Joining through a shared ability node alone would let a result in one
+mode borrow the price or participant of another. Declare each Participant
+where it is supplied and reuse its reference within the permitted scope.
 
 Generate the provider schema from the Pydantic declaration. A live author
 requires structured generation. Reject malformed responses before writing
@@ -61,6 +64,23 @@ assignment. Basic and Linked can help locate missing evidence. They omit
 some restrictions and can count different representations of a mechanic
 as different facts. Neither projection certifies a whole card.
 
+Keep independent answers to these questions.
+
+| Question | Necessary evidence |
+|---|---|
+| What does the card do? | Review every source clause against the rules, including exclusions and shared dependencies. Keep the expectation even if the schema lacks a way to express it. |
+| Does the reference encode that interpretation? | Trace each obligation to the typed declaration or a shared rule. Mark an unrepresentable obligation explicitly. A correct interpretation can have an incomplete encoding. |
+| Does a fresh extraction preserve it? | Compare the full first delivery with those obligations. A valid schema and clean compilation can both miss an ability. |
+| Can the graph use it? | Exercise positive assignments, wrong participants and missing suppliers through the consumer. Restore the evidence and require the witness to return. |
+| Is the result stable? | Replay identical bytes to isolate deterministic changes. Repeat fresh inference on the same sources to measure author variability. Report individual gains and losses even when the total is flat. |
+| Does the change transfer? | Test independently selected unfamiliar cards and exclusions. Once used for tuning, a case serves as a regression control. |
+
+Pin the inputs, schema, prompt, versions, reference revision and delivery
+receipts. Preserve raw replies separately from any migration or repair.
+Report missing deliveries against the full roster and compare paired
+answers on their common denominator. A deliberately difficult panel
+can expose a regression without estimating its prevalence.
+
 ## Participant evidence
 
 Resolve every typed card through the same path. A selection can supply a
@@ -98,10 +118,9 @@ unknown. Zero is a known quantity. One valid assignment proves possibility.
 Ruling out all options requires a complete pool. An absent match in a
 partial deck search cannot prove that a mandatory choice was impossible.
 
-Bind typed operands in the graph. Keep supported Scryfall fragments for
-printed characteristics. Evaluate relationships with [CEL predicates](../../pipeline/pipeline/transforms/strategy/cel_predicates.py)
-owned by the pipeline. Inference supplies structured declarations only.
-Traversal retains the witnesses and their provenance.
+Follow [0033](0033-card-filters-and-bound-predicates.md) for Scryfall
+filters, graph binding and CEL evaluation. Traversal retains the witnesses
+and their provenance.
 
 An immediate cause comparison includes the ability and its holder.
 Removing the cause leaves its comparison unknown. Preserve exact numeric
@@ -159,7 +178,32 @@ eligible modifiers can modify the same creation. Applying one twice to
 that occurrence must fail. Record the identities of modifiers applied
 without selecting a particular game order. A multiplier alone supplies
 no creation. The same principle keeps retention of unspent mana separate
-from new production. Payment provenance across casts remains out of scope.
+from new production.
+
+### One quantity has one supplier
+
+Keep a fixed amount on the producing relationship. When several results
+use an announced X, link them to the same announcement. For a derived
+amount, identify the exact supplying occurrence. Equal values from two
+actions cannot establish shared identity.
+
+- [Trigger quantities](../../pipeline/pipeline/transforms/strategy/tests/test_trigger_quantities.py)
+  can read the damage of the triggering hit or mana spent on the triggering
+  cast. An unknown amount leaves the underlying hit or cast available.
+- [Population counts](../../pipeline/pipeline/transforms/strategy/tests/test_population_quantities.py)
+  use a named selection at the required snapshot. An empty complete
+  population supplies zero. An incomplete population cannot supply an exact
+  count. Keep the sign of a change separate from its magnitude.
+- [Paid spell resolution](../../pipeline/pipeline/transforms/strategy/provision_foundry.py)
+  can check evidence linking a specific mana production to a proposed
+  cast payment and the same spell's resolution. A later permission also
+  needs the matching exile occurrence. A matching total alone proves none
+  of these links.
+
+These checks consume supplied facts. They introduce no `spends` edge,
+general mana allocation, arithmetic language or simulation of a board.
+Keep unsupported transformations in source evidence and withhold any
+conclusion that depends on evaluating them.
 
 ### Result dependencies in direct construction
 
@@ -282,8 +326,11 @@ operation. This change only needs deterministic replay of version 19
 declarations. Version 17 allowed role and Event pairs that the new wire
 contract rejects. Record rejections in cross-version replay.
 Keep historical replies immutable and separately label any diagnostic
-that isolates a valid sibling from an invalid response. Choose the builder once per process
-with `MAKE_MAGIC_GRAPH_BUILDER`. An unknown value is an error.
+that isolates a valid sibling from an invalid response.
+[Builder selection](../../pipeline/pipeline/transforms/strategy/graph_builder.py)
+reads `MAKE_MAGIC_GRAPH_BUILDER` at use time. Keep it fixed during one
+build. A replay can switch builders between builds in one process. An
+unknown value is an error.
 
 - `reader` (default) projects declarations through the instruction reader.
   Use this setting for archived instruction records as well.
@@ -337,9 +384,10 @@ that rejected it. Preserve the original gap reason for existing callers.
 
 [Repair](../../pipeline/pipeline/transforms/strategy/extraction_repair.py)
 is an explicit review operation. Pair the exact previous response bytes
-with their original card input using the capture receipt. Supply the
-corresponding stored CardRecord as `original` and the dictionary returned
-by `card_input` as `source`. The API verifies the source fingerprint, schema
+with their original card input. The caller must verify the bytes against
+the capture receipt. Typed equality alone cannot authenticate the original
+serialization. Supply the stored `CardRecord` as `original` and the
+dictionary returned by `card_input` as `source`. The API verifies the source fingerprint, schema
 and typed document before dispatch. The response alone has no card ID.
 
 ```python

@@ -228,6 +228,16 @@ only engines removed were the mis-attributed copy→cast-payoff ones). `validate
   `gives-menace`, `gives-unblockable`, `gives-first-strike`) beyond the generic `gives-evasion`. This
   is an under-coverage fill in the rule's direction, not a grant-vs-use inconsistency.
 
+## Amendment — choosing between a filter and another Event
+
+Ask whether two listeners count the same occurrences. A restriction to
+attacking Dragons filters individual attackers. A listener that fires once
+when one or more creatures attack a player counts a different unit. A
+filter on each attacker would trigger it too often. Give the grouped
+observation its own discoverable Event and derive it from the contributing
+members. [0012](0012-event-ontology.md) records the supported combat groups.
+Keep card-specific restrictions on their edges.
+
 ## Related
 
 - **[0012]** — Events are the game's bounded CR trigger taxonomy; **mechanic-class is a CardAttribute,

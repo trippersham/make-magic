@@ -8,7 +8,7 @@
 
 ## Decision
 
-[0032](0032-structured-ability-evidence.md) describes the candidate typed declaration. The JSON examples here document the earlier instruction format retained for historical replay.
+[0032](0032-structured-ability-evidence.md) describes the current typed declaration. The JSON examples here document the earlier instruction format retained for historical replay.
 
 Keep the unified Event graph. A second effect can require the card selected,
 found or moved by an earlier effect. Declare that dependency once during card
@@ -61,7 +61,9 @@ The live prompt includes the same [Draft 2020-12 schema](https://json-schema.org
 that the reader validates offline. The Pydantic author model supplies the
 fields and definitions. The schema builder closes participant dictionaries,
 constrains the comparison operators and reuses the instruction definition
-inside a custom token. Another nested token definition is forbidden.
+inside a custom token. The historical instruction format forbids another
+nested definition. [Direct construction](0029-shared-mechanics.md) can follow
+a supported creation through a token holder.
 Cache diagnostics and historical branch replay stay outside the wire format.
 
 | Boundary | What it proves |

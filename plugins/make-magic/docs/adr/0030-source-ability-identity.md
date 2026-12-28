@@ -8,10 +8,11 @@
 
 ## Decision
 
-Keep the unified Event graph. Put evidence on each end of the path. The extractor
-describes actions in instructions. The deterministic reader checks their source
-and expands the instructions into branches. Each bound branch is an `Ability`.
-Its name describes a graph record, so counting these records counts branches.
+Keep the unified Event graph. Put evidence on each end of the path.
+The instruction reader expands actions into branches. Each bound branch
+is an `Ability`. The [direct builder](0032-structured-ability-evidence.md)
+retains the typed declaration on its edges and skips that translation.
+In both paths, one printed ability can supply several graph records.
 
 An Oracle paragraph normally identifies an ability. A quotation can introduce a
 separate activation. An ability can have several routes, and a spell can combine
@@ -29,7 +30,9 @@ These are local joins. Re-extraction may reorder instructions. A changed deck ma
 move a card. Use Oracle identity and source evidence to compare snapshots. Count
 independent printed sources by position after accounting for shared dependencies.
 Do not treat a token, trigger alternative, roll result or second payment Event as
-another deck slot.
+another deck slot. Stable identifiers across snapshots remain an open
+question. For a fixed ordered roster, [compare witnesses](0032-structured-ability-evidence.md#comparing-two-builds)
+one to one so renumbering a local result does not by itself count as a loss.
 
 ## Why the distinctions matter
 
@@ -40,6 +43,21 @@ another deck slot.
 | Harrow | Paying a land and resolving the spell cite different lines. One cast links the two. |
 | Treasure Chest | One sacrifice and mana price cover the whole table. The 10–19 result supplies both life and cards. The 20 result belongs to a different possible roll. |
 | A granted activation | The quoted price belongs to the inner action. Check the exact quotation. With no explicit quote, bind only a unique matching quoted price that the outer activation cannot supply. |
+
+## What payment evidence proves
+
+Keep three facts separate. `Cost` and `Payment` describe the price and its
+scope. A receipt identifies which action paid that price. An observable
+Event describes what can result after applicable replacements. A replaced
+operation can satisfy a payment while a prohibition can prevent paying.
+Counting emitted Events loses that distinction, the shared price of
+several results, and prices that emit no Event.
+
+Preserve mana, tap symbols, nonmana components and alternatives together
+on the owning action. The graph can expose the resulting sacrifice to a
+listener without treating every sacrifice as payment. A universal rewrite
+of costs into Events remains open. See [payment evidence](../../pipeline/pipeline/transforms/strategy/tests/test_payment_evidence.py)
+and [resolution choices](0032-structured-ability-evidence.md#choices-during-resolution).
 
 ## Verification and limits
 
