@@ -79,6 +79,27 @@ a declared type, an authoritative supplier, and tests with the supplier
 absent or exchanged. Adding a new combination of existing fields requires
 no new comparison model.
 
+Validate the source citation, declared types, reference scope, applicable
+evidence window and shared game rules deterministically. An operand that
+cannot exist for the selected action is an invalid reference. An available
+operand whose value was not supplied for this inquiry is unknown. A valid
+relationship the graph cannot yet bind is a [capability gap](0032-structured-ability-evidence.md).
+
+Guide inference with typed field descriptions and examples. Leave the
+choice of the printed comparison to the author. Whole-card tests must
+distinguish a valid condition with the wrong threshold from the intended
+one. Avoid reconstructing the expected CEL expression from Oracle wording
+in the compiler. Existing checks that require a particular printed
+comparison need independent behavioral coverage before migration.
+
+For example, derivation 46 supplies `event.keyword` from the particular
+activation's recognized rule. An activation without a rule identifier
+does not prove the absence of a keyword. Both equality and inequality
+remain unknown. A different recognized keyword is a checked mismatch.
+Other results of that activation do not inherit the identifier. The
+current schema admits the field on other Events, so a missing binding
+there still yields unknown. See the [activation controls](../../pipeline/pipeline/transforms/strategy/tests/test_ability_keywords.py).
+
 The [compiler](../../pipeline/pipeline/transforms/strategy/cel_program.py)
 accepts bounded Boolean expressions with scalar comparisons, list membership
 and conditional expressions. It checks even unreachable arms. It rejects

@@ -57,6 +57,20 @@ graph about specific assignments, dependencies and exclusions. Count an
 unknown separately from a checked incompatibility. Preserve the distinct
 identity of each ability even if two outputs produce the same Event.
 
+Report each failure at the boundary that owns it.
+
+| Question | Disposition |
+|---|---|
+| Can a faithful declaration reach the required consumer? | A missing representation or unsupported operation is a platform gap. Keep the obligation visible. |
+| Is this declaration valid? | Reject an invalid citation, incompatible reference or out-of-scope operand. Identify the dependency and preserve independent results. |
+| Does this assignment qualify? | A demonstrated mismatch is false. Missing required evidence is unknown. Zero is evidence. |
+| Is the declared rule faithful to the card? | Compare behavior with independent whole-card expectations, including near misses. A valid declaration can still be wrong. |
+
+Run the reviewed declaration and the extracted one through the same
+consumer. A platform gap and an authoring error can coexist. Verify familiar
+compositions with regression and transfer cases. Reserve additional
+interpretation for genuine novelty.
+
 Use complete public fixtures and adverse controls. For a positive, remove
 a required supplier, change an eligibility restriction, then restore the
 original evidence. An unrelated witness must never rescue the changed
@@ -187,6 +201,11 @@ identify a supported alternate result. Prevention and damage dealt as
 though the source had wither have distinct consequences. A supported
 selector alone never authorizes an arbitrary transformation.
 
+Enforce compatibility through the incoming occurrence, the disposition,
+the result types, scoped references and applicable shared rules. A
+substitution can introduce its own selection. A table of allowed Event
+pairs would neither validate that selection nor establish its provenance.
+
 Use `replace_pending` for a compiled producer and `external_damage`
 for a supplied hit without a printed producer. The caller supplies
 applicable modifiers and their order, including temporary prevention
@@ -214,6 +233,15 @@ Keep a fixed amount on the producing relationship. When several results
 use an announced X, link them to the same announcement. For a derived
 amount, identify the exact supplying occurrence. Equal values from two
 actions cannot establish shared identity.
+
+For variable costs, distinguish the symbol on the cost, the value chosen
+for a particular cast or activation, any change to that value under a
+shared rule and the payment actually made. The action owns the choice.
+Keep the original choice available when the effective value changes.
+A repeated symbol can refer to the same choice. Neither a second use
+of the same ability nor a payment of the same amount supplies it.
+The existing `announcement.X` binding identifies a particular cast.
+Extending that binding to activations requires their own action identity.
 
 Declare a value with `ValueRef[Supplier, Property]`. Each consuming field
 restricts the pair in the generated schema. Keep the role and relationship
@@ -514,6 +542,28 @@ in the owning ability's effects for these rules. Cite its own printed
 clause. Keep ordinary Events and payments on the same declaration. A rule
 may narrow an existing Event, describe a change to a selected object, or
 enable a proposed action. It supplies no occurrence on its own.
+
+Any ability kind can supply a permission or prohibition. Evaluate it
+against a typed proposed action. The action kind establishes which rules
+apply. For example, an activation restriction can exempt mana abilities
+and leave triggers alone. Bind the actor, subject, holder and source
+before evaluating the [CEL condition](0033-card-filters-and-bound-predicates.md).
+
+Keep three questions separate when the text calls for them.
+
+- **Duration** determines when the grant or effect ends, such as at
+  cleanup or when its source leaves. Attach it to the affected result.
+- **Timing** determines when the action is eligible, such as during
+  the actor's turn or when they could cast a sorcery.
+- **Use limit** identifies what counts as a use, the maximum, the reset
+  window and who shares it. Bind usage evidence to the correct ability,
+  holder or grant. Include the player only for a player-specific limit.
+
+An eligibility query consumes no use. The price and consequences of one
+action share its usage evidence. A new grant may have its own allowance.
+Use supplied facts without reconstructing turn history. Current domain
+queries cover specific windows and allowances. A general once-per-turn
+limit still needs an executable binding wherever it is unsupported.
 
 The direct builder exposes surviving rules through
 [CompiledGraph.provisions](../../pipeline/pipeline/transforms/strategy/conditional_edges.py).

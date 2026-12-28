@@ -20,6 +20,36 @@ would bypass the payment and hide the second trigger. Assigning a draw
 activation to every printed Clue would also be wrong. A subtype is a filter.
 The rules for the created object or the printed card supply its abilities.
 
+### Preserve the mechanic through expansion
+
+Keep the keyword, family, variant and citation on the declaring face and
+ability even after shared rules express every consequence using ordinary
+Events. Preserve the granting ability when another object gains the
+keyword. This lets a consumer distinguish a printed ability, a grant, a
+reference to the mechanic and an actual use. A catalog tag can help find
+a card. It cannot identify which of its abilities was activated.
+
+For example, a deck search for Assist should find the declaration even
+when no payment is observed. A listener for another player helping to pay
+for a spell needs the contributing player and the same cast's payment.
+It can qualify through another permitted payment route. Likewise, keep a
+Splice contribution linked to the host spell and eligible contributing
+card without assuming a particular hand.
+
+This is a retention requirement for [new and existing definitions](0025-event-granularity-grant-vs-use.md).
+An unimplemented expansion must keep its declaration and report the gap.
+Coverage is incomplete where only input metadata or free text survives.
+
+### Exchange binds a pair
+
+Use a shared exchange rule with two bound Participants. Check target
+eligibility separately, including restrictions on the pair. Both sides
+of the exchange need one joint witness. Neither side can establish an
+independent change through this rule. Other instructions depend on the
+exchange only when the ability makes them conditional on success. This
+design requires no transaction log or play simulation. Selecting two
+targets alone does not implement exchange.
+
 ## Two identities for one token
 
 - A [TokenCard](../../pipeline/pipeline/transforms/strategy/token_card.py) is a specialized
