@@ -1,0 +1,101 @@
+"""Use the real campaign CLI and sealed ledgers with an offline author transport."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+
+from pipeline.transforms.strategy import direct_graph
+from pipeline.transforms.strategy.structured_author import CodexAuthor, Delivery
+from pipeline.transforms.strategy.tests.test_extraction_repair import draw, wire
+from pipeline.transforms.strategy.tests.test_wc_admission import OK
+from pipeline.transforms.strategy.tests.test_wc_capture import log
+from pipeline.transforms.strategy.tests.test_wc_cli import study_args
+from tools import codex_receipt, whole_card_contract, whole_card_dispatch
+from tools.mechanical_capture import CaptureError
+from tools.whole_card import main
+from tools.whole_card_requests import freeze
+
+DRY = ['prepare', '--dry-run']
+LIVE = ['capture', '--cohort', 'development', '--live']
+TRIAL = ['contract', '--provider', '--live']
+
+
+@pytest.mark.parametrize('variant', ['candidate', 'relabeled', 'private', 'unapproved'])
+def test_self_consistent_replacements_cannot_authorize_a_campaign(tmp_path, monkeypatch, variant):
+    if variant == 'private':
+        approved = tmp_path / 'approved'
+        approved.mkdir()
+        study_args(approved, monkeypatch)
+    work, _, args = study_args(tmp_path, monkeypatch, variant=variant)
+    if variant == 'unapproved':
+        monkeypatch.delenv('MAKE_MAGIC_PAIRED_SHA256')
+
+    def forbid_dispatch(*args, **kwargs):
+        pytest.fail('replacement evidence reached the provider')
+
+    monkeypatch.setattr(CodexAuthor, 'request', forbid_dispatch)
+    monkeypatch.setattr(whole_card_contract, 'check_contract', forbid_dispatch)
+    for stage in (DRY, TRIAL, LIVE):
+        with pytest.raises(ValueError):
+            main([*args, *stage])
+    assert not (work / 'requests.json').exists()
+    assert not (work / 'provider').exists()
+
+
+def test_losing_probe_evidence_cannot_release_a_colliding_session(monkeypatch, capsys):
+    with TemporaryDirectory() as tmp:
+        work, inputs, args = study_args(Path(tmp), monkeypatch)
+        monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+        candidate = freeze(inputs)
+        stamp = candidate.model_dump(include={'contract', 'extraction', 'derivation'})
+        monkeypatch.setattr(whole_card_contract, 'check_contract', lambda *, wheel: dict(stamp, wheel=wheel))
+        pin = {'executable': 'offline', 'version': 'fixture'}
+        for module in (codex_receipt, whole_card_dispatch):
+            monkeypatch.setattr(module, 'identify_cli', lambda: pin)
+        replies = [(10, OK.raw), (1, OK.raw), (10, wire(draw(1), draw(2)))]
+
+        def request(self, prompt, *, schema):
+            assert replies, 'unexpected dispatch'
+            session, raw = replies.pop(0)
+            return Delivery(raw, log(prompt, body=raw).replace('000000000001', f'{session:012d}', 1), 0)
+
+        monkeypatch.setattr(CodexAuthor, 'request', request)
+
+        def invoke(*stage):
+            main([*args, *stage])
+            return json.loads(capsys.readouterr().out)
+
+        assert invoke(*DRY)['calls'] == 0
+        invoke('contract', '--wheel')
+        assert invoke(*TRIAL)['retained']
+        with pytest.raises(CaptureError, match='Unverified'):
+            invoke(*LIVE)
+        assert not replies
+
+        def forbid_compile(*args, **kwargs):
+            pytest.fail('probe collision reached the compiler')
+
+        monkeypatch.setattr(direct_graph, 'compile_card', forbid_compile)
+        audit = ('admissions', '--arm', 'candidate')
+        original = invoke(*audit)
+        assert original['counts'] == {'invalid-transport': 1, 'missing': 5}
+        for name in (
+            'started',
+            'capture.db',
+            'cli.json',
+            'provider',
+            'probe.json',
+            'provider/capture.db',
+            'provider/started',
+            'provider/cli.json',
+        ):
+            path = work / name
+            saved = path.rename(work / 'aside')
+            for stage in (audit, TRIAL, LIVE):
+                with pytest.raises((ValueError, CaptureError)):
+                    invoke(*stage)
+                assert not path.exists()
+            saved.rename(path)
+            assert invoke(*audit) == original

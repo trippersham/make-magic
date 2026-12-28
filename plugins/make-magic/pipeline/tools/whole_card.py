@@ -8,13 +8,29 @@ from pathlib import Path
 from tools.verify_mechanics import study_object
 from tools.whole_card_grading import calibrate, verify_replays
 from tools.whole_card_inventory import inventory, question_index, record, sealed
-from tools.whole_card_requests import Protocol, load_bundle, prepare, verify_control
+from tools.whole_card_requests import approved_author, approved_pair, check_candidate, freeze, prepare, read_plan
+
+
+def _checkpoint(path: Path, value: dict, *, resume: bool) -> None:
+    """Only initialization may create a trust anchor. A report cannot adopt a new one."""
+    if resume:
+        if not path.is_file():
+            raise ValueError(f'Missing study checkpoint {path.name}')
+        if study_object(path.read_bytes()) != value:
+            raise ValueError(f'{path.name} changed. Use a separate workspace')
+    else:
+        record(path, value)
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--workspace', required=True, type=Path)
-    parser.add_argument('--evidence', required=True, type=Path)
+    parser.add_argument(
+        '--evidence',
+        required=True,
+        type=Path,
+        help='External study directory. Set MAKE_MAGIC_PAIRED_SHA256 to the independently reviewed paired.json digest.',
+    )
     stages = parser.add_subparsers(dest='stage', required=True)
     stages.add_parser('inventory')
     stages.add_parser('calibrate', allow_abbrev=False).add_argument('--baseline', required=True, action='store_true')
@@ -40,24 +56,32 @@ def main(argv: list[str] | None = None) -> None:
     if study['version'] != 'campaign-v1' or panel.digest != study['inventory']:
         raise ValueError('campaign version or inventory digest mismatch')
     index = question_index(panel, root, study['questions'], tuple(study['ids']))
-    record(work / 'campaign.json', {'sha256': sha256(raw).hexdigest()})
+    resume = args.stage in ('capture', 'admissions') or (work / 'requests.json').exists() or (work / 'started').exists()
+    _checkpoint(work / 'campaign.json', {'sha256': sha256(raw).hexdigest()}, resume=resume)
     if args.stage in ('contract', 'prepare', 'capture', 'admissions'):
         # The immutable study seals the selected producer independently of its transport bundle.
-        paired = study_object((root / 'paired.json').read_bytes())
-        if sealed(root, paired['study']) != study or 'delivery' not in paired or 'control' not in paired:
+        paired = approved_pair(root, work)
+        if paired['study']['sha256'] != sha256(raw).hexdigest():
             raise ValueError('Missing approved delivery and control pins')
-        record(work / 'paired.json', paired)
-        config = sealed(root, paired['delivery'])
-        pins = sealed(root, paired['control'])
-        if pins['inventory'] != panel.digest:
-            raise ValueError('Control panel changed')
-        anchor = config['baseline']
-        original = load_bundle(root / anchor['path'], anchor['sha256'])
-        verify_control(original, panel.inputs, pins)
-        protocol = Protocol.model_validate(config['protocol'])
-        card = sealed(root, config['probe'])
+        _checkpoint(work / 'paired.json', paired, resume=resume)
+        original, protocol, card = approved_author(root, paired, panel.inputs)
+        if resume:
+            _, candidate = read_plan(work, panel.inputs, protocol, control=original)
+            if args.stage in ('contract', 'prepare') and candidate != freeze(panel.inputs):
+                raise ValueError('Wrong candidate installation')
+        else:
+            candidate = freeze(panel.inputs)
+            check_candidate(original, candidate)
         if card['oracle_id'] in {v['oracle_id'] for v in panel.inputs.values()}:
             raise ValueError('contract probe overlaps the study')
+        if args.stage == 'capture' or (
+            args.stage == 'contract'
+            and args.provider
+            and ((work / 'started').exists() or (work / 'probe.json').exists())
+        ):
+            from tools.whole_card_dispatch import require_probe
+
+            require_probe(work, protocol, candidate)
         if args.stage == 'contract':
             from tools.whole_card_contract import check_contract
 
@@ -71,7 +95,7 @@ def main(argv: list[str] | None = None) -> None:
                 record_path = work / 'contract.json'
                 if not record_path.is_file() or study_object(record_path.read_bytes()) != {**stamp, 'wheel': True}:
                     raise ValueError('verify the installed wheel before the live contract')
-                result = probe(work, card, Protocol.model_validate(config['protocol']))
+                result = probe(work, card, protocol)
                 record(work / 'probe.json', result)
         else:
             if args.stage == 'prepare':
@@ -90,11 +114,11 @@ def main(argv: list[str] | None = None) -> None:
                 checked = audit_probe(work, card, protocol)
                 if checked != study_object((work / 'probe.json').read_bytes()):
                     raise ValueError('Unverified provider trial')
-                result = execute(work, panel.inputs, original, protocol, limit=args.limit)
+                result = execute(work, panel.inputs, original, protocol, limit=args.limit, evidence=root)
             else:
                 from tools.whole_card_dispatch import report
 
-                result = report(work, panel.inputs, protocol, arm=args.arm)
+                result = report(work, panel.inputs, protocol, arm=args.arm, evidence=root)
     elif args.stage == 'inventory':
         result = {
             'subjects': len(panel.inputs),

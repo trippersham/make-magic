@@ -210,13 +210,35 @@ class Capture:
         _validate(reply, model, effort)
         return reply
 
+    def sessions(self) -> list[str]:
+        """Reserve every sealed session, including failed attempts in a sibling ledger.
+
+        The owning author audits its wire manifest. Other authors only need the
+        session IDs and must verify the seals before trusting them.
+        """
+        sessions = []
+        with self._transaction(readonly=True) as db:
+            for pair in db.execute('SELECT arm,key FROM inputs UNION SELECT arm,key FROM attempts'):
+                history, _ = self._read(db, pair)
+                for reply in history:
+                    if reply is None:
+                        raise CaptureError(f'Delivery pending or interrupted for {pair}')
+                    if reply.session:
+                        sessions.append(reply.session)
+        return sessions
+
     def reconcile(
-        self, requests: Iterable[Request], *, settings: tuple[str, str] | None = None, check_transport: bool = True
+        self,
+        requests: Iterable[Request],
+        *,
+        settings: tuple[str, str] | None = None,
+        check_transport: bool = True,
+        reserved: set[str] | None = None,
     ) -> dict[tuple[str, str], list[Response]]:
         """Verify the whole ledger before resume. A missing reply does not release a claim."""
         frozen = _manifest(requests)
         results = {}
-        sessions = set()
+        sessions = set(reserved or ())
         with self._transaction(readonly=True) as db:
             if db.execute('SELECT arm,key FROM attempts EXCEPT SELECT arm,key FROM inputs').fetchone():
                 raise CaptureError('Found orphan attempt')
@@ -236,7 +258,7 @@ class Capture:
                         _validate(reply, model, effort)
                     if reply.status not in ('nondelivery', 'quota') and i != len(history) - 1:
                         raise CaptureError('Multiple attempts after possible delivery')
-                    if reply.session:
+                    if check_transport and reply.session:
                         if reply.session in sessions:
                             raise CaptureError('Duplicate session')
                         sessions.add(reply.session)
@@ -244,10 +266,12 @@ class Capture:
                 results[pair] = checked
         return results
 
-    def audit(self, requests: Iterable[Request]) -> dict[tuple[str, str], Response]:
+    def audit(
+        self, requests: Iterable[Request], *, reserved: set[str] | None = None, settings: tuple[str, str] | None = None
+    ) -> dict[tuple[str, str], Response]:
         """Require complete first deliveries, including refusals, with unique sessions."""
         results = {}
-        for pair, history in self.reconcile(requests).items():
+        for pair, history in self.reconcile(requests, reserved=reserved, settings=settings).items():
             if not history or history[-1].status not in ('delivered', 'refused'):
                 raise CaptureError(f'Incomplete capture for {pair}')
             results[pair] = history[-1]

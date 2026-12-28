@@ -2,6 +2,8 @@
 
 import gzip
 import json
+import os
+import re
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
@@ -14,7 +16,7 @@ from pipeline.transforms.strategy.ability_contract import Extraction
 from pipeline.transforms.strategy.card_extraction import ability_prompt, fingerprint
 from tools.mechanical_capture import Request
 from tools.verify_mechanics import source_rows, study_object
-from tools.whole_card_inventory import record, require_storage, store_bytes, validate_source
+from tools.whole_card_inventory import record, require_storage, sealed, store_bytes, validate_source
 
 type Sources = dict[str, dict[str, Any]]
 # Leave room for SQLite rollback, the provider subprocess and the uncommitted reply.
@@ -147,3 +149,66 @@ def verify_control(base: Bundle, data: Sources, pins: dict) -> None:
         or base.hashes != {k: entry['prompt'] for k, entry in requests.items() if data[k]['lines']}
     ):
         raise ValueError('Author bundle does not match the independently frozen control')
+
+
+def approved_pair(root: Path, work: Path) -> dict:
+    """The operator supplies the reviewed digest independently of the mutable campaign."""
+    path = root / 'paired.json'
+    raw = path.read_bytes()
+    if path.resolve().is_relative_to(work.resolve()) or sha256(raw).hexdigest() != os.getenv(
+        'MAKE_MAGIC_PAIRED_SHA256'
+    ):
+        raise ValueError('Expected independent paired.json pin in MAKE_MAGIC_PAIRED_SHA256')
+    pair = study_object(raw)
+    if not {'study', 'delivery', 'control'} <= pair.keys():
+        raise ValueError('Missing approved delivery and control pins')
+    for entry in ('study', 'delivery', 'control'):
+        if (root / pair[entry]['path']).resolve().is_relative_to(work.resolve()):
+            raise ValueError('Campaign evidence must be outside the workspace')
+    return pair
+
+
+def approved_author(root: Path, pair: dict, cards: Sources) -> tuple[Bundle, Protocol, dict]:
+    """The control generation is fixed for this study, including at initialization."""
+    delivery = sealed(root, pair['delivery'])
+    pins = sealed(root, pair['control'])
+    if pins['inventory'] != sealed(root, pair['study'])['inventory']:
+        raise ValueError('Control panel changed')
+    anchor = delivery['baseline']
+    baseline = load_bundle(root / anchor['path'], anchor['sha256'])
+    verify_control(baseline, cards, pins)
+    if (baseline.extraction, baseline.derivation) != (29, 46):
+        raise ValueError('Expected the v29/d46 control')
+    return baseline, Protocol.model_validate(delivery['protocol']), sealed(root, delivery['probe'])
+
+
+def check_candidate(base: Bundle, candidate: Bundle) -> None:
+    """Version labels alone cannot make a second copy of the same wire contract a control."""
+    if candidate.extraction <= base.extraction or candidate.contract == base.contract:
+        raise ValueError('Expected a distinct candidate author contract')
+
+
+def read_plan(work: Path, cards: Sources, config: Protocol, *, control: Bundle | None = None) -> tuple[Bundle, Bundle]:
+    """Verify both arms before using either. Standalone trials only compare one installed author."""
+    path = work / 'requests.json'
+    if not path.is_file():
+        raise ValueError('Missing campaign request plan')
+    manifest = study_object(path.read_bytes())
+    pins = manifest['bundles']
+    if pins.keys() != {'baseline', 'candidate'} or not all(
+        isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) for v in pins.values()
+    ):
+        raise ValueError('Invalid request bundle pins')
+    bundles = {name: load_bundle(work / (v + '.json.gz'), v) for name, v in pins.items()}
+    base, candidate = bundles['baseline'], bundles['candidate']
+    if control is None:
+        if base != candidate or any((work / name).exists() for name in ('campaign.json', 'paired.json')):
+            raise ValueError('Missing independent campaign control')
+    else:
+        if base != control:
+            raise ValueError('Workspace control differs from the independently pinned author')
+        check_candidate(base, candidate)
+    expected = request_plan(cards, base, candidate, config)
+    if Protocol.model_validate(manifest['protocol']) != config or manifest != {**expected, 'bundles': pins}:
+        raise ValueError('changed delivery manifest')
+    return base, candidate
