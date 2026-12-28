@@ -12,6 +12,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import ability_events as ev
+from pipeline.transforms.strategy import cel_predicates as cel
 from pipeline.transforms.strategy import replacement_rules as rules
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
@@ -284,9 +285,9 @@ def resolve_damage(
         elif isinstance(change, ev.AsWither):
             as_wither = True
         elif isinstance(change, ev.AdjustQuantity):
-            hit = _amount(hit, max(0, n + change.delta))
+            hit = _amount(hit, cel.adjust(n, change.delta))
         elif isinstance(change, ev.MultiplyQuantity):
-            hit = _amount(hit, n * change.factor)
+            hit = _amount(hit, cel.scale(n, change.factor))
 
     observed = None
     if not substituted and hit.facts['amount'] > 0:

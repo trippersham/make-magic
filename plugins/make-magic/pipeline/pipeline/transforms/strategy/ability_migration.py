@@ -194,3 +194,44 @@ def migrate_restrictions(document: Extraction, lines: list[str]) -> Extraction:
                 if 1 <= (effect.line or action.line) <= len(text):
                     effect.requires.extend(printed_duration(action, effect, text))
     return packet
+
+
+def migrate_values(payload: dict) -> dict:
+    """Translate a verified archive into explicit property reads, leaving the live schema strict.
+
+    Walk embedded token definitions as well as top-level declarations. Only
+    exact value shapes can migrate. Never discard a participant's role, an
+    alternative supplier or a relationship in order to admit an old answer.
+    """
+
+    def visit(node: object) -> None:
+        if isinstance(node, list):
+            for child in node:
+                visit(child)
+        if not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            if not isinstance(value, dict) or key not in ('per', 'quantity', 'amount', 'maximum'):
+                visit(value)
+                continue
+            if value.keys() == {'power_of'}:
+                node[key] = {'from': value['power_of'], 'property': 'power'}
+            elif value.keys() == {'members', 'property'} and value['property'] == 'count':
+                ref = value['members']
+                if (
+                    not isinstance(ref, dict)
+                    or not isinstance(ref.get('from'), str)
+                    or ref != {'from': ref['from'], 'role': None, 'via': None}
+                ):
+                    raise ValueError('A population needs one unqualified selection')
+                node[key] = {'from': ref['from'], 'property': 'count'}
+            elif value.keys() in ({'from', 'at'}, {'from', 'at', 'plus'}):
+                node[key] = {'from': value['at'], 'property': value['from']}
+                if 'plus' in value:
+                    node[key]['plus'] = value['plus']
+            else:
+                visit(value)
+
+    copy = deepcopy(payload)
+    visit(copy)
+    return copy

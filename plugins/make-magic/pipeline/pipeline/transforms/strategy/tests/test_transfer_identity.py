@@ -410,7 +410,7 @@ def test_an_entry_owner_guard_cannot_authorize_an_unrelated_power_reference(monk
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
     issuer, doc = drain([ownership()])
     ability = doc.model_dump()['abilities'][0]
-    ability['effects'][0]['quantity'] = {'power_of': ref('self')}
+    ability['effects'][0]['quantity'] = {'from': ref('self'), 'property': 'power'}
     view = deck((issuer, packet(ability)))
     assert view.gaps and not view.select(Selector(0, LOSS))
 

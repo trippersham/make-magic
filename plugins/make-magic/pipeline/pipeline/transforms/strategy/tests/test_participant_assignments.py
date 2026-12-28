@@ -37,10 +37,25 @@ C = Member('c', 'object', 3, controller='p2', owner='p2', zone='battlefield')
     [
         ({'kind': 'any'}, (A, B, C), {}, True),
         ({'kind': 'any'}, (), {}, True),
-        ({'kind': 'exact', 'amount': {'from': 'X', 'at': 'announcement'}}, (A,), {('announcement', 'X'): 2}, False),
-        ({'kind': 'exact', 'amount': {'from': 'X', 'at': 'announcement'}}, (A, B), {('announcement', 'X'): 2}, True),
-        ({'kind': 'exact', 'amount': {'from': 'X', 'at': 'announcement'}}, (A,), {}, None),
-        ({'kind': 'up-to', 'amount': {'from': 'X', 'at': 'announcement'}}, (A, B), {('announcement', 'X'): 1}, False),
+        (
+            {'kind': 'exact', 'amount': {'from': 'announcement', 'property': 'X'}},
+            (A,),
+            {('announcement', 'X'): 2},
+            False,
+        ),
+        (
+            {'kind': 'exact', 'amount': {'from': 'announcement', 'property': 'X'}},
+            (A, B),
+            {('announcement', 'X'): 2},
+            True,
+        ),
+        ({'kind': 'exact', 'amount': {'from': 'announcement', 'property': 'X'}}, (A,), {}, None),
+        (
+            {'kind': 'up-to', 'amount': {'from': 'announcement', 'property': 'X'}},
+            (A, B),
+            {('announcement', 'X'): 1},
+            False,
+        ),
         ({'kind': 'up-to', 'amount': 2}, (A, B), {}, True),
         ({'kind': 'range', 'minimum': 1, 'maximum': 2}, (), {}, False),
     ],
@@ -123,7 +138,11 @@ def test_graph_membership_eligibility_and_unknowns_do_not_erase_known_positives(
 
 
 def test_typed_sum_budget_uses_named_supplier_and_unknown_member_value(monkeypatch):
-    count = {'kind': 'total-mana-value', 'maximum': {'from': 'limit', 'at': 'announcement'}, 'snapshot': 'objects'}
+    count = {
+        'kind': 'total-mana-value',
+        'maximum': {'from': 'announcement', 'property': 'limit'},
+        'snapshot': 'objects',
+    }
     deck, edge = built(monkeypatch, named(count=count))
     cards = tuple(dict(c, cmc=value) for c, value in zip(deck._cards, (0, 1, 2, 4), strict=True))
     deck = replace(deck, _cards=cards)
@@ -134,6 +153,7 @@ def test_typed_sum_budget_uses_named_supplier_and_unknown_member_value(monkeypat
         evaluate_participants(deck, edge, {'chosen': (B, C)}, scalars={('announcement', 'limit'): 5}).possible is False
     )
     assert evaluate_participants(deck, edge, {'chosen': (A, B)}).possible is None
+    assert evaluate_participants(deck, edge, {'chosen': (A, B)}, scalars={('payment', 'limit'): 3}).possible is None
     unknown = replace(
         deck, _cards=tuple({k: v for k, v in c.items() if k != 'cmc'} if i == 2 else c for i, c in enumerate(cards))
     )
@@ -153,7 +173,7 @@ def test_budget_resolution_never_uses_printed_mana_value(monkeypatch):
 
 
 def test_count_of_additions_stays_bound_to_announced_cast(monkeypatch):
-    count = {'kind': 'exact', 'amount': {'from': 'action', 'at': 'payment', 'plus': 1}}
+    count = {'kind': 'exact', 'amount': {'from': 'payment', 'property': 'action', 'plus': 1}}
     deck, edge = built(monkeypatch, named(count=count, targeting=True))
     assert evaluate_participants(deck, edge, {'chosen': (A, B)}, scalars={('payment', 'action'): 1}).possible is True
     assert (
@@ -174,7 +194,7 @@ def test_assignment_is_exposed_by_real_compiled_graph(monkeypatch):
 def test_numeric_count_cannot_use_a_participant_or_wrong_scope(monkeypatch):
     from pipeline.transforms.strategy.ability_compiler import compile_abilities
 
-    for bound in ({'from': 'first', 'at': 'result'}, {'from': 'missing', 'at': 'payment'}):
+    for bound in ({'from': 'result', 'property': 'first'}, {'from': 'payment', 'property': 'missing'}):
         first = named('first')
         second = named('second', count={'kind': 'exact', 'amount': bound})
         doc = packet(dict(SPELL, targets=[first, second], effects=[dict(RESULT, event='untap', subject=ref('second'))]))

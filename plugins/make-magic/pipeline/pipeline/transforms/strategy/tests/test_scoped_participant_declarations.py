@@ -104,9 +104,9 @@ def test_controller_references_belong_only_to_eligible_declarations():
     'count',
     [
         {'kind': 'exact', 'amount': {'from': 'X'}},
-        {'kind': 'up-to', 'amount': {'at': 'announcement'}},
-        {'kind': 'exact', 'amount': {'from': 'action', 'at': 'payment', 'plus': -1}},
-        {'kind': 'exact', 'amount': {'from': 'action', 'at': 'payment', 'plus': True}},
+        {'kind': 'up-to', 'amount': {'from': 'announcement'}},
+        {'kind': 'exact', 'amount': {'from': 'payment', 'property': 'action', 'plus': -1}},
+        {'kind': 'exact', 'amount': {'from': 'payment', 'property': 'action', 'plus': True}},
         {'kind': 'total-mana-value', 'maximum': 3},
         {'kind': 'total-mana-value', 'maximum': -1, 'snapshot': 'objects'},
         {'kind': 'if-possible', 'amount': 0},

@@ -14,6 +14,7 @@ from pipeline.transforms.strategy import bindings
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
+from pipeline.transforms.strategy.typed_guards import ValueRef
 
 Line = Annotated[int, Field(ge=1)]
 Text = Annotated[str, Field(min_length=1)]
@@ -277,29 +278,35 @@ class Alternatives(Selection):
 type Slot = ObjectSelection | PlayerSelection | SpellSelection | AbilitySelection | Alternatives
 
 
-class CountReference(Closed):
-    """A scalar supplied at announcement or by an earlier operation, never an invented bound."""
-
-    origin: ResultName | Literal['X'] = Field(
-        alias='from', description='Use X for the announced variable or name the supplying operation.'
-    )
-    at: Literal['announcement', 'result', 'payment'] = Field(description='Identify where this count becomes available.')
+# These are field-specific domains of the same reference. An announcement
+# can supply X. Other named scalars are scoped by their supplying operation.
+Announcement = ValueRef[Literal['announcement'], Literal['X']]
+type ScalarName = ResultName
 
 
-class AddedCountReference(CountReference):
-    """Add a printed literal to a named scalar, such as one target plus paid additions."""
+class Offset[Supplier, Property](ValueRef[Supplier, Property]):
+    """A printed addition to a supplied selection bound, such as one plus the number paid for."""
 
-    plus: Annotated[int, Field(ge=0)]
+    plus: Annotated[int, Field(ge=0, description='Fixed extra choices in addition to the supplied count.')]
 
 
-type CountOperand = Annotated[int, Field(ge=0)] | CountReference | AddedCountReference
+type NamedValue = (
+    Announcement
+    | ValueRef[Literal['announcement', 'result', 'payment'], ScalarName]
+    | Offset[Literal['announcement'], Literal['X']]
+    | Offset[Literal['announcement', 'result', 'payment'], ScalarName]
+)
+type CountOperand = Annotated[int, Field(ge=0)] | NamedValue
 
 
 class BoundedCount(Closed):
     """Keep the printed bound separate from the actual number chosen."""
 
     kind: Literal['exact', 'up-to'] = Field(description='Use up-to when zero through the bound are legal.')
-    amount: CountOperand = Field(description='Printed count or reference to its value.')
+    amount: CountOperand = Field(
+        description='Printed count or the value of a named announcement, result or payment.',
+        examples=[1, {'from': 'announcement', 'property': 'X'}, {'from': 'payment', 'property': 'action', 'plus': 1}],
+    )
 
 
 class CountRange(Closed):

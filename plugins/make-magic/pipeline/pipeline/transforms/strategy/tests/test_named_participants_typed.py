@@ -75,7 +75,11 @@ def test_directed_damage_needs_two_legal_selections():
     )
     targets = [dict(CREATURE, id='dealer', controller='you'), dict(CREATURE, id='victim', controller='opponent')]
     effect = dict(
-        RESULT, event='damage-dealt', source=ref('dealer'), recipient=ref('victim'), amount={'power_of': ref('dealer')}
+        RESULT,
+        event='damage-dealt',
+        source=ref('dealer'),
+        recipient=ref('victim'),
+        amount={'from': ref('dealer'), 'property': 'power'},
     )
     spell = source, packet(dict(SPELL, targets=targets, effects=[effect]))
     shroud = dict(BASE, keyword={'name': 'shroud', 'clause': 'Shroud', 'value': None, 'mana': None, 'land_type': None})

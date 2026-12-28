@@ -309,7 +309,11 @@ def test_directed_damage_uses_both_selections():
 
     def hit(dealer, victim):
         effect = dict(
-            RESULT, event='damage-dealt', source=ref(dealer), recipient=ref(victim), amount={'power_of': ref(dealer)}
+            RESULT,
+            event='damage-dealt',
+            source=ref(dealer),
+            recipient=ref(victim),
+            amount={'from': ref(dealer), 'property': 'power'},
         )
         doc = packet(dict(SPELL, targets=targets, effects=[effect]))
         result = graph(

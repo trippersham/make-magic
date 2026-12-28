@@ -645,7 +645,7 @@ class Scope:
             and ref.via == 'owner'
             and self.entry_owner
             and (
-                (isinstance(effect, ev.CountedResult) and not isinstance(effect.quantity, ev.PowerOf))
+                (isinstance(effect, ev.CountedResult) and not ev.is_power(effect.quantity))
                 or (isinstance(effect, ev.PlayerResult) and effect.event == 'library-shuffled')
             )
         ):
@@ -658,8 +658,8 @@ class Scope:
             raise ValueError('Missing or ambiguous participant before a move')
         if (
             isinstance(effect, ev.CountedResult)
-            and isinstance(effect.quantity, ev.PowerOf)
-            and self.selectors(effect.quantity.power_of) != selectors
+            and ev.is_power(effect.quantity)
+            and self.selectors(effect.quantity.origin) != selectors
         ):
             raise ValueError('Power and player require the same selected object')
         return PlayerLink(role=ref.via, selectors=selectors, moved=all(removed))

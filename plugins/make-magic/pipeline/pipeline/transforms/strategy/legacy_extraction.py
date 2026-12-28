@@ -14,7 +14,7 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_compiler import validate_citations
-from pipeline.transforms.strategy.ability_migration import migrate_outcomes
+from pipeline.transforms.strategy.ability_migration import migrate_outcomes, migrate_values
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.structured_author import decode_document
 
@@ -152,7 +152,7 @@ def migrate_legacy_extraction(raw: str | bytes, *, source_version: int, lines: l
     ):
         raise ValueError('Invalid legacy extraction')
     try:
-        doc = migrate_outcomes(doc)
+        doc = migrate_values(migrate_outcomes(doc))
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError('Invalid legacy ability') from error
     kept, removed = [], []

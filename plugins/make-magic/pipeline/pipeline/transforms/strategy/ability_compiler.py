@@ -1200,17 +1200,17 @@ class Routes(ABC):
                 ):
                     raise ValueError('Invalid selection count or mode')
                 for bound in count_references(slot):
-                    if bound.at == 'result':
-                        prior = scope.names.get(bound.origin)
+                    if bound.origin == 'result':
+                        prior = scope.names.get(bound.property)
                         if not prior or any(
                             s.selection or not s.event or (s.mode and s.mode != slot.mode) for s in prior
                         ):
                             raise ValueError('Unavailable participant count supplier')
-                    if bound.at == 'payment':
+                    if bound.origin == 'payment':
                         payments = {payment.id for payment in a.payments}
                         if isinstance(a, ac.SpellAbility) and a.additional:
                             payments.add(a.additional.id)
-                        if bound.origin not in payments and not (bound.origin == 'action' and a.kind == 'spell'):
+                        if bound.property not in payments and not (bound.property == 'action' and a.kind == 'spell'):
                             raise ValueError('Unavailable participant payment count supplier')
                 if maximum == 0:
                     scope.put(slot.id, [])
@@ -1295,7 +1295,9 @@ class Routes(ABC):
                         if not self.card or self.token_definition:
                             raise ValueError('Printed population requires direct card evidence')
                         attached_population(a, value, slot, self.card, self.lines[a.line - 1])
-                    if not assignment.single(size.members, {'object'}).selection:
+                    if not assignment.single(
+                        p.DirectRef.model_validate({'from': size.origin, 'role': None, 'via': None}), {'object'}
+                    ).selection:
                         raise ValueError('The count must read a local Participant')
                 extras = {**citation(n, value.mode), **requirements(value)}
                 source = a.source_clause if n == a.line and a.source_clause else self.lines[n - 1]

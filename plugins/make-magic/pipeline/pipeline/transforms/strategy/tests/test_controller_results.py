@@ -50,7 +50,7 @@ def spell(controller='either', *, recipient='body', power='body', alias=None):
                     line=1,
                     event='lifegain',
                     subject=ref(recipient, via='controller-before-move'),
-                    quantity={'power_of': ref(power)},
+                    quantity={'from': ref(power), 'property': 'power'},
                 ),
             ],
         )

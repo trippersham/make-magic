@@ -10,7 +10,7 @@ from pipeline.transforms.strategy import provision_values as v
 def test_closed_announcement_reference_rejects_result_counts():
     from pydantic import ValidationError
 
-    for amount in ({'from': 'other', 'at': 'announcement'}, {'from': 'X', 'at': 'result'}):
+    for amount in ({'from': 'announcement', 'property': 'other'}, {'from': 'result', 'property': 'X'}):
         with pytest.raises(ValidationError):
             v.SacrificeValue.model_validate(
                 {'kind': 'activation-sacrifice-count', 'clause': 'Sacrifice X relics', 'amount': amount}
@@ -35,7 +35,7 @@ def stat_case():
     from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
     from pipeline.transforms.strategy.token_rules import Cost
 
-    amount = {'from': 'X', 'at': 'announcement'}
+    amount = {'from': 'announcement', 'property': 'X'}
     event = dict(RESULT, event='power-toughness-changed', subject=ref('victim'))
     target = named('victim', targeting=True, eligible=dict(OBJ, fragment='t:creature', zone='battlefield'))
     owner = ActivatedAbility.model_validate(
@@ -62,7 +62,7 @@ def quantity_case():
     from pipeline.transforms.strategy.ability_contract import SpellAbility
     from pipeline.transforms.strategy.tests.test_ability_compiler import RESULT, SPELL
 
-    amount = {'from': 'X', 'at': 'announcement'}
+    amount = {'from': 'announcement', 'property': 'X'}
 
     event = dict(
         RESULT, rule='investigate', participant={'kind': 'player', 'player': 'you', 'guards': []}, quantity=None
@@ -95,8 +95,8 @@ def test_semantic_validator_checks_backward_event_and_price_scope():
 def test_quantity_is_announced_x_not_number_of_successful_exiles():
     owner, rule = quantity_case()
     v.validate(rule, owner, 1, ('unused',))
-    assert rule.amount.origin == 'X'
-    assert rule.amount.at == 'announcement'
+    assert rule.amount.origin == 'announcement'
+    assert rule.amount.property == 'X'
 
 
 def compiled(kind):
@@ -121,7 +121,7 @@ def compiled(kind):
             named(
                 'victims',
                 targeting=True,
-                count={'kind': 'exact', 'amount': {'from': 'X', 'at': 'announcement'}},
+                count={'kind': 'exact', 'amount': {'from': 'announcement', 'property': 'X'}},
                 eligible=dict(OBJ, zone='battlefield', fragment='t:creature'),
             )
         ]

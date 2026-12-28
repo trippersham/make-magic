@@ -146,23 +146,38 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
     operands = {
         'AbilityIdentity',
         'ActorIdentity',
-        'AddedCountReference',
-        'AnnouncedValue',
         'Characteristic',
-        'CountReference',
         'NumericLiteral',
         'ObjectIdentity',
         'PlayerRelationship',
-        'TriggerAmount',
     }
-    assert {
-        name
-        for name, shape in defs.items()
-        if 'from' in shape.get('properties', {}) and 'via' not in shape['properties']
-    } == operands
-    trigger = defs['TriggerAmount']['properties']
-    assert trigger['from']['const'] == 'trigger'
-    assert set(trigger['property']['enum']) == {'amount', 'mana-spent'}
+
+    # Inspect the permitted pairs, independent of generic class names in $defs.
+    def domain(field):
+        if 'anyOf' in field:
+            (field,) = field['anyOf']
+        if '$ref' in field:
+            return field['$ref'].split('/')[-1]
+        return tuple(field['enum']) if 'enum' in field else field['const']
+
+    values = {}
+    for name, definition in defs.items():
+        fields = definition.get('properties', {})
+        if 'from' not in fields or 'via' in fields or name in operands:
+            continue
+        assert set(fields) in ({'from', 'property'}, {'from', 'property', 'plus'})
+        key = (domain(fields['from']), domain(fields['property']), 'plus' in fields)
+        assert key not in values
+        values[key] = name
+    (power,) = [k for k in values if k[1] == 'power']
+    assert set(values) == {
+        ('trigger', 'amount', False),
+        ('trigger', ('amount', 'mana-spent'), False),
+        ('SelectionName', 'count', False),
+        power,
+        *(('announcement', 'X', plus) for plus in (True, False)),
+        *((('announcement', 'result', 'payment'), 'ScalarName', plus) for plus in (True, False)),
+    }
 
     def sites(node):
         # Follow only inline alternatives. The referenced definition has
@@ -203,7 +218,6 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         'first': attached,
         'second': attached,
         'same_as': attached,
-        'power_of': attached,
         'binding': either,
         'returned': direct,
         'grant': direct,
@@ -221,7 +235,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         'participant': either,
     }
     by_owner = {
-        'members': {'CollectionSize': direct},
+        'from': {values[power]: attached},
         'owner': {'LibraryCount': {'controller-before-move'}},
         'copy': {'SpellCopy': direct, 'CreatureCopy': attached},
         'original': {'SpellCopy': direct, 'CreatureCopy': attached},

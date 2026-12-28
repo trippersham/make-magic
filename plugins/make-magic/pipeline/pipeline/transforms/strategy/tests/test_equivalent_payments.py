@@ -22,7 +22,7 @@ def direct(monkeypatch):
 
 def variable(*, fragment='t:artifact', mana='{R}', clause='Sacrifice X artifacts', copies=1, conditions=(), **fields):
     cost = Cost(mana=mana, sacrifice=fragment)
-    rule = {'kind': 'activation-sacrifice-count', 'clause': clause, 'amount': {'from': 'X', 'at': 'announcement'}}
+    rule = {'kind': 'activation-sacrifice-count', 'clause': clause, 'amount': {'from': 'announcement', 'property': 'X'}}
     annotation = dict(RESULT, provision=rule) | fields
     action = dict(ACT, conditions=list(conditions), cost=cost.model_dump(), effects=[DRAW, *([annotation] * copies)])
     return deck((card('Device', 'Artifact', '{R}, Sacrifice X artifacts: Draw a card.'), packet(action)))

@@ -23,7 +23,7 @@ def test_if_possible_unknown_candidate_cannot_prove_empty(monkeypatch):
 
 def test_earlier_participant_is_not_a_numeric_result_supplier(monkeypatch):
     first = named('first')
-    second = named('second', count={'kind': 'exact', 'amount': {'from': 'first', 'at': 'result'}})
+    second = named('second', count={'kind': 'exact', 'amount': {'from': 'result', 'property': 'first'}})
     doc = packet(dict(SPELL, targets=[first, second], effects=[dict(RESULT, event='untap', subject=ref('second'))]))
     raw = compile_abilities(
         doc, ['Choose a creature. Untap a number of creatures equal to that number.'], source_name='Choice'

@@ -90,7 +90,7 @@ def fresh(record: CardRecord, data: dict) -> bool:
 
 def ability_prompt(data: dict[str, Any]) -> str:
     """Supply grounding separately from the provider-enforced response shape."""
-    from pipeline.transforms.strategy.ability_participants import Object
+    from pipeline.transforms.strategy.ability_participants import BoundedCount, Object
     from pipeline.transforms.strategy.provision_meld import Meld
 
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
@@ -103,6 +103,16 @@ def ability_prompt(data: dict[str, Any]) -> str:
     ):
         rules = rules.replace('{{' + marker + '}}', inspect.getdoc(model) or '')
     # Render from the fields so example keys retain their intended order in the prompt.
+    for marker, info in (
+        ('damage_source', ability_events.DamageMatch.model_fields['guards']),
+        ('bounds', BoundedCount.model_fields['amount']),
+        ('quantity', ability_events.CountedResult.model_fields['quantity']),
+        ('population', ability_events.TokenResult.model_fields['quantity']),
+        ('power', ability_events.DamageResult.model_fields['amount']),
+    ):
+        assert info.examples and info.description
+        examples = ' '.join(json.dumps(example, separators=(',', ':')) for example in info.examples)
+        rules = rules.replace('{{' + marker + '}}', f'{info.description} {examples}')
     cost_examples = ability_contract.Cost.model_config.get('json_schema_extra')
     dispositions = ability_events.PendingReplacement.model_fields['disposition'].examples
     assert isinstance(cost_examples, dict) and dispositions

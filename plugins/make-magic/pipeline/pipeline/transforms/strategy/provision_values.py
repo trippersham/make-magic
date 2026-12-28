@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import Field
 
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy import cel_predicates as cel
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 
 if TYPE_CHECKING:
@@ -27,19 +28,12 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 
-class AnnouncedValue(p.Closed):
-    """X belongs to this declaration's announcement, never an earlier result."""
-
-    origin: Literal['X'] = Field(alias='from')
-    at: Literal['announcement']
-
-
 class SacrificeValue(p.Closed):
     """The exact count supplements the owning cost's sacrifice selector."""
 
     kind: Literal['activation-sacrifice-count']
     clause: p.Text
-    amount: AnnouncedValue
+    amount: p.Announcement = Field(description='Use X as announced for this action, even if fewer results succeed.')
 
 
 class StatValue(p.Closed):
@@ -47,7 +41,7 @@ class StatValue(p.Closed):
 
     kind: Literal['signed-stat-value']
     clause: p.Text
-    amount: AnnouncedValue
+    amount: p.Announcement = Field(description='Use X as announced for this action, even if fewer results succeed.')
     result_index: Annotated[int, Field(ge=0)]
     power: Literal[-1, 1]
     toughness: Literal[-1, 1]
@@ -59,7 +53,7 @@ class QuantityValue(p.Closed):
 
     kind: Literal['event-quantity']
     clause: p.Text
-    amount: AnnouncedValue
+    amount: p.Announcement = Field(description='Use X as announced for this action, even if fewer results succeed.')
     result_index: Annotated[int, Field(ge=0)]
 
 
@@ -143,12 +137,12 @@ def price_citations(ability: ac.ActivatedAbility, price: str) -> tuple[str, ...]
 
 
 def signed_amount(amount: int | None, sign: Literal[-1, 1]) -> int | None:
-    """Preserve unknown X, zero and arbitrary nonnegative announcement values."""
+    """Keep zero and an unavailable announcement distinct. An unchanged quantity needs no arithmetic."""
     if amount is not None and (type(amount) is not int or amount < 0):
         raise ValueError('Announced X must be a nonnegative integer')
     if type(sign) is not int or sign not in (-1, 1):
         raise ValueError('A signed scalar needs a unit sign')
-    return None if amount is None else sign * amount
+    return amount if amount is None or sign == 1 else cel.scale(amount, sign)
 
 
 @dataclass(frozen=True, slots=True)

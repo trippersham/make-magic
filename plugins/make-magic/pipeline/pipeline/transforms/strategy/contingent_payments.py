@@ -168,7 +168,7 @@ def cites_quantity(effect: ev.CountedResult, text: str, *, third_person: bool = 
         if effect.event != 'draw-a-card' or n.kind != 'up-to' or not isinstance(n.amount, int):
             return False
         return any(cards_match(match[1], n.amount, '') for match in re.finditer(r'\bdraws? up to (\w+ cards?)\b', text))
-    if isinstance(n, ev.PowerOf):
+    if ev.is_power(n):
         return effect.event == 'lifegain' and 'life' in text and 'power' in text
     if not isinstance(n, int):
         return False

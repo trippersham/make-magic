@@ -88,13 +88,14 @@ def evaluate(
         and edge.trigger
         and edge.output
         and edge.result_index is not None
-        and isinstance(effect, (ev.DamageResult, ev.PlacementResult))
+        and isinstance(effect, (ev.DamageResult, ev.PlacementResult, ev.CountedResult, ev.TokenResult))
     ):
         raise ValueError('Expected a result with a trigger quantity')
     valid, amount = _supply(edge, incoming, actor) if incoming else (None, None)
     recipient = result.facts.get('object')
     checks = [
         valid,
+        result.producer_key in (None, edge.key),
         result.trigger is incoming if incoming and result.trigger else None,
         result.action == edge.source_id if result.action else None,
         result.cause == edge.source_id if result.cause else True,
@@ -107,18 +108,27 @@ def evaluate(
     uses: dict[tuple[int, str], tuple[str, ...]] = {}
     if isinstance(effect, ev.DamageResult):
         role, subject = 'recipient', effect.recipient
-        proposed = result.facts.get('amount')
         dealer = result.facts.get('dealer')
         checks.append(_identity(dealer))
         if edge.dealer_from and isinstance(dealer, str):
             uses[edge.result_index, 'source'] = (dealer,)
     else:
         role, subject = 'subject', effect.subject
-        proposed = result.facts.get('quantity')
-    if proposed is not None:
-        checks.append(type(proposed) is int and compare_values('eq', proposed, amount))
-    if isinstance(subject, p.Ref) and subject.origin == 'trigger':
+    # Both fields may cross the pending Event boundary. Neither may
+    # contradict the other or fill a missing quantity on the supplier.
+    for field in ('amount', 'quantity'):
+        proposed = result.facts.get(field)
+        if proposed is not None:
+            checks.append(type(proposed) is int and compare_values('eq', proposed, amount, strict=True))
+    if isinstance(subject, p.Player):
+        if actor is not None and isinstance(recipient, str):
+            checks.append(_side(subject.player, recipient, actor))
+    elif isinstance(subject, p.Ref) and subject.origin == 'trigger':
         checks.append(compare_values('eq', recipient, incoming.facts.get('object') if incoming else None))
+    elif isinstance(subject, p.Ref) and subject.origin == 'you':
+        checks.append(compare_values('eq', result.facts.get('actor'), 'you'))
+        if actor is not None:
+            checks.append(compare_values('eq', recipient, actor))
     elif isinstance(subject, p.Ref) and subject.origin == 'self':
         checks.append(compare_values('eq', recipient, edge.object_id))
     elif isinstance(subject, p.Ref) and isinstance(recipient, str):

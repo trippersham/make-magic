@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy import cel_predicates as cel
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.cel_predicates import compare_values, covers, disjoint, if_possible, number
 from pipeline.transforms.strategy.cel_predicates import conjunction as _all
@@ -168,10 +169,10 @@ def _eligible(
 
 
 def _scalar(amount: p.CountOperand, scalars: Mapping[tuple[str, str], int]) -> int | None:
-    value = amount if isinstance(amount, int) else scalars.get((amount.at, amount.origin))
+    value = amount if isinstance(amount, int) else scalars.get((amount.origin, amount.property))
     if type(value) is not int or value < 0:
         return None
-    return value + amount.plus if isinstance(amount, p.AddedCountReference) else value
+    return cel.adjust(value, amount.plus) if isinstance(amount, p.Offset) else value
 
 
 def _count(
@@ -703,9 +704,14 @@ def population_value(
     selected = tuple(m for m in pool.members if _eligible(graph, edge, slot.eligible, m, {}, actor, None) is True)
     checked = graph.participants(edge, {slot.id: selected}, pools={slot.id: pool}, actor=actor)
     members = tuple(m.identity for m in selected if m.identity)
-    amount = len(members) if checked.participants[slot.id] is True else None
+    amount = cel.population_size(members) if checked.participants[slot.id] is True else None
     if isinstance(result, ev.StatChangeResult) and amount is not None:
         return PopulationValue(
-            edge, population, members, amount, amount * result.delta.power, amount * result.delta.toughness
+            edge,
+            population,
+            members,
+            amount,
+            cel.scale(amount, result.delta.power),
+            cel.scale(amount, result.delta.toughness),
         )
     return PopulationValue(edge, population, members, amount)

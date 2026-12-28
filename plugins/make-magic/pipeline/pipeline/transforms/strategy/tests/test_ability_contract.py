@@ -275,7 +275,9 @@ def test_rebuke_preserves_distinct_targets_and_power_reference():
     target = dict(SELECT, eligible=creature)
     other = dict(target, id='target_2', eligible=dict(creature, controller='opponent'), distinct_from=['target_1'])
     recipient = dict(REF, **{'from': 'target_2'})
-    hit = dict(OUTCOME, event='damage-dealt', source=REF, recipient=recipient, amount={'power_of': REF})
+    hit = dict(
+        OUTCOME, event='damage-dealt', source=REF, recipient=recipient, amount={'from': REF, 'property': 'power'}
+    )
     doc = dict(EMPTY, abilities=[dict(SPELL, effects=[hit], targets=[target, other])])
     accepted(doc)
     for bad in ({'kind': 'player', 'player': 'you', 'guards': []}, {'from': 'target_1'}, dict(REF, role='wrong')):

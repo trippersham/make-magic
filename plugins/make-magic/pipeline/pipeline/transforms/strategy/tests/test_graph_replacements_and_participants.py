@@ -91,7 +91,7 @@ def test_modifier_belongs_to_the_producers_occurrence_and_never_supplies_an_even
 
 
 def test_exact_count_is_an_assignment_constraint_and_never_implies_targeting():
-    amount = {'from': 'X', 'at': 'announcement'}
+    amount = {'from': 'announcement', 'property': 'X'}
     slot = named(count={'kind': 'exact', 'amount': amount})
     result = dict(RESULT, event='untap', subject=ref('chosen'))
     source = card('Many', 'Instant', 'Choose X creatures. Untap them.')

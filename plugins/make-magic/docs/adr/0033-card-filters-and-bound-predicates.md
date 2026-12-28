@@ -9,8 +9,8 @@
 
 Inference names the Participants and their restrictions. The graph finds the
 evidence for those names. Use the local Scryfall dialects to classify cards
-and the Common Expression Language (CEL) to test supported relationships
-between supplied values. The application owns the CEL programs. This supersedes the earlier choice
+and the Common Expression Language (CEL) to calculate supported quantities
+and test relationships between supplied values. The application owns the CEL programs. This supersedes the earlier choice
 to implement these supported predicates entirely in Python.
 
 Suppose an ability chooses one Dwarf and attaches any number of Equipment
@@ -27,7 +27,7 @@ filter more precise cannot establish which occurrence was chosen.
 | Which cards carry a CardAttribute? | [Catalog query](../../pipeline/pipeline/transforms/strategy/query.py) | Printed card data, including exact tags with their ancestors. |
 | Does this subject qualify? | [Event fragment](../../pipeline/pipeline/transforms/strategy/fragments.py) | One effective subject and face at the required snapshot. For example, `t:desert` on the entering land. |
 | Which objects or players are we comparing? | [Participant declarations](../../pipeline/pipeline/transforms/strategy/ability_participants.py) and [assignments](../../pipeline/pipeline/transforms/strategy/participant_assignments.py) | Named roles, selections, groups, controller, occurrence, supplying action and evidence completeness. |
-| Do their supplied values satisfy this relationship? | [Typed guards](../../pipeline/pipeline/transforms/strategy/typed_guards.py) and [CEL predicates](../../pipeline/pipeline/transforms/strategy/cel_predicates.py) | Supported comparisons, Boolean combinations, membership, coverage and exclusion. |
+| Do their supplied values satisfy this relationship? | [Typed guards](../../pipeline/pipeline/transforms/strategy/typed_guards.py) and [CEL predicates](../../pipeline/pipeline/transforms/strategy/cel_predicates.py) | Supported arithmetic, comparisons, Boolean combinations, membership, coverage and exclusion. |
 | How can that evidence arise? | Native graph traversal and shared mechanical rules | Source checks, joins, costs, grants, replacements, ordered selection and provenance. |
 
 The catalog and fragment grammars each have a bounded vocabulary. An empty
@@ -42,6 +42,29 @@ and targeting independent. For a selection from each player's library,
 establish each owner, prefix and stopping point. A comparison alone cannot
 supply library order. A known witness can establish possibility in a partial
 pool. A conclusion that depends on exhausting that pool needs completeness.
+
+## Calculations on bound evidence
+
+Use the same [typed reference](0032-structured-ability-evidence.md#one-quantity-has-one-supplier)
+wherever an operation needs a value. The consuming Event or selection
+defines its domain. The graph resolves each reference, establishes
+completeness and preserves the occurrence. Pass only the supplied values
+to a program owned by the application. An unchanged value travels directly
+with its evidence.
+
+| Operation | CEL program | Graph prerequisite |
+|---|---|---|
+| Population size | `members.size()` | Complete set of distinct eligible occurrences. |
+| Scale a batch or apply a signed rate | `amount * rate` | One bound amount and the printed factor. |
+| Change a limit or reduce a batch | `amount + delta < 0 ? 0 : amount + delta` | Printed offset or applicable modifier on the proposed occurrence. |
+
+Compile each program with typed inputs and check its return type.
+Identifiers travel as data. CEL cannot choose a supplier, search cards,
+complete a pool, select a modifier or issue a receipt. Missing evidence
+withholds the dependent calculation. A known empty pool yields zero.
+Signed integer arithmetic outside the runtime's 64-bit domain raises
+an error. Never round through a double. Direct reads and comparisons
+preserve wider exact integers. See the [adversarial controls](../../pipeline/pipeline/transforms/strategy/tests/test_bound_values.py).
 
 ## Why this boundary
 

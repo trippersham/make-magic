@@ -164,15 +164,11 @@ class Ability:
         return self.declaration.effects[self.result_index]
 
     @property
-    def trigger_amount(self) -> ability_events.TriggerAmount | None:
+    def trigger_amount(self) -> ability_events.Incoming | None:
         """Keep the symbolic read on its own result, independent of a known number."""
         from pipeline.transforms.strategy import ability_events as ev
 
-        result = self.printed_result
-        if not self.output or not isinstance(result, (ev.DamageResult, ev.PlacementResult)):
-            return None
-        value = result.amount if isinstance(result, ev.DamageResult) else result.quantity
-        return value if result.event == self.output.event and isinstance(value, ev.TriggerAmount) else None
+        return ev.incoming_value(self.printed_result, event=self.output.event) if self.output else None
 
     @property
     def optional(self) -> bool | None:

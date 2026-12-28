@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy.ability_compiler import validate_citations
 from pipeline.transforms.strategy.ability_contract import Extraction
-from pipeline.transforms.strategy.ability_migration import migrate_outcomes, migrate_restrictions
+from pipeline.transforms.strategy.ability_migration import migrate_outcomes, migrate_restrictions, migrate_values
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.benchmark_contract import Claims, dependency, project, score
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
@@ -129,7 +129,7 @@ def graphs(case: Case) -> Iterator[CompiledGraph]:
         else:
             payload = decode_document(case.reply.encode())
             if case.legacy_version == 'pre-v25':
-                payload = migrate_outcomes(payload)
+                payload = migrate_values(migrate_outcomes(payload))
             packet = Extraction.model_validate(payload)
         if case.legacy_version is not None:
             packet = migrate_restrictions(packet, source['lines'])

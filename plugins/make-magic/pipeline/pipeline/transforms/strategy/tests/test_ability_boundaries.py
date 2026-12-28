@@ -97,7 +97,9 @@ def test_a_life_quantity_can_be_the_sources_power_without_choosing_a_value():
     source = card('Muse', 'Creature', 'Whenever this creature attacks, you gain life equal to its power.')
 
     def read(subject):
-        effect = dict(RESULT, event='lifegain', subject=ref('you'), quantity={'power_of': ref(subject)})
+        effect = dict(
+            RESULT, event='lifegain', subject=ref('you'), quantity={'from': ref(subject), 'property': 'power'}
+        )
         return graph(
             (source, packet(dict(TRIGGER, triggers=[trigger('creature-attacks', subject='self')], effects=[effect])))
         )
@@ -106,7 +108,7 @@ def test_a_life_quantity_can_be_the_sources_power_without_choosing_a_value():
     assert not good.incomplete
     (ability,) = good.abilities
     assert ability.output and ability.output.event == 'lifegain' and ability.quantity is None
-    assert ability.printed_result and ability.printed_result.model_dump()['quantity']['power_of']['from'] == 'self'
+    assert ability.printed_result and ability.printed_result.model_dump()['quantity']['from']['from'] == 'self'
     assert not read('lost').abilities
 
 

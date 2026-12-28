@@ -30,7 +30,7 @@ def benefit(slot='body', power='body', **extra):
         RESULT,
         event='lifegain',
         subject=ref(slot, via='controller-before-move'),
-        quantity={'power_of': ref(power)},
+        quantity={'from': ref(power), 'property': 'power'},
         **extra,
     )
 

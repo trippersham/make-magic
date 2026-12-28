@@ -102,3 +102,22 @@ def test_provider_guard_example_requires_the_correct_trigger_snapshot():
     assert not check.is_valid(bad)
     with pytest.raises(ValidationError):
         Guard.model_validate(bad)
+
+
+def test_damage_guard_guidance_binds_the_controller_of_the_dealing_participant():
+    from pipeline.transforms.strategy.ability_resolution import _damage_guard
+
+    info = ev.DamageMatch.model_fields['guards']
+    assert info.examples and info.description
+    (guards,) = info.examples
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    assert info.description in prompt
+    assert json.dumps(guards, separators=(',', ':')) in prompt
+    (example,) = guards
+    rule = _damage_guard(Guard.model_validate(example).as_guard())
+    # A different source can instruct the creature to deal damage.
+    facts = {'actor': 'you', 'source_controller': 'opponent', 'dealer_controller': 'you', 'dealer': 'a'}
+    assert rule.check(facts, {}) is True
+    assert rule.check(dict(facts, dealer_controller='opponent'), {}) is False
+    del facts['dealer_controller']
+    assert rule.check(facts, {}) is None

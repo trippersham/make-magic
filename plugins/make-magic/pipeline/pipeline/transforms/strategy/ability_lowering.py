@@ -362,7 +362,7 @@ def _found_controller(actor: str, guards: list[Guard], text: str) -> str:
     return actor
 
 
-def _trigger_amount(scope: Scope, value: ev.TriggerAmount) -> None:
+def _trigger_amount(scope: Scope, value: ev.Incoming) -> None:
     """Resolve the supplier in each alternative before admitting the dependent output."""
     if value.property == 'amount':
         source = p.DirectRef.model_validate({'from': value.origin, 'role': 'source', 'via': None})
@@ -706,6 +706,9 @@ def lower(
     fields: dict[str, Any]
     origins: tuple[str, ...] = ()
     dealer: tuple[str, ...] = ()
+    incoming = ev.incoming_value(value)
+    if incoming:
+        _trigger_amount(scope, incoming)
     if isinstance(value, ev.TokenResult):
         if value.rule and (definition := definitions().get(value.rule)) and definition.selection:
             # A selection copies the eligible token on the chosen route.
@@ -875,13 +878,11 @@ def lower(
         if event == 'discover':
             extra['quantity'] = discover_limit(text)
         if isinstance(value, ev.DamageResult):
-            if isinstance(value.amount, ev.PowerOf):
-                if value.amount.power_of != value.source:
+            if ev.is_power(value.amount):
+                if value.amount.origin != value.source:
                     raise ValueError('Power reference requires a separate source assignment')
-                scope.single(value.amount.power_of, {'object'})
-            elif isinstance(value.amount, ev.TriggerAmount):
-                _trigger_amount(scope, value.amount)
-            else:
+                scope.single(value.amount.origin, {'object'})
+            elif not incoming:
                 fields['amount'] = value.amount
         if isinstance(value, ev.GrantResult):
             if (
@@ -915,15 +916,14 @@ def lower(
                 raise ValueError('Separate counter placer needs its own assignment')
             if value.counter_kind and event == 'counter-placed':
                 guards.append(Guard(bind={'counter_kind': value.counter_kind}))
-            if isinstance(value.quantity, ev.TriggerAmount):
+            if incoming:
                 if event != 'counter-placed':
                     raise ValueError('Only a placement can use a trigger quantity')
-                _trigger_amount(scope, value.quantity)
             elif event in ('counter-placed', 'counter-modified'):
                 extra['quantity'] = value.quantity
         if isinstance(value, ev.ManaResult):
             extra.update(symbol=value.symbol, spell_filter=value.spell_filter or '', quantity=value.quantity)
-        if isinstance(value, (ev.CountedResult, ev.DiscardResult)):
+        if isinstance(value, (ev.CountedResult, ev.DiscardResult)) and not incoming:
             from pipeline.transforms.strategy.contingent_payments import cites_quantity
 
             if isinstance(value.quantity, p.BoundedCount):
@@ -935,10 +935,10 @@ def lower(
                     raise ValueError('Missing evidence for the linked quantity')
                 if isinstance(value.quantity, int) and event != 'scry':
                     extra['quantity'] = value.quantity
-            elif isinstance(value.quantity, ev.PowerOf):
+            elif ev.is_power(value.quantity):
                 # The result retains its symbolic quantity on the declaration.
                 # Selecting a different permanent needs its own witness.
-                ref = value.quantity.power_of
+                ref = value.quantity.origin
                 if ref.origin != 'self' or ref.via or ref.role not in (None, 'subject'):
                     raise ValueError('Quantity requires a linked power assignment')
                 scope.single(ref, {'object'})

@@ -93,8 +93,8 @@ sibling. Never omit a restriction to make an operation representable.
 {{selection_examples}}
   Use exact for required counts, up-to for an upper limit, any for any
   number including zero, each for all, if-possible for a required choice
-  when available. Use {"from":"X","at":"announcement"} for the declared
-  X amount. Use total-mana-value for a shared limit across the chosen group.
+  when available. {{bounds}}
+  Use total-mana-value for a shared limit across the chosen group.
   For additional selections use a named payment count and plus for a printed
   offset. Counts do not assert how many objects actually change zones.
   Set group_by only when the count applies separately per owner
@@ -168,6 +168,7 @@ sibling. Never omit a restriction to make an operation representable.
   source guard. When observing a damage source instead, use role source.
   If the victim must be a player, include a recipient guard binding kind
   equal to player. Keep the spell causing damage separate from the dealer.
+  {{damage_source}}
   A copy trigger can share a spell type filter with a cast trigger. Never
   infer an original's identity from the identity of its copy.
 - Discard selects a card in hand. Graveyard is its implicit destination.
@@ -196,16 +197,15 @@ sibling. Never omit a restriction to make an operation representable.
   keyword command in keyword.clause for enchant and equip. Preserve supported
   standalone combat and timing keywords on each face, including combined lines.
   A grant of that property is a distinct ability-granted operation.
-- When a damage amount or counter quantity comes from the triggering
-  hit use {"from":"trigger","property":"amount"}. For mana actually spent
-  on the triggering cast use {"from":"trigger","property":"mana-spent"}.
-  Preserve the participants. Never substitute mana value or a guessed X.
-- For one token per member of a controlled population, declare one
-  non-targeted collection with count kind each, resolution snapshot and
-  the printed Scryfall filter. Set token quantity to
-  {"members":{"from":"group","role":null,"via":null},"property":"count"}
-  using that declaration's id. Continuous stat changes use delta with
-  signed power and toughness and per set to that collection reference
+- {{quantity}}
+  Use the same incoming property for each consequence supplied by that
+  occurrence. For prevention read the amount actually prevented. Keep
+  announced X distinct from mana spent, costs paid and effects resolved.
+- {{power}}
+- For one token per member, declare a non-targeted collection with count
+  kind each, resolution snapshot and the printed Scryfall filter.
+  {{population}}
+  For continuous stat changes, use the same count reference in delta.per
   or null for fixed changes. Base setters are different. Put an intrinsic
   token modifier and its selection on the token's own static ability.
 - A new token has no origin. Use a token subject with token true, null zone

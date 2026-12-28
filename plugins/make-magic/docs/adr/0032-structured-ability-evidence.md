@@ -215,6 +215,27 @@ use an announced X, link them to the same announcement. For a derived
 amount, identify the exact supplying occurrence. Equal values from two
 actions cannot establish shared identity.
 
+Declare a value with `ValueRef[Supplier, Property]`. Each consuming field
+restricts the pair in the generated schema. Keep the role and relationship
+inside `from` when the supplier is an object. A named count refers to a
+selection on the same route. Keep exact, up to and each on the selection,
+since the same number can have different consequences.
+
+| Printed meaning | Reference | Evidence required |
+|---|---|---|
+| That much damage, or that many cards after prevention | `{"from":"trigger","property":"amount"}` | The matched damage or prevention receipt. |
+| Mana spent to cast that spell | `{"from":"trigger","property":"mana-spent"}` | Payment on that cast by that caster. |
+| Announced X | `{"from":"announcement","property":"X"}` | The owning action's announcement. |
+| One plus the number paid for | `{"from":"payment","property":"action","plus":1}` | The named payment on this action. |
+| Each creature in the selected group | `{"from":"group","property":"count"}` | Complete eligible membership at the requested snapshot. |
+| This creature's power | `{"from":{"from":"self","role":null,"via":null},"property":"power"}` | The holder and required characteristics. |
+
+One prevention receipt can supply both a draw and a placement. Each
+recipient still needs its own proof. A different occurrence with the same
+value fails. An absent value stays unknown even if the proposal includes
+a plausible total. See the [binding and schema tests](../../pipeline/pipeline/transforms/strategy/tests/test_bound_values.py)
+and [CEL boundary](0033-card-filters-and-bound-predicates.md).
+
 - [Trigger quantities](../../pipeline/pipeline/transforms/strategy/tests/test_trigger_quantities.py)
   can read the damage of the triggering hit or mana spent on the triggering
   cast. An unknown amount leaves the underlying hit or cast available.
@@ -327,6 +348,14 @@ historical default. Keep changes to component identity, amounts,
 counter kinds and trigger restrictions visible in the evidence diff.
 
 ## Migration limits
+
+Extraction version 28 uses the shared value reference. Derivation 44
+can carry an incoming quantity into a counted player result or a token
+creation. On verified historical copies, apply `migrate_values` before
+parsing the current model. Preserve the entire object reference, any
+printed offset and the scope of every payment. Reject a collection with
+an alternative or transformed supplier. Do not migrate fresh responses
+or rewrite stored answers. Replay cannot establish fresh author quality.
 
 Extraction version 27 declares Event costs and pending dispositions.
 Derivation version 43 carries component identity, damage receipts,

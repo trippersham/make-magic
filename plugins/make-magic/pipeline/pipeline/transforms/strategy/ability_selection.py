@@ -28,18 +28,18 @@ from pipeline.transforms.strategy.participant_assignments import (
 from pipeline.transforms.strategy.player_bindings import attack_destination_guard
 
 
-def collection(effect: ev.Effect) -> ev.CollectionSize | None:
+def collection(effect: ev.Effect) -> ev.Population | None:
     """A modifier reads one population for both signed axes."""
     if isinstance(effect, ev.StatChangeResult):
         return effect.delta.per
-    if isinstance(effect, ev.TokenResult) and isinstance(effect.quantity, ev.CollectionSize):
+    if isinstance(effect, ev.TokenResult) and ev.is_population(effect.quantity):
         return effect.quantity
     return None
 
 
-def population_slot(action: ac.Ability, size: ev.CollectionSize) -> p.NamedParticipant:
+def population_slot(action: ac.Ability, size: ev.Population) -> p.NamedParticipant:
     """Reject subsets, alternative suppliers and controller bindings outside this action."""
-    name = size.members.origin
+    name = size.origin
     if isinstance(action, ac.Selecting) and isinstance(name, str):
         for slot in action.targets:
             if (
@@ -60,7 +60,7 @@ def population_slot(action: ac.Ability, size: ev.CollectionSize) -> p.NamedParti
         'A population needs an exhaustive controlled battlefield collection',
         code='population-collection',
         expected=(
-            'members.from must name one local each selection without targeting, grouping or exclusions. '
+            'from must name one local each selection without targeting, grouping or exclusions. '
             'Use one battlefield object filter with controller=you, destination=null and snapshot=resolution '
             'unless the ability is static.'
         ),
@@ -140,7 +140,7 @@ def slot_bounds(slot: p.Declaration) -> tuple[int | None, int | None]:
     return (amount if count.kind == 'exact' else 0), amount
 
 
-def count_references(slot: p.Declaration) -> tuple[p.CountReference, ...]:
+def count_references(slot: p.Declaration) -> tuple[p.NamedValue, ...]:
     """Keep each named bound visible for deterministic source and scope admission."""
     if not isinstance(slot, p.NamedSlot):
         return ()
@@ -152,7 +152,7 @@ def count_references(slot: p.Declaration) -> tuple[p.CountReference, ...]:
         if isinstance(count, p.ManaValueBudget)
         else None
     )
-    return (value,) if isinstance(value, p.CountReference) else ()
+    return () if value is None or isinstance(value, int) else (value,)
 
 
 def selection_slots(

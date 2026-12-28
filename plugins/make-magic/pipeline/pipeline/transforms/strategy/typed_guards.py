@@ -29,13 +29,18 @@ class Closed(BaseModel):
 type ObjectSource = Literal['candidate', 'source', 'listener', 'trigger']
 
 
-class Characteristic(Closed):
+class ValueRef[Supplier, Property](Closed):
+    """One value on a bound supplier. The enclosing field limits the available properties."""
+
+    origin: Supplier = Field(
+        alias='from', description='Which Event, Participant, announcement or payment supplies the value.'
+    )
+    property: Property = Field(description='Read this property on that exact binding. Never write an expression.')
+
+
+class Characteristic(ValueRef[ObjectSource, Literal['mana_value', 'power']]):
     """Read one characteristic from the specified object's own snapshot."""
 
-    origin: ObjectSource = Field(
-        alias='from', description='Choose the candidate, source, listener or triggering object.'
-    )
-    property: Literal['mana_value', 'power'] = Field(description='Numeric characteristic of that object.')
     snapshot: Literal['objects', 'resolution'] = Field(
         description='Use the specified snapshot even if a different snapshot has a known value.'
     )

@@ -1,4 +1,4 @@
-"""Execute relationship predicates with CEL on already bound graph evidence.
+"""Evaluate numerical results and relationship predicates with CEL on already bound graph evidence.
 
 Only module-owned programs compile. Neither a reference name nor an inference
 value can become source code. The adapters protect the wire domains and preserve
@@ -16,11 +16,11 @@ type Operator = Literal['eq', 'ne', 'lt', 'lte', 'gt', 'gte']
 _SYMBOLS = {'eq': '==', 'ne': '!=', 'lt': '<', 'lte': '<=', 'gt': '>', 'gte': '>='}
 
 
-def _compile(source: str, **variables: cel.Type) -> cel.Expression:
+def _compile(source: str, *, result_type: cel.Type = cel.Type.BOOL, **variables: cel.Type) -> cel.Expression:
     """Type-check trusted programs once. A misconfigured program must fail loudly."""
     expression = cel.NewEnv(variables=variables).compile(source)
-    if expression.return_type() != cel.Type.BOOL:
-        raise TypeError(f'Expected a Boolean CEL predicate: {source}')
+    if expression.return_type() != result_type:
+        raise TypeError(f'Expected a CEL result of type {result_type}: {source}')
     return expression
 
 
@@ -30,6 +30,51 @@ def _run(expression: cel.Expression, **facts: object) -> bool:
     if result.type() != cel.Type.BOOL:
         raise ValueError(f'CEL relationship evaluation failed: {result}')
     return result.plain_value() is True
+
+
+# The program text is fixed here. The graph supplies only evidence that it
+# has already bound to one action, selection or occurrence.
+_INT = cel.Type.INT
+_SCALE = _compile('amount * rate', result_type=_INT, amount=_INT, rate=_INT)
+_ADJUST = _compile('amount + delta < 0 ? 0 : amount + delta', result_type=_INT, amount=_INT, delta=_INT)
+_SIZE = _compile('members.size()', result_type=_INT, members=cel.Type.List(cel.Type.STRING))
+
+
+def _integer(program: cel.Expression, **facts: object) -> int:
+    """Keep a failed calculation distinct from zero and from unavailable evidence."""
+    result = program.eval(data=facts)
+    if result.type() != _INT:
+        if 'integer overflow' in str(result):
+            raise OverflowError('CEL integer overflow')
+        raise ValueError(f'CEL quantity evaluation failed: {result}')
+    value = result.plain_value()
+    if type(value) is not int:
+        raise TypeError('Expected an integer CEL value')
+    return value
+
+
+def _operand(value: int) -> int:
+    """Prevent implicit bool conversions and narrowing in the native integer adapter."""
+    if type(value) is not int:
+        raise TypeError('An integer CEL operand is required')
+    if not -(1 << 63) <= value < 1 << 63:
+        raise OverflowError('CEL arithmetic requires signed 64-bit operands')
+    return value
+
+
+def scale(amount: int, rate: int) -> int:
+    """Apply the printed signed rate to a bound count or the multiplier to a batch."""
+    return _integer(_SCALE, amount=_operand(amount), rate=_operand(rate))
+
+
+def adjust(amount: int, delta: int) -> int:
+    """A printed offset changes a selection limit or batch. A reduction stops at zero."""
+    return _integer(_ADJUST, amount=_operand(amount), delta=_operand(delta))
+
+
+def population_size(members: tuple[str, ...]) -> int:
+    """Only the graph can establish that this set is complete and its identities distinct."""
+    return _integer(_SIZE, members=[_key(identity) for identity in members])
 
 
 def number(value: object) -> TypeGuard[int | float]:

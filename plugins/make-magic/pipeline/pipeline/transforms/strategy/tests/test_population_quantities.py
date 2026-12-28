@@ -23,7 +23,7 @@ from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_direct_tokens import direct
 from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
 
-SIZE = {'members': ref('team'), 'property': 'count'}
+SIZE = {'from': 'team', 'property': 'count'}
 STATIC = dict(ACTION, kind='static', modifies=None)
 CHANGE = dict(RESULT, event='power-toughness-changed', subject=ref('self'))
 

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as participants
+from pipeline.transforms.strategy import cel_predicates as cel
 from pipeline.transforms.strategy import corpus_actions
 from pipeline.transforms.strategy.ability_events import (
     EntryCopy,
@@ -421,7 +422,7 @@ def self_copy(
     )
     if (
         value.rule != 'copy'
-        or isinstance(value.quantity, ev.CollectionSize)
+        or ev.is_population(value.quantity)
         or not (new_token or _direct_reference(subject, 'self'))
         or value.definition
         or value.guards
@@ -777,7 +778,7 @@ def apply_modifier(
         return None
     quantity = producer.quantity
     if quantity is not None:
-        quantity *= change.factor
+        quantity = cel.scale(quantity, change.factor)
     return ModifiedOccurrence(producer, replace(producer, quantity=quantity), (*applied, modifier.key))
 
 
@@ -1053,7 +1054,11 @@ def apply_pending(producer: Ability | None, pending: Observation, modifiers: Seq
             amount = current.facts.get('amount')
             if amount is None:
                 return ReplacementOutcome(producer, pending, None, True, applied, 'unknown')
-            n = max(0, amount + change.delta) if isinstance(change, ev.AdjustQuantity) else amount * change.factor
+            n = (
+                cel.adjust(amount, change.delta)
+                if isinstance(change, ev.AdjustQuantity)
+                else cel.scale(amount, change.factor)
+            )
             facts = {**current.facts, 'amount': n}
             if 'quantity' in facts:
                 facts['quantity'] = n

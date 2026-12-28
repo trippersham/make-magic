@@ -4,7 +4,7 @@ The same name can be observed, required or produced. Each position has its
 own evidence. In particular, a prior observation never declares a quantity.
 """
 
-from typing import Literal, Self
+from typing import Literal, Self, TypeGuard
 
 from pydantic import Field, NegativeInt, PositiveInt, model_validator
 
@@ -41,6 +41,7 @@ from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.mana_rules import Symbol
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
+from pipeline.transforms.strategy.typed_guards import ValueRef
 
 # Keep names together when their roles and extra evidence agree. The catalog
 # test checks all three unions against the installed vocabulary without doing
@@ -312,6 +313,23 @@ class DamageMatch(_FlexibleMatch, _Event[Literal['damage-dealt', 'damage-prevent
     event.source_ability with action.source_ability in a typed guard.
     """
 
+    guards: Guards = Field(
+        description=(
+            'For a restriction on who controls the source dealing damage, use source_controller '
+            'on the source slot. The recipient has its own actor. Example for a source you control'
+        ),
+        examples=[
+            [
+                {
+                    'fragment': '',
+                    'bind': [{'fact': 'source_controller', 'op': 'eq', 'value': 'you'}],
+                    'slot': 'source',
+                    'snapshot': 'objects',
+                    'mv_above': None,
+                }
+            ]
+        ],
+    )
     amount: Line | None = Field(
         description='Exact damage dealt or actually prevented. Use null for any positive amount.',
         examples=[None, 2],
@@ -427,19 +445,20 @@ class Outcome(_OutcomeFields):
     )
 
 
-class TriggerAmount(Closed):
-    """A property of the incoming occurrence on this route."""
+# The schema constrains the property at each use. The graph checks that
+# the referenced hit, payment, collection or object exists on this route.
+Incoming = ValueRef[Literal['trigger'], Literal['amount', 'mana-spent']]
+Power = ValueRef[ObjectRef, Literal['power']]
+type SelectionName = ResultName
+Population = ValueRef[SelectionName, Literal['count']]
 
-    origin: Literal['trigger'] = Field(alias='from', description='Use the incoming Event on this route.')
-    property: Literal['amount', 'mana-spent'] = Field(
-        description='Read damage from that hit or mana actually spent on that cast.'
-    )
+
+def is_power(value: object) -> TypeGuard[Power]:
+    return isinstance(value, ValueRef) and value.property == 'power' and isinstance(value.origin, Ref)
 
 
-class PowerOf(Closed):
-    """Keep a variable amount linked to the object supplying it."""
-
-    power_of: ObjectRef = Field(description='Object whose power sets the amount.')
+def is_population(value: object) -> TypeGuard[Population]:
+    return isinstance(value, ValueRef) and value.property == 'count' and isinstance(value.origin, str)
 
 
 class InheritedGrant(Closed):
@@ -454,19 +473,12 @@ class ObjectResult(Outcome, _Event[Literal[ObjectEvent, Return]]):
     subject: Object | ObjectRef = Field(description='Affected object or reference to the same object.')
 
 
-class CollectionSize(Closed):
-    """Read the whole eligible population from one named Participant."""
-
-    members: DirectRef
-    property: Literal['count']
-
-
 class StatDelta(Closed):
     """Signed changes, optionally per member. Neither axis sets base characteristics."""
 
     power: int
     toughness: int
-    per: CollectionSize | None
+    per: Population | None
 
 
 class StatChangeResult(Outcome, _Event[Literal['power-toughness-changed']]):
@@ -496,8 +508,9 @@ class CountedResult(Outcome, _Event[CountedEvent]):
     """Preserve the operation when its magnitude is unknown."""
 
     subject: Player | PlayerRef = Field(description='Player drawing, gaining, losing or handling cards.')
-    quantity: Line | PowerOf | BoundedCount | None = Field(
-        description='Printed amount, bound or supplier. Cite unresolved amounts in conditions and use null.'
+    quantity: Line | Power | Incoming | BoundedCount | None = Field(
+        description='Use the trigger amount for “that many” or “that much”. Use null when unknown.',
+        examples=[2, {'from': 'trigger', 'property': 'amount'}, {'from': 'trigger', 'property': 'mana-spent'}],
     )
 
 
@@ -509,7 +522,7 @@ class DiscardResult(Outcome, _Event[Literal['discard']]):
     """Identify the discarded cards independently of who ordered the discard."""
 
     subject: DiscardObject | DirectRef = Field(description='Card in hand or reference to that selection.')
-    quantity: Line | PowerOf | None = Field(description='Number to discard, or null for an unresolved count.')
+    quantity: Line | Power | None = Field(description='Number to discard, or null for an unresolved count.')
 
 
 class SpellResult(Outcome, _Event[SpellEvent]):
@@ -632,7 +645,10 @@ class TokenResult(Outcome, _Event[Literal['token-created']]):
     subject: Object | LinkedToken | ObjectRef = Field(description='New token or the referenced template for a copy.')
     rule: RuleId | None
     definition: ResultName | None = Field(description='Name of a custom token definition, if used.')
-    quantity: Line | CollectionSize | None = Field(description='Fixed count, population size or null if unresolved.')
+    quantity: Line | Population | Incoming | None = Field(
+        description='Fixed quantity, triggering amount or size of a named exhaustive selection.',
+        examples=[{'from': 'group', 'property': 'count'}],
+    )
     tapped: bool | None
 
 
@@ -668,7 +684,7 @@ class PlacementResult(Outcome, _Event[Placement]):
 
     subject: Object | Player | Ref = Field(description='Object or player whose counters change.')
     counter_kind: Text | None = Field(description='Printed kind of counter.')
-    quantity: Line | TriggerAmount | None = Field(description='Number of counters or the supplying trigger amount.')
+    quantity: Line | Incoming | None = Field(description='Number of counters or the supplying trigger amount.')
     placer: Player | PlayerRef | None = Field(description='Player placing counters, or null for the default actor.')
 
 
@@ -690,7 +706,7 @@ class CombatDamageResult(Outcome, _Event[Literal['combat-damage-dealt']]):
     """Use only when the damage is combat damage."""
 
     recipient: Object | Player | Ref = Field(description='Object or player dealt damage.')
-    amount: Line | PowerOf | None = Field(description='Damage from this hit, or null if unresolved.')
+    amount: Line | Power | None = Field(description='Damage from this hit, or null if unresolved.')
     source: Object | ObjectRef = Field(description='Participant dealing this damage.')
 
 
@@ -698,7 +714,10 @@ class DamageResult(Outcome, _Event[Literal['damage-dealt']]):
     """Identify the dealer separately from the ability causing the damage."""
 
     recipient: Object | Player | Ref = Field(description='Object or player dealt damage.')
-    amount: Line | PowerOf | TriggerAmount | None = Field(description='Damage from this hit, or null if unresolved.')
+    amount: Line | Power | Incoming | None = Field(
+        description='Name the object supplying power or read the amount or mana spent from the trigger.',
+        examples=[{'from': {'from': 'self', 'role': None, 'via': None}, 'property': 'power'}],
+    )
     source: Object | Spell | ObjectRef = Field(description='Participant dealing this damage.')
 
 
@@ -922,7 +941,7 @@ class ReplacementPlacement(Outcome, _Event[Literal['counter-placed']]):
     conditions: list[Text] = Field(max_length=0, description='The pending rule already supplies the scope.')
     subject: MatchedRecipient = Field(description='The original damage recipient, even across a change of Event.')
     counter_kind: Text = Field(description='Printed kind of counter.')
-    quantity: TriggerAmount = Field(description='Read amount from the incoming trigger.')
+    quantity: ValueRef[Literal['trigger'], Literal['amount']] = Field(description='Amount on this damage occurrence.')
     placer: Player = Field(description='The player instructed to put the counters. Use you with no guards.')
 
 
@@ -1030,3 +1049,21 @@ class ProvisionResult(_NonEvent):
 type Effect = (
     EventResult | StaticProperty | ResponseOnly | KeywordEffect | MissingResult | ReplacementResult | ProvisionResult
 )
+
+
+def _is_trigger_read(value: object) -> TypeGuard[Incoming]:
+    return isinstance(value, ValueRef) and value.origin == 'trigger' and value.property in ('amount', 'mana-spent')
+
+
+def incoming_value(result: Effect | None, *, event: str | None = None) -> Incoming | None:
+    """Read the same symbolic dependency during admission and graph traversal."""
+    if isinstance(result, DamageResult):
+        value = result.amount
+    elif isinstance(result, (PlacementResult, CountedResult, TokenResult)):
+        value = result.quantity
+    else:
+        return None
+    # Expanded consequences must not inherit a different Event's amount.
+    if event is not None and event != result.event:
+        return None
+    return value if _is_trigger_read(value) else None
