@@ -57,8 +57,9 @@ identity of each ability even if two outputs produce the same Event.
 Use complete public fixtures and adverse controls. For a positive, remove
 a required supplier, change an eligibility restriction, then restore the
 original evidence. An unrelated witness must never rescue the changed
-assignment. Keep Basic and Linked as historical comparisons. Neither
-projection alone establishes an executable relationship.
+assignment. Basic and Linked can help locate missing evidence. They omit
+some restrictions and can count different representations of a mechanic
+as different facts. Neither projection certifies a whole card.
 
 ## Participant evidence
 
@@ -306,9 +307,15 @@ earlier path or relying on the results for Strategy work.
 ## Development baseline and review
 
 Use the direct builder for new extraction work. Version 26 supplies the
-declarations and derivation 42 binds them. Keep the prior release's
-mechanical expectations as regression tests. Freeze its replies and
-labels so that a new author cannot change its own comparison.
+declarations and derivation 42 binds them. Retire the comparison with
+PR #192. Keep its results in the archive. Exclude that comparison from
+new evaluation runs, optimization targets and release decisions.
+
+Check each extraction against independently reviewed whole-card references.
+Test the graph separately with executable interactions and exclusions.
+Preserve verified mechanics as regression tests. Use the broader corpus
+to check delivery, stability and transfer to unfamiliar cards. Verify a
+suspected loss against the card source and the affected interaction.
 
 The runtime still defaults to the reader. Keep testing both paths on the
 same saved inputs, including historical records without a declaration.
