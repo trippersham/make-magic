@@ -179,7 +179,7 @@ def counter_goal(ability: Ability) -> RequiredEvent | None:
             subject='self',
             actor='either',
             fragment='',
-            guards=[Guard(bind={'counter_kind': kind})],
+            guards=[Guard.equals('counter_kind', kind)],
         ),
     )
 

@@ -13,7 +13,7 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import Scope, Supply
-from pipeline.transforms.strategy.attachment_roles import attached_role, binding
+from pipeline.transforms.strategy.attachment_roles import attached_role
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
@@ -237,11 +237,11 @@ def resolve_trigger(
     if ref.via in ('equipped', 'enchanted'):
         expected = 'dealer' if entry.role == 'source' else 'object'
         if creator or not port or attached_role(port) != expected:
-            witness = binding(port, 'attached_to') if port else None
+            witness = attached_role(port) if port else None
             raise RuleViolation(
                 'Missing attachment witness on the observed participant',
                 code='attachment-witness',
-                expected=f'created_by=null and same_as.via={ref.via!r} must resolve to attached_to=${expected}.',
+                expected=f'created_by=null and same_as.via={ref.via!r} requires event.attached_to == event.{expected}.',
                 observed=(
                     f'role={entry.role!r}, created_by.from={creator.origin if creator else None!r}, '
                     f'match.event={entry.match.event!r}, attached_to={witness!r}'

@@ -27,15 +27,12 @@ DESTINATION = dict(
     SOURCE,
     slot='object',
     fragment='',
-    bind=[
-        {'fact': 'attack_target_kind', 'op': 'eq', 'value': 'player'},
-        {'fact': 'attached_to', 'op': 'eq', 'value': '$attack_target'},
-    ],
+    condition='event.attack_target_kind == "player" && event.attached_to == event.attack_target',
 )
 MEMBERSHIP = dict(
     DESTINATION,
     snapshot='resolution',
-    bind=[{'fact': 'attack_target', 'op': 'eq', 'value': '$trigger_destination'}],
+    condition='event.attack_target == event.trigger_destination',
 )
 
 
@@ -82,7 +79,8 @@ def test_each_player_keeps_their_own_reward_and_source(event):
     assert (
         own.trigger == others.trigger
         and own.trigger
-        and own.trigger.guards[0].bind == {'attack_target_kind': 'player', 'attached_to': '$attack_target'}
+        and own.trigger.guards[0].condition
+        == 'event.attack_target_kind == "player" && event.attached_to == event.attack_target'
     )
     assert own.conditions == (ATTACK,) and others.conditions == (ATTACK, REWARD)
     assert not graph.select(Selector(0, 'became-target'))
@@ -157,13 +155,13 @@ def test_guarded_creation_cannot_supply_the_tokens_own_activation():
 
 def test_token_filter_is_independent_of_controller_membership():
     source, doc = rewards('token-created', eligible=dict(PLAYER, guards=[MEMBERSHIP]))
-    token_guard = dict(DESTINATION, bind=[{'fact': 'token', 'op': 'eq', 'value': True}])
+    token_guard = dict(DESTINATION, condition='event.token')
     action = doc.abilities[0].model_dump(by_alias=True)
     action['effects'][1]['subject']['guards'] = [token_guard]
     graph = deck((source, packet(action)))
     own, other = graph.select(Selector(0, 'token-created'))
     assert own.output and not own.output.guards
-    assert other.output and [g.bind for g in other.output.guards] == [{'token': True}]
+    assert other.output and [g.condition for g in other.output.guards] == ['event.token']
     assert other.unresolved_actor
 
 

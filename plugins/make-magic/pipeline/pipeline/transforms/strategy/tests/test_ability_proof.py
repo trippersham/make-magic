@@ -46,11 +46,11 @@ def test_bound_payment_keeps_the_holder_and_event_order():
 
 def test_sacrifice_preserves_the_supplied_guards_without_mutating_them():
     cost = Cost(sacrifice='t:creature', sacrifice_self=True)
-    guard = Guard(bind={'controller': 'you'})
+    guard = Guard(condition='event.controller == "you"')
     guards = [guard]
     own, other = payment_events(cost, sacrifice_token=False, sacrifice_guards=guards)
     assert own.subject == 'self' and other.subject == 'deck' and other.token is False
-    assert other.guards == [guard, Guard(bind={'object': {'ne': '$source'}})]
+    assert other.guards == [guard, Guard(condition='event.object != event.source')]
     assert guards == [guard]
     assert payment_events(None) == []
     with pytest.raises(ValueError, match='selected sacrifice'):

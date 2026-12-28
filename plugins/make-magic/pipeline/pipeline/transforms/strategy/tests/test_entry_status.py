@@ -9,6 +9,10 @@ PERMANENT = 'permanent-enters-battlefield'
 ARTIFACT = 'artifact-enters'
 
 
+def tapped_guard(tapped: bool) -> dict[str, str]:
+    return {'condition': 'event.tapped' if tapped else '!event.tapped'}
+
+
 @pytest.mark.parametrize('tapped', [True, False, None])
 def test_fetch_uses_the_selected_land_and_its_status_for_both_entry_events(tmp_path, tapped):
     status = '' if tapped is None else ' tapped' if tapped else ' untapped'
@@ -27,12 +31,12 @@ def test_fetch_uses_the_selected_land_and_its_status_for_both_entry_events(tmp_p
     output = end(LAND, 'deck', 't:plains', origin='library')
     move = action(output, cost={'tap': True, 'sacrifice_self': True})
     if tapped is not None:
-        output['guards'] = [{'bind': {'tapped': tapped}}]
+        output['guards'] = [tapped_guard(tapped)]
         move['effects'][0]['tapped'] = tapped
     listeners = [
         action(
             end('draw-a-card', 'player'),
-            trigger=end(event, 'any', fragment, origin='library', guards=[{'bind': {'tapped': state}}]),
+            trigger=end(event, 'any', fragment, origin='library', guards=[tapped_guard(state)]),
         )
         for event in (LAND, PERMANENT)
         for state in (True, False)
@@ -44,12 +48,12 @@ def test_fetch_uses_the_selected_land_and_its_status_for_both_entry_events(tmp_p
     paths = [p for p in graph.paths if p.source.position == 0 and p.source.line]
     assert [(p.position, p.subject) for p in paths if p.event == TAP] == [(0, 'Fetch')]
     assert {
-        (p.event, p.participant, p.listener.fragment, p.listener.guards[0].bind['tapped'])
+        (p.event, p.participant, p.listener.fragment, p.listener.guards[0].requirements['tapped'])
         for p in paths
         if p.event != TAP
     } == ({(e, ('printed', 1), 't:plains', tapped) for e in (LAND, PERMANENT)} if tapped is not None else set())
     assert {
-        (p.event, p.participant, p.listener.fragment, p.listener.guards[0].bind['tapped'])
+        (p.event, p.participant, p.listener.fragment, p.listener.guards[0].requirements['tapped'])
         for p in graph.unresolved
         if p.source.position == 0 and p.source.line
     } == (
@@ -73,14 +77,16 @@ def test_printed_entry_status_reaches_typed_and_general_listeners(tmp_path, even
         card('Listener', 'Enchantment', f'Whenever an artifact enters {status}, draw a card.'),
     ]
     observers = [
-        action(end('draw-a-card', 'player'), trigger=end(e, 'any', origin=origin, guards=[{'bind': {'tapped': s}}]))
+        action(end('draw-a-card', 'player'), trigger=end(e, 'any', origin=origin, guards=[tapped_guard(s)]))
         for e in (PERMANENT, ARTIFACT)
         for s in (True, False)
     ]
     graph = read(tmp_path, cards, Author(Move=[move], Listener=observers))
     assert graph.abilities[0].tapped is tapped
     assert {
-        (p.event, p.participant, p.listener.guards[0].bind['tapped']) for p in graph.paths if p.source.position == 0
+        (p.event, p.participant, p.listener.guards[0].requirements['tapped'])
+        for p in graph.paths
+        if p.source.position == 0
     } == {(e, ('printed', 1), tapped) for e in (PERMANENT, ARTIFACT)}
     assert not any(p.source.position == 0 for p in graph.unresolved)
 
@@ -101,7 +107,7 @@ def test_token_entry_uses_the_token_and_never_supplies_a_tap(tmp_path, tapped):
     observe = [
         action(
             end('draw-a-card', 'player'),
-            trigger=end(event, 'any', 't:treasure', token=token, guards=[{'bind': {'tapped': state}}]),
+            trigger=end(event, 'any', 't:treasure', token=token, guards=[tapped_guard(state)]),
         )
         for event in (ARTIFACT, PERMANENT, TAP)
         for token in (True, False)
@@ -115,7 +121,7 @@ def test_token_entry_uses_the_token_and_never_supplies_a_tap(tmp_path, tapped):
         (graph.unresolved, [True, False] if tapped is None else []),
     ):
         assert {
-            (p.event, p.participant, p.listener.token, p.listener.guards[0].bind['tapped'])
+            (p.event, p.participant, p.listener.token, p.listener.guards[0].requirements['tapped'])
             for p in paths
             if p.source.position == 0
         } == {(e, ('token', token.maker), True, s) for e in (ARTIFACT, PERMANENT) for s in states}

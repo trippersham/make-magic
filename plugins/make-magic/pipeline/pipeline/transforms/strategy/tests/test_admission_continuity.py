@@ -43,8 +43,7 @@ def test_block_rechecks_the_selected_creature_at_resolution():
                     'slot': 'object',
                     'snapshot': 'resolution',
                     'fragment': 't:creature',
-                    'bind': [],
-                    'mv_above': None,
+                    'condition': None,
                 },
             }
         ],

@@ -137,7 +137,7 @@ def test_signed_quantity_belongs_to_enchanted_object():
     proof = graph.population_value(edge)
     assert (proof.power, proof.toughness) == (-2, 0)
     assert edge.output
-    assert any(g.bind.get('attached_to') == '$object' for g in edge.output.guards)
+    assert any(g.condition == 'event.attached_to == event.object' for g in edge.output.guards)
 
 
 def test_token_stat_quantity_counts_holder_once_only_on_explicit_evidence():
@@ -228,9 +228,7 @@ def attached_count(via='equipped', snapshot='objects', **filters) -> tuple[dict,
         CHANGE, subject=ref('self', via=via), optional=False, delta={'power': 2, 'toughness': -1, 'per': SIZE}
     )
     if aura:
-        effect['guards'] = [
-            {'fragment': 't:creature', 'bind': [], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}
-        ]
+        effect['guards'] = [{'fragment': 't:creature', 'condition': None, 'slot': 'object', 'snapshot': 'objects'}]
     return source, dict(STATIC, targets=[group], effects=[effect])
 
 

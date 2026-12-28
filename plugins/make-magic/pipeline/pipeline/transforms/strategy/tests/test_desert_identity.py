@@ -184,16 +184,12 @@ def test_matching_line_does_not_join_different_grant_routes(change):
 
 
 def test_nonbattlefield_scope_needs_both_ownership_and_zone():
-    def owned_by(owner):
+    def owned_by(owner, scope='event.origin != "battlefield"'):
         guard = {
             'slot': 'object',
             'fragment': '',
             'snapshot': 'objects',
-            'mv_above': None,
-            'bind': [
-                {'fact': 'origin', 'op': 'ne', 'value': 'battlefield'},
-                {'fact': 'object_owner', 'op': 'eq', 'value': owner},
-            ],
+            'condition': f'({scope}) && event.object_owner == "{owner}"',
         }
         return dict(LIBRARY, subject=dict(LIBRARY['subject'], zone=None, controller='either', guards=[guard]))
 
@@ -201,6 +197,8 @@ def test_nonbattlefield_scope_needs_both_ownership_and_zone():
     (path,) = hits(*items, grant(FIELD, owned_by('you')))
     assert path.support and path.origin_support
     assert not hits(*items, grant(FIELD, owned_by('opponent')))
+    assert not hits(*items, grant(FIELD, owned_by('you', 'event.origin != "battlefield" || event.cast')))
+    assert not hits(*items, grant(FIELD, owned_by('you', 'event.origin != "hand"')))
     assert not hits(*items, grant(owned_by('you')))
     assert not hits(*items, grant(FIELD, dict(LIBRARY, subject=dict(LIBRARY['subject'], zone=None))))
     assert not hits(*items, grant(FIELD, dict(LIBRARY, subject=dict(LIBRARY['subject'], zone='hand'))))

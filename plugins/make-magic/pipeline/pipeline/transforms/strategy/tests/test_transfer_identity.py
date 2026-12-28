@@ -23,13 +23,12 @@ OWNER = ref('trigger', via='owner')
 PERMANENT = '(t:artifact or t:battle or t:creature or t:enchantment or t:land or t:planeswalker) -t:land'
 
 
-def ownership(fact='owner', side='opponent', **changes):
+def ownership(condition='event.owner == "opponent"', **changes):
     return {
         'fragment': '',
-        'bind': [{'fact': fact, 'op': 'eq', 'value': side}],
+        'condition': condition,
         'slot': 'object',
         'snapshot': 'objects',
-        'mv_above': None,
     } | changes
 
 
@@ -49,7 +48,7 @@ def drain(guards, *, subject=OWNER, side='opponent'):
 @pytest.mark.parametrize('fact', ['owner', 'object_owner'])
 def test_entry_binds_the_owner_only_when_the_same_permanent_qualifies(monkeypatch, builder, fact):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
-    view = deck(drain([ownership(fact)]), watcher(LOSS, actor='opponent', subject='player'))
+    view = deck(drain([ownership(f'event.{fact} == "opponent"')]), watcher(LOSS, actor='opponent', subject='player'))
     (loss,) = view.select(Selector(0, LOSS, actor='opponent', trigger=ENTRY))
     entry = loss.trigger
     assert entry and entry.actor == 'you'
@@ -79,7 +78,7 @@ def test_printed_deck_owner_cannot_stand_in_for_an_opponent(monkeypatch):
     body = card('Relic', 'Artifact'), packet()
 
     def assignment(side):
-        view = deck(drain([ownership(side=side)], side=side), body)
+        view = deck(drain([ownership(f'event.owner == "{side}"')], side=side), body)
         return observe(view, Selector(1, ENTRY), Selector(0, LOSS, actor=side), participant=1).status
 
     assert assignment('you') == 'supported'
@@ -93,10 +92,10 @@ def test_printed_deck_owner_cannot_stand_in_for_an_opponent(monkeypatch):
         ([], OWNER),
         ([ownership(slot='source')], OWNER),
         ([ownership(snapshot='resolution')], OWNER),
-        ([ownership('object_controller')], OWNER),
-        ([ownership(side='$actor')], OWNER),
-        ([ownership(side='either')], OWNER),
-        ([ownership(), ownership('object_owner', 'you')], OWNER),
+        ([ownership('event.object_controller == "opponent"')], OWNER),
+        ([ownership('event.owner == event.actor')], OWNER),
+        ([ownership('event.owner == "either"')], OWNER),
+        ([ownership(), ownership('event.object_owner == "you"')], OWNER),
         ([ownership()], ref('trigger', 'source', 'owner')),
         ([ownership()], ref('self', via='owner')),
         ([ownership()], ref('trigger', via='controller-before-move')),
@@ -361,7 +360,7 @@ def test_the_cast_does_not_validate_a_different_keyword(monkeypatch):
 
 def test_a_target_guard_still_restricts_the_spell(monkeypatch):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
-    guard = ownership('owner', 'you', fragment='c:u')
+    guard = ownership('event.owner == "you"', fragment='c:u')
     view = deck(grave_cast(change={'guards': [guard]}))
     (cast,) = view.select(Selector(0, CAST))
     assert cast.output

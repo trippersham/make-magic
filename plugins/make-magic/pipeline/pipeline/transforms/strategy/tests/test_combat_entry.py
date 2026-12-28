@@ -46,7 +46,7 @@ def opponent():
     return trigger(
         'creature-attacks',
         subject='self',
-        guards=[guard('objects', attack_target_kind='player', attack_target_actor='opponent')],
+        guards=[guard('objects', 'event.attack_target_kind == "player" && event.attack_target_actor == "opponent"')],
     )
 
 
@@ -73,7 +73,9 @@ def unblocked(**changes):
 
 def payoff() -> dict:
     life = dict(RESULT, event='life-total-set', quantity=1, subject=ref('trigger', 'destination'))
-    heard = trigger('creature-unblocked', subject='self', guards=[guard('objects', attack_target_kind='player')])
+    heard = trigger(
+        'creature-unblocked', subject='self', guards=[guard('objects', 'event.attack_target_kind == "player"')]
+    )
     return dict(TRIGGER, triggers=[heard], effects=[life])
 
 
@@ -126,7 +128,7 @@ def placement() -> dict:
         token=False,
         snapshot='resolution',
         controller='either',
-        guards=[guard('objects', object_owner='$actor')],
+        guards=[guard('objects', 'event.object_owner == event.actor')],
     )
     result = dict(
         RESULT,
@@ -138,7 +140,7 @@ def placement() -> dict:
             'may put a Demon creature card from your hand onto the battlefield tapped and attacking that opponent.'
         ],
         attacking=ref('trigger', 'destination'),
-        guards=[guard('objects', actor='you')],
+        guards=[guard('objects', 'event.actor == "you"')],
     )
     return dict(TRIGGER, targets=[named(eligible=body)], triggers=[opponent()], effects=[result])
 
@@ -316,7 +318,7 @@ def test_explicit_destination_guard_reads_the_trigger_instead_of_the_entrants_cl
     route = placement()
     result = route['effects'][0]
     result.pop('attacking')
-    result['guards'].append(guard('resolution', attack_target='$trigger_destination', declared=False))
+    result['guards'].append(guard('resolution', 'event.attack_target == event.trigger_destination && !event.declared'))
     graph = deck((scout(), packet(route)))
     (edge,) = graph.select(Selector(0, 'creature-enters-battlefield'))
     assert edge.output

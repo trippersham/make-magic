@@ -28,17 +28,11 @@ def direct(monkeypatch):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
 
 
-def guard(*bind, slot='object'):
-    return {'slot': slot, 'fragment': '', 'snapshot': 'objects', 'mv_above': None, 'bind': list(bind)}
+def guard(condition, *, slot='object'):
+    return {'slot': slot, 'fragment': '', 'snapshot': 'objects', 'condition': condition}
 
 
-SAME_CAUSE = guard(
-    {
-        'left': {'from': 'event', 'property': 'source_ability'},
-        'op': 'eq',
-        'right': {'from': 'action', 'property': 'source_ability'},
-    }
-)
+SAME_CAUSE = guard('event.source_ability == action.source_ability')
 SQUIRE = 'Whenever damage that would be dealt to you is prevented, put that many +1/+1 counters on this creature.'
 VINDICATOR = (
     'If damage would be dealt to this creature, prevent that damage. '
@@ -163,7 +157,7 @@ def vindicator(*modifiers):
     from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
 
     entry = dict(trigger('damage-prevented', subject='self', guards=[SAME_CAUSE], amount=None), role='recipient')
-    other = guard({'fact': 'object', 'op': 'ne', 'value': '$source'})
+    other = guard('event.object != event.source')
     target = named(
         'other', targeting=True, eligible={'one_of': {'player': PLAYER, 'permanent': dict(PERMANENT, guards=[other])}}
     )

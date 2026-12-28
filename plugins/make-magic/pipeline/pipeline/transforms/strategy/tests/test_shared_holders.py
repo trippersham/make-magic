@@ -143,7 +143,7 @@ def test_author_input_carries_the_actual_contract_and_no_deck(tmp_path):
 
     data = card_input(card('Case', 'Sorcery', 'Investigate.'))
     prompt = extraction_prompt(data)
-    assert EXTRACTION_VERSION == 28 and DERIVATION_VERSION == 44
+    assert EXTRACTION_VERSION == 29 and DERIVATION_VERSION == 45
     assert json.loads(prompt.splitlines()[-1]) == data
     assert all(
         term in prompt
@@ -162,7 +162,7 @@ def test_custom_holder_can_sacrifice_maker_but_not_itself(tmp_path):
         end('draw-a-card', 'player'),
         kind='activated',
         cost={'sacrifice': 't:creature'},
-        sacrifice_guards=[{'bind': {'object': {'ne': '$source'}}}],
+        sacrifice_guards=[{'condition': 'event.object != event.source'}],
     )
     out = action(
         end('token-created', 'created', token_type='Creature', token_power=1, token_toughness=1),

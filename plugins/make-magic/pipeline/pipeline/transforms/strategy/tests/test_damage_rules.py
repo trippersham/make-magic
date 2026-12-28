@@ -77,8 +77,8 @@ def vigor():
 
 def mage():
     guards = [
-        guard({'fact': 'controller', 'op': 'eq', 'value': 'you'}, slot='source'),
-        guard({'fact': 'combat', 'op': 'eq', 'value': False}),
+        guard('event.controller == "you"', slot='source'),
+        guard('!event.combat'),
     ]
     return modifier(
         'Soul-Scar Mage',

@@ -138,7 +138,7 @@ def test_alternatives_distinguish_missing_receipts_from_different_outputs():
 
 def test_player_guard_reports_snapshot_and_trigger():
     def listen(snapshot):
-        condition = guard(snapshot, attack_target='$trigger_destination')
+        condition = guard(snapshot, 'event.attack_target == event.trigger_destination')
         group = named(
             'rivals', count={'kind': 'each'}, eligible={'kind': 'player', 'player': 'opponent', 'guards': [condition]}
         )

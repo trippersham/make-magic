@@ -22,8 +22,8 @@ from pipeline.transforms.strategy.attachment_roles import (
     Participant,
     attached_role,
     aura_entries,
-    binding,
     check_port,
+    linked_role,
     participants,
 )
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
@@ -63,7 +63,6 @@ from pipeline.transforms.strategy.token_derivation import Death, Token, expand_t
 from pipeline.transforms.strategy.token_rules import definitions
 from pipeline.transforms.strategy.trigger_links import TriggerWitnesses, matches_trigger
 from pipeline.transforms.strategy.trigger_links import result_key as _result_key
-from pipeline.transforms.strategy.typed_guards import needs_trigger
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
@@ -160,7 +159,7 @@ class Path:
     @property
     def follows_dealer(self) -> bool:
         return self.producer.event == 'damage-dealt' and any(
-            g.bind.get('dealer') == '$trigger_dealer' for g in self.producer.guards
+            g.links('dealer', 'trigger_dealer') for g in self.producer.guards
         )
 
     def continues_to(self, step: Path) -> bool:
@@ -339,7 +338,10 @@ def _reads_trigger(path: Path) -> bool:
     """Defer only the typed predicates with an explicit incoming supplier."""
 
     def reads(guard: Guard) -> bool:
-        return any(needs_trigger(predicate) for predicate in guard.predicates) or any(
+        # Dealer continuations already carry an exact incoming observation.
+        # Attaching that same witness again nests a cycle on every walk.
+        bound = {'event.trigger_dealer', 'event.trigger_event'} if path.follows_dealer else set()
+        return any(key.startswith(('trigger.', 'event.trigger_')) for key in guard.names - bound) or any(
             reads(nested) for branch in guard.any_of for nested in branch
         )
 
@@ -802,11 +804,7 @@ def _qualifies(
         # result selects a different object. Only bind the trigger's object
         # after rechecking the original selection, including protection.
         trigger_target = True
-        if (
-            rules
-            and path.target.kind == 'delayed'
-            and any(g.bind.get('object') in ('$target', {'eq': '$target'}) for g in need.guards)
-        ):
+        if rules and path.target.kind == 'delayed' and any(g.links('object', 'target') for g in need.guards):
             prior = rules.prior_target(path.target)
             if prior and prior.output and prior.output.origin in (None, 'battlefield'):
                 original = {
@@ -1085,12 +1083,22 @@ def _searcher(selection: Endpoint) -> Endpoint:
     """
     guards = []
     for guard in selection.guards:
-        if guard.slot == 'object':
-            remaining = {key: value for key, value in guard.bind.items() if key != 'object_name'}
-            if remaining:
-                guards.append(guard.model_copy(update={'fragment': '', 'bind': remaining, 'mv_above': None}))
-        else:
+        if guard.slot != 'object':
             guards.append(guard)
+            continue
+        # A search happens even if no card qualifies. Discard only isolated
+        # candidate requirements. Mixed predicates need their full evidence.
+        if (
+            guard.condition
+            and all(
+                n.startswith('candidate.') or n == 'event.object_name' or n == 'announcement.X' for n in guard.names
+            )
+            and any(n.startswith('candidate.') or n == 'event.object_name' for n in guard.names)
+            and not guard.any_of
+        ):
+            continue
+        if guard.condition or guard.any_of:
+            guards.append(guard.model_copy(update={'fragment': ''}))
     return Endpoint(
         event='search-library',
         subject='player',
@@ -1992,7 +2000,7 @@ def _traverse(
             ref.response
             or ref.trigger_amount
             or inherited_grant(ref)
-            or any(g.predicates for port in (ref.output, ref.trigger) if port for g in port.guards)
+            or any(g.condition for port in (ref.output, ref.trigger) if port for g in port.guards)
             for ref in abilities
         )
         else (),
@@ -2497,13 +2505,11 @@ def _follow_participants(
             incoming[path.target.key].add(path.linked)
     pending = []
     for path in unresolved:
-        role = binding(path.producer, 'object')
-        if role not in ('$attachment', '$dealer') or path.position is None or not path.source.trigger:
+        role = linked_role(path.producer, 'object', ('attachment', 'dealer'))
+        if role is None or path.position is None or not path.source.trigger:
             pending.append(path)
             continue
-        matches = [
-            r for r in incoming.get(path.source.key, ()) if '$' + r.role == role and r.object_id == str(path.position)
-        ]
+        matches = [r for r in incoming.get(path.source.key, ()) if r.role == role and r.object_id == str(path.position)]
         if not matches:
             pending.append(path)
             continue
@@ -2604,7 +2610,17 @@ def _granted_entries(
         for prior in grants:
             port = prior.output
             # An unscoped grant covers the battlefield only.
-            if port and (port.origin == zone or (not port.origin and any('origin' in g.bind for g in port.guards))):
+            if not port:
+                continue
+            elsewhere = any(
+                guard.program
+                and (
+                    ('event.origin', '==', zone) in guard.program.mandatory
+                    or ('event.origin', '!=', 'battlefield') in guard.program.mandatory
+                )
+                for guard in port.guards
+            )
+            if port.origin == zone or (not port.origin and elsewhere):
                 origins.append(prior)
 
     # Check the complete route before dropping unnecessary evidence. If the

@@ -71,7 +71,7 @@ def test_evolve_requires_a_comparison_when_the_holder_has_variable_power():
     )
     card = {'power': '*', 'toughness': '2'}
     bound = corpus_triggers.bind_holder(source, card)
-    assert bound.trigger and bound.trigger.guards[0].bind == {'greater_power_or_toughness': True}
+    assert bound.trigger and bound.trigger.guards[0].condition == 'event.greater_power_or_toughness'
     assert corpus_triggers.counter_kind(bound, card) == '+1/+1'
     fixed = corpus_triggers.bind_holder(source, card | {'power': '1'})
     assert fixed.trigger and fixed.trigger.fragment == 'pow>1 or tou>2' and not fixed.trigger.guards

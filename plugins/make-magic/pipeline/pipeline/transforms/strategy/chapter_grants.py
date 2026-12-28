@@ -107,7 +107,7 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
         subject='self',
         actor='either',
         fragment='',
-        guards=[Guard(bind={'counter_kind': 'lore'})],
+        guards=[Guard(condition='event.counter_kind == "lore"')],
     )
     trigger = issuer.triggers[0]
     if not isinstance(trigger, ac.Trigger) or trigger.same_as or trigger.match.as_endpoint() != placement:

@@ -39,9 +39,9 @@ def combat_response():
     dealer = dict(
         SOURCE,
         fragment='',
-        bind=[{'fact': 'controller', 'op': 'eq', 'value': 'you'}, {'fact': 'commander', 'op': 'eq', 'value': True}],
+        condition='event.controller == "you" && event.commander',
     )
-    victim = dict(SOURCE, slot='recipient', fragment='', bind=[{'fact': 'kind', 'op': 'eq', 'value': 'player'}])
+    victim = dict(SOURCE, slot='recipient', fragment='', condition='event.kind == "player"')
     hit = trigger(COMBAT, subject='player', actor='opponent', guards=[dealer, victim])
     effect = dict(
         RESULT,

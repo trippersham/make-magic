@@ -32,7 +32,7 @@ VIZIER = (
 )
 OBJECTS = "Counters can't be put on artifacts, creatures, enchantments, or lands."
 PLAYERS = "Players can't get counters."
-BATCH = trigger('counter-placed', fragment='t:creature', guards=[guard('counter_kind', '-1/-1')])['match']
+BATCH = trigger('counter-placed', fragment='t:creature', guards=[guard('event.counter_kind == "-1/-1"')])['match']
 MINUS = {'kind': 'adjust', 'delta': -1}
 BAN = {'kind': 'prohibit'}
 
@@ -112,7 +112,7 @@ def test_prohibition_checks_the_proposal_even_when_a_change_would_reduce_it_to_z
 
 
 def test_adjusts_once_per_batch_and_exposes_only_the_surviving_amount():
-    listener = watcher('counter-placed', guards=[guard('amount', 2)])
+    listener = watcher('counter-placed', guards=[guard('event.amount == 2')])
     graph, edge = placement(listener)
     vizier, *_ = graph.modifiers
     attempted = proposed(3)
@@ -349,7 +349,7 @@ def test_damage_rule_uses_dealer_not_producing_ability():
         actor='either',
         fragment='t:creature',
         amount=None,
-        guards=[dict(guard('controller', 'you'), slot='source')],
+        guards=[dict(guard('event.controller == "you"'), slot='source')],
     )['match']
     result = dict(
         RESULT,
@@ -379,7 +379,7 @@ def test_player_resource_uses_the_same_prohibition_on_either_view():
     graph = deck(
         (card('Charge', 'Sorcery', 'You get an energy counter.'), packet(dict(SPELL, effects=[mark]))),
         prohibitions(),
-        watcher('counter-placed', subject='player', guards=[guard('counter_kind', 'energy')]),
+        watcher('counter-placed', subject='player', guards=[guard('event.counter_kind == "energy"')]),
     )
     (source,) = graph.select(Selector(0, 'energy'))
     (listener,) = graph.select(Selector(2, 'draw-a-card'))
@@ -433,9 +433,13 @@ def test_derived_counter_match_excludes_the_wrong_receiving_role():
 
 def test_missing_evidence_never_outvotes_a_verified_prohibition():
     line = "Counters can't be put on creatures."
-    port = trigger('counter-placed', actor='either', fragment='t:creature', guards=[guard('missing', True)])['match']
+    port = trigger('counter-placed', actor='either', fragment='t:creature', guards=[guard('event.goaded')])['match']
+    with pytest.raises(ValidationError):
+        modifier('Unknown field', line, dict(port, guards=[guard('event.missing')]), BAN)
     graph, edge = placement(modifier('Conditional', line, port, BAN))
     _, _, permanents, conditional = graph.modifiers
+    assert graph.replace_pending(edge, proposed(1, goaded=True), [conditional]).permitted is False
+    assert graph.replace_pending(edge, proposed(1, goaded=False), [conditional]).permitted is True
     assert graph.replace_pending(edge, proposed(1), [conditional]).permitted is None
     assert graph.replace_pending(edge, proposed(1), [conditional, permanents]).permitted is False
     assert graph.replace_pending(edge, proposed(1, quantity=2), []).status == 'rejected'
@@ -581,7 +585,7 @@ def test_combat_hits_match_general_damage_only_with_the_actual_combat_flag():
     assert match_modifier(rule, hit) is True
     assert match_modifier(rule, replace(hit, facts={**hit.facts, 'combat': False})) is False
     shield = 'Prevent all noncombat damage that would be dealt to creatures.'
-    restricted = dict(match, guards=[guard('combat', False)], fragment='t:creature')
+    restricted = dict(match, guards=[guard('!event.combat')], fragment='t:creature')
     (noncombat,) = deck(
         modifier('Shield', shield, restricted, {'kind': 'prevent', 'amount': None, 'result': None})
     ).modifiers
@@ -632,8 +636,8 @@ def test_noncombat_substitution_requires_independent_dealer_and_recipient_restri
         'put that many -1/-1 counters on that creature instead.'
     )
     disposition = {'kind': 'substitute', 'result': linked_counters('-1/-1')}
-    dealer = dict(guard('controller', 'you'), slot='source')
-    noncombat = guard('combat', False)
+    dealer = dict(guard('event.controller == "you"'), slot='source')
+    noncombat = guard('!event.combat')
     target = trigger('damage-dealt', actor='opponent', fragment='t:creature', amount=None, guards=[dealer, noncombat])[
         'match'
     ]
@@ -645,13 +649,14 @@ def test_noncombat_substitution_requires_independent_dealer_and_recipient_restri
         {'fragment': 't:creature or t:land'},
         {'guards': [dealer]},
         {'guards': [noncombat]},
-        {'guards': [dealer, guard('combat', True)]},
-        {'guards': [dealer, guard('combat', 0)]},
-        {'guards': [guard('controller', 'you'), noncombat]},
-        {'guards': [dict(guard('controller', 'opponent'), slot='source'), noncombat]},
+        {'guards': [dealer, guard('event.combat')]},
+        {'guards': [guard('event.controller == "you"'), noncombat]},
+        {'guards': [dict(guard('event.controller == "opponent"'), slot='source'), noncombat]},
     ):
         graph = deck(modifier('Rejected', text, {**target, **bad}, disposition))
         assert graph.gaps and not graph.modifiers, bad
+    with pytest.raises(ValidationError):
+        modifier('Rejected', text, dict(target, guards=[dealer, guard('event.combat == 0')]), disposition)
     graph = deck(modifier('Replacement', text, target, disposition))
     (rule,) = graph.modifiers
     assert not graph.gaps

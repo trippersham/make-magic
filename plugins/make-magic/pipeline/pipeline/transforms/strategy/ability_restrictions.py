@@ -8,11 +8,13 @@ from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, sorcery_timing
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_program import compile_condition
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
+from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
@@ -49,20 +51,21 @@ def _body(text: str, clause: str | None) -> str:
 
 def _threshold(
     kind: Literal['players-lost', 'unspent-mana', 'charge-counters'], clause: str, number: str
-) -> ev.Threshold:
+) -> ev.ActionRestriction:
     value = int(number) if number.isdecimal() else _COUNTS.get(number.casefold())
-    if value is None:
+    if value is None or value < 1:
         raise ValueError('Unknown threshold')
-    return ev.Threshold(kind=kind, clause=clause, minimum=value)
+    field = kind.replace('-', '_')
+    return ev.ActionRestriction(kind=kind, clause=clause, condition=f'event.{field} >= {value}')
 
 
-def printed_limits(action: ac.Ability, lines: list[str]) -> tuple[ev.Restriction, ...]:
+def printed_limits(action: ac.Ability, lines: list[str]) -> tuple[ev.ActionRestriction, ...]:
     """Recognize the printed evidence for a declared limit, scoped to its owning clause."""
     body = _body(lines[action.line - 1], action.source_clause)
     if isinstance(action, ac.ActivatedAbility) and (
         match := re.search(r'(?:^|\. )(Activate only as a sorcery(?:\.|$))', body, re.I)
     ):
-        return (ev.SorceryTiming(kind='sorcery-timing', clause=match[1]),)
+        return (ev.ActionRestriction(kind='sorcery-timing', clause=match[1], condition=ev.SORCERY_TIMING),)
     if isinstance(action, ac.TriggeredAbility):
         match = re.search(r'^[^,]+, (if (\w+) or more players have lost the game), ', body, re.I)
         if match:
@@ -132,30 +135,46 @@ def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) ->
     return ()
 
 
+def _matches_limits(declared: tuple[ev.Restriction, ...], printed: tuple[ev.ActionRestriction, ...]) -> bool:
+    """Permit reordered conjunctions. Shared facts alone cannot prove an OR or an extra restriction."""
+    if len(declared) != len(printed):
+        return False
+    for rule, limit in zip(declared, printed, strict=True):
+        if not isinstance(rule, ev.ActionRestriction) or rule.kind != limit.kind or rule.clause != limit.clause:
+            return False
+        program = compile_condition(rule.condition)
+        expected = compile_condition(limit.condition)
+        if not program.exact or program.mandatory != expected.mandatory:
+            return False
+    return True
+
+
 def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
     """Attach verified requirements to the surviving operation including shared payment ports."""
     if not edge.declaration:
         return edge
     action = edge.declaration
     body = _body(lines[action.line - 1], action.source_clause)
-    rules: tuple[ev.Restriction | OnceOwnTurn, ...] = action.restrictions
+    declared = action.restrictions
     expected = printed_limits(action, lines)
     if (
-        len(rules) == len(expected) == 1
-        and isinstance(rules[0], ev.Threshold)
-        and rules[0].clause == expected[0].clause + '.'
-        and rules[0].clause in body
+        len(declared) == len(expected) == 1
+        and isinstance(declared[0], ev.ActionRestriction)
+        and declared[0].kind != 'sorcery-timing'
+        and declared[0].clause == expected[0].clause + '.'
+        and declared[0].clause in body
     ):
         # Allow the author to include the actual sentence stop. All other
         # fields and the complete cited clause must still agree.
-        rules = (rules[0].model_copy(update={'clause': expected[0].clause}),)
-    if rules != expected:
+        declared = (declared[0].model_copy(update={'clause': expected[0].clause}),)
+    if not _matches_limits(declared, expected):
         raise RuleViolation(
             'Restriction does not match its source action',
             code='action-restriction',
-            expected=f'Printed action restrictions (kind, clause): {[(r.kind, r.clause) for r in expected]}',
-            observed=f'Declared action restrictions (kind, clause): {[(r.kind, r.clause) for r in rules]}',
+            expected=f'Printed action restrictions {[r.model_dump() for r in expected]}',
+            observed=f'Declared action restrictions {[r.model_dump() for r in declared]}',
         )
+    rules: tuple[ev.Restriction | OnceOwnTurn, ...] = declared
     if _paid_offer(action) and (prefix := body.partition(', ')[0]).casefold() == 'once during each of your turns':
         if prefix not in action.conditions:
             raise ValueError('Missing once-per-own-turn offer prefix')
@@ -227,7 +246,14 @@ def _count(value: int | None) -> int | None:
 
 def _same_player(left: str | None, right: str | None) -> bool | None:
     """A wildcard side is not the identity of a particular player."""
-    return None if 'either' in (left, right) else compare_values('eq', left, right)
+    if not isinstance(left, str) or not isinstance(right, str) or 'either' in (left, right):
+        return None
+    return compare_values('eq', left, right)
+
+
+def _check(rule: ev.ActionRestriction, **values: int | bool | None) -> bool | None:
+    """Supply only the owning window's evidence to the verified program."""
+    return compile_condition(rule.condition).evaluate(PredicateContext(values, {}))
 
 
 def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> RestrictionCheck:
@@ -241,10 +267,7 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
     checks = [holder] if edge.restrictions else []
     trigger = None
     for rule in edge.restrictions:
-        if isinstance(rule, ev.SorceryTiming):
-            priority = _same_player(facts.controller, facts.priority)
-            checks.append(sorcery_timing(priority, conjunction((own_turn, facts.main_phase)), facts.empty_stack))
-        elif isinstance(rule, ev.DurationRestriction):
+        if isinstance(rule, ev.DurationRestriction):
             if rule.until == 'end-of-turn':
                 checks.append(compare_values('eq', facts.cleanup_reached, False))
             else:
@@ -262,15 +285,26 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
                         compare_values('eq', _count(uses.count), 0),
                     )
                 )
+        elif rule.kind == 'sorcery-timing':
+            # Validate before combining evidence. Python equates 1 with True.
+            main_phase = facts.main_phase if type(facts.main_phase) is bool else None
+            checks.append(
+                _check(
+                    rule,
+                    priority=_same_player(facts.controller, facts.priority),
+                    own_main_phase=conjunction((own_turn, main_phase)),
+                    empty_stack=facts.empty_stack,
+                )
+            )
         elif rule.kind == 'players-lost':
-            trigger = conjunction((holder, compare_values('gte', _count(facts.lost_at_trigger), rule.minimum)))
-            checks.extend((trigger, compare_values('gte', _count(facts.lost_at_resolution), rule.minimum)))
+            trigger = conjunction((holder, _check(rule, players_lost=_count(facts.lost_at_trigger))))
+            checks.extend((trigger, _check(rule, players_lost=_count(facts.lost_at_resolution))))
         elif rule.kind == 'unspent-mana':
             checks.append(_same_player(facts.pool_owner, facts.controller))
             if facts.unspent is not None and any(unit not in ('W', 'U', 'B', 'R', 'G', 'C') for unit in facts.unspent):
                 raise ValueError('Expected individual unspent mana units')
             total = None if facts.unspent is None else len(facts.unspent)
-            checks.append(compare_values('gte', total, rule.minimum))
+            checks.append(_check(rule, unspent_mana=total))
         else:
-            checks.append(compare_values('gte', _count(facts.charge_counters), rule.minimum))
+            checks.append(_check(rule, charge_counters=_count(facts.charge_counters)))
     return RestrictionCheck(edge, conjunction(checks), trigger)

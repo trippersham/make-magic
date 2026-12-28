@@ -208,7 +208,10 @@ def test_contingent_pair_needs_two_distinct_sacrifices():
     paid, draw = raw.compile().branches
     assert paid.cost == draw.cost and paid.payment == draw.payment and paid.output
     (other,) = paid.output.guards
-    assert other.fragment == 't:artifact' and other.bind == {'object': {'ne': '$second'}, 'second_controller': 'you'}
+    assert (
+        other.fragment == 't:artifact'
+        and other.condition == 'event.object != event.second && event.second_controller == "you"'
+    )
 
 
 def test_partial_optional_payment_cannot_swallow_a_separate_unconditional_command():

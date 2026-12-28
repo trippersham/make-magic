@@ -21,7 +21,7 @@ def test_two_sacrifices_keep_two_different_controlled_objects():
     assert paid.cost.sacrifice_count == 2 and draw.cost == paid.cost and paid.payment == draw.payment
     [guard] = paid.output.guards
     assert guard.slot == 'second' and guard.fragment == 't:artifact'
-    assert guard.bind == {'object': {'ne': '$second'}, 'second_controller': 'you'}
+    assert guard.condition == 'event.object != event.second && event.second_controller == "you"'
 
 
 @pytest.mark.parametrize(

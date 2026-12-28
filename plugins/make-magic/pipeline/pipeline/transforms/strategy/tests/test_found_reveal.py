@@ -87,9 +87,8 @@ def test_an_independent_reveal_keeps_its_own_actor_and_the_search_filter(monkeyp
     guard = {
         'slot': 'object',
         'fragment': '',
-        'bind': [{'fact': 'actor', 'op': 'eq', 'value': 'opponent'}],
+        'condition': 'event.actor == "opponent"',
         'snapshot': 'objects',
-        'mv_above': None,
     }
     effects = [_search('you'), dict(REVEAL, guards=[guard])]
     source = card('Seek', 'Sorcery', text), packet(dict(SPELL, moves_library=True, effects=effects))

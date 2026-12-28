@@ -27,7 +27,7 @@ def source(printed=CLAUSE, cite=CLAUSE, counter='quest', participant='self', eff
     )
     mark = dict(RESULT, event='counter-placed', subject=ref('self'), quantity=1, placer=None, counter_kind='quest')
     seed = dict(TRIGGER, triggers=[trigger('creature-attacks', actor='you', fragment='t:creature')], effects=[mark])
-    guard = selector_guard('counter_kind', counter)
+    guard = selector_guard(f'event.counter_kind == "{counter}"')
     if participant != 'self':
         guard['slot'] = participant
     need = {

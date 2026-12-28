@@ -22,6 +22,7 @@ from pipeline.transforms.strategy.ability_migration import migrate_outcomes, mig
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.benchmark_contract import Claims, dependency, project, score
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
+from pipeline.transforms.strategy.cel_program import HISTORICAL_INPUT
 from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.graph_observation import CompiledGraph, Selector, inspect_card
 from pipeline.transforms.strategy.instructions import CardRecord
@@ -130,7 +131,9 @@ def graphs(case: Case) -> Iterator[CompiledGraph]:
             payload = decode_document(case.reply.encode())
             if case.legacy_version == 'pre-v25':
                 payload = migrate_values(migrate_outcomes(payload))
-            packet = Extraction.model_validate(payload)
+            packet = Extraction.model_validate(
+                payload, context=HISTORICAL_INPUT if case.legacy_version == 'pre-v25' else None
+            )
         if case.legacy_version is not None:
             packet = migrate_restrictions(packet, source['lines'])
         validate_citations(packet, source['lines'])

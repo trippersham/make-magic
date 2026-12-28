@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 from pydantic import Field, InstanceOf
@@ -22,6 +23,22 @@ class DeathCopy(Endpoint):
 
     activation_rule: str
     activation: InstanceOf[TokenSpec] = Field(exclude=True)
+
+
+def _damage_history(guard: Guard) -> bool:
+    """Only this complete conjunction can be projected onto a prior hit."""
+    facts = guard.requirements
+    return (
+        guard.slot == 'dealer'
+        and guard.snapshot == 'objects'
+        and not guard.any_of
+        and guard.program is not None
+        and guard.program.exact
+        and len(guard.program.mandatory) == 3
+        and guard.links('damaged', 'object')
+        and facts.get('this_turn') is True
+        and facts.get('dealer_controller') == 'you'
+    )
 
 
 def damage_clause(trigger: Endpoint, required: RequiredEvent, source: str) -> bool:
@@ -45,13 +62,8 @@ def damage_clause(trigger: Endpoint, required: RequiredEvent, source: str) -> bo
     clause = required.clause.casefold()
     return (
         noun.isalpha()
-        and guard.bind.get('this_turn') is True
-        and guard
-        == Guard(
-            slot='dealer',
-            fragment=f't:{noun}',
-            bind={'damaged': '$object', 'this_turn': True, 'dealer_controller': 'you'},
-        )
+        and guard.fragment == f't:{noun}'
+        and _damage_history(guard)
         and clause.startswith('another creature dealt damage this turn by ')
         and clause.partition(' by ')[2] in (f'a {noun} you controlled', f'an {noun} you controlled')
         and source.partition(',')[0].removeprefix('whenever ').removeprefix('when ') == f'{clause} dies'
@@ -226,23 +238,33 @@ def damage_listener(target: Ability, prior: RequiredEvent, death: Observation | 
         and target.trigger.event == 'permanent-dies'
         and port.event == 'damage-dealt'
         and target.declaration
-        and len(target.trigger.guards) == 1
-        and target.trigger.guards[0].slot == 'dealer'
-        and target.trigger.guards[0].bind.get('damaged') == '$object'
-        and 'dealer_controller' in target.trigger.guards[0].bind
+        and any(guard.slot == 'dealer' for guard in target.trigger.guards)
     ):
         return port
     if target.output is None:
         # The observed death contradicted the trigger during token expansion.
         return None
+    if len(target.trigger.guards) != 1 or not _damage_history(target.trigger.guards[0]):
+        return None
     (dealer,) = target.trigger.guards
-    bind = {'dealer_controller': dealer.bind['dealer_controller']}
+    # The prior Event supplies the time window. Its object is the victim.
+    # Keep deck identities as quoted literals, even if they look like CEL.
+    condition = 'event.dealer_controller == "you"'
     if death:
-        bind['object'] = death.facts['object']
+        victim = death.facts.get('object')
+        if not isinstance(victim, str) or not victim.strip():
+            return None
+        condition += f' && event.object == {json.dumps(victim, ensure_ascii=False)}'
         if 'dealer' in death.facts:
-            bind['dealer'] = death.facts['dealer']
-    guard = dealer.model_copy(update={'bind': bind})
-    return port.model_copy(update={'fragment': target.trigger.fragment, 'guards': [guard]})
+            identity = death.facts['dealer']
+            if not isinstance(identity, str) or not identity.strip():
+                return None
+            condition += f' && event.dealer == {json.dumps(identity, ensure_ascii=False)}'
+    guard = Guard(slot='dealer', fragment=dealer.fragment, condition=condition)
+    guards = [*port.guards, guard]
+    if port.fragment and port.fragment != target.trigger.fragment:
+        guards.append(Guard(fragment=port.fragment, snapshot=port.snapshot))
+    return port.model_copy(update={'fragment': target.trigger.fragment, 'guards': guards})
 
 
 def cover_activations(edges: list[Ability], lines: list[str]) -> None:

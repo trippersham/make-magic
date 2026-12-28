@@ -85,13 +85,12 @@ def test_missing_or_wrong_local_evidence_never_leaves_an_independent_exile(monke
     assert not any(e.output and e.output.event == 'card-exiled' for e in edges)
 
 
-def guard(fact, op, value):
+def guard(condition):
     return {
         'fragment': '',
-        'bind': [{'fact': fact, 'op': op, 'value': value}],
+        'condition': condition,
         'slot': 'object',
         'snapshot': 'resolution',
-        'mv_above': None,
     }
 
 
@@ -120,13 +119,13 @@ def test_local_mana_alternatives_keep_same_activation_and_native_source_conditio
                 'subject': 'self',
                 'actor': 'either',
                 'fragment': '',
-                'guards': [dict(guard('counter_kind', 'eq', 'luck'), snapshot='objects')],
+                'guards': [dict(guard('event.counter_kind == "luck"'), snapshot='objects')],
             },
         }
         lucky.update(conditions=[clause], requires=[requirement])
     change = dict(
         RESULT,
-        guards=[guard('luck_counter', 'min', 1)],
+        guards=[guard('event.luck_counter >= 1')],
         replace={
             'kind': 'local',
             'pending': ref('ordinary', 'action'),
@@ -327,7 +326,7 @@ def test_scute_exclusive_copy_uses_intrinsic_source_lineage(monkeypatch):
     clause = 'If you control six or more lands, create a token that is a copy of this creature instead.'
     change = dict(
         RESULT,
-        guards=[guard('lands_controlled', 'min', 6)],
+        guards=[guard('event.lands_controlled >= 6')],
         replace={
             'kind': 'local',
             'pending': ref('insect', 'action'),
@@ -378,12 +377,7 @@ def test_modifier_guard_reads_the_checked_holder_not_the_event_producer(monkeypa
     clause = 'If tokens would be created under your control, twice that many tokens are created instead.'
     source = card('Modifier', 'Creature', clause)
     source['power'] = '1'
-    comparison = {
-        'left': {'from': 'candidate', 'property': 'mana_value', 'snapshot': 'objects'},
-        'op': 'lt',
-        'right': {'from': 'source', 'property': 'power', 'snapshot': 'objects'},
-    }
-    predicate = {'fragment': '', 'bind': [comparison], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}
+    predicate = dict(guard('candidate.objects.mana_value < source.objects.power'), snapshot='objects')
     action = dict(
         ACTION,
         kind='static',

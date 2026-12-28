@@ -82,8 +82,7 @@ def test_death_must_belong_to_the_equipped_creature(monkeypatch):
                 'fragment': '',
                 'slot': 'object',
                 'snapshot': 'objects',
-                'mv_above': None,
-                'bind': [{'fact': 'attached_to', 'op': 'eq', 'value': '$object'}],
+                'condition': 'event.attached_to == event.object',
             }
         ]
     )

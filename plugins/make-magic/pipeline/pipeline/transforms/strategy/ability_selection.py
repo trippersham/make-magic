@@ -277,25 +277,17 @@ def selection_slots(
                     ),
                 )
         exclusions = [
-            Guard(bind={'object': {'ne': f'$selection_{name}'}})
+            Guard(selection=name, condition='event.object != event.selected_object')
             for name, previous in earlier.items()
             if any(s.kind == option.kind for s in previous)
         ]
         if 'self' in slot.distinct_from:
-            guard = Guard(bind={'object': {'ne': '$source'}})
+            guard = Guard(condition='event.object != event.source')
             fields = {**option.fields, 'guards': [*option.fields['guards'], guard]}
             option = replace(option, fields=fields)
         if exclude_trigger:
-            from pipeline.transforms.strategy.typed_guards import ObjectComparison
-
-            identity = ObjectComparison.model_validate(
-                {
-                    'left': {'from': 'candidate', 'property': 'identity'},
-                    'op': 'ne',
-                    'right': {'from': 'trigger', 'property': 'identity'},
-                }
-            )
-            fields = {**option.fields, 'guards': [*option.fields['guards'], Guard(predicates=[identity])]}
+            identity = Guard(condition='candidate.identity != trigger.identity')
+            fields = {**option.fields, 'guards': [*option.fields['guards'], identity]}
             option = replace(option, fields=fields)
         if exclusions:
             gap(

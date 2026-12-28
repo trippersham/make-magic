@@ -374,15 +374,11 @@ def test_paid_modes_abilities_and_nested_token_scopes():
 def test_static_grant_and_structured_guard():
     from pipeline.transforms.strategy.ability_participants import Guard
 
-    guard = {
+    guard: dict[str, object] = {
         'slot': 'object',
         'snapshot': 'objects',
         'fragment': '',
-        'mv_above': None,
-        'bind': [
-            {'fact': 'counter_kind', 'op': 'eq', 'value': 'charge'},
-            {'fact': 'counters', 'op': 'min', 'value': 1},
-        ],
+        'condition': 'event.counter_kind == "charge" && event.counters >= 1',
     }
     holder = {
         'kind': 'object',
@@ -408,10 +404,18 @@ def test_static_grant_and_structured_guard():
     static = dict(ACTION, kind='static', effects=[grant], modifies=None)
     doc = dict(EMPTY, abilities=[static])
     accepted(doc)
-    assert Guard.model_validate(guard).as_guard().bind == {'counter_kind': 'charge', 'counters': {'min': 1}}
+    rule = Guard.model_validate(guard).as_guard()
+    assert rule.condition == guard['condition']
+    assert rule.check({'counter_kind': 'charge', 'counters': 1}, {}) is True
+    assert rule.check({'counter_kind': 'charge', 'counters': 0}, {}) is False
+    assert rule.check({'counter_kind': 'charge'}, {}) is None
+    assert rule.check({'counter_kind': 'oil'}, {}) is False
     rejected(dict(EMPTY, abilities=[dict(static, targets=[])]))
-    guard['bind'][1]['value'] = True
+    guard['condition'] = True
     rejected(doc)
+    guard['condition'] = 'event.counter_kind == "charge" && event.counters >= true'
+    with pytest.raises(ValidationError):
+        contract.Extraction.model_validate_json(json.dumps(doc))
 
 
 def test_trigger_and_prior_events_are_read_before_legacy_conversion():

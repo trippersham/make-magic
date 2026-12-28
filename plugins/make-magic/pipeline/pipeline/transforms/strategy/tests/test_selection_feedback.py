@@ -33,7 +33,7 @@ def test_joint_assignment_keeps_one_advisory_and_the_guard_on_each_use():
     assert result.gaps == {1}
     first, second, hit1, hit2, hit3, hit4, mana = result.abilities
     for edge in (first, hit1, hit2, mana):
-        assert edge.output and not any('object' in g.bind for g in edge.output.guards)
+        assert edge.output and not any('event.object' in g.names for g in edge.output.guards)
     for edge in (second, hit3, hit4):
         assert edge.output
         guard = edge.output.guards[0]

@@ -6,6 +6,7 @@ and conditions. A missing output leaves the supported siblings usable.
 
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from dataclasses import replace
@@ -309,17 +310,14 @@ def qualify_branch[T: (Branch, Ability)](branch: T, text: str) -> T:
     ):
         # Archived branches expressed the holder of a self trigger as the
         # listener. On an output that role belongs to a downstream observer.
-        exclude = {'ne': '$source'}
         if not _typed(branch):
             guards = [
-                g.model_copy(update={'bind': {**g.bind, 'object': exclude}})
-                if g.bind.get('object') == {'ne': '$listener'}
-                else g
+                g.renamed({'listener': 'source'}) if g.links('object', 'listener', different=True) else g
                 for g in output.guards
             ]
             output = output.model_copy(update={'guards': guards})
             branch = _updated(branch, output=output)
-        if output.subject != 'deck' or not any(g.bind.get('object') == exclude for g in output.guards):
+        if output.subject != 'deck' or not any(g.links('object', 'source', different=True) for g in output.guards):
             raise ValueError('A sacrifice of another object must exclude the source')
     required = {}
     if trigger.event == 'draw-a-card' and re.search(
@@ -327,14 +325,19 @@ def qualify_branch[T: (Branch, Ability)](branch: T, text: str) -> T:
     ):
         required['first_in_own_draw_step'] = False
     if trigger.is_battlefield_entry and (entry := re.search(r'\benters? (un)?tapped$', header)):
-        if _typed(branch) and not any('tapped' in g.bind for g in trigger.guards):
+        if _typed(branch) and not any('tapped' in g.requirements for g in trigger.guards):
             raise ValueError('Specify the tapped status on the entering object')
         required['tapped'] = not entry[1]
     if branch.relation == 'modify' and (kind := counter_kind(text)):
         required['counter_kind'] = kind
     if not required:
         return branch
-    guard = Guard(bind=required)
+    guard = Guard(
+        condition=' && '.join(
+            f'event.{k} == {json.dumps(v)}' if type(v) is not bool else ('event.' if v else '!event.') + k
+            for k, v in required.items()
+        )
+    )
     if guard in trigger.guards:
         return branch
     trigger = type(trigger).model_validate({**trigger.model_dump(), 'guards': [*trigger.guards, guard]})

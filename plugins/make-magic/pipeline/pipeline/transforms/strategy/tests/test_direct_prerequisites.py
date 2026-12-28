@@ -319,7 +319,7 @@ def test_prerequisite_checks_the_land_that_entered_without_restricting_the_entry
         subject=dict(OBJ, fragment='t:land', zone='hand', destination='battlefield', controller='you'),
         tapped=None,
     )
-    guard = {'fragment': 't:cave', 'bind': [], 'slot': 'object', 'snapshot': 'resolution', 'mv_above': None}
+    guard = {'fragment': 't:cave', 'condition': None, 'slot': 'object', 'snapshot': 'resolution'}
     gain = dict(RESULT, event='lifegain', quantity=4, subject=ref('you'), after=[ref('land_entry')])
 
     def read(kind, check, entry=land):

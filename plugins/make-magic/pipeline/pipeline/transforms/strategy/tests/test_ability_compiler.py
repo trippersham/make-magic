@@ -279,7 +279,7 @@ def test_local_trigger_check_and_alternatives():
     )
     test = {
         'participant': ref('trigger'),
-        'guard': {'fragment': 't:desert', 'bind': [], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None},
+        'guard': {'fragment': 't:desert', 'condition': None, 'slot': 'object', 'snapshot': 'objects'},
     }
     put = dict(RESULT, event='counter-placed', subject=ref('body'), counter_kind='+1/+1', quantity=1, placer=None)
     doc = packet(
@@ -390,7 +390,7 @@ def test_destination_of_selected_card_does_not_change_targeting_and_missing_retu
     select, exiled, restore = good.compile().branches
     assert select.output and select.output.origin == 'battlefield' and not select.output.destination
     assert restore.from_results == (exiled.branch,) and restore.output and restore.output.origin == 'exile'
-    assert any(g.bind.get('object_owner') == '$actor' for g in restore.output.guards)
+    assert any(g.condition == 'event.object_owner == event.actor' for g in restore.output.guards)
     wrong = compile_move('permanent-enters-battlefield', 'hand')
     assert [b.output.event for b in wrong.compile().branches if b.output] == ['became-target']
 
@@ -986,8 +986,7 @@ def test_unavailable_paid_result_preserves_only_the_verified_trigger():
                     'fragment': '',
                     'slot': 'object',
                     'snapshot': 'objects',
-                    'mv_above': None,
-                    'bind': [{'fact': 'mana_ability', 'op': 'eq', 'value': guard}],
+                    'condition': 'event.mana_ability' if guard else '!event.mana_ability',
                 }
             ]
         )

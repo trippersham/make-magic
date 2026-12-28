@@ -70,7 +70,9 @@ def test_attachment_needs_an_object_and_its_own_witness():
     with pytest.raises(RuleViolation) as witness:
         resolve_trigger(entry, 0, doc, {}, {}, port=port.model_copy(update={'guards': []}))
     assert witness.value.code == 'attachment-witness'
-    assert '$object' in witness.value.expected and 'attached_to=None' in witness.value.observed
+    assert (
+        'event.attached_to == event.object' in witness.value.expected and 'attached_to=None' in witness.value.observed
+    )
 
 
 def test_reflexive_trigger_names_the_creating_action_and_result_separately():

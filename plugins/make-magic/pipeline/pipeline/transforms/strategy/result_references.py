@@ -95,7 +95,7 @@ def bind_result[T: (Branch, Ability)](branch: T, origins: tuple[str, ...], same:
     if out and out.is_battlefield_entry and out.origin == 'exile' and lines and branch.line <= len(lines):
         text = _printed(branch.source_clause or lines[branch.line - 1]).partition('"')[0].casefold()
         phrases = ("under its owner's control", "under their owner's control", "under their owners' control")
-        owner = Guard(bind={'object_owner': '$actor'})
+        owner = Guard(condition='event.object_owner == event.actor')
         # Additional clauses can ask who controls the returned permanent.
         # Require unambiguous instructions across the cited battlefield moves.
         entries = text.split('to the battlefield ')[1:]

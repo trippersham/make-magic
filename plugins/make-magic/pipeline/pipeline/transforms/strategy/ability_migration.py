@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from pipeline.transforms.strategy.ability_contract import Cost, Extraction, Selecting
+from pipeline.transforms.strategy.guard_migration import upgrade_guard, upgrade_restriction
 from pipeline.transforms.strategy.participant_assignments import named_participant
 from pipeline.transforms.strategy.token_rules import Cost as Price
 
@@ -165,7 +166,7 @@ def migrate_targets(payload: dict) -> dict:
     Archive owners must verify their original request and reply before calling this.
     New inference always passes through the current author schema without migration.
     """
-    document = Extraction.model_validate(payload)
+    document = Extraction.model_validate(migrate_guards(payload))
     for actions in (document.abilities, *(item.token.abilities for item in document.tokens)):
         for action in actions:
             # Static selections accept only named participants, never historical slots.
@@ -194,6 +195,35 @@ def migrate_restrictions(document: Extraction, lines: list[str]) -> Extraction:
                 if 1 <= (effect.line or action.line) <= len(text):
                     effect.requires.extend(printed_duration(action, effect, text))
     return packet
+
+
+def migrate_guards(payload: dict, *, pre_v25: bool = False) -> dict:
+    """Upgrade guards and restrictions on verified v28 declarations, including tokens and payments.
+
+    A guard may be a single test or a member of a conjunction. Preserve the
+    enclosing evidence and any already migrated guards without regrouping.
+    """
+
+    def visit(node: object) -> None:
+        if isinstance(node, list):
+            for child in node:
+                visit(child)
+        elif isinstance(node, dict):
+            current = (
+                upgrade_guard(node, replay=pre_v25)
+                if 'bind' in node or 'mv_above' in node
+                else upgrade_restriction(node)
+            )
+            if current is not None:
+                node.clear()
+                node.update(current)
+            else:
+                for child in node.values():
+                    visit(child)
+
+    copy = deepcopy(payload)
+    visit(copy)
+    return copy
 
 
 def migrate_values(payload: dict) -> dict:
@@ -232,6 +262,7 @@ def migrate_values(payload: dict) -> dict:
             else:
                 visit(value)
 
-    copy = deepcopy(payload)
+    # Older replay entry points parse the result as a current declaration.
+    copy = migrate_guards(payload, pre_v25=True)
     visit(copy)
     return copy

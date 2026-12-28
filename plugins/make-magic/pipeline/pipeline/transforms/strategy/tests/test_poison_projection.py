@@ -57,7 +57,7 @@ def test_poison_listener_requires_the_same_player_and_kind():
     (path,) = hit.witnesses
     assert path.source is graph.select(Selector(0, 'counter-placed'))[0]
     assert observe(graph, source, listener, participant='you').status == 'incompatible'
-    conflict = spell(dict(POISON, guards=[guard('counter_kind', 'rad')]))
+    conflict = spell(dict(POISON, guards=[guard('event.counter_kind == "rad"')]))
     assert observe(conflict, source, listener, participant='opponent').status == 'incompatible'
 
 
@@ -66,7 +66,7 @@ def test_poison_listener_requires_the_same_player_and_kind():
     [
         [],
         [dict(POISON, counter_kind=None)],
-        [dict(POISON, counter_kind=None, guards=[guard('counter_kind', 'poison')])],
+        [dict(POISON, counter_kind=None, guards=[guard('event.counter_kind == "poison"')])],
     ],
 )
 def test_text_and_guards_cannot_replace_a_missing_placement_or_kind(effects):

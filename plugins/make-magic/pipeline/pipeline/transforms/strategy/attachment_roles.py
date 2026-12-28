@@ -37,14 +37,15 @@ def aura_entries(abilities: Iterable[Ability]) -> Iterator[tuple[Ability, Endpoi
 
 
 def binding(port: Endpoint, name: str) -> str | None:
-    """Read equality in either supported spelling. All guards still run on the selected tuple."""
-    for guard in port.guards:
-        value = guard.bind.get(name)
-        if isinstance(value, dict):
-            value = value.get('eq')
-        if isinstance(value, str):
-            return value
-    return None
+    """Read a required literal, never a reference spelled as a string."""
+    values = {v for g in port.guards if isinstance(v := g.requirements.get(name), str)}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def linked_role(port: Endpoint, name: str, choices: tuple[str, ...]) -> str | None:
+    """Find a uniquely proven participant. Never infer identity from a literal."""
+    roles = [role for role in choices if any(g.links(name, role) for g in port.guards)]
+    return roles[0] if len(roles) == 1 else None
 
 
 def participants(
@@ -65,7 +66,7 @@ def participants(
         yield None
         return
 
-    if binding(port, role) == '$source':
+    if any(g.links(role, 'source') for g in port.guards):
         yield Participant(role, source.object_id, source.card, controller)
         return
     filters = [
@@ -77,7 +78,9 @@ def participants(
     constraint = binding(port, role + '_controller')
     # A controller explicitly identified with the actor takes part in
     # the same assignment. The guard will reject the opposite value.
-    if constraint == '$actor' or (role == 'dealer' and source.dealer_from and constraint is None):
+    if any(g.links(role + '_controller', 'actor') for g in port.guards) or (
+        role == 'dealer' and source.dealer_from and constraint is None
+    ):
         # A named selector can establish permission for just one controller.
         controllers = ('you', 'opponent')
     else:
@@ -90,8 +93,7 @@ def participants(
 
 def attached_role(port: Endpoint) -> str | None:
     """A guard names the actual recipient. Other guard expressions stay unresolved."""
-    value = binding(port, 'attached_to')
-    return value[1:] if value and value in ('$object', '$dealer') else None
+    return linked_role(port, 'attached_to', ('object', 'dealer'))
 
 
 def check_port(

@@ -148,7 +148,7 @@ def selector() -> Endpoint:
         actor='you',
         fragment='t:land',
         origin='battlefield',
-        guards=[Guard(bind={'object_controller': 'you'})],
+        guards=[Guard(condition='event.object_controller == "you"')],
     )
 
 

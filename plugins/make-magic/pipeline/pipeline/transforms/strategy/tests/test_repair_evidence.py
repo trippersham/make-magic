@@ -4,6 +4,7 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
+from pydantic import ValidationError
 
 from pipeline.transforms.strategy.card_extraction import card_input
 from pipeline.transforms.strategy.event_evidence import Observation
@@ -53,9 +54,12 @@ def test_restoring_a_keyword_does_not_hide_a_changed_commander_guard():
         BASE, line=2, keyword={'name': 'partner', 'clause': 'Partner', 'value': None, 'mana': None, 'land_type': None}
     )
     action = original.model_dump(by_alias=True)['abilities'][0]
-    binding = action['triggers'][0]['match']['guards'][0]['bind'][1]
-    assert binding['fact'] == 'commander' and binding['value'] is True
-    binding['value'] = 1
+    guard = action['triggers'][0]['match']['guards'][0]
+    assert guard['condition'] == 'event.controller == "you" && event.commander'
+    guard['condition'] = 'event.controller == "you" && event.commander == 1'
+    with pytest.raises(ValidationError):
+        packet(action, keywords=[keyword])
+    guard['condition'] = 'event.controller == "you" && event.commander && event.goaded'
     reply = packet(action, keywords=[keyword])
     proposal = propose(source, original, reply)
     assert proposal.before.gaps == {2} and not proposal.after.gaps
@@ -65,6 +69,9 @@ def test_restoring_a_keyword_does_not_hide_a_changed_commander_guard():
     hit = Observation(COMBAT, facts, {'a': {'role': 'commander'}})
     assert old.trigger and hit.check(old.trigger, holder=old.object_id) is True
     assert new.trigger and hit.check(new.trigger, holder=new.object_id) is None
+    for goaded in (False, True):
+        supplied = replace(hit, facts=dict(facts, goaded=goaded))
+        assert supplied.check(new.trigger, holder=new.object_id) is goaded
     assert proposal.lost_abilities == (old,)
     assert proposal.lost_triggers == {1}
     assert proposal.original_packet.model_dump_json() == original.model_dump_json()

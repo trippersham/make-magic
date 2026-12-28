@@ -1,6 +1,7 @@
 """Check the guidance reaching a structured author against the executable contract."""
 
 import json
+import re
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -9,10 +10,13 @@ from pydantic import ValidationError
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import card_extraction as author
+from pipeline.transforms.strategy import typed_guards
 from pipeline.transforms.strategy.ability_compiler import compile_abilities
-from pipeline.transforms.strategy.ability_participants import Guard
-from pipeline.transforms.strategy.tests.test_ability_author import REPLY, SOURCE
-from pipeline.transforms.strategy.tests.test_ability_compiler import RESULT, SPELL, packet, ref
+from pipeline.transforms.strategy.ability_participants import Guard, Object
+from pipeline.transforms.strategy.event_evidence import SourceAbilityId
+from pipeline.transforms.strategy.structured_author import GenerationError
+from pipeline.transforms.strategy.tests.test_ability_author import EFFECT, REPLY, SOURCE, Author
+from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ, RESULT, SPELL, packet, ref
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 
@@ -27,7 +31,7 @@ def test_provider_contract_documents_sources_roles_and_dependencies():
     assert payment.get('description')
     for key in ('id', 'line', 'sacrifice_guards', 'optional'):
         assert payment['properties'][key].get('description'), key
-    for name in ('NamedParticipant', 'Guard', 'RequiredEvent', 'Characteristic', 'SubjectTrigger'):
+    for name in ('NamedParticipant', 'Guard', 'RequiredEvent', 'SubjectTrigger'):
         shape = definitions[name]
         assert shape.get('description'), name
         for field, spec in shape['properties'].items():
@@ -51,7 +55,7 @@ def test_author_receives_model_examples_that_round_trip_under_the_provider_schem
     author.author_card(author.card_input(SOURCE), backend)
     check = Draft202012Validator(backend.schema)
     lines = backend.prompt.splitlines()
-    for model, field in ((ac.SpellAbility, 'targets'), (ev.Test, 'guard')):
+    for model, field in ((ac.SpellAbility, 'targets'), (ev.Test, 'guard'), (Object, 'guards')):
         prop = backend.schema['$defs'][model.__name__]['properties'][field]
         info = model.model_fields[field]
         assert info.description and info.description == prop['description']
@@ -88,6 +92,7 @@ def test_provider_selection_examples_keep_targeting_separate_from_choice():
 
 def test_provider_guard_example_requires_the_correct_trigger_snapshot():
     (example,) = ev.Test.model_fields['guard'].examples or []
+    assert example['condition'] == 'candidate.resolution.mana_value <= trigger.resolution.mana_value'
     guard = Guard.model_validate(example)
     assert guard.model_dump(mode='json', by_alias=True) == example
     rule = guard.as_guard()
@@ -114,6 +119,7 @@ def test_damage_guard_guidance_binds_the_controller_of_the_dealing_participant()
     assert info.description in prompt
     assert json.dumps(guards, separators=(',', ':')) in prompt
     (example,) = guards
+    assert example['slot'] == 'source' and example['condition']
     rule = _damage_guard(Guard.model_validate(example).as_guard())
     # A different source can instruct the creature to deal damage.
     facts = {'actor': 'you', 'source_controller': 'opponent', 'dealer_controller': 'you', 'dealer': 'a'}
@@ -121,3 +127,101 @@ def test_damage_guard_guidance_binds_the_controller_of_the_dealing_participant()
     assert rule.check(dict(facts, dealer_controller='opponent'), {}) is False
     del facts['dealer_controller']
     assert rule.check(facts, {}) is None
+
+
+def test_live_guard_requires_the_complete_closed_shape_even_for_a_filter_alone():
+    schema = ac.Extraction.model_json_schema()
+    shape = schema['$defs']['Guard']
+    assert list(shape['properties']) == shape['required'] == ['fragment', 'slot', 'snapshot', 'condition']
+    check = Draft202012Validator(schema).evolve(schema=shape)
+    example = {'fragment': 't:creature', 'slot': 'object', 'snapshot': 'objects', 'condition': None}
+    check.validate(example)
+    rule = Guard.model_validate(example).as_guard()
+    assert rule.check({'object': 'a'}, {'a': {'type_line': 'Creature'}}) is True
+    assert rule.check({'object': 'a'}, {'a': {'type_line': 'Land'}}) is False
+    for bad in (
+        *({k: v for k, v in example.items() if k != key} for key in example),
+        dict(example, slot='made_up'),
+        dict(example, snapshot='printed'),
+        dict(example, condition=True),
+        dict(example, condition=''),
+        dict(example, bind=[]),
+        dict(example, predicates=[]),
+        dict(example, mv_above=None),
+    ):
+        assert not check.is_valid(bad), bad
+        with pytest.raises(ValidationError):
+            Guard.model_validate(bad)
+
+
+def test_live_author_rejects_old_wire_and_untyped_programs_without_repair():
+    data = author.card_input(SOURCE)
+    fields = {'fragment': '', 'slot': 'object', 'snapshot': 'objects'}
+
+    def read(guard):
+        effect = dict(EFFECT, guards=[guard])
+        backend = Author(dict(REPLY, abilities=[dict(SPELL, effects=[effect])]))
+        return author.author_card(data, backend)
+
+    with pytest.raises(GenerationError, match='schema'):
+        read(dict(fields, bind=[], mv_above=None))
+    for invalid in ('event.unknown', 'announcement.X', 'event.cast &&', 'event.object == $source'):
+        with pytest.raises(ValidationError):
+            read(dict(fields, condition=invalid))
+    good = dict(fields, condition='event.object != event.source')
+    doc = read(good).model_dump(mode='json', by_alias=True)
+    assert doc['abilities'][0]['effects'][0]['guards'] == [good]
+
+
+def test_prompt_separates_typed_cel_from_printed_evidence():
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    for field in Guard.model_fields.values():
+        assert field.description and field.description in prompt
+    fields = typed_guards.guidance()
+    assert fields in prompt and 'CEL' in prompt
+    for snapshot in ('objects', 'resolution'):
+        for characteristic in ('mana_value', 'power'):
+            assert f'.{snapshot}.{characteristic}' in fields
+    assert 'Oracle' in prompt and 'Prose cannot establish eligibility' in prompt
+    assert 'event.object_owner == event.actor' in prompt
+    assert 'event.source_ability != action.source_ability' in prompt
+    for retired in ('"bind"', '"predicates"', 'mv_above', '$actor', '$source', 'with ne', 'combat=false'):
+        assert retired not in prompt
+    expressions = re.findall(r'`(!?event\.[^`]+)`', prompt)
+    assert '!event.mana_ability' in expressions
+    for expression in expressions:
+        Guard(fragment='', slot='object', snapshot='objects', condition=expression)
+
+
+def test_provider_search_guard_uses_only_x_announced_for_this_cast():
+    ([example],) = Object.model_fields['guards'].examples or []
+    assert example['condition'] == 'candidate.resolution.mana_value <= announcement.X'
+    line = 'Search your library for an artifact card with mana value X or less.'
+    found = dict(OBJ, zone='library', snapshot='resolution', fragment='t:artifact', guards=[example])
+    search = dict(RESULT, event='search-library', subject=ref('you'), library_owner=None, maximum=1, found=found)
+    doc = packet(dict(SPELL, effects=[search], moves_library=True))
+    compiled = compile_abilities(doc, [line], source_name='Search')
+    assert not compiled.diagnostics
+    (branch,) = compiled.compile().branches
+    port = branch.output
+    assert port and port.fragment == 't:artifact' and port.snapshot == 'resolution'
+    (rule,) = port.guards
+    assert rule == Guard.model_validate(example).as_guard()
+    source = SourceAbilityId(0, None, None, 1, None)
+    facts = {'object': 'card', 'cast_id': 'cast', 'announced_x': 99}
+    objects = {'card': {'cmc': 1}}
+    resolution = {'card': {'cmc': 5}}
+
+    def check(x, *, cast='cast', action=source, snapshot=resolution):
+        context = PredicateContext(
+            facts, objects, snapshot, action=action, announcement=typed_guards.AnnouncedValue(source, cast, x)
+        )
+        return rule.check(facts, objects, snapshot, context=context)
+
+    assert check(5) is True
+    assert check(4) is False
+    assert check(None) is None
+    assert check(5, cast='other') is None
+    assert check(5, action=source._replace(position=1)) is None
+    assert check(5, snapshot={}) is None
+    assert check(5) is True

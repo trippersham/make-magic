@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy import ability_contract, earthbend
-from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import check_coverage, qualify_branch
 from pipeline.transforms.strategy.card_rules import (
     Branch,
@@ -33,6 +32,7 @@ from pipeline.transforms.strategy.casting_costs import (
     additional_payment,
     casting_scope,
 )
+from pipeline.transforms.strategy.guard_migration import StoredGuard
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, cycling_receipt, missed_keyword
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind, Symbol, classify
 from pipeline.transforms.strategy.result_references import ResultName, ResultReference, bind_result, resolve_sources
@@ -153,7 +153,7 @@ class Action(_Input):
     cost: Cost | None = None
     casting: CastingKind | None = None
     sacrifice_token: bool | None = None
-    sacrifice_guards: list[Guard] = Field(default_factory=list, max_length=8)
+    sacrifice_guards: list[StoredGuard] = Field(default_factory=list, max_length=8)
     conditions: list[str] = Field(default_factory=list, max_length=16)
     requires: RequiredEvent | None = None
     keyword: KeywordUse | None = None
@@ -433,7 +433,7 @@ class Action(_Input):
             from_mana_activation=bool(
                 self.trigger
                 and event == 'ability-activated'
-                and any(g.bind.get('mana_ability') is True for g in self.trigger.guards)
+                and any(g.requirements.get('mana_ability') is True for g in self.trigger.guards)
             ),
         )
         if skipped and kind == 'activated':
@@ -463,7 +463,7 @@ class Action(_Input):
             self.trigger
             and self.trigger.event == 'became-target'
             and not keyword_rule
-            and not any('targeting_kind' in g.bind for g in self.trigger.guards)
+            and not any('targeting_kind' in g.requirements for g in self.trigger.guards)
         )
         uncertain = unspecified and bool(self.conditions)
         branches = [

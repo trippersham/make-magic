@@ -25,8 +25,8 @@ def direct(monkeypatch):
     disable_reader(monkeypatch)
 
 
-def guard(fact, value):
-    return dict(SOURCE, slot='object', fragment='', bind=[{'fact': fact, 'op': 'eq', 'value': value}])
+def guard(condition):
+    return dict(SOURCE, slot='object', fragment='', condition=condition)
 
 
 def placement(kind):
@@ -52,7 +52,7 @@ def snapshot(result, *, recipient='either'):
         ('counter-placed', 'rad'),
         ('counter-placed', 'poison'),
     ):
-        guards = [guard('counter_kind', kind)] if kind else []
+        guards = [guard(f'event.counter_kind == "{kind}"')] if kind else []
         _, listener = watcher(event, subject='player', actor='either', guards=guards)
         resource = kind or (event if event != 'counter-placed' else '')
         noun = f'{resource} counter' if resource else 'counter'
@@ -100,10 +100,10 @@ def test_player_identity_applies_to_both_supply_ports():
 
 
 def test_guards_constrain_both_views_and_cannot_create_a_missing_kind():
-    blocked = dict(placement('rad'), guards=[guard('counter_kind', 'poison')])
+    blocked = dict(placement('rad'), guards=[guard('event.counter_kind == "poison"')])
     assert not heard(snapshot(blocked))
     assert heard(snapshot(placement(None))) == [('counter-placed', 'counter-placed')]
-    assert not heard(snapshot(dict(placement(None), guards=[guard('counter_kind', 'rad')])))
+    assert not heard(snapshot(dict(placement(None), guards=[guard('event.counter_kind == "rad"')])))
 
 
 def test_poison_placement_does_not_establish_a_loss():
@@ -118,7 +118,7 @@ def test_object_placement_supplies_its_kind_without_becoming_a_player_event(kind
     entry = trigger('creature-enters-battlefield', subject='self')
     doc = packet(dict(TRIGGER, triggers=[entry], effects=[effect]))
     for required, expected in [(kind, 'supported'), ('charge', 'incompatible')]:
-        target, listener = watcher('counter-placed', guards=[guard('counter_kind', required)])
+        target, listener = watcher('counter-placed', guards=[guard(f'event.counter_kind == "{required}"')])
         graph = compile_graph(
             [source, target],
             {source['oracle_id']: record(source, doc), target['oracle_id']: record(target, listener)},

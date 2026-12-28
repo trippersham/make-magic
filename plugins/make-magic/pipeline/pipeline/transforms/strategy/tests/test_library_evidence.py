@@ -85,9 +85,8 @@ def test_conflicting_library_evidence_never_grants_an_opponent_the_exile():
                 {
                     'slot': 'object',
                     'fragment': '',
-                    'bind': [{'fact': 'object_owner', 'op': 'eq', 'value': 'opponent'}],
+                    'condition': 'event.object_owner == "opponent"',
                     'snapshot': 'objects',
-                    'mv_above': None,
                 }
             ],
         ),

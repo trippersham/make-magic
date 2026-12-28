@@ -139,12 +139,27 @@ def test_token_instructions_and_binding_operators_are_strict_in_the_schema():
             )
         )
     doc = packet(EXILE)
-    guards: list[dict] = [{'bind': {'object': {'ne': '$source'}}}]
+    guards: list[dict] = [{'condition': 'event.object != event.source'}]
     doc['instructions'][0]['effects'][0]['output']['guards'] = guards
     check.validate(doc)
     for invalid in ({}, {'eq': 2, 'ne': 3}, {'in': []}, {'eq': [1]}, {'min': True}, {'typo': 1}):
-        guards[0]['bind']['object'] = invalid
+        guards[0] = {'bind': {'object': invalid}}
         assert not check.is_valid(doc)
+        guards[0] = {'condition': invalid}
+        assert not check.is_valid(doc)
+    for invalid in (
+        'event.object == 2',
+        'event.object in []',
+        'event.amount >= true',
+        'event.typo == 1',
+        'event.bad role',
+    ):
+        guards[0] = {'condition': invalid}
+        with pytest.raises(ValueError):
+            Instructions.model_validate(doc)
+    guards[0] = {'condition': 'event.object != event.source'}
+    check.validate(doc)
+    Instructions.model_validate(doc)
 
 
 def test_a_named_result_cannot_cross_two_outcomes_of_one_roll():
@@ -295,7 +310,7 @@ def test_a_different_control_clause_does_not_change_the_owner_of_the_return(modi
     doc = packet(EXILE, RETURN)
     line = f"Return it to the battlefield {modifier}under its owner's control. If it is under your control, scry 1."
     entry = Instructions.model_validate(doc).compile(['Exile a creature.', line]).branches[-1].output
-    assert entry and any(g.bind.get('object_owner') == '$actor' for g in entry.guards)
+    assert entry and any(g.condition == 'event.object_owner == event.actor' for g in entry.guards)
 
 
 def test_a_search_can_reveal_the_found_card_before_putting_it_in_hand():

@@ -63,7 +63,7 @@ def _counter_recipient(port: Endpoint, command: str) -> None:
     if not re.search(r'\bcounters?\b', command):
         raise ValueError('Placement needs a printed counter instruction')
     kind = counter_kind(command)
-    if kind and not any(g.slot == 'object' and g.bind.get('counter_kind') == kind for g in port.guards):
+    if kind and not any(g.slot == 'object' and g.requirements.get('counter_kind') == kind for g in port.guards):
         raise ValueError('The counter kind must qualify the pending placement')
     if 'players' in command and (port.subject != 'player' or port.actor != 'either'):
         raise ValueError('Preserve the printed player domain')
@@ -71,12 +71,14 @@ def _counter_recipient(port: Endpoint, command: str) -> None:
     if required := CONTROLLED_OBJECTS.get(descriptor):
         terms = {t.replace('type:', 't:') for t in _tokens(port.fragment) if t not in ('(', ')')}
         # Both wire forms test the same controller on this placement.
-        sides = [g.bind['controller'] for g in port.guards if g.slot == 'object' and 'controller' in g.bind]
+        sides = [
+            g.requirements['controller'] for g in port.guards if g.slot == 'object' and 'controller' in g.requirements
+        ]
         if port.actor != 'either':
             sides.append(port.actor)
         if (
             not sides
-            or any(side != required.bind['actor'] for side in sides)
+            or any(side != required.requirements['actor'] for side in sides)
             or terms != set(required.fragment.split())
         ):
             raise ValueError('Preserve the printed counter recipient and controller')
@@ -113,14 +115,15 @@ def _damage_scope(port: Endpoint, value: ReplacementResult, text: str) -> None:
     dealer, _, recipient = header.partition('damage')
     guards = [*port.guards, *(_damage_guard(g.as_guard()) for g in value.guards)]
     if 'noncombat damage' in header and (
-        port.event == 'combat-damage-dealt' or not any(g.bind.get('combat') is False for g in guards)
+        port.event == 'combat-damage-dealt' or not any(g.requirements.get('combat') is False for g in guards)
     ):
         raise ValueError('A noncombat restriction needs the combat=false guard')
     if 'to another ' in recipient and port.subject != 'other':
         raise ValueError('Another recipient must exclude the holder')
     for wording, side in (('you control', 'you'), ('an opponent controls', 'opponent')):
         if f'source {wording}' in dealer and not any(
-            g.slot == 'dealer' and (g.bind.get('controller') == side or g.bind.get('dealer_controller') == side)
+            g.slot == 'dealer'
+            and (g.requirements.get('controller') == side or g.requirements.get('dealer_controller') == side)
             for g in guards
         ):
             raise ValueError('Preserve the damage source controller on the dealer')
@@ -502,14 +505,14 @@ def _temporary_prevention(
     # that exact redundant constraint when checking the printed command.
     # The compiled selector retains it and checks it against the hit.
     if port.subject == 'player':
-        player = Guard(slot='recipient', bind={'kind': 'player'})
+        player = Guard(slot='recipient', condition='event.kind == "player"')
         port = port.model_copy(update={'guards': [g for g in port.guards if g != player]})
     # A combat restriction may be the Event itself or a predicate on damage.
     # Normalize only for corroboration. The original selector remains executable.
     if (
         port.event == 'damage-dealt'
-        and port.guards == [Guard(bind={'combat': True})]
-        and port.guards[0].bind['combat'] is True
+        and port.guards == [Guard(condition='event.combat')]
+        and port.guards[0].requirements['combat'] is True
     ):
         port = port.model_copy(update={'event': 'combat-damage-dealt', 'guards': []})
     if (port.subject, port.actor) not in (('player', 'you'), ('any', 'either')) or port != Endpoint(

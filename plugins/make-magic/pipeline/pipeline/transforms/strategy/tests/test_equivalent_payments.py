@@ -36,7 +36,7 @@ def test_exact_price_annotation_supplies_the_variable_count_citation():
     (draw,) = graph.select(Selector(0, 'draw-a-card'))
     assert paid.payment_id == draw.payment_id == price.edge.payment_id is not None
     assert paid.cost and paid.cost.mana == '{R}' and paid.cost.sacrifice == 't:artifact'
-    assert paid.output and any(g.bind.get('x') == {'min': 1} for g in paid.output.guards)
+    assert paid.output and any(g.condition == 'event.x >= 1' for g in paid.output.guards)
     for x, n, expected in [(None, 1, None), (0, 0, True), (2, 1, False)]:
         assert values.evaluate(price, values.ValueContext(paid.source_id, x, n, True)).possible is expected
     for bad in (

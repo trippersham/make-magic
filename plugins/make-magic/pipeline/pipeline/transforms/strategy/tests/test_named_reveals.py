@@ -135,7 +135,7 @@ def test_revealed_card_must_meet_the_following_operations_own_filter(tmp_path):
     source = card('Study', 'Sorcery', text)
     listener = card('Observer', 'Enchantment', 'Whenever a card is exiled from your library, draw a card.')
     cards = [source, listener, card('Cat', 'Creature'), card('Rock', 'Artifact')]
-    guard = {'fragment': 't:creature', 'bind': [], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}
+    guard = {'fragment': 't:creature', 'condition': None, 'slot': 'object', 'snapshot': 'objects'}
     exile = dict(RESULT, event='card-exiled', subject=ref('seen'), guards=[guard])
     observer = trigger('card-exiled', origin='library', actor='either')
     events = set(load_assets().events)

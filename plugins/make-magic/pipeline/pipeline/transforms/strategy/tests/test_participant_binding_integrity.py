@@ -8,7 +8,6 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ, RESULT
 from pipeline.transforms.strategy.tests.test_guard_traversal import authored_guard
 from pipeline.transforms.strategy.tests.test_participant_assignments import A, built
 from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
-from pipeline.transforms.strategy.tests.test_typed_guards import operand, predicate
 
 
 def test_if_possible_unknown_candidate_cannot_prove_empty(monkeypatch):
@@ -47,7 +46,7 @@ def test_self_exclusion_uses_occurrence_identity_not_catalog_position(monkeypatc
 
 
 def test_explicit_actor_binds_typed_player_predicate(monkeypatch):
-    rule = predicate(operand('candidate', 'controller'), 'eq', operand('actor', 'identity'))
+    rule = 'candidate.controller == actor.identity'
     slot = named(eligible=dict(OBJ, zone='battlefield', fragment='t:creature', guards=[authored_guard(rule)]))
     graph, edge = built(monkeypatch, slot)
     assert graph.participants(edge, {'chosen': (A,)}, actor='p1').possible is True
@@ -146,7 +145,7 @@ def test_typed_source_characteristic_uses_token_holder_not_maker(monkeypatch):
 
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
     text = "{T}: Untap target creature with mana value less than or equal to this creature's power."
-    rule = predicate(operand('candidate', 'mana_value', 'objects'), 'lte', operand('source', 'power', 'objects'))
+    rule = 'candidate.objects.mana_value <= source.objects.power'
     chosen = named(
         targeting=True, eligible=dict(OBJ, zone='battlefield', fragment='t:creature', guards=[authored_guard(rule)])
     )
@@ -170,7 +169,7 @@ def test_typed_source_characteristic_uses_token_holder_not_maker(monkeypatch):
 def test_predicate_source_cannot_be_rebound_to_an_unrelated_object(monkeypatch):
     from pipeline.transforms.strategy.typed_guards import PredicateContext
 
-    rule = predicate(operand('candidate', 'mana_value', 'objects'), 'lte', operand('source', 'power', 'objects'))
+    rule = 'candidate.objects.mana_value <= source.objects.power'
     slot = named(eligible=dict(OBJ, zone='battlefield', fragment='t:creature', guards=[authored_guard(rule)]))
     graph, edge = built(monkeypatch, slot)
     # This action holder has no power; another supplied object cannot supply it.

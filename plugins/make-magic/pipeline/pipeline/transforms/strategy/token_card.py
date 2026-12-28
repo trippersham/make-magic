@@ -10,9 +10,12 @@ import json
 from dataclasses import dataclass, field
 from functools import cached_property
 from hashlib import sha256
+from typing import Any
 
 from pipeline.transforms.strategy.assets import load_assets
+from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch, Endpoint
+from pipeline.transforms.strategy.cel_program import FieldRef
 from pipeline.transforms.strategy.direct_tokens import DirectSpec
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.instruction_recovery import review
@@ -44,6 +47,38 @@ def compile_token(spec: TokenSpec) -> tuple[Instruction, ...]:
     if missing or result.unsupported or any(branch.rule for branch in result.branches):
         raise ValueError('Incomplete or recursive token instructions')
     return tuple(raw.instructions)
+
+
+def _catalog_key(value: Any) -> Any:
+    """Preserve historical token identities for exact conjunctions of Event facts.
+
+    This is the v16 hash preimage only. Never expose the legacy spelling
+    to graph consumers or collapse a partially understood condition.
+    """
+    if isinstance(value, (list, tuple)):
+        return [_catalog_key(item) for item in value]
+    if isinstance(value, dict):
+        if 'condition' in value and value.keys() <= Guard.model_fields.keys():
+            guard = Guard.model_validate(value)
+            program = guard.program
+            if program and program.exact and not guard.any_of and not guard.selection:
+                facts = {}
+                for field, op, operand in program.mandatory:
+                    if not field.startswith('event.') or op not in ('==', '!=', '<=', '>='):
+                        return value
+                    key = field.removeprefix('event.')
+                    if key in facts or (isinstance(operand, str) and operand.startswith('$')):
+                        return value
+                    if isinstance(operand, FieldRef):
+                        if not operand.name.startswith('event.'):
+                            return value
+                        operand = '$' + operand.name.removeprefix('event.')
+                    if op != '==':
+                        operand = {{'!=': 'ne', '<=': 'max', '>=': 'min'}[op]: operand}
+                    facts[key] = operand
+                return {**{k: v for k, v in value.items() if k != 'condition'}, 'bind': facts}
+        return {k: _catalog_key(v) for k, v in value.items()}
+    return value
 
 
 @dataclass(frozen=True)
@@ -94,7 +129,7 @@ class TokenCard:
             self.unsupported,
             self.direct.rows if self.direct else [ins.model_dump(exclude_defaults=True) for ins in self.instructions],
         ]
-        key = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
+        key = json.dumps(_catalog_key(payload), sort_keys=True, separators=(',', ':')).encode()
         object.__setattr__(self, 'card_id', 'token-' + sha256(key).hexdigest())
 
     def subject(self) -> dict:

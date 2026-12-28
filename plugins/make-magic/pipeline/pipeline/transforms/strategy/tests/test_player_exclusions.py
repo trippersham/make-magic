@@ -24,7 +24,7 @@ from pipeline.transforms.strategy.tests.test_scoped_participant_declarations imp
 
 LINE = 'Whenever this creature deals combat damage to a player, it deals 1 damage to each other opponent.'
 PLAYER = {'kind': 'player', 'player': 'opponent', 'guards': []}
-RECIPIENT = dict(SOURCE, slot='recipient', fragment='', bind=[{'fact': 'kind', 'op': 'eq', 'value': 'player'}])
+RECIPIENT = dict(SOURCE, slot='recipient', fragment='', condition='event.kind == "player"')
 HIT = Member('first', 'player')
 OTHER = Member('second', 'player')
 THIRD = Member('third', 'player')

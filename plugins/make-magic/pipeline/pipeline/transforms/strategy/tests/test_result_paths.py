@@ -542,7 +542,10 @@ def test_delayed_object_requires_the_original_target_selection(tmp_path, selecti
         targets=True,
         single_target=selection != 'multiple-slots',
     )
-    guards = [{'bind': {'object': '$target' if selection != 'unbound' else '$missing'}}]
+    # An unrelated registered slot has no supplier. Undeclared names fail at CEL admission.
+    guards = [
+        {'condition': 'event.object == event.target' if selection != 'unbound' else 'event.object == event.second'}
+    ]
     later = {
         'line': 2 if selection == 'different-line' else 1,
         'kind': 'delayed',

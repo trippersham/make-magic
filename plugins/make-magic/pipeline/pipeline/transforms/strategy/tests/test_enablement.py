@@ -117,7 +117,7 @@ def test_tap_payment_can_repeat_but_shaku_untaps_only_itself():
     [
         {'fragment': 't:land'},
         {'actor': 'opponent'},
-        {'guards': [Guard(bind={'object': {'eq': '$source'}})]},
+        {'guards': [Guard(condition='event.object == event.source')]},
         {'guards': [Guard(slot='second', fragment='t:creature')]},
     ],
 )
@@ -215,7 +215,7 @@ def test_event_labels_alone_do_not_establish_source_actions():
 
 
 def test_a_tap_guard_and_untap_must_have_one_compatible_controller():
-    tap = TAP.model_copy(update={'guards': [Guard(bind={'actor': 'you'})]})
+    tap = TAP.model_copy(update={'guards': [Guard(condition='event.actor == "you"')]})
     source = replace(TAPPER, output=tap)
     listener = TAPPED.model_copy(update={'actor': 'either'})
     target = replace(PROLIFERATE, trigger=listener)
@@ -250,7 +250,7 @@ def test_only_the_holder_can_reuse_its_own_tap_cost():
 
 
 def test_unresolved_proliferate_guard_cannot_support_a_counter():
-    port = output('proliferate', 'player').model_copy(update={'guards': [Guard(bind={'count': {'min': 2}})]})
+    port = output('proliferate', 'player').model_copy(update={'guards': [Guard(condition='event.count >= 2')]})
     assert enablements((replace(PROLIFERATE, output=port), CHARGE), (), CARDS) == ()
 
 

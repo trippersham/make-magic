@@ -72,7 +72,9 @@ def chapter(*, token=False) -> tuple[dict, dict, dict, list[dict]]:
     clause = f"{{3}}, {{T}}: Create a 1/1 colorless Spirit creature token with '{text}'" if token else '{T}: Add {U}.'
     chapter = 'III' if token else 'II'
     source = card('Chronicle', 'Enchantment — Saga', f'{chapter} — This Saga gains "{clause}"')
-    placement = trigger('counter-placed', subject='self', actor='either', guards=[guard('counter_kind', 'lore')])
+    placement = trigger(
+        'counter-placed', subject='self', actor='either', guards=[guard('event.counter_kind == "lore"')]
+    )
     grant = dict(HASTE, subject=ref('self'), granted_keyword=None, granted_ability='use', until=None)
     n = 3 if token else 2
     crossing = f'Its lore count went from less than {n} to at least {n}.'
@@ -131,7 +133,7 @@ def test_chapter_cannot_borrow_a_missing_or_different_grant(fault):
     elif fault == 'chapter':
         issuer['conditions'][0] = 'I'
     elif fault == 'guard':
-        issuer['triggers'][0]['match']['guards'] = [guard('counter_kind', 'charge')]
+        issuer['triggers'][0]['match']['guards'] = [guard('event.counter_kind == "charge"')]
     elif fault == 'price':
         use['cost']['mana'] = '{1}'
     elif fault == 'detached':

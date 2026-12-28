@@ -42,7 +42,7 @@ def test_one_possible_target_is_not_necessarily_one_selected_target(minimum, sin
 
 
 def test_unsupported_guard_does_not_destroy_an_unrelated_result():
-    guard = {'fragment': 't:emblem', 'bind': [], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}
+    guard = {'fragment': 't:emblem', 'condition': None, 'slot': 'object', 'snapshot': 'objects'}
     effect = dict(RESULT, event='lifegain', subject=ref('you'), quantity=2, guards=[guard])
     source = card('Reading', 'Sorcery', 'Draw a card. You gain 2 life.')
     deck = graph((source, packet(dict(SPELL, effects=[DRAW, effect]))))

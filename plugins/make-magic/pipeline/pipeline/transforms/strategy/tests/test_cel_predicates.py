@@ -17,7 +17,7 @@ def test_observation_uses_the_cel_runtime_and_does_not_swallow_execution_errors(
         actor='either',
         subject='player',
         fragment='',
-        guards=[Guard(bind={'controller': '$beneficiary'})],
+        guards=[Guard(condition='event.controller == event.beneficiary')],
     )
     observation = Observation('card-drawn', {'controller': 'p1', 'beneficiary': 'p2'}, {})
     assert observation.check(port, holder=None) is False
@@ -25,7 +25,9 @@ def test_observation_uses_the_cel_runtime_and_does_not_swallow_execution_errors(
     def broken(*args, **kwargs):
         raise RuntimeError('CEL execution failure')
 
-    monkeypatch.setattr(relations, '_run', broken)
+    from cel_expr_python import cel
+
+    monkeypatch.setattr(cel.Expression, 'eval', broken)
     with pytest.raises(RuntimeError, match='CEL execution failure'):
         observation.check(port, holder=None)
 
@@ -64,7 +66,7 @@ def test_all_comparisons_preserve_exact_order_without_numeric_coercion():
 
 
 def test_identity_values_are_opaque_data():
-    guard = Guard(bind={'object': {'ne': '$listener'}})
+    guard = Guard(condition='event.object != event.listener')
     for key in ['a\x00b', 'a\x00c', 'x" || true || "y', '日本', '日本語']:
         assert guard.check({'object': key, 'listener': key}, {}) is False
         assert guard.check({'object': key, 'listener': key + 'c'}, {}) is True

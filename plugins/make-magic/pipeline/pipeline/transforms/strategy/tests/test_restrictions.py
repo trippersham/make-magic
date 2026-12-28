@@ -23,7 +23,11 @@ from pipeline.transforms.strategy.tests.test_direct_price import CAST, PAID, PRI
 from pipeline.transforms.strategy.token_rules import Cost
 
 TIMING = 'Activate only as a sorcery.'
-LIMIT = {'kind': 'sorcery-timing', 'clause': TIMING}
+LIMIT = {
+    'kind': 'sorcery-timing',
+    'clause': TIMING,
+    'condition': 'event.priority && event.own_main_phase && event.empty_stack',
+}
 LOSSES = 'if three or more players have lost the game'
 MANA = 'as long as you have four or more unspent mana'
 END = {'kind': 'duration', 'clause': 'until end of turn', 'until': 'end-of-turn'}
@@ -93,9 +97,9 @@ def test_timing_substitutions_and_moved_guard_leave_a_gap():
 
 def test_intervening_if_is_checked_at_both_boundaries():
     source = card('Clock', 'Artifact', f'At the beginning of your end step, {LOSSES}, draw a card.')
-    guard = {'kind': 'players-lost', 'minimum': 3, 'clause': LOSSES}
+    guard = {'kind': 'players-lost', 'condition': 'event.players_lost >= 3', 'clause': LOSSES}
     ability = dict(TRIGGER, triggers=[{'step': 'end-step', 'player': 'you'}], conditions=[LOSSES], effects=[DRAW])
-    for required in ([], [dict(guard, minimum=2)], [guard]):
+    for required in ([], [dict(guard, condition='event.players_lost >= 2')], [guard]):
         graph = deck((source, packet(dict(ability, requires=required))))
         if required != [guard]:
             assert graph.gaps and not graph.select(Selector(0, 'draw-a-card'))
@@ -114,7 +118,7 @@ def test_intervening_if_is_checked_at_both_boundaries():
 
 def test_unspent_pool_is_shared_across_grants_and_belongs_to_the_controller():
     source = card('Flier', 'Creature', f'Flier has flying and vigilance {MANA}.')
-    rule = {'kind': 'unspent-mana', 'minimum': 4, 'clause': MANA}
+    rule = {'kind': 'unspent-mana', 'condition': 'event.unspent_mana >= 4', 'clause': MANA}
     grants = [
         dict(HASTE, subject=ref('self'), granted_keyword=k, until='while-source-applies', conditions=[MANA])
         for k in ('flying', 'vigilance')
@@ -141,7 +145,7 @@ def test_counter_band_and_use_limit_qualify_both_cast_and_payment():
 
     text = 'Station\n2+ | Flying\n5+ | Vigilance\n' + TEXT
     source = card('Vessel', 'Artifact — Spacecraft', text)
-    guard = {'kind': 'charge-counters', 'minimum': 5, 'clause': '5+'}
+    guard = {'kind': 'charge-counters', 'condition': 'event.charge_counters >= 5', 'clause': '5+'}
 
     def build(*guards):
         ability = dict(
@@ -168,7 +172,7 @@ def test_counter_band_and_use_limit_qualify_both_cast_and_payment():
             ({'uses': replace(use, source=cast.source_id._replace(line=3))}, False),
         ]:
             assert graph.check_restrictions(edge, replace(evidence, **change)).possible is want
-    for broken in (build(), build(dict(guard, minimum=2, clause='2+'))):
+    for broken in (build(), build(dict(guard, condition='event.charge_counters >= 2', clause='2+'))):
         assert broken.gaps and not broken.select(Selector(0, 'spell-cast')) and not broken.payments
 
 
@@ -247,7 +251,7 @@ def test_the_archive_reader_cannot_publish_a_guarded_action_as_free(monkeypatch)
     assert graph.gaps and not graph.select(Selector(0, 'draw-a-card'))
 
 
-def test_provider_and_intake_agree_on_typed_prerequisites_and_reject_expressions():
+def test_provider_and_intake_agree_on_the_closed_prerequisite_shape():
     from jsonschema import Draft202012Validator
     from pydantic import ValidationError
 
@@ -258,7 +262,7 @@ def test_provider_and_intake_agree_on_typed_prerequisites_and_reject_expressions
         (LIMIT, True),
         (END, True),
         (dict(LIMIT, expression='false'), False),
-        ({'kind': 'players-lost', 'minimum': 3, 'clause': LOSSES}, True),
+        ({'kind': 'players-lost', 'condition': 'event.players_lost >= 3', 'clause': LOSSES}, True),
         ({'kind': 'players-lost', 'minimum': True, 'clause': LOSSES}, False),
         ({'kind': 'unspent-mana', 'minimum': 'six', 'clause': MANA}, False),
     ]:
@@ -287,7 +291,7 @@ def test_a_combined_prior_event_keeps_its_own_evidence_and_timing():
 
 def test_unspent_threshold_does_not_authorize_a_grant_of_the_wrong_duration():
     source = card('Watch', 'Creature', f'Watch has vigilance {MANA}.')
-    rule = {'kind': 'unspent-mana', 'minimum': 4, 'clause': MANA}
+    rule = {'kind': 'unspent-mana', 'condition': 'event.unspent_mana >= 4', 'clause': MANA}
     grant = dict(HASTE, subject=ref('self'), granted_keyword='vigilance', until='end-of-turn', conditions=[MANA])
     graph = deck((source, packet(dict(STATIC, effects=[grant], requires=[rule]))))
     assert graph.gaps and not graph.select(Selector(0, 'ability-granted'))
@@ -356,7 +360,7 @@ def test_temporary_bonus_requires_corroboration():
 )
 def test_exact_source_citation_may_include_its_sentence_stop(clause, expected):
     source = card('Flier', 'Creature', f'Flier has haste {MANA}.')
-    rule = {'kind': 'unspent-mana', 'minimum': 4, 'clause': clause}
+    rule = {'kind': 'unspent-mana', 'condition': 'event.unspent_mana >= 4', 'clause': clause}
     grant = dict(HASTE, subject=ref('self'), until='while-source-applies')
     graph = deck((source, packet(dict(STATIC, effects=[grant], requires=[rule]))))
     assert bool(graph.select(Selector(0, 'ability-granted'))) is expected

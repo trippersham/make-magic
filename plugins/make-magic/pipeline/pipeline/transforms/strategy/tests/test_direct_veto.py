@@ -59,12 +59,12 @@ def test_qualification_preserves_the_exact_action_and_rejects_a_missing_guard():
     action = edge(text, trigger=ENTRY, output=UNTAP, relation='same', action_id=(0, 2))
     with pytest.raises(ValueError, match='tapped status'):
         branch_coverage.qualify_branch(action, text)
-    guarded = replace(action, trigger=ENTRY.model_copy(update={'guards': [Guard(bind={'tapped': True})]}))
+    guarded = replace(action, trigger=ENTRY.model_copy(update={'guards': [Guard(condition='event.tapped')]}))
     assert branch_coverage.qualify_branch(guarded, text) == guarded
     draw = replace(action, trigger=DRAW, output=DRAW)
     text = 'Whenever you draw a card except the first one you draw in each of your draw steps, draw a card.'
     qualified = branch_coverage.qualify_branch(draw, text)
-    guard = Guard(bind={'first_in_own_draw_step': False})
+    guard = Guard(condition='!event.first_in_own_draw_step')
     assert qualified == replace(draw, trigger=DRAW.model_copy(update={'guards': [guard]}))
     assert branch_coverage.qualify_branch(qualified, text) == qualified
 

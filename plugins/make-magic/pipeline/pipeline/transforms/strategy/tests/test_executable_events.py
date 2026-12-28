@@ -107,7 +107,7 @@ def test_discard_default_and_literal_destination_reach_same_listener(builder):
 
 @pytest.mark.parametrize('actor', ['you', 'either', 'opponent'])
 def test_self_damage_needs_the_same_dealer_and_player_victim(builder, actor):
-    guard = dict(SOURCE, slot='recipient', fragment='', bind=[{'fact': 'kind', 'op': 'eq', 'value': 'player'}])
+    guard = dict(SOURCE, slot='recipient', fragment='', condition='event.kind == "player"')
     hit = dict(trigger('combat-damage-dealt', subject='self', actor=actor, guards=[guard]), role='source')
     source = card('Attacker', 'Creature', 'Whenever this creature deals combat damage to a player, draw a card.')
     act = dict(TRIGGER, triggers=[hit], effects=[DRAW])

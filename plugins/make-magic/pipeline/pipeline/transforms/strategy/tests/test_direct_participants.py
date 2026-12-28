@@ -54,7 +54,7 @@ def test_blocked_creature_is_the_returned_permanent_and_departure():
 
 def test_source_match_requires_explicit_recipient_and_preserves_dealer_predicate():
     text = 'Whenever one or more creatures you control deal combat damage to a player, draw a card.'
-    recipient = dict(SOURCE, slot='recipient', fragment='', bind=[{'fact': 'kind', 'op': 'eq', 'value': 'player'}])
+    recipient = dict(SOURCE, slot='recipient', fragment='', condition='event.kind == "player"')
 
     def snapshot(*guards):
         hit = trigger('combat-damage-dealt', fragment='t:creature', guards=list(guards))
@@ -79,7 +79,7 @@ def test_source_match_requires_explicit_recipient_and_preserves_dealer_predicate
     assert check('Artifact', 'you') is False
     assert check('Creature', None) is None
     assert not snapshot().abilities
-    assert not snapshot(dict(recipient, bind=[{'fact': 'kind', 'op': 'ne', 'value': 'player'}])).abilities
+    assert not snapshot(dict(recipient, condition='event.kind != "player"')).abilities
 
 
 def test_attached_recipient_retains_both_exclusive_counter_payoffs():
@@ -196,7 +196,7 @@ def test_observed_attachment_keeps_the_event_participant(role, via):
             if role == 'source'
             else 'Whenever attached creature is dealt damage, draw a card.'
         )
-        recipient = dict(SOURCE, slot='recipient', fragment='', bind=[{'fact': 'kind', 'op': 'eq', 'value': 'player'}])
+        recipient = dict(SOURCE, slot='recipient', fragment='', condition='event.kind == "player"')
         entry = trigger(
             'damage-dealt',
             actor='either',

@@ -309,7 +309,10 @@ def test_controller_from_named_player_binds_identity_not_just_side(monkeypatch):
     )
     graph, edge = built(monkeypatch, slots=[player, body], effects=[dict(RESULT, event='untap', subject=ref('chosen'))])
     assert edge.output
-    assert any(g.bind.get('object_controller') == '$selection_opponents' for g in edge.output.guards)
+    assert any(
+        g.selection == 'opponents' and g.condition == 'event.object_controller == event.selected_controller'
+        for g in edge.output.guards
+    )
 
     def test(players, *objects):
         assignments = {'opponents': tuple(Member(p, 'player') for p in players), 'chosen': objects}

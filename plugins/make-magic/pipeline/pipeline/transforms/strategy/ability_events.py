@@ -6,7 +6,7 @@ own evidence. In particular, a prior observation never declares a quantity.
 
 from typing import Literal, Self, TypeGuard
 
-from pydantic import Field, NegativeInt, PositiveInt, model_validator
+from pydantic import ConfigDict, Field, NegativeInt, PositiveInt, model_validator
 
 from pipeline.transforms.strategy import card_rules, provision_schema
 from pipeline.transforms.strategy.ability_participants import (
@@ -37,6 +37,7 @@ from pipeline.transforms.strategy.ability_participants import (
     TrueFlag,
     Zone,
 )
+from pipeline.transforms.strategy.cel_program import Condition
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.mana_rules import Symbol
 from pipeline.transforms.strategy.result_references import ResultName
@@ -322,10 +323,9 @@ class DamageMatch(_FlexibleMatch, _Event[Literal['damage-dealt', 'damage-prevent
             [
                 {
                     'fragment': '',
-                    'bind': [{'fact': 'source_controller', 'op': 'eq', 'value': 'you'}],
+                    'condition': 'event.source_controller == "you"',
                     'slot': 'source',
                     'snapshot': 'objects',
-                    'mv_above': None,
                 }
             ]
         ],
@@ -361,33 +361,63 @@ type Endpoint = (
 )
 
 
-class Threshold(Closed):
-    """The operand and its snapshot come from the rule, never an authored expression."""
-
-    kind: Literal['players-lost', 'unspent-mana', 'charge-counters']
-    clause: Text
-    minimum: Line
+SORCERY_TIMING = 'event.priority && event.own_main_phase && event.empty_stack'
 
 
-class SorceryTiming(Closed):
-    kind: Literal['sorcery-timing']
-    clause: Text
+class ActionRestriction(Closed):
+    """Use kind to identify the evidence and timing. Test exactly the printed restriction in CEL."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'kind': 'sorcery-timing',
+                    'clause': 'Activate only as a sorcery.',
+                    'condition': SORCERY_TIMING,
+                },
+                {
+                    'kind': 'players-lost',
+                    'clause': 'if three or more players have lost the game',
+                    'condition': 'event.players_lost >= 3',
+                },
+                {
+                    'kind': 'unspent-mana',
+                    'clause': 'as long as you have four or more unspent mana',
+                    'condition': 'event.unspent_mana >= 4',
+                },
+                {'kind': 'charge-counters', 'clause': '5+', 'condition': 'event.charge_counters >= 5'},
+            ]
+        }
+    )
+    kind: Literal['players-lost', 'unspent-mana', 'charge-counters', 'sorcery-timing'] = Field(
+        description='Select the intervening condition, current mana pool, Station band or activation window.'
+    )
+    clause: Text = Field(description='Quote the complete printed restriction, including the plus sign on a band.')
+    condition: Condition = Field(
+        description='Use the matching integer field with >= and the printed bound, or all three sorcery timing tests.'
+    )
 
 
 class DurationRestriction(Closed):
-    kind: Literal['duration']
-    clause: Text
-    until: Literal['end-of-turn', 'while-source-on-battlefield']
+    """Cite the duration of the affected result separately from the ability's activation window."""
+
+    kind: Literal['duration'] = Field(description='Limit the lifetime of this result.')
+    clause: Text = Field(description='Quote the printed duration.')
+    until: Literal['end-of-turn', 'while-source-on-battlefield'] = Field(description='When the result expires.')
 
 
-type Restriction = Threshold | SorceryTiming | DurationRestriction
+type Restriction = ActionRestriction | DurationRestriction
 
 
 class Evidence(Closed):
     """Cite restrictions where they apply, on the ability or on an individual result."""
 
-    conditions: list[Text] = Field(max_length=16, description='Quote applicable conditions and unresolved quantities.')
-    requires: list[RequiredEvent | Restriction] = Field(description='Prior Events or typed restrictions at this scope.')
+    conditions: list[Text] = Field(
+        max_length=16, description='Quote Oracle conditions verbatim. Prose cannot establish eligibility.'
+    )
+    requires: list[RequiredEvent | Restriction] = Field(
+        description='Prior Events, CEL action restrictions or result durations at this scope.'
+    )
 
     @property
     def restrictions(self) -> tuple[Restriction, ...]:
@@ -403,16 +433,9 @@ class Test(Closed):
         examples=[
             {
                 'fragment': '',
-                'bind': [
-                    {
-                        'left': {'from': 'candidate', 'property': 'mana_value', 'snapshot': 'resolution'},
-                        'op': 'lte',
-                        'right': {'from': 'trigger', 'property': 'mana_value', 'snapshot': 'resolution'},
-                    }
-                ],
+                'condition': 'candidate.resolution.mana_value <= trigger.resolution.mana_value',
                 'slot': 'object',
                 'snapshot': 'objects',
-                'mv_above': None,
             }
         ],
     )
@@ -971,7 +994,7 @@ class PendingReplacement(Closed):
     prevention shield can instead be the effect of the spell or entry trigger
     that establishes it. Cite its duration. Use actor for the affected side,
     including the recipient's controller. Put restrictions on the damage
-    dealer in a source guard. For noncombat include combat=false on the
+    dealer in a source guard. For noncombat include `!event.combat` on the
     occurrence. Use subject other to exclude the holder.
     """
 

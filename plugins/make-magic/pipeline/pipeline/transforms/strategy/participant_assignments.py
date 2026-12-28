@@ -133,6 +133,8 @@ def _eligible(
         context.cause if context else None,
         edge.source_id,
         context.trigger if context else None,
+        event=context.event if context else None,
+        announcement=context.announcement if context else None,
     )
     tests: list[bool | None] = []
     controller = option.controller

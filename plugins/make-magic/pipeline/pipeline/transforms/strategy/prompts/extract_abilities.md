@@ -64,13 +64,20 @@ sibling. Never omit a restriction to make an operation representable.
 {{cost_example}}
 
 - Use payments for contingent costs and refer to them on dependent results.
-  Keep modal choices separate from costs. Keep thresholds as conditions.
-- Preserve printed restrictions in requires. For whole activations use
-  {"kind":"sorcery-timing","clause":"Activate only as a sorcery."}
-  when printed. Use players-lost for the intervening condition, unspent-mana
-  for the controller's pool, or charge-counters for a Station band on a paid
-  casting offer. Include minimum and the exact clause, including + for a
-  band. Keep a once-per-turn prefix in conditions. Qualify only the affected
+  Keep modal choices separate from costs. Cite printed thresholds in conditions.
+  Use conditions only for verbatim Oracle citations, including limitations.
+  Prose cannot establish eligibility. Encode each supported restriction in
+  its own structured field. Report a gap for an unsupported restriction.
+- Put printed action restrictions in requires. Cite the exact clause.
+  Use all three CEL tests for sorcery timing on the whole activation.
+  Check players-lost at trigger and resolution, unspent-mana on the
+  controller's pool, and charge-counters on the Station for a paid casting
+  offer. Use the printed number in the matching comparison. Include the
+  plus sign in a Station band. Examples follow.
+
+{{restriction_examples}}
+
+- Keep a once-per-turn prefix in conditions. Qualify only the affected
   goad or type change with kind duration, the exact clause and until
   while-source-on-battlefield or end-of-turn, respectively.
 - For prior Events cite the full condition verbatim in both conditions and
@@ -166,8 +173,8 @@ sibling. Never omit a restriction to make an operation representable.
 - An ordinary trigger observes the Event subject (role null). For damage,
   prefer the recipient as subject, with restrictions on the dealer in a
   source guard. When observing a damage source instead, use role source.
-  If the victim must be a player, include a recipient guard binding kind
-  equal to player. Keep the spell causing damage separate from the dealer.
+  If the victim must be a player, use `event.kind == "player"` on the
+  recipient slot. Keep the spell causing damage separate from the dealer.
   {{damage_source}}
   A copy trigger can share a spell type filter with a cast trigger. Never
   infer an original's identity from the identity of its copy.
@@ -249,14 +256,7 @@ sibling. Never omit a restriction to make an operation representable.
 - An Event prerequisite in requires describes a separate occurrence
   explicitly required earlier this turn. A scale ("for each"), quantity
   already on a holder, or casting origin is not that prerequisite. Keep
-  unsupported scales in conditions. For "cast from your hand" on an entry, use
-  cast=true, caster=you, cast_origin=hand as comparisons on the entrant.
-- Use guards on the incoming participant. For example a trigger limited to
-  nonmana activations needs ability-activated with the guard
-  {"fragment":"","slot":"object","snapshot":"objects","mv_above":null,
-   "bind":[{"fact":"mana_ability","op":"eq","value":false}]}.
-  "Tap for mana" needs tapped_for_mana=true on mana-produced.
-  Keep a valid trigger even if its effect must be marked unavailable.
+  unsupported scales in conditions.
 - For "any target" use one slot with one_of containing one player and one
   battlefield object eligible under (t:creature or t:planeswalker or t:battle).
   If "another" excludes the source permanent, use distinct_from ["self"].
@@ -268,12 +268,36 @@ sibling. Never omit a restriction to make an operation representable.
   clause on the consequence of declining. Only a paid result references
   that payment. Never make the decline pay the price.
 
+## Guards on bound participants
+
+Supply all four fields on every guard. The filter and condition must
+both hold on the same binding.
+
+{{guard_fields}}
+
+Use comparisons, membership and Boolean logic on bound fields. Quote
+string literals in CEL and escape those quotes in JSON. Never invent
+a field, a supplier or a value for missing evidence.
+
+{{cel_fields}}
+
+- Keep guards on the incoming participant. For "cast from your hand" on
+  an entry, use `event.cast && event.caster == "you" && event.cast_origin == "hand"`
+  on the entrant. For nonmana activations use `!event.mana_ability` on
+  ability-activated. For "tap for mana" use `event.tapped_for_mana` on
+  mana-produced. Keep a valid trigger even if its effect is unavailable.
+- To exclude an Event caused by this same ability, use
+  `event.source_ability != action.source_ability`.
 - {{guard_guidance}}
   For example, at resolution a candidate with mana value at most that of
   the triggering object uses this guard.
-{{guard_example}}
-  A restriction excluding an Event caused by this same ability compares
-  event.source_ability to action.source_ability with ne.
+{{guard_examples}}
+- {{search_guard_guidance}}
+  For an artifact card with mana value X or less, set found.fragment to
+  t:artifact and found.snapshot to resolution. Use the announced X from
+  this exact source and cast. Keep the payment count event.x separate.
+  Put this guard in found.guards.
+{{search_guard_examples}}
 
 ## Replacement effects
 
@@ -308,16 +332,17 @@ sibling. Never omit a restriction to make an operation representable.
 - {{return_controller}}
 - {{meld_rule}}
 - For any other target, exclude the source only on the permanent arm of
-  a mixed player/permanent selection. Use an object guard there comparing
-  object ne $source. Keep distinct_from for same-domain selections.
+  a mixed player/permanent selection. Use an object guard there with
+  `event.object != event.source`. Keep distinct_from for same-domain selections.
   A separate unquoted reflexive sentence on the same line has its own
   occurrence and source_clause null.
 - Entering tapped and attacking is an entry with attacking referencing
   the trigger destination. It does not declare another attacker. Filter
-  attack_target_kind player and attack_target_actor for the defending player's relationship. Distinguish
-  creature-unblocked from creature-attacks. Use life-total-set for an
-  exact total. Keep attack-alone and combat-assignment-prohibition as
-  restrictions on the relevant declaration or combat.
+  with `event.attack_target_kind == "player"` and use event.attack_target_actor
+  for the defending player's relationship. Distinguish creature-unblocked
+  from creature-attacks. Use life-total-set for an exact total. Keep
+  attack-alone and combat-assignment-prohibition as restrictions on the
+  relevant declaration or combat.
 
 ## Rules on an action or object
 

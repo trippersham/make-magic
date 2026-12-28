@@ -98,16 +98,16 @@ def test_entries_keep_their_own_search_even_in_reverse_order():
 
 
 @pytest.mark.parametrize(
-    'searcher,controller,fact,value,expected',
+    'searcher,controller,condition,expected',
     [
-        ('you', "an opponent's", 'actor', 'opponent', 'opponent'),
-        ('you', "an opponent's", 'object_controller', 'opponent', 'opponent'),
-        ('opponent', 'your', 'object_controller', 'you', 'you'),
-        ('opponent', "its owner's", 'object_controller', '$object_owner', 'you'),
-        ('opponent', "its owner's", 'object_owner', '$actor', 'you'),
+        ('you', "an opponent's", 'event.actor == "opponent"', 'opponent'),
+        ('you', "an opponent's", 'event.object_controller == "opponent"', 'opponent'),
+        ('opponent', 'your', 'event.object_controller == "you"', 'you'),
+        ('opponent', "its owner's", 'event.object_controller == event.object_owner', 'you'),
+        ('opponent', "its owner's", 'event.object_owner == event.actor', 'you'),
     ],
 )
-def test_explicit_entry_assignment_overrides_the_searcher(searcher, controller, fact, value, expected):
+def test_explicit_entry_assignment_overrides_the_searcher(searcher, controller, condition, expected):
     command = (
         'Search your library for a land card and put'
         if searcher == 'you'
@@ -118,8 +118,7 @@ def test_explicit_entry_assignment_overrides_the_searcher(searcher, controller, 
         'slot': 'object',
         'fragment': '',
         'snapshot': 'objects',
-        'mv_above': None,
-        'bind': [{'fact': fact, 'op': 'eq', 'value': value}],
+        'condition': condition,
     }
     effects = [_search('land', searcher, 't:land'), _entry('land', guards=[guard])]
     assert _paths(text, effects, card('Field', 'Land')) == [('Field', expected)]

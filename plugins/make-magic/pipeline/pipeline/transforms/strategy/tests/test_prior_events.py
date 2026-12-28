@@ -110,7 +110,7 @@ def test_cast_entrant_is_not_supplied_by_direct_graveyard_return(tmp_path):
         card('Body', 'Creature', 'When this creature enters, if you cast it, draw a card.'),
         card('Restore', 'Sorcery', 'Return a creature card from your graveyard to the battlefield.'),
     ]
-    trigger = end('creature-enters-battlefield', 'self', guards=[{'bind': {'cast': True}}])
+    trigger = end('creature-enters-battlefield', 'self', guards=[{'condition': 'event.cast'}])
     reward = action(end('draw-a-card', 'player'), kind='triggered', trigger=trigger, conditions=['if you cast it'])
     restore = action(
         end('recursion-from-graveyard', 'deck', 't:creature', origin='graveyard', destination='battlefield'),
@@ -236,7 +236,7 @@ def test_counter_win_accepts_the_right_counter_on_the_same_holder_only(tmp_path,
     assert not g.incomplete
     (goal,) = g.requirements
     assert goal.requirement.window == 'on-holder' and goal.requirement.clause == text
-    assert goal.requirement.endpoint.guards[0].bind == {'counter_kind': 'charge'}
+    assert goal.requirement.endpoint.guards[0].condition == 'event.counter_kind == "charge"'
     assert not goal.unresolved
     assert [(p.source.card, p.position, p.source.counter_kind) for p in goal.witnesses] == [('Charger', 0, 'charge')]
     assert not g.paths

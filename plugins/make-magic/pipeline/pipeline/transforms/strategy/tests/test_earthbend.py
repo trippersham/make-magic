@@ -33,8 +33,8 @@ def test_paid_selection_and_both_conditional_returns_reach_only_the_eligible_lan
         'conditions': ['Activate only as a sorcery.'],
         'effects': [BEND],
     }
-    counter = end('counter-placed', 'any', guards=[{'bind': {'counter_kind': '+1/+1'}}])
-    entry = end('land-enters-battlefield', 'any', guards=[{'bind': {'tapped': True}}])
+    counter = end('counter-placed', 'any', guards=[{'condition': 'event.counter_kind == "+1/+1"'}])
+    entry = end('land-enters-battlefield', 'any', guards=[{'condition': 'event.tapped'}])
     author = Author(
         Source=[use],
         Hidden=[{'line': 1, 'keyword': {'name': 'shroud', 'clause': 'Shroud'}}],
@@ -74,7 +74,10 @@ def test_repeated_commands_bind_to_their_own_selector_and_keep_the_trigger():
     for name in ('instruction-1-effect-1', 'instruction-1-effect-2'):
         (selected,) = [b for b in result.branches if b.branch == name]
         assert selected.output and selected.output.event == 'became-target' and not selected.from_results
-        assert selected.output.fragment == 't:land' and selected.output.guards[0].bind == {'object_controller': 'you'}
+        assert (
+            selected.output.fragment == 't:land'
+            and selected.output.guards[0].condition == 'event.object_controller == "you"'
+        )
         results = [b for b in result.branches if b.from_results == (name,)]
         assert len(results) == 3
         returns = {b.output.origin: b for b in results if b.output and b.output.is_battlefield_entry}

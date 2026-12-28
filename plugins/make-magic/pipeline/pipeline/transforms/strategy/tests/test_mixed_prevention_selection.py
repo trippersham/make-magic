@@ -13,7 +13,6 @@ from pipeline.transforms.strategy.tests.test_damage_rules import damage, propose
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_pending_replacement import static
 from pipeline.transforms.strategy.tests.test_trigger_quantities import outcome
-from pipeline.transforms.strategy.tests.test_typed_guards import operand, predicate
 
 
 def reflection(*, mixed_exclusion=False):
@@ -25,7 +24,7 @@ def reflection(*, mixed_exclusion=False):
         permanent['guards'] = []
         slot['distinct_from'] = ['self']
     else:
-        other = predicate(operand('candidate', 'identity'), 'ne', operand('source', 'identity'))
+        other = 'candidate.identity != source.identity'
         permanent['guards'] = [guard(other)]
     return source, Extraction.model_validate(raw)
 

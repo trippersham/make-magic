@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
@@ -86,18 +87,20 @@ def selected_payment(port: Endpoint, bindings: PaymentBindings | None) -> Endpoi
     if not bindings:
         return port
     if port.event == 'permanent-sacrificed' and port.subject == 'deck' and bindings.variable_sacrifice:
-        guard = Guard(bind={'x': {'min': 1}})
+        guard = Guard(condition='event.x >= 1')
         return port.model_copy(update={'guards': [*port.guards, guard]})
     if port.event == 'discard':
         if bindings.discard_hand:
             # One observed discard cannot establish that the whole hand was paid.
-            guard = Guard(bind={'discard_hand': True})
+            guard = Guard(condition='event.discard_hand')
             return port.model_copy(update={'guards': [*port.guards, guard]})
         if bindings.discard_fragment:
             return port.model_copy(update={'fragment': bindings.discard_fragment})
     if port.event == 'became-tapped' and port.subject == 'deck' and bindings.tap_count == 2:
         second = Guard(
-            slot='second', fragment=port.fragment, bind={'object': {'ne': '$second'}, 'second_controller': 'you'}
+            slot='second',
+            fragment=port.fragment,
+            condition='event.object != event.second && event.second_controller == "you"',
         )
         return port.model_copy(update={'guards': [*port.guards, second]})
     return port
@@ -175,7 +178,7 @@ def payment_events(
     ports: dict[str, Endpoint] = {}
     if cost.tap:
         ports['tap'] = Endpoint(event='became-tapped', subject='self', actor='you', fragment='')
-    other = Guard(bind={'object': {'ne': '$source'}})
+    other = Guard(condition='event.object != event.source')
     if cost.tap_permanent is not None:
         guards = [other] if keyword_rule else []
         ports['tap_permanent'] = Endpoint(
@@ -215,7 +218,12 @@ def payment_events(
             actor='you',
             fragment='',
             origin='battlefield',
-            guards=[Guard(bind={'counter_kind': cost.put_counter, 'amount': cost.put_count})],
+            guards=[
+                Guard(
+                    condition=f'event.counter_kind == {json.dumps(cost.put_counter)} && '
+                    f'event.amount == {cost.put_count}'
+                )
+            ],
         )
     if cost.return_permanent is not None:
         ports['return_permanent'] = Endpoint(
@@ -247,7 +255,7 @@ def payment_events(
     if cost.sacrifice is not None:
         guards = list(sacrifice_guards)
         if cost.sacrifice_self or keyword_rule:
-            guards.append(Guard(bind={'object': {'ne': '$source'}}))
+            guards.append(Guard(condition='event.object != event.source'))
         ports['sacrifice'] = Endpoint(
             event='permanent-sacrificed',
             subject='deck',
@@ -364,8 +372,10 @@ def _prior_selection(edge: Ability, body: str, required: RequiredEvent, fact: st
             observed=f'slot={slot.id!r}, mode={slot.mode!r}, target={target.model_dump(by_alias=True)}',
         )
     guards = [g.as_guard() for g in target.guards]
-    checks = [g for g in guards if fact in g.bind]
-    if not checks or any(g.slot != 'object' or g.snapshot != 'objects' or g.bind[fact] is not True for g in checks):
+    checks = [g for g in guards if fact in g.requirements]
+    if not checks or any(
+        g.slot != 'object' or g.snapshot != 'objects' or g.requirements[fact] is not True for g in checks
+    ):
         raise ValueError('The selected object needs its own prior Event guard')
 
     def selects(effect: object, name: str | None) -> bool:
@@ -485,7 +495,7 @@ def _check_participants(body: str, trigger: Endpoint | None, result: Endpoint | 
     if required:
         # Compare simple type conjunctions using the graph's fragment vocabulary.
         terms = {t.replace('type:', 't:') for t in _tokens(subject.fragment) if t not in ('(', ')')}
-        if subject.actor != required.bind['actor'] or terms != set(required.fragment.split()):
+        if subject.actor != required.requirements['actor'] or terms != set(required.fragment.split()):
             raise ValueError('Counter recipient must preserve the printed controller and card type')
 
 
@@ -608,7 +618,7 @@ def check_requirements(
             from pipeline.transforms.strategy.fragments import _CARD_TYPES
 
             (guard,) = required.endpoint.guards
-            label = guard.bind['counter_kind']
+            label = guard.requirements['counter_kind']
             holder, _, quantity = clause.partition(' has ')
             # A condition on one activated outcome can identify the issuer
             # by its own printed name or card type. The ordinary result of
@@ -627,7 +637,7 @@ def check_requirements(
                     and clause in {c.casefold().removesuffix('.') for c in conditions}
                     and isinstance(label, str)
                     and label
-                    and guard == Guard(bind={'counter_kind': label})
+                    and guard == Guard.equals('counter_kind', label)
                     and _positive_counter_clause(quantity, label)
                 ):
                     return
@@ -642,7 +652,7 @@ def check_requirements(
                 or holder.removeprefix('as long as this ') not in _CARD_TYPES
                 or not isinstance(label, str)
                 or not label
-                or guard != Guard(bind={'counter_kind': label})
+                or guard != Guard.equals('counter_kind', label)
                 or not _positive_counter_clause(quantity, label)
             ):
                 in_conditions = clause in {c.casefold().removesuffix('.') for c in conditions}
@@ -650,7 +660,7 @@ def check_requirements(
                     'Require one explicit counter condition on the static source',
                     code='holder-counter-condition',
                     expected=(
-                        'For window=on-holder, endpoint.guards[0].bind must test only counter_kind. '
+                        'For window=on-holder, endpoint.guards[0].condition must test only event.counter_kind. '
                         'The clause must give a positive count of that counter on the source itself. '
                         'Static ability.requires must open the unquoted line with "As long as this <type> has …, ". '
                         'An activated effect.requires needs "If <source> has …, " in its own conditions.'
@@ -792,15 +802,10 @@ def check_scope(
     from pipeline.transforms.strategy.result_table import mode_line
 
     if trigger and trigger.event == 'damage-prevented' and line <= len(lines):
-        from pipeline.transforms.strategy.typed_guards import CauseComparison
-
         text = source_clause or _printed(lines[line - 1]).partition('"')[0]
         if 'prevented this way' in text.casefold() and not any(
-            isinstance(test, CauseComparison)
-            and test.op == 'eq'
-            and {test.left.origin, test.right.origin} == {'event', 'action'}
+            guard.program and guard.program.requires_same('event.source_ability', 'action.source_ability')
             for guard in trigger.guards
-            for test in guard.predicates
         ):
             raise ValueError('Prevention this way requires the same source ability')
     if not (missing_trigger or source_clause):

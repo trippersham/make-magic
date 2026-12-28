@@ -132,7 +132,7 @@ def test_grouped_attack_uses_independent_resolution_pool(monkeypatch, token):
 
 
 def test_grouped_attack_checks_controller_and_direction_on_the_same_witness():
-    selector = guard('objects', object_controller='p', attack_target='defender')
+    selector = guard('objects', 'event.object_controller == "p" && event.attack_target == "defender"')
     graph = deck(listener(ATTACKED, 'a player is attacked', subject='player', guards=[selector]))
     (edge,) = graph.select(Selector(0, 'draw-a-card'))
     assert not graph.combat_triggers(edge, [attack(target='other'), attack('b', controller='q')]).triggers
@@ -148,7 +148,7 @@ def test_grouped_attack_checks_controller_and_direction_on_the_same_witness():
 
 
 def test_grouped_damage_shares_members_not_quantity_or_unrelated_facts():
-    source = dict(guard('objects', controller='you'), slot='source', fragment='t:artifact t:creature')
+    source = dict(guard('objects', 'event.controller == "you"'), slot='source', fragment='t:artifact t:creature')
     graph = deck(
         *(
             listener(
@@ -228,7 +228,7 @@ def test_grouped_predicate_requires_member_and_draw_keeps_combat_timing(event, m
             'draw-a-card',
             'you draw outside your draw step',
             subject='player',
-            guards=[guard('objects', first_in_own_draw_step=False)],
+            guards=[guard('objects', '!event.first_in_own_draw_step')],
         ),
     )
     (edge,) = graph.select(Selector(0, 'draw-a-card'))

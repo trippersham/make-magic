@@ -304,13 +304,12 @@ def test_alternative_triggers_share_one_checked_offer(builder, monkeypatch):
     assert calls == ['fee']
 
 
-def selector_guard(fact, value):
+def selector_guard(condition):
     return {
         'fragment': '',
         'slot': 'object',
         'snapshot': 'objects',
-        'mv_above': None,
-        'bind': [{'fact': fact, 'op': 'eq', 'value': value}],
+        'condition': condition,
     }
 
 
@@ -329,7 +328,7 @@ def test_another_checks_both_arms_and_excludes_the_holder():
         )
 
     for fact in ('self', 'is_self'):
-        guards = [selector_guard(fact, False)]
+        guards = [selector_guard(f'!event.{fact}')]
         for bad in [
             't:creature',
             '(t:land or t:artifact)',
@@ -338,7 +337,7 @@ def test_another_checks_both_arms_and_excludes_the_holder():
         ]:
             assert not read(bad, guards).select(Selector(0))
         fragment = '(t:creature or t:artifact)'
-        assert not read(fragment, [selector_guard(fact, True)]).select(Selector(0))
+        assert not read(fragment, [selector_guard(f'event.{fact}')]).select(Selector(0))
         view = read(fragment, guards)
         for position, status in enumerate(['incompatible', None, 'supported', 'supported', 'incompatible']):
             if status:
@@ -414,8 +413,8 @@ def test_chosen_type_is_an_unresolved_requirement_until_supplied():
         action = dict(activation(Cost(sacrifice=fragment), DRAW), sacrifice_guards=guards)
         return deck((source, packet(action)))
 
-    chosen = [selector_guard('chosen_type', True)]
-    assert not read([]).abilities and not read([selector_guard('chosen_type', False)]).abilities
+    chosen = [selector_guard('event.chosen_type')]
+    assert not read([]).abilities and not read([selector_guard('!event.chosen_type')]).abilities
     assert not read(chosen, 't:land').abilities
     (paid,) = read(chosen).select(Selector(0, SAC))
     assert paid.output
@@ -447,7 +446,7 @@ def test_two_taps_need_distinct_eligible_objects_under_your_control(partial):
     assert proof and proof.tap_count == 2 and draw.quantity == 1
     (guard,) = paid.output.guards
     assert guard.slot == 'second' and guard.fragment == 't:artifact'
-    assert guard.bind == {'object': {'ne': '$second'}, 'second_controller': 'you'}
+    assert guard.condition == 'event.object != event.second && event.second_controller == "you"'
     for second, controller, kind, expected in [
         ('b', 'you', 'Artifact', True),
         ('a', 'you', 'Artifact', False),
@@ -513,10 +512,24 @@ def test_type_eligibility_uses_one_binding_name_and_needs_positive_evidence(spel
         action = dict(activation(Cost(sacrifice='t:creature'), DRAW), sacrifice_guards=list(guards))
         return deck((source, packet(action)))
 
-    explicit = selector_guard(spelling, True)
+    explicit = selector_guard(f'event.{spelling}')
     (paid,) = read(explicit).select(Selector(0, SAC))
     assert paid.output
     for facts, expected in [({}, None), ({'chosen_type': True}, True), ({'chosen_type': False}, False)]:
         event = Observation(SAC, {'actor': 'you', 'object': 'body', **facts}, {'body': {'type_line': 'Creature'}})
         assert event.check(paid.output, holder=None, producer=True) is expected
-    assert not read(explicit, selector_guard('chosen_type', False)).select(Selector(0, SAC))
+    assert not read(explicit, selector_guard('!event.chosen_type')).select(Selector(0, SAC))
+
+
+@pytest.mark.parametrize('article', ['a', 'another'])
+def test_an_additional_price_exclusion_never_erases_an_independent_selection(article):
+    row = dict(
+        activation(Cost(sacrifice='t:creature'), DRAW),
+        sacrifice_guards=[selector_guard('candidate.identity == source.identity')],
+    )
+    view = deck(
+        (card('Outlet', 'Creature', f'Sacrifice {article} creature: Draw a card.'), packet(row)),
+        watcher(SAC),
+        (card('Cat', 'Creature'), packet()),
+    )
+    assert observe(view, Selector(0, SAC), Selector(1, 'draw-a-card'), participant=2).status == 'incompatible'

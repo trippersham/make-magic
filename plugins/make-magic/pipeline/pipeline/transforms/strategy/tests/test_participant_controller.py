@@ -12,7 +12,7 @@ from pipeline.transforms.strategy.tests.test_grouped_combat import DAMAGED, HIT,
 @pytest.mark.parametrize('fact', ['controller', 'source_controller', 'dealer_controller'])
 def test_damage_controller_is_bound_to_the_damage_source(monkeypatch, event, fact):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
-    source = dict(guard('objects', **{fact: 'you'}), slot='source', fragment='t:creature')
+    source = dict(guard('objects', f'event.{fact} == "you"'), slot='source', fragment='t:creature')
     graph = deck(
         listener(event, 'creatures you control deal combat damage to a player', subject='player', guards=[source])
     )
@@ -29,7 +29,9 @@ def test_damage_controller_is_bound_to_the_damage_source(monkeypatch, event, fac
 
 def test_damage_source_alias_cannot_erase_an_existing_restriction(monkeypatch):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
-    source = dict(guard('objects', source_controller='you', dealer_controller='opponent'), slot='source')
+    source = dict(
+        guard('objects', 'event.source_controller == "you" && event.dealer_controller == "opponent"'), slot='source'
+    )
     graph = deck(listener(DAMAGED, 'creatures deal combat damage to a player', subject='player', guards=[source]))
     assert graph.gaps
     assert not graph.select(Selector(0, 'draw-a-card', trigger=DAMAGED))
@@ -39,7 +41,7 @@ def test_selecting_action_cannot_supply_the_target_controller(monkeypatch):
     from pipeline.transforms.strategy.event_evidence import Observation
 
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
-    target = dict(guard('objects', controller='you'), slot='target')
+    target = dict(guard('objects', 'event.controller == "you"'), slot='target')
     graph = deck(listener('became-target', 'something you control becomes a target', subject='any', guards=[target]))
     assert not graph.gaps
     (edge,) = graph.select(Selector(0, 'draw-a-card', trigger='became-target'))

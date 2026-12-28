@@ -113,7 +113,7 @@ def test_counter_price_funds_only_its_own_untap():
 
 def test_placement_listener_requires_exact_holder_and_kind():
     for kind, expected in [('-1/-1', 'supported'), ('+1/+1', 'incompatible')]:
-        listener = watcher(PLACE, guards=[guard('counter_kind', kind)], origin='battlefield')
+        listener = watcher(PLACE, guards=[guard(f'event.counter_kind == "{kind}"')], origin='battlefield')
         other = (card('Other', 'Creature'), packet())
         graph = druid(Cost(put_counter='-1/-1', put_count=1), listener, other)
         assert not graph.gaps
@@ -308,7 +308,9 @@ def test_activation_retains_other_payment_restrictions_with_placement():
     assert len(graph.payments) == 2
     (discard,) = [p for p in graph.payments if p.output and p.output.event == 'discard']
     assert (
-        discard.quantity is None and discard.output and any(g.bind.get('discard_hand') for g in discard.output.guards)
+        discard.quantity is None
+        and discard.output
+        and any(g.condition == 'event.discard_hand' for g in discard.output.guards)
     )
 
 

@@ -24,7 +24,7 @@ def direct(monkeypatch):
 
 
 def _check(name, fragment, snapshot='objects'):
-    guard = {'fragment': fragment, 'slot': 'object', 'snapshot': snapshot, 'bind': [], 'mv_above': None}
+    guard = {'fragment': fragment, 'slot': 'object', 'snapshot': snapshot, 'condition': None}
     return {'participant': ref(name), 'guard': guard}
 
 
@@ -123,7 +123,7 @@ def _bounce(
         text = text.replace('surveil 1.', 'surveil 1. If another creature entered this turn, gain 1 life.')
     test = _check(check, fragment)
     if explicit:
-        test['guard']['bind'] = [{'fact': 'object', 'op': 'ne', 'value': '$source'}]
+        test['guard']['condition'] = 'event.object != event.source'
     source = card('Arid Archway', 'Land — Desert', text)
     land = dict(OBJ, fragment=what, zone='battlefield', destination='hand', controller='you')
     bounce = dict(RESULT, event='permanent-returned', result_id='returned', subject=land)

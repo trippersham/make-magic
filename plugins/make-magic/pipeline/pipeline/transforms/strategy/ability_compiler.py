@@ -291,20 +291,18 @@ def _cost(row: ac.Payment | ac.ActivatedAbility) -> dict[str, Any]:
         guard = raw.as_guard()
         # One fact must have the same spelling during price corroboration
         # and traversal. Never collapse conflicting declarations.
-        aliases = {'of_chosen_type', 'has_chosen_type', 'chosen_type'}.intersection(guard.bind)
+        aliases = {'of_chosen_type', 'has_chosen_type', 'chosen_type'}.intersection(guard.requirements)
         if aliases and guard.slot == 'object':
-            if len(aliases) != 1 or any(guard.bind[k] is not True for k in aliases):
+            if len(aliases) != 1 or any(guard.requirements[k] is not True for k in aliases):
                 raise ValueError('Conflicting chosen type on the sacrificed permanent')
-            terms = dict(guard.bind)
-            terms['chosen_type'] = terms.pop(aliases.pop())
-            guard = guard.model_copy(update={'bind': terms})
+            guard = guard.renamed({aliases.pop(): 'chosen_type'})
         guards.append(guard)
     if cost.sacrifice_count == 2 and cost.sacrifice:
         # Both sacrifices must satisfy the selector with different objects.
         second = Guard(
             slot='second',
             fragment=cost.sacrifice,
-            bind={'object': {'ne': '$second'}, 'second_controller': 'you'},
+            condition='event.object != event.second && event.second_controller == "you"',
         )
         if second not in guards:
             guards.append(second)
@@ -343,19 +341,21 @@ def _instruction_cost(fields: dict[str, Any], bindings: PaymentBindings | None =
         # object comparison, keeping every unrelated guard and selector.
         normalized = []
         for guard in guards:
-            bind = dict(guard.bind)
             if guard.slot == 'object':
-                for key in ('self', 'is_self'):
-                    if key in bind and bind.pop(key) is not False:
+                for name in ('self', 'is_self'):
+                    if 'event.' + name not in guard.names:
+                        continue
+                    if guard.requirements.get(name) is not False:
                         raise ValueError('Conflicting sacrifice of another permanent')
-            if bind or guard.fragment or guard.mv_above:
-                normalized.append(guard.model_copy(update={'bind': bind}))
+                    guard = guard.renamed({name: 'self'}, replacement='(event.object == event.source)')
+            if guard.condition or guard.fragment or guard.any_of:
+                normalized.append(guard)
         guards = normalized
-        other = Guard(bind={'object': {'ne': '$source'}})
+        other = Guard(condition='event.object != event.source')
         if other not in guards:
             guards.append(other)
         if cost.sacrifice_count == 2:
-            guards.append(Guard(slot='second', bind={'second': {'ne': '$source'}}))
+            guards.append(Guard(slot='second', condition='event.second != event.source'))
     return {
         'declared_price': fields['declared_price'],
         'cost': cost.model_copy(update={'sacrifice_token': None}),
@@ -501,7 +501,7 @@ def _movement_guard(clause: str, guard: Guard, source: str, *, enters: bool) -> 
         if clause.casefold() in forms:
             verified = Guard(
                 fragment=guard.fragment,
-                bind={'object': {'ne': '$source'}} if article == 'another' else {},
+                condition='event.object != event.source' if article == 'another' else None,
                 snapshot=guard.snapshot,
             )
             if guard == verified or guard == Guard(fragment=guard.fragment, snapshot=guard.snapshot):
@@ -580,12 +580,11 @@ def _checks(
             and not ref.via
             and not guard.fragment
             and guard.slot == 'object'
-            and not guard.mv_above
-            and not guard.predicates
-            and set(guard.bind) <= {'cast', 'cast_origin'}
+            and guard.only_facts
+            and set(guard.requirements) <= {'cast', 'cast_origin'}
         ):
-            source_guard = guard.model_copy(
-                update={'slot': 'source', 'bind': {f'source_{fact}': operand for fact, operand in guard.bind.items()}}
+            source_guard = guard.renamed({fact: 'source_' + fact for fact in ('cast', 'cast_origin')}).model_copy(
+                update={'slot': 'source'}
             )
             base.setdefault('_copy_source_guards', []).append(source_guard)
         else:

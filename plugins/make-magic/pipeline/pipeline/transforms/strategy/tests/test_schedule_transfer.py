@@ -68,7 +68,7 @@ def test_scheduled_return_checks_the_original_target_without_an_exile_listener()
     assert graph.dependency_roles(exile) == {'subject': (target,)}
     assert graph.dependency_roles(entry) == {'subject': (exile,)}
     assert entry.trigger is None and entry.tapped and entry.conditions == (STEP, OWNER)
-    assert entry.output and any(g.bind == {'object_owner': '$actor'} for g in entry.output.guards)
+    assert entry.output and any(g.condition == 'event.object_owner == event.actor' for g in entry.output.guards)
     assert [p.position for p in graph.traverse().paths if p.source == entry] == [1]
     assert not run(dict(CAST, effects=[dict(EXILE, subject=ref('absent'))])).select(Selector(0, ENTER))
     assert run(CAST).select(Selector(0, ENTER)) == (entry,)
@@ -125,7 +125,11 @@ def test_return_keeps_investigate_separate_from_the_named_exile():
     (entry,) = graph.select(Selector(0, ENTER, kind='delayed'))
     assert clue.rule == 'clue' and clue.action_id == exile.action_id != entry.action_id
     assert graph.dependency_roles(entry) == {'subject': (exile,)}
-    assert entry.output and entry.tapped and any(g.bind == {'object_owner': '$actor'} for g in entry.output.guards)
+    assert (
+        entry.output
+        and entry.tapped
+        and any(g.condition == 'event.object_owner == event.actor' for g in entry.output.guards)
+    )
 
 
 def test_unconfirmed_selection_cannot_supply_the_delayed_move():

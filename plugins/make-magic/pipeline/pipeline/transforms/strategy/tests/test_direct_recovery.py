@@ -63,9 +63,8 @@ SCALES = card(
 KIND = {
     'slot': 'object',
     'snapshot': 'objects',
-    'mv_above': None,
     'fragment': '',
-    'bind': [{'fact': 'counter_kind', 'op': 'eq', 'value': '+1/+1'}],
+    'condition': 'event.counter_kind == "+1/+1"',
 }
 PLACEMENT = trigger('counter-placed', fragment='t:creature', guards=[KIND])
 BONUS = dict(RESULT, event='counter-modified', subject=ref('trigger'), counter_kind='+1/+1', quantity=1, placer=None)

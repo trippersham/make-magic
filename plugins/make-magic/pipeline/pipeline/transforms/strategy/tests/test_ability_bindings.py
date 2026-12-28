@@ -18,7 +18,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
 from pipeline.transforms.strategy.tests.test_conditional_edges import card
 
 ATTACK = 'Whenever a Knight you control attacks an opponent, goad target creature that player controls.'
-SOURCE = {'slot': 'source', 'fragment': 't:creature', 'snapshot': 'objects', 'bind': [], 'mv_above': None}
+SOURCE = {'slot': 'source', 'fragment': 't:creature', 'snapshot': 'objects', 'condition': None}
 
 
 def _goad(controller, event='creature-attacks', actor='you'):
@@ -93,7 +93,8 @@ def test_combat_trigger_preserves_an_unverified_condition_without_inventing_a_gu
     assert branch.conditions == [condition]
     assert branch.trigger and branch.trigger.subject == 'player'
     (dealer,) = branch.trigger.guards
-    assert dealer.slot == 'dealer' and dealer.fragment == 't:creature' and not dealer.bind
+    assert dealer.slot == 'dealer' and dealer.fragment == 't:creature'
+    assert dealer.condition is None and not dealer.any_of
     event = Observation(
         'combat-damage-dealt', {'actor': 'opponent', 'source': 'body'}, {'body': {'type_line': 'Creature'}}
     )
@@ -102,7 +103,7 @@ def test_combat_trigger_preserves_an_unverified_condition_without_inventing_a_gu
 
 def test_damage_listener_checks_the_dealer_instead_of_the_spell_that_caused_damage():
     line = 'Whenever a Knight you control deals damage to you, draw a card.'
-    guard = dict(SOURCE, fragment='t:knight', bind=[{'fact': 'dealer_controller', 'op': 'eq', 'value': 'you'}])
+    guard = dict(SOURCE, fragment='t:knight', condition='event.dealer_controller == "you"')
     hit = trigger('damage-dealt', subject='player', amount=None, guards=[guard])
     action = dict(TRIGGER, triggers=[dict(hit, role='recipient')], effects=[DRAW])
     listener = card('Observer', 'Enchantment', line), packet(action)

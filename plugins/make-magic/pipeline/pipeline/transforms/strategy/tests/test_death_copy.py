@@ -43,13 +43,11 @@ def declaration(subtype, artifact):
         f"Whenever {clause} dies, create a token that's a copy of that creature, "
         f'except it\'s a {artifact} artifact with "{line}," and it loses all other card types.'
     )
-    bind = {'damaged': '$object', 'this_turn': True, 'dealer_controller': 'you'}
     guard = {
         'slot': 'dealer',
         'fragment': f't:{subtype.lower()}',
         'snapshot': 'objects',
-        'mv_above': None,
-        'bind': [{'fact': key, 'op': 'eq', 'value': value} for key, value in bind.items()],
+        'condition': 'event.damaged == event.object && event.this_turn && event.dealer_controller == "you"',
     }
     death = trigger('permanent-dies', subject='other', actor='either', fragment='t:creature', guards=[guard])
     hit = {
@@ -180,15 +178,21 @@ def test_control_at_damage_is_independent_of_victim_control_and_holder_identity(
     [
         lambda a, t: a.update(requires=[]),
         lambda a, t: a['requires'][0]['endpoint'].update(subject='any'),
-        lambda a, t: a['triggers'][0]['match']['guards'][0]['bind'][1].update(value=False),
-        lambda a, t: a['triggers'][0]['match']['guards'][0]['bind'][2].update(value='opponent'),
+        lambda a, t: a['triggers'][0]['match']['guards'][0].update(
+            condition='event.damaged == event.object && !event.this_turn && event.dealer_controller == "you"'
+        ),
+        lambda a, t: a['triggers'][0]['match']['guards'][0].update(
+            condition='event.damaged == event.object && event.this_turn && event.dealer_controller == "opponent"'
+        ),
         lambda a, t: t.update(lines=[LINE.replace('3', '4')]),
         lambda a, t: t['abilities'][0]['cost'].update(tap=False),
         lambda a, t: t.update(type_line='Artifact — Clue'),
         lambda a, t: t.update(colors=[]),
         lambda a, t: a['triggers'][0]['match'].update(subject='any'),
         lambda a, t: a['triggers'][0]['match']['guards'][0].update(fragment='t:cat'),
-        lambda a, t: a['triggers'][0]['match']['guards'][0]['bind'].pop(),
+        lambda a, t: a['triggers'][0]['match']['guards'][0].update(
+            condition='event.damaged == event.object && event.this_turn'
+        ),
         lambda a, t: a['effects'][1].update(original=ref('self')),
         lambda a, t: a['effects'][1].update(copy=ref('other')),
         lambda a, t: a['effects'].pop(),

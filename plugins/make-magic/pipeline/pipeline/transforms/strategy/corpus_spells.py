@@ -376,7 +376,12 @@ def _priced(term: str, price: dict, line: int) -> dict | list[dict]:
             _port('spell-cast'),
             'Copy this spell for each time you paid this additional cost as you cast it. You may choose new targets.',
             {
-                **_effect('spell-copied', subject='deck', origin='stack', guards=[{'bind': {'object': '$source'}}]),
+                **_effect(
+                    'spell-copied',
+                    subject='deck',
+                    origin='stack',
+                    guards=[{'condition': 'event.object == event.source'}],
+                ),
                 'relation': 'copy',
             },
             cost=price,
@@ -409,7 +414,12 @@ def resolve(term: str, clause: str, line: int) -> dict | list[dict]:
     if term == 'Compleated':  # CR 702.150
         return _trigger(
             line,
-            _port('counter-placed', 'self', fragment='t:planeswalker', guards=[{'bind': {'counter_kind': 'loyalty'}}]),
+            _port(
+                'counter-placed',
+                'self',
+                fragment='t:planeswalker',
+                guards=[{'condition': 'event.counter_kind == "loyalty"'}],
+            ),
             'As it enters with loyalty counters, reduce them by two per Phyrexian symbol paid with life.',
             {**_effect('counter-modified'), 'relation': 'modify'},
         )

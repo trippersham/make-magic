@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_permissions import Permission
     from pipeline.transforms.strategy.ability_resolution import PlayerLink
     from pipeline.transforms.strategy.ability_restrictions import OnceOwnTurn
+    from pipeline.transforms.strategy.typed_guards import AnnouncedValue
 from pipeline.transforms.strategy.replacement_rules import ReplacementEvidence
 
 type AbilityKey = tuple[int, int, str]
@@ -323,6 +324,7 @@ class Observation:
     # Supplied damage can have no producer key. Keep its pending form
     # distinct from a separately supplied observation even after rebinding.
     pending_damage: bool = False
+    announcement: AnnouncedValue | None = None
 
     def context(self):
         """Keep the incoming occurrence and both snapshots together."""
@@ -336,6 +338,7 @@ class Observation:
             self.action,
             self.trigger.context() if self.trigger else None,
             event=self.event,
+            announcement=self.announcement,
         )
 
     def _dealer_facts(self, facts: dict) -> dict:
@@ -391,7 +394,7 @@ class Observation:
                 results.append(compare_values('ne', facts.get('victim_type'), 'player'))
         if producer and (port.is_battlefield_entry or self.event == 'life-total-set'):
             role = 'attack_target' if port.is_battlefield_entry else 'object'
-            if any(g.bind.get(role) == '$trigger_destination' for g in port.guards):
+            if any('event.trigger_destination' in g.names for g in port.guards):
                 # Only the incoming attack can bind this role. A side or a
                 # value supplied by the result itself cannot identify a seat.
                 trigger = self.trigger
@@ -409,7 +412,7 @@ class Observation:
                     facts['trigger_destination'] = _identity(trigger.facts.get('attack_target'))
         if producer and self.event == 'damage-dealt':
             # Only the incoming occurrence can supply a referenced dealer.
-            if any(g.bind.get('dealer') == '$trigger_dealer' for g in port.guards):
+            if any('event.trigger_dealer' in g.names for g in port.guards):
                 if self.trigger and self.action and self.trigger.action and self.trigger.action != self.action:
                     return False
                 dealer = self.trigger.facts.get('dealer') if self.trigger else None
@@ -496,13 +499,14 @@ class Observation:
             self.action,
             self.trigger.context() if self.trigger else None,
             event=self.event,
+            announcement=self.announcement,
         )
         for guard in port.guards:
             bound = facts
             if (
                 guard.slot == 'dealer'
                 and self.event in ('damage-dealt', 'combat-damage-dealt', 'damage-prevented')
-                and ('commander' in guard.bind or 'controller' in guard.bind)
+                and guard.names.intersection({'event.commander', 'event.controller'})
             ):
                 bound = self._dealer_facts(facts)
             results.append(guard.check(bound, self.objects, self.resolution, context=context))

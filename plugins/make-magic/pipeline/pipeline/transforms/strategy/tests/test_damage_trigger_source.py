@@ -30,11 +30,11 @@ def direct(monkeypatch):
 
 
 def response(event, role='source', *, explicit_player=False):
-    guard = {'slot': 'source', 'fragment': 't:human', 'bind': [], 'snapshot': 'objects', 'mv_above': None}
+    guard = {'slot': 'source', 'fragment': 't:human', 'condition': None, 'snapshot': 'objects'}
     input_port = trigger(DAMAGE, subject='player', actor='you', amount=None, guards=[guard])
     if explicit_player:
         input_port['match']['guards'].append(
-            dict(guard, slot='recipient', fragment='', bind=[{'fact': 'kind', 'op': 'eq', 'value': 'player'}])
+            dict(guard, slot='recipient', fragment='', condition='event.kind == "player"')
         )
     input_port['role'] = 'recipient'
     effect = dict(RESULT, event=event, subject=ref('trigger', role))

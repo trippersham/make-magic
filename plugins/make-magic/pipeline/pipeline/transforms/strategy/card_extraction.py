@@ -16,7 +16,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from pipeline.transforms.strategy import ability_contract, ability_events, machine_vocab
+from pipeline.transforms.strategy import ability_contract, ability_events, machine_vocab, typed_guards
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Extraction, return_filters
 from pipeline.transforms.strategy.corpus_rules import event_kinds
@@ -90,7 +90,7 @@ def fresh(record: CardRecord, data: dict) -> bool:
 
 def ability_prompt(data: dict[str, Any]) -> str:
     """Supply grounding separately from the provider-enforced response shape."""
-    from pipeline.transforms.strategy.ability_participants import BoundedCount, Object
+    from pipeline.transforms.strategy.ability_participants import BoundedCount, Guard, Object
     from pipeline.transforms.strategy.provision_meld import Meld
 
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
@@ -113,6 +113,12 @@ def ability_prompt(data: dict[str, Any]) -> str:
         assert info.examples and info.description
         examples = ' '.join(json.dumps(example, separators=(',', ':')) for example in info.examples)
         rules = rules.replace('{{' + marker + '}}', f'{info.description} {examples}')
+    limits = ability_events.ActionRestriction.model_config.get('json_schema_extra')
+    assert isinstance(limits, dict) and isinstance(limits['examples'], list)
+    rules = rules.replace(
+        '{{restriction_examples}}',
+        '\n'.join(json.dumps(example, separators=(',', ':')) for example in limits['examples']),
+    )
     cost_examples = ability_contract.Cost.model_config.get('json_schema_extra')
     dispositions = ability_events.PendingReplacement.model_fields['disposition'].examples
     assert isinstance(cost_examples, dict) and dispositions
@@ -122,24 +128,28 @@ def ability_prompt(data: dict[str, Any]) -> str:
     rules = rules.replace(
         '{{disposition_examples}}', ' '.join(json.dumps(item, separators=(',', ':')) for item in dispositions)
     )
-    selections = ability_contract.SpellAbility.model_fields['targets']
-    guard = ability_events.Test.model_fields['guard']
+    for marker, info in (
+        ('selection', ability_contract.SpellAbility.model_fields['targets']),
+        ('search_guard', Object.model_fields['guards']),
+        ('guard', ability_events.Test.model_fields['guard']),
+    ):
+        assert info.description and info.examples
+        rules = rules.replace('{{' + marker + '_guidance}}', info.description)
+        example = info.examples[0]
+        items = example if isinstance(example, list) else [example]
+        rows = '\n'.join(json.dumps(item, separators=(',', ':')) for item in items)
+        rules = rules.replace('{{' + marker + '_examples}}', rows)
+    fields = '\n'.join(f'- **{name}** {info.description}' for name, info in Guard.model_fields.items())
+    rules = rules.replace('{{guard_fields}}', fields)
+    rules = rules.replace('{{cel_fields}}', typed_guards.guidance())
     trigger = ability_contract.TriggeredAbility.model_fields
-    assert selections.description and selections.examples and guard.description and guard.examples
     links = {}
     for name in ('created_by', 'triggers'):
         examples = trigger[name].examples
         assert examples
         links[name] = examples[0]
 
-    rules = rules.replace('{{selection_guidance}}', selections.description)
-    rules = rules.replace(
-        '{{selection_examples}}',
-        '\n'.join(json.dumps(item, separators=(',', ':')) for item in selections.examples[0]),
-    )
     rules = rules.replace('{{reflexive_example}}', json.dumps(links, separators=(',', ':')))
-    rules = rules.replace('{{guard_guidance}}', guard.description)
-    rules = rules.replace('{{guard_example}}', json.dumps(guard.examples[0], separators=(',', ':')))
     if returns := return_filters(data['lines']):
         rules += (
             '\nFor a return payment use the printed subject fragment below, including when returning this card. '

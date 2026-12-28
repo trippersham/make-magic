@@ -15,6 +15,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_compiler import validate_citations
 from pipeline.transforms.strategy.ability_migration import migrate_outcomes, migrate_values
+from pipeline.transforms.strategy.cel_program import HISTORICAL_INPUT
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.structured_author import decode_document
 
@@ -59,10 +60,10 @@ def _result(effect: dict, line: int, gaps: list[dict]) -> dict:
     """
     match effect:
         case {'event': 'token-created', 'subject': {'via': 'controller-before-move'}}:
-            archived = _Token.model_validate(effect)
+            archived = _Token.model_validate(effect, context=HISTORICAL_INPUT)
             field = 'subject'
         case {'after': [{'via': 'controller-before-move'}]}:
-            archived = _Object.model_validate(effect)
+            archived = _Object.model_validate(effect, context=HISTORICAL_INPUT)
             field = 'after'
         case _:
             return effect
@@ -79,7 +80,7 @@ def _keep_observation(entry: dict, line: int, gaps: list[dict]) -> bool:
     if 'step' in entry:
         return True
     try:
-        ac.Trigger.model_validate(entry)
+        ac.Trigger.model_validate(entry, context=HISTORICAL_INPUT)
     except ValidationError:
         reason = f'Unsupported legacy {entry["match"]["event"]} trigger role {entry["role"]}'
         gaps.append({'line': line, 'reason': reason})
@@ -96,7 +97,7 @@ def _keep_action(action: dict, version: int, gaps: list[dict]) -> bool:
     if version != 17:
         return True
     if action.get('kind') == 'triggered':
-        archived = _Triggered.model_validate(action)
+        archived = _Triggered.model_validate(action, context=HISTORICAL_INPUT)
         remaining = [t for t in action['triggers'] if _keep_observation(t, line, gaps)]
         if remaining:
             # The compiler verifies a schedule as one unit across all steps.
@@ -105,7 +106,7 @@ def _keep_action(action: dict, version: int, gaps: list[dict]) -> bool:
             action['triggers'] = remaining
             return True
     elif action.get('kind') == 'static' and action.get('modifies') is not None:
-        archived = _Static.model_validate(action)
+        archived = _Static.model_validate(action, context=HISTORICAL_INPUT)
         if _keep_observation(action['modifies'], line, gaps):
             return True
     else:
@@ -163,7 +164,7 @@ def migrate_legacy_extraction(raw: str | bytes, *, source_version: int, lines: l
             kept.append(action)
         else:
             removed.append(action)
-    packet = ac.Extraction.model_validate(dict(doc, abilities=kept))
+    packet = ac.Extraction.model_validate(dict(doc, abilities=kept), context=HISTORICAL_INPUT)
     validate_citations(packet, lines)
     if removed:
         _check_removed(doc['abilities'], removed)

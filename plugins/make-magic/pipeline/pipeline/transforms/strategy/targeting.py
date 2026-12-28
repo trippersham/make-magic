@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Literal
 
 from pipeline.transforms.strategy.attachment_roles import binding
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
+from pipeline.transforms.strategy.typed_guards import TargetingKind
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class Targeting:
 
     controller: str
     object_controller: str
-    kind: Literal['spell', 'ability'] | None
+    kind: TargetingKind | None
     external: bool
     cast: bool | None
     counterable: bool | None
@@ -59,7 +59,7 @@ def selections(source: Ability) -> Iterator[Endpoint]:
 
 def _flag(port: Endpoint, name: str, value: bool) -> bool:
     """Literal and equality guards have identical meaning."""
-    return any(g.bind.get(name) is value or g.bind.get(name) == {'eq': value} for g in port.guards)
+    return any(g.requirements.get(name) is value for g in port.guards)
 
 
 def assignments(
@@ -78,7 +78,7 @@ def assignments(
     if port.origin not in (None, 'battlefield') or need.origin not in (None, 'battlefield'):
         return
     external = _flag(port, 'redirected', True) or (port.subject == 'self' and port.actor == 'either')
-    kind: Literal['spell', 'ability'] | None = None
+    kind: TargetingKind | None = None
     if external:
         cited = binding(port, 'targeting_kind')
         if cited in ('spell', 'ability'):

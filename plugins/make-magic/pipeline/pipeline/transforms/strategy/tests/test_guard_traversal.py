@@ -14,14 +14,13 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
 )
 from pipeline.transforms.strategy.tests.test_direct_graph import disable_reader
 from pipeline.transforms.strategy.tests.test_trigger_links import record
-from pipeline.transforms.strategy.tests.test_typed_guards import operand, predicate
 from pipeline.transforms.strategy.token_rules import Cost
 
 ENTRY = 'permanent-enters-battlefield'
 
 
-def authored_guard(*rules):
-    return {'fragment': '', 'bind': list(rules), 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}
+def authored_guard(condition):
+    return {'fragment': '', 'condition': condition, 'slot': 'object', 'snapshot': 'objects'}
 
 
 def linked_deck(monkeypatch, *, snapshot='objects', cause=True, additional_cause=False):
@@ -40,8 +39,8 @@ def linked_deck(monkeypatch, *, snapshot='objects', cause=True, additional_cause
     small['cmc'] = 2
     large = card('Large', 'Creature')
     large['cmc'] = 4
-    cause_rule = predicate(operand('event', 'source_ability'), 'ne', operand('action', 'source_ability'))
-    limit = predicate(operand('candidate', 'mana_value', snapshot), 'lte', operand('trigger', 'mana_value', snapshot))
+    cause_rule = 'event.source_ability != action.source_ability'
+    limit = f'candidate.{snapshot}.mana_value <= trigger.{snapshot}.mana_value'
     incoming = trigger(ENTRY, subject='other', guards=[authored_guard(cause_rule)] if cause else [])
     subject = dict(OBJ, controller='you', zone='hand', destination='battlefield', token=False, snapshot=snapshot)
     effect = dict(RESULT, event=ENTRY, subject=subject, tapped=None, guards=[authored_guard(limit)])

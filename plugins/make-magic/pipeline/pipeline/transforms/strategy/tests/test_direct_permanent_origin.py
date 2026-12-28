@@ -76,10 +76,9 @@ def restriction(*, tapped=True, origin=None):
         [
             {
                 'fragment': '',
-                'bind': [{'fact': 'tapped_for_mana', 'op': 'eq', 'value': True}],
+                'condition': 'event.tapped_for_mana',
                 'slot': 'object',
                 'snapshot': 'objects',
-                'mv_above': None,
             }
         ]
         if tapped

@@ -11,10 +11,13 @@ from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypeVar
 
 from pipeline.transforms.strategy import bindings
+from pipeline.transforms.strategy.cel_program import Condition, compile_condition
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
-from pipeline.transforms.strategy.typed_guards import ValueRef
+from pipeline.transforms.strategy.typed_guards import SELECTION_FIELDS, ValueRef
+from pipeline.transforms.strategy.typed_guards import Slot as GuardSlot
+from pipeline.transforms.strategy.typed_guards import Zone as Zone
 
 Line = Annotated[int, Field(ge=1)]
 Text = Annotated[str, Field(min_length=1)]
@@ -22,7 +25,6 @@ type Side = Literal['you', 'opponent', 'either']
 type Snapshot = Literal['objects', 'resolution']
 type DiscardOrigin = Literal['hand'] | None
 type DiscardDestination = Literal['graveyard'] | None
-type Zone = Literal['battlefield', 'hand', 'library', 'graveyard', 'exile', 'stack']
 type Role = Literal[
     'subject',
     'source',
@@ -94,67 +96,35 @@ class Operation[Name: Role](Closed):
     via: None = Field(description='An operation cannot be transformed into a related participant.')
 
 
-# A list of typed comparisons closes the wire schema even though production
-# guards index comparisons by arbitrary fact names.
-Fact = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]*$')]
-type Scalar = Text | bool | int | float
-
-
-class Comparison(Closed):
-    """Compare a supplied fact with a value or another bound fact."""
-
-    fact: Fact = Field(description='Fact on this occurrence.')
-    op: Literal['eq', 'ne'] = Field(description='Require equality or inequality.')
-    value: Scalar = Field(description='A literal or $name referring to a supplied fact.')
-
-
-class Threshold(Closed):
-    """Test an inclusive bound on a numeric fact."""
-
-    fact: Fact = Field(description='Numeric fact on this occurrence.')
-    op: Literal['min', 'max'] = Field(description='Use min for at least and max for at most.')
-    value: int | float | Annotated[str, Field(pattern=r'^\$[a-z][a-z0-9_]*$')] = Field(
-        description='Printed bound or $name of another fact.'
-    )
-
-
-class Membership(Closed):
-    """Require a fact to match one allowed value."""
-
-    fact: Fact = Field(description='Fact on this occurrence.')
-    op: Literal['in'] = Field(description='Test membership in the listed alternatives.')
-    value: list[Scalar] = Field(min_length=1, description='Allowed values for this fact.')
-
-
 class Guard(Closed):
-    """Apply all tests to one binding. A missing operand leaves its comparison unknown."""
+    """Apply the filter and the CEL condition to one binding. Missing evidence leaves a comparison unknown."""
 
     fragment: Fragment = Field(
         description='Scryfall filter on the selected object. Use an empty string for no restriction.'
     )
-    bind: list[Comparison | Threshold | Membership | bindings.Predicate] = Field(
-        max_length=32,
-        description='Compare supplied facts or typed operands. Use each fact key once. Never supply expression text.',
-    )
-    slot: Fact = Field(description='Bound object to which the filter applies, usually object.')
+    slot: GuardSlot = Field(description='Bound subject of the Scryfall filter, usually object.')
     snapshot: Snapshot = Field(
-        description='Use resolution only for a check at resolution. Typed operands name their own snapshots.'
+        description='Use resolution for a filter at resolution, otherwise objects. CEL fields name their own snapshots.'
     )
-    mv_above: Fact | None = Field(description='Name the counter fact that mana value must exceed, otherwise null.')
+    condition: Condition | None = Field(
+        description=(
+            'Write one Boolean CEL expression using only the listed fields on this occurrence. '
+            'Use null when the filter alone suffices. Never put Oracle prose here.'
+        ),
+    )
+
+    @model_validator(mode='after')
+    def supplied_roles(self) -> Self:
+        if self.condition and SELECTION_FIELDS.intersection(compile_condition(self.condition, replay=True).names):
+            raise ValueError('Use a named Participant reference to supply a selected object or its controller')
+        return self
 
     def as_guard(self) -> bindings.Guard:
-        old = [b for b in self.bind if isinstance(b, (Comparison, Threshold, Membership))]
-        predicates = [b for b in self.bind if not isinstance(b, (Comparison, Threshold, Membership))]
-        rules = {b.fact: b.value if b.op == 'eq' else {b.op: b.value} for b in old}
-        if len(rules) != len(old):
-            raise ValueError('Only one comparison per fact is allowed in a guard')
-        return bindings.Guard.model_validate(
-            {
-                **self.model_dump(exclude={'bind'}),
-                'fragment': object_fragment(self.fragment),
-                'bind': rules,
-                'predicates': predicates,
-            }
+        return bindings.Guard(
+            fragment=object_fragment(self.fragment),
+            slot=self.slot,
+            snapshot=self.snapshot,
+            condition=self.condition,
         )
 
 
@@ -185,11 +155,24 @@ class Object(_Object[OriginT, DestinationT], Generic[OriginT, DestinationT, Cont
     """Select a card, permanent or token by its own characteristics.
 
     For a card from your hand or graveyard, use controller either and
-    token false. Bind object_owner eq $actor in an object guard on each
-    eligible alternative. Choose a target in objects. For a card chosen
+    token false. Use event.object_owner == event.actor in an object guard
+    on each eligible alternative. Choose a target in objects. For a card chosen
     as the effect resolves, use resolution for the type test.
     """
 
+    guards: Guards = Field(
+        description='Apply all guards to the same object. For a search, put eligibility tests on found.',
+        examples=[
+            [
+                {
+                    'fragment': '',
+                    'slot': 'object',
+                    'snapshot': 'resolution',
+                    'condition': 'candidate.resolution.mana_value <= announcement.X',
+                }
+            ]
+        ],
+    )
     controller: ControllerT = Field(
         description='Keep control separate from ownership. Use either for unrestricted control.'
     )

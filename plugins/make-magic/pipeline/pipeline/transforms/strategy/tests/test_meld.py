@@ -348,17 +348,10 @@ def test_meld_confirmed_exile_keeps_its_exact_listener_and_partial_success():
     doc = instruction()
     doc['targets'][0]['eligible']['guards'] = [
         {
-            'bind': [
-                {
-                    'left': {'from': 'candidate', 'property': 'owner'},
-                    'op': 'eq',
-                    'right': {'from': 'candidate', 'property': 'controller'},
-                }
-            ],
+            'condition': 'candidate.owner == candidate.controller',
             'slot': 'object',
             'fragment': '',
             'snapshot': 'resolution',
-            'mv_above': None,
         }
     ]
     g = deck((a, packet(doc)), (b, packet()), watcher('card-exiled', origin='battlefield'))
@@ -385,7 +378,7 @@ def test_meld_cannot_erase_an_exile_restriction_or_use_a_partial_partner_name():
             doc['targets'][0]['eligible']['fragment'] = 't:creature !"Bruna"'
         elif change == 'guard':
             doc['effects'][0]['guards'] = [
-                {'slot': 'object', 'fragment': 't:land', 'snapshot': 'resolution', 'mv_above': None, 'bind': []}
+                {'slot': 'object', 'fragment': 't:land', 'snapshot': 'resolution', 'condition': None}
             ]
         else:
             doc['effects'].append(doc['effects'][-1].copy())

@@ -609,7 +609,9 @@ CASES = (
         effect(
             'permanent-attached',
             fragment='t:scout',
-            guards=[{'slot': 'attachment', 'fragment': 't:equipment', 'bind': {'attachment_controller': 'you'}}],
+            guards=[
+                {'slot': 'attachment', 'fragment': 't:equipment', 'condition': 'event.attachment_controller == "you"'}
+            ],
         ),
         (obj('permanent-attached', SCOUT), forbid('permanent-attached', fragment='t:equipment'), forbid(CREATURE)),
     ),

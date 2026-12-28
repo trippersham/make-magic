@@ -85,7 +85,7 @@ def qualify_ordered(edge: Ability, earlier: list[Ability]) -> Ability:
         if selectors:
             link = PlayerLink(role=count.owner.via, selectors=selectors, moved=True)
             edge = replace(edge, player_link=link, from_results=selectors)
-    guards = [*out.guards, Guard(bind={'object_owner': '$actor'})]
+    guards = [*out.guards, Guard(condition='event.object_owner == event.actor')]
     port = LibraryEndpoint.model_validate({**out.model_dump(), 'actor': actor, 'guards': guards, 'selection': count})
     return replace(edge, output=port, selection_id=slot.id)
 
@@ -196,10 +196,12 @@ def qualify_library(edge: Ability, earlier: list[Ability]) -> Ability:
     if actor := _library_actor(edge, earlier):
         if out.actor not in ('either', actor):
             raise ValueError('Conflicting actor for the library operation')
-        owner = Guard(bind={'object_owner': actor})
+        owner = Guard.equals('object_owner', actor)
         for guard in out.guards:
+            # The operation fixes the actor. Keep the original condition for all other tests.
+            required = guard.requirements
             for key in ('object_owner', 'owner'):
-                if key in guard.bind and guard.bind[key] != actor:
+                if key in required and required[key] != actor:
                     raise ValueError('Conflicting owner for the library selection')
         guards = out.guards if owner in out.guards else [*out.guards, owner]
         return replace(edge, output=type(out).model_validate({**out.model_dump(), 'actor': actor, 'guards': guards}))

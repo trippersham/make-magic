@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 def attack_destination_guard() -> Guard:
     """Compare a resolution attacker with the player attacked on the trigger."""
-    return Guard(snapshot='resolution', bind={'attack_target': '$trigger_destination'})
+    return Guard(snapshot='resolution', condition='event.attack_target == event.trigger_destination')
 
 
 def trigger_player(edge: Ability, context: PredicateContext | None, *, damage: bool) -> tuple[bool | None, str | None]:

@@ -141,7 +141,7 @@ def test_combat_guard_is_equivalent_to_the_dedicated_combat_selector():
 
     source, _ = fog()
     for combat in (True, False):
-        match = damage(guards=[guard({'fact': 'combat', 'op': 'eq', 'value': combat})])
+        match = damage(guards=[guard('event.combat' if combat else '!event.combat')])
         graph = deck((source, packet(dict(SPELL, effects=[prevention(FOG, match)]))))
         if not combat:
             assert graph.gaps and not graph.modifiers
@@ -155,7 +155,7 @@ def test_combat_guard_is_equivalent_to_the_dedicated_combat_selector():
 def test_only_the_protected_players_own_type_is_redundant(slot, kind):
     from pipeline.transforms.strategy.tests.test_damage_prevention import guard
 
-    restriction = guard({'fact': 'kind', 'op': 'eq', 'value': kind}, slot=slot)
+    restriction = guard(f'event.kind == "{kind}"', slot=slot)
     match = damage('you', 'player', guards=[restriction])
     action = dict(entry(), effects=[prevention(ENTRY, match)])
     graph = deck((card('Guard', 'Creature', ENTRY), packet(action)))

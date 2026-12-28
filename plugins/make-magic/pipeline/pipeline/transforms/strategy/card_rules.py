@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,6 +14,7 @@ from pipeline.transforms.strategy.ability_participants import DiscardDestination
 from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.guard_migration import StoredGuard
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.result_table import mode_line
 from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec, definitions
@@ -66,7 +68,7 @@ class Endpoint(_Record):
     subject: Literal['self', 'other', 'any', 'player', 'deck', 'created']
     fragment: str
     snapshot: Literal['objects', 'resolution'] = 'objects'
-    guards: list[Guard] = Field(default_factory=list, max_length=8)
+    guards: list[StoredGuard] = Field(default_factory=list, max_length=8)
     actor: Literal['you', 'opponent', 'either']
     origin: Zone | None = None
     destination: Zone | None = None
@@ -87,7 +89,7 @@ class Endpoint(_Record):
         return (
             self.event == 'mana-produced'
             and self.origin in (None, 'battlefield')
-            and any(g.slot == 'object' and g.bind.get('tapped_for_mana') is True for g in self.guards)
+            and any(g.slot == 'object' and g.requirements.get('tapped_for_mana') is True for g in self.guards)
         )
 
     @property
@@ -196,8 +198,9 @@ class RequiredEvent(_Record):
                 or port.subject != 'self'
                 or port.actor != 'either'
                 or len(port.guards) != 1
-                or not isinstance(port.guards[0].bind.get('counter_kind'), str)
-                or len(port.guards[0].bind) != 1
+                or not port.guards[0].only_facts
+                or not isinstance(port.guards[0].requirements.get('counter_kind'), str)
+                or len(port.guards[0].requirements) != 1
             ):
                 raise ValueError('An on-holder requirement needs a counter kind and the same recipient')
             return self
@@ -276,16 +279,16 @@ class RedirectToSource(StackResponse):
             raise ValueError('The original action must be able to target the responder')
 
     def target(self) -> Endpoint:
-        facts: dict[str, str | bool] = {'redirected': True}
+        condition = 'event.redirected'
         if self.kind != 'either':
-            facts['targeting_kind'] = self.kind
+            condition += f' && event.targeting_kind == {json.dumps(self.kind)}'
         return Endpoint(
             event='became-target',
             subject='self',
             actor='either',
             fragment='',
             origin='battlefield',
-            guards=[Guard.model_validate({'bind': facts})],
+            guards=[Guard(condition=condition)],
         )
 
 
@@ -508,7 +511,7 @@ def _check_instruction(edge: Branch | Ability) -> None:
             raise ValueError('Object copy needs a trigger participant')
     if edge.trigger and edge.trigger.event == 'permanent-dies':
         for guard in edge.trigger.guards:
-            if guard.slot == 'dealer' and guard.bind.get('damaged') != '$object':
+            if guard.slot == 'dealer' and not guard.links('damaged', 'object'):
                 raise ValueError('Damage evidence must bind the victim of this death')
     if edge.added_ability:
         if not edge.rule or (definition and definition.type_line) or not out:
@@ -789,7 +792,8 @@ def payment_bindings(
                 noun = f'{pair[1]} {pair[2]}'
             if noun.endswith(' of the chosen type'):
                 if not any(
-                    g.slot == 'object' and (g.bind.get('chosen_type') is True or g.bind.get('has_chosen_type') is True)
+                    g.slot == 'object'
+                    and (g.requirements.get('chosen_type') is True or g.requirements.get('has_chosen_type') is True)
                     for g in sacrifice_guards
                 ):
                     return None

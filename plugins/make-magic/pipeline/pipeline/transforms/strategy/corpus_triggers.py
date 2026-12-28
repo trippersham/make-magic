@@ -116,7 +116,7 @@ def _when(trigger: dict, *effects: dict, **fields) -> dict:
 
 def _creature(event: str, *, other: bool = False, actor: str = 'either') -> dict:
     """An independent selection can exclude the source even when their types coincide."""
-    guards = [{'bind': {'object': {'ne': '$source'}}}] if other else []
+    guards = [{'condition': 'event.object != event.source'}] if other else []
     return _port(event, 'deck', 't:creature', actor, guards=guards)
 
 
@@ -164,7 +164,7 @@ def _numbered(term: str, n: int) -> dict:
         return _when(
             _port(_ENTER),
             _result(
-                _port(_EXILE, 'deck', origin='library', guards=[{'bind': {'object': {'ne': '$source'}}}]),
+                _port(_EXILE, 'deck', origin='library', guards=[{'condition': 'event.object != event.source'}]),
                 f'Look at the top {n} cards. Exile one face down and put the rest on the bottom in random order.',
                 'The controller of this permanent may look at the exiled card.',
             ),
@@ -343,12 +343,12 @@ def _cast(term: str) -> dict:
         return _when(
             _port(_CAST),
             _result(
-                _port(_EXILE, 'deck', origin='library', guards=[{'bind': {'object': {'ne': '$source'}}}]),
+                _port(_EXILE, 'deck', origin='library', guards=[{'condition': 'event.object != event.source'}]),
                 'Exile from the top through the first nonland of lower mana value. '
                 'Put uncast cards on the bottom in random order.',
             ),
             _result(
-                _port(_CAST, 'deck', '-t:land', origin='exile', guards=[{'bind': {'object': {'ne': '$source'}}}]),
+                _port(_CAST, 'deck', '-t:land', origin='exile', guards=[{'condition': 'event.object != event.source'}]),
                 'You may cast that nonland without paying its mana cost only if the resulting spell '
                 'also has lower mana value.',
                 relation='independent',
@@ -358,7 +358,7 @@ def _cast(term: str) -> dict:
     return _when(
         _port(_CAST),
         _result(
-            _port('spell-copied', 'deck', origin='stack', guards=[{'bind': {'object': '$source'}}]),
+            _port('spell-copied', 'deck', origin='stack', guards=[{'condition': 'event.object == event.source'}]),
             f'Copy this spell for each {count} this turn. You may choose new targets for each copy.',
             relation='copy',
         ),
@@ -533,7 +533,8 @@ def bind_holder[T: Branch | Ability](branch: T, card: dict) -> T:
         power, toughness = _number(card.get('power')), _number(card.get('toughness'))
         trigger = branch.trigger
         if power is None or toughness is None:
-            trigger = trigger.model_copy(update={'guards': [Guard(bind={'greater_power_or_toughness': True})]})
+            guard = Guard(condition='event.greater_power_or_toughness')
+            trigger = trigger.model_copy(update={'guards': [*trigger.guards, guard]})
         else:
             trigger = trigger.model_copy(update={'fragment': f'pow>{power} or tou>{toughness}'})
         return derive(branch, trigger=trigger)
@@ -549,6 +550,6 @@ def bind_holder[T: Branch | Ability](branch: T, card: dict) -> T:
         out = out.model_copy(update={'fragment': f'{out.fragment} {restriction}'})
     else:
         # Unknown relative thresholds cannot establish a positive path.
-        guard = Guard(bind={'lower_power' if name == 'mentor' else 'lower_mana_value': True})
+        guard = Guard(condition='event.lower_power' if name == 'mentor' else 'event.lower_mana_value')
         out = out.model_copy(update={'guards': [*out.guards, guard]})
     return derive(branch, output=out)

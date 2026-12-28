@@ -42,8 +42,7 @@ def relic(
         'slot': 'object',
         'fragment': counter_fragment,
         'snapshot': 'objects',
-        'mv_above': None,
-        'bind': [{'fact': 'counter_kind', 'op': 'eq', 'value': counter}],
+        'condition': f'event.counter_kind == "{counter}"',
     }
     requires = {
         'clause': RECIPIENTS,

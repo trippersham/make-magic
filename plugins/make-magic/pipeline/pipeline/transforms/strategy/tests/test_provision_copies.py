@@ -211,10 +211,9 @@ def candidate_graph(case, *, named_original=False, copy_role='action'):
             copy['original'] = ref('model')
         exclusion = {
             'fragment': '',
-            'bind': [{'fact': 'object', 'op': 'ne', 'value': '$source'}],
+            'condition': 'event.object != event.source',
             'slot': 'object',
             'snapshot': 'objects',
-            'mv_above': None,
         }
         target = dict(OBJ, zone='battlefield', fragment='t:creature', guards=[exclusion])
         goad = dict(RESULT, event='creature-goaded', subject=target, result_id='goaded')
@@ -270,13 +269,9 @@ def candidate_graph(case, *, named_original=False, copy_role='action'):
                     'participant': ref('self'),
                     'guard': {
                         'fragment': '',
-                        'bind': [
-                            {'fact': 'cast', 'op': 'eq', 'value': True},
-                            {'fact': 'cast_origin', 'op': 'eq', 'value': 'graveyard'},
-                        ],
+                        'condition': 'event.cast && event.cast_origin == "graveyard"',
                         'slot': 'object',
                         'snapshot': 'objects',
-                        'mv_above': None,
                     },
                 }
             ],

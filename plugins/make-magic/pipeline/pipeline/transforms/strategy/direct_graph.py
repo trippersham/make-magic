@@ -136,7 +136,9 @@ def _mana(base: dict, effects: list[Effect]) -> bool | None:
         moves_library=base.get('moves_library'),
         trigger_event=event,
         from_mana_activation=bool(
-            trigger and event == 'ability-activated' and any(g.bind.get('mana_ability') is True for g in trigger.guards)
+            trigger
+            and event == 'ability-activated'
+            and any(g.requirements.get('mana_ability') is True for g in trigger.guards)
         ),
     )
 
@@ -170,7 +172,7 @@ def _emit(
         trigger
         and trigger.event == 'became-target'
         and not keyword
-        and not any('targeting_kind' in g.bind for g in trigger.guards)
+        and not any('targeting_kind' in g.requirements for g in trigger.guards)
     )
     shared = Ability(
         card['name'],

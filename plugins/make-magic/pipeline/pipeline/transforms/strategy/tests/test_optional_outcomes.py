@@ -47,8 +47,7 @@ def test_optional_draw_keeps_trigger_quantity_actor_and_reachable_consumers(monk
         'slot': 'object',
         'snapshot': 'objects',
         'fragment': '',
-        'mv_above': None,
-        'bind': [{'fact': 'object_controller', 'op': 'eq', 'value': 'you'}],
+        'condition': 'event.object_controller == "you"',
     }
     incoming = trigger('became-target', actor='opponent', origin='battlefield', guards=[guard])
     incoming['role'] = 'target'

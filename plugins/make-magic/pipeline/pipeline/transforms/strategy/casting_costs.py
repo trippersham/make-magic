@@ -82,7 +82,7 @@ def symbolic_payment(
             actor='you',
             origin='hand',
             fragment=payment.exile_from_hand,
-            guards=[Guard(bind={'object': {'ne': '$source'}})],
+            guards=[Guard(condition='event.object != event.source')],
         )
     return Endpoint(event='life-loss-drain', subject='player', actor='you', fragment='')
 

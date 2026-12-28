@@ -19,7 +19,7 @@ def direct(monkeypatch):
 
 @pytest.mark.parametrize('event', ['creature-attacks', 'creature-unblocked'])
 def test_destination_kind_uses_only_the_attacked_participant(event):
-    condition = dict(guard('objects', kind='player'), slot='destination')
+    condition = dict(guard('objects', 'event.kind == "player"'), slot='destination')
     heard = trigger(event, subject='self', guards=[condition])
     ending = " and isn't blocked" if event == 'creature-unblocked' else ''
     source = card('Rider', 'Creature', f'Whenever this creature attacks a player{ending}, draw a card.')
@@ -60,7 +60,7 @@ def test_symbolic_entry_checks_the_selected_object_without_inventing_resolution_
 
 
 def test_destination_kind_survives_player_projection():
-    condition = dict(guard('objects', kind='player'), slot='destination')
+    condition = dict(guard('objects', 'event.kind == "player"'), slot='destination')
     heard = trigger('player-is-attacked', subject='player', actor='either', guards=[condition])
     source = card('Watch', 'Enchantment', 'Whenever a player is attacked, draw a card.')
     graph = deck((source, packet(dict(TRIGGER, triggers=[heard], effects=[DRAW]))))
@@ -72,7 +72,9 @@ def test_destination_kind_survives_player_projection():
 
 
 def test_inconsistent_destination_aliases_leave_an_independent_listener_intact():
-    condition = dict(guard('objects', kind='player', attack_target_kind='battle'), slot='destination')
+    condition = dict(
+        guard('objects', 'event.kind == "player" && event.attack_target_kind == "battle"'), slot='destination'
+    )
     bad = trigger('creature-attacks', subject='self', guards=[condition])
     good = trigger('creature-attacks', subject='self')
     source = card(
@@ -90,7 +92,7 @@ def test_inconsistent_destination_aliases_leave_an_independent_listener_intact()
 
 @pytest.mark.parametrize('side', ['you', 'opponent'])
 def test_a_player_restriction_on_the_destination_uses_the_defenders_side(side):
-    condition = dict(guard('objects', kind='player', player=side), slot='destination')
+    condition = dict(guard('objects', f'event.kind == "player" && event.player == "{side}"'), slot='destination')
     heard = trigger('creature-attacks', subject='any', actor='either', guards=[condition])
     target = 'you' if side == 'you' else 'an opponent'
     source = card('Watch', 'Enchantment', f'Whenever a creature attacks {target}, draw a card.')

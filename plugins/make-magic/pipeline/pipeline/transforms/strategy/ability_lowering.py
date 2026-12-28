@@ -1,5 +1,6 @@
 """Translate resolved role assignments into the shared reader's instructions."""
 
+import json
 import re
 from typing import Any
 
@@ -49,7 +50,7 @@ def activation_guard(trigger: Endpoint, conditions: list[str], text: str) -> End
             if cited:
                 raise ValueError('Unverified mana ability restriction')
             continue
-        checks = [g.bind['mana_ability'] for g in trigger.guards if 'mana_ability' in g.bind]
+        checks = [g.requirements['mana_ability'] for g in trigger.guards if 'mana_ability' in g.requirements]
         if checks:
             if any(check is not False for check in checks):
                 raise ValueError('Contradictory activation guard')
@@ -57,7 +58,7 @@ def activation_guard(trigger: Endpoint, conditions: list[str], text: str) -> End
         if not cited:
             raise ValueError('Missing nonmana activation restriction')
         return Endpoint.model_validate(
-            {**trigger.model_dump(), 'guards': [*trigger.guards, Guard(bind={'mana_ability': False})]}
+            {**trigger.model_dump(), 'guards': [*trigger.guards, Guard(condition='!event.mana_ability')]}
         )
     return trigger
 
@@ -341,14 +342,13 @@ def _searcher_reveals(actor: str, text: str, scope: Scope, kind: str) -> bool:
 def _found_controller(actor: str, guards: list[Guard], text: str) -> str:
     """An explicit entry assignment supersedes the putting player, never the search receipt."""
     for guard in guards:
-        for fact, value in guard.bind.items():
-            if fact in ('actor', 'object_controller'):
-                if value in ('you', 'opponent'):
-                    return str(value)
-                if value in ('$owner', '$object_owner'):
-                    return 'either'  # The guard binds the entrant to its actual owner.
-            if fact in ('owner', 'object_owner') and value in ('$actor', '$object_controller'):
-                return 'either'
+        for fact, value in guard.requirements.items():
+            if fact in ('actor', 'object_controller') and value in ('you', 'opponent'):
+                return str(value)
+        if any(
+            guard.links(role, owner) for role in ('actor', 'object_controller') for owner in ('owner', 'object_owner')
+        ):
+            return 'either'  # The guard binds the entrant to its actual owner.
     # A printed exception needs an executable guard. Control of a trigger
     # participant on the same line says nothing about this placement.
     printed = _printed(text).casefold()
@@ -380,11 +380,16 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
         # The trigger supplies the dealer. Its primary participant is still the victim.
         event = scope.names['trigger'][0].event
         assert event is not None
-        guards.append(Guard(slot='dealer', bind={'dealer': '$trigger_dealer', 'trigger_event': event}))
+        guards.append(
+            Guard(
+                slot='dealer',
+                condition=f'event.dealer == event.trigger_dealer && event.trigger_event == {json.dumps(event)}',
+            )
+        )
         return ()
     source = scope.single(value.source, {'object', 'spell'})
     if source.fields['subject'] == 'self':
-        guards.append(Guard(bind={role: '$source'}))
+        guards.append(Guard(condition=f'event.{role} == event.source'))
         return ()
     if (
         source.fields.get('guards')
@@ -413,7 +418,7 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
             slot=role,
             snapshot=source.fields.get('snapshot', 'objects'),
             fragment=source.fields['fragment'],
-            bind={} if actor == 'either' else {role + '_controller': actor},
+            condition=None if actor == 'either' else f'event.{role}_controller == {json.dumps(actor)}',
         )
     )
     return (source.receipt,) if source.receipt else ()
@@ -743,7 +748,7 @@ def lower(
         fields = {'subject': 'deck', 'actor': 'either', 'fragment': '', 'origin': 'battlefield'}
         if event == 'permanent-returned':
             fields['destination'] = 'hand'
-        guards.append(Guard(bind={'object': '$dealer'}))
+        guards.append(Guard(condition='event.object == event.dealer'))
     elif (
         isinstance(value, ev.LifeTotalResult)
         and isinstance(value.subject, p.Ref)
@@ -751,7 +756,7 @@ def lower(
     ):
         scope.attack_destination(value.subject, 'creature-unblocked')
         fields = {'subject': 'player', 'actor': 'opponent', 'fragment': ''}
-        guards.append(Guard(bind={'object': '$trigger_destination'}))
+        guards.append(Guard(condition='event.subject_player == event.trigger_destination'))
     elif isinstance(value, ev.SearchResult):
         fields = _search(value, scope, player_link, text)
     elif isinstance(
@@ -771,7 +776,9 @@ def lower(
         if isinstance(value, ev.StatChangeResult) and isinstance(subject, p.Ref) and subject.via:
             # An attachment cannot modify itself through its recipient (CR 301.5c, 303.4d).
             guards.append(
-                Guard(fragment='t:creature' if subject.via == 'equipped' else '', bind={'object': {'ne': '$source'}})
+                Guard(
+                    fragment='t:creature' if subject.via == 'equipped' else '', condition='event.object != event.source'
+                )
             )
         origins = tuple(s.receipt for s in suppliers if s.receipt)
         if isinstance(value, ev.SpellResult) and any(s.kind == 'object' for s in suppliers):
@@ -915,7 +922,7 @@ def lower(
             ):
                 raise ValueError('Separate counter placer needs its own assignment')
             if value.counter_kind and event == 'counter-placed':
-                guards.append(Guard(bind={'counter_kind': value.counter_kind}))
+                guards.append(Guard.equals('counter_kind', value.counter_kind))
             if incoming:
                 if event != 'counter-placed':
                     raise ValueError('Only a placement can use a trigger quantity')

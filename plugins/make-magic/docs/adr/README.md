@@ -38,7 +38,7 @@ which points back here.
 | [0030](0030-source-ability-identity.md) | Source ability citations, action routes and shared payment evidence | Implemented | Pending | instructions.py, event_evidence.py, conditional_edges.py, semantic_verification.py |
 | [0031](0031-named-results.md) | Named result dependencies and the complete author schema | Implemented | Pending | instruction_schema.py, result_references.py, earthbend.py, conditional_edges.py |
 | [0032](0032-structured-ability-evidence.md) | Structured ability evidence and fresh-author verification | Development baseline | Pending | ability_contract.py, ability_compiler.py, card_extraction.py, graph_observation.py, benchmark_contract.py |
-| [0033](0033-card-filters-and-bound-predicates.md) | Scryfall filters, Participant binding and CEL predicates | Accepted | Pending | query.py, fragments.py, ability_participants.py, participant_assignments.py, typed_guards.py, cel_predicates.py |
+| [0033](0033-card-filters-and-bound-predicates.md) | Scryfall filters, Participant binding and CEL predicates | Accepted | Pending | query.py, fragments.py, ability_participants.py, participant_assignments.py, typed_guards.py, cel_program.py, cel_predicates.py |
 
 *0005–0006 (tribe catalog, config universal-or-gone) were authored in the same change that
 implemented them, from observed post-change behavior.*

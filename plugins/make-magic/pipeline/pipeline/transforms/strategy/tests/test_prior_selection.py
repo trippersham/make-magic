@@ -40,7 +40,7 @@ def requirement(clause, event, fragment, origin=None):
 
 
 def destroy() -> dict:
-    target = dict(CREATURE, guards=[selector_guard('damaged_this_turn', True)])
+    target = dict(CREATURE, guards=[selector_guard('event.damaged_this_turn')])
     prior = requirement(DAMAGE, 'damage-dealt', 't:creature')
     remove = dict(RESULT, event='permanent-destroyed', subject=ref('body'), conditions=[DAMAGE], requires=[prior])
     return dict(SPELL, targets=[target], moves_library=True, effects=[remove, dict(DRAW, line=2)])
@@ -48,7 +48,7 @@ def destroy() -> dict:
 
 def restore(noun: str) -> tuple[str, dict]:
     fragment = 't:' + noun
-    target = dict(CREATURE, zone='graveyard', fragment=fragment, guards=[selector_guard('milled_this_turn', True)])
+    target = dict(CREATURE, zone='graveyard', fragment=fragment, guards=[selector_guard('event.milled_this_turn')])
     prior = requirement(MILLED, 'card-milled', fragment, 'library')
     move: dict = dict(
         RESULT, event=RETURN, subject=ref('body'), conditions=[CONTROL], destination='battlefield', tapped=None
@@ -74,7 +74,7 @@ def restore(noun: str) -> tuple[str, dict]:
 
 def check_history(port, fact, kind):
     """The same participant must satisfy the selector and the positive historical fact."""
-    assert port.guards == [Guard(bind={fact: True})]
+    assert port.guards == [Guard(condition=f'event.{fact}')]
     facts = {'object': 'chosen', 'actor': 'you', 'origin': port.origin, 'destination': port.destination}
     for flag in (None, False, True):
         objects = {'chosen': {'type_line': kind}, 'other': {'type_line': 'Instant'}}
@@ -99,7 +99,7 @@ def test_destruction_and_its_consequences_keep_the_selected_victim(named):
             zone='battlefield',
             fragment='t:creature',
             controller='either',
-            guards=[selector_guard('damaged_this_turn', True)],
+            guards=[selector_guard('event.damaged_this_turn')],
         )
         action['targets'] = [declaration('body', targeting=True, eligible=obj)]
     view = deck(
@@ -147,7 +147,7 @@ def test_the_same_target_proof_applies_to_other_actions(noun, zone, clause, even
     else:
         prior = requirement(clause, 'damage-dealt', fragment)
         fact, selection = 'damaged_this_turn', noun
-    target = dict(CREATURE, id='chosen', fragment=fragment, zone=zone, guards=[selector_guard(fact, True)])
+    target = dict(CREATURE, id='chosen', fragment=fragment, zone=zone, guards=[selector_guard(f'event.{fact}')])
     result: dict = dict(RESULT, event=event, subject=ref('chosen'), requires=[prior], conditions=[clause])
     if event == RETURN:
         result.update(destination='battlefield', tapped=None, conditions=[clause, CONTROL])
@@ -236,7 +236,7 @@ def test_invalid_damage_evidence_cannot_lend_a_target_to_destruction(fault):
     if fault == 'missing':
         target['guards'] = []
     elif fault == 'false':
-        target['guards'] = [selector_guard('damaged_this_turn', False)]
+        target['guards'] = [selector_guard('!event.damaged_this_turn')]
     elif fault == 'slot':
         target['guards'][0]['slot'] = 'dealer'
     elif fault == 'detached':
@@ -280,7 +280,7 @@ def test_invalid_shared_selection_cannot_release_the_payment_or_its_dependents(f
     elif fault == 'other':
         text = text.replace(CONTROL, "under its owner's control, then create a token under your control")
     elif fault == 'conflict':
-        action['targets'][0]['guards'].append(selector_guard('milled_this_turn', False))
+        action['targets'][0]['guards'].append(selector_guard('!event.milled_this_turn'))
     else:
         move['tapped'] = True
     view = deck((card('Reclaimer', 'Creature', text), packet(action)))

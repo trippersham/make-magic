@@ -27,7 +27,7 @@ def _exile(
     slot = dict(SLOT, kind='player', player=owner, id='slot', guards=[])
     subject = dict(OBJ, zone='library', destination='exile', controller=actor)
     move = dict(RESULT, event='card-exiled', subject=subject, conditions=[take], result_id=name)
-    guard = {'fragment': fragment, 'bind': [], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}
+    guard = {'fragment': fragment, 'condition': None, 'slot': 'object', 'snapshot': 'objects'}
     check = {'participant': ref(ref_name), 'guard': guard}
     use = dict(
         RESULT, event='spell-cast', subject=ref('cards'), conditions=[permission], check=[] if omitted else [check]

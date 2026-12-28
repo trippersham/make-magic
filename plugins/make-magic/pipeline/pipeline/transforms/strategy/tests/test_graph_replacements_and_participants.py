@@ -117,7 +117,7 @@ def scute_pair():
     clause = 'If you control six or more lands, create a token that is a copy of this creature instead.'
     change = dict(
         RESULT,
-        guards=[guard('lands_controlled', 'min', 6)],
+        guards=[guard('event.lands_controlled >= 6')],
         replace={
             'kind': 'local',
             'pending': ref('insect', 'action'),
@@ -203,13 +203,8 @@ def test_unrelated_citation_cannot_supply_a_replacement():
 def test_disabled_replacement_cannot_supply_a_listener():
     source, document = scute_pair()
     payload = document.model_dump(mode='json')
-    false_condition = {
-        'left': {'from': 'literal', 'value': 0},
-        'op': 'gt',
-        'right': {'from': 'literal', 'value': 1},
-    }
     replacement = payload['abilities'][0]['effects'][-1]
-    replacement['guards'][0].update(bind=[false_condition], snapshot='objects')
+    replacement['guards'][0].update(condition='event.lands_controlled >= 6 && 0 > 1', snapshot='objects')
     view = deck((source, type(document).model_validate(payload)), watcher('token-created'))
     creations = view.select(Selector(0, 'token-created'))
     by_role = {edge.replacement.role: edge for edge in creations if edge.replacement}
@@ -321,7 +316,7 @@ def test_other_than_trigger_uses_the_occurrence_identity():
         (card('Candidate', 'Creature'), packet()),
     )
     (untap,) = view.select(Selector(0, 'untap'))
-    assert untap.output and any(g.predicates for g in untap.output.guards)
+    assert untap.output and any(g.condition == 'candidate.identity != trigger.identity' for g in untap.output.guards)
     assignment = {'chosen': (Member('one', 'object', 1, zone='battlefield'),)}
     for candidate, want in [('one', False), ('two', True), (None, None)]:
         ctx = PredicateContext({}, {}, trigger=PredicateContext({'object': candidate}, {}))

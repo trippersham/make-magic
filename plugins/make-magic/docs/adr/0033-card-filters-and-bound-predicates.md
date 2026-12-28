@@ -10,8 +10,11 @@
 Inference names the Participants and their restrictions. The graph finds the
 evidence for those names. Use the local Scryfall dialects to classify cards
 and the Common Expression Language (CEL) to calculate supported quantities
-and test relationships between supplied values. The application owns the CEL programs. This supersedes the earlier choice
-to implement these supported predicates entirely in Python.
+and test relationships between supplied values. Starting with extraction
+29 and derivation 45, the author writes Boolean CEL conditions directly.
+The application declares the available fields, supplies their values and
+owns shared calculations. This revises the earlier decision to have the
+application author every CEL program.
 
 Suppose an ability chooses one Dwarf and attaches any number of Equipment
 to it. Two Dwarves can each pass the same type filter. Attaching the first
@@ -27,7 +30,7 @@ filter more precise cannot establish which occurrence was chosen.
 | Which cards carry a CardAttribute? | [Catalog query](../../pipeline/pipeline/transforms/strategy/query.py) | Printed card data, including exact tags with their ancestors. |
 | Does this subject qualify? | [Event fragment](../../pipeline/pipeline/transforms/strategy/fragments.py) | One effective subject and face at the required snapshot. For example, `t:desert` on the entering land. |
 | Which objects or players are we comparing? | [Participant declarations](../../pipeline/pipeline/transforms/strategy/ability_participants.py) and [assignments](../../pipeline/pipeline/transforms/strategy/participant_assignments.py) | Named roles, selections, groups, controller, occurrence, supplying action and evidence completeness. |
-| Do their supplied values satisfy this relationship? | [Typed guards](../../pipeline/pipeline/transforms/strategy/typed_guards.py) and [CEL predicates](../../pipeline/pipeline/transforms/strategy/cel_predicates.py) | Supported arithmetic, comparisons, Boolean combinations, membership, coverage and exclusion. |
+| Do their supplied values satisfy this relationship? | [Typed guards](../../pipeline/pipeline/transforms/strategy/typed_guards.py) and [checked CEL](../../pipeline/pipeline/transforms/strategy/cel_program.py) | Supported arithmetic, comparisons, Boolean combinations, membership, coverage and exclusion. |
 | How can that evidence arise? | Native graph traversal and shared mechanical rules | Source checks, joins, costs, grants, replacements, ordered selection and provenance. |
 
 The catalog and fragment grammars each have a bounded vocabulary. An empty
@@ -42,6 +45,61 @@ and targeting independent. For a selection from each player's library,
 establish each owner, prefix and stopping point. A comparison alone cannot
 supply library order. A known witness can establish possibility in a partial
 pool. A conclusion that depends on exhausting that pool needs completeness.
+
+## Authoring a condition
+
+Consider an artifact search capped by the X announced for this cast.
+
+```json
+{
+  "slot": "object",
+  "snapshot": "resolution",
+  "fragment": "t:artifact",
+  "condition": "candidate.resolution.mana_value <= announcement.X"
+}
+```
+
+The fragment and condition must both pass. A null condition leaves only
+the filter. A missing resolution snapshot or an announcement from another
+cast leaves this comparison unknown. An announced zero is evidence. The
+ability's other results, including damage dealt, cannot supply X.
+
+Use a [Participant guard](../../pipeline/pipeline/transforms/strategy/ability_participants.py)
+for selection and an [action restriction](../../pipeline/pipeline/transforms/strategy/ability_events.py)
+for a check with a specific evidence window. For example, one restriction
+can require `event.players_lost >= 3` at both trigger and resolution.
+A duration still identifies when an effect expires. A named selection
+still identifies its supplier. Printed clauses remain evidence only.
+
+The [Pydantic fields](../../pipeline/pipeline/transforms/strategy/typed_guards.py)
+supply the names, types, identity domains, runtime adapters and author
+guidance. JSON Schema constrains the response shape. Pydantic invokes the
+CEL compiler before a condition can reach the graph. A new operand needs
+a declared type, an authoritative supplier, and tests with the supplier
+absent or exchanged. Adding a new combination of existing fields requires
+no new comparison model.
+
+The [compiler](../../pipeline/pipeline/transforms/strategy/cel_program.py)
+accepts bounded Boolean expressions with scalar comparisons, list membership
+and conditional expressions. It checks even unreachable arms. It rejects
+undeclared names, cross-domain identities, arbitrary functions, dynamic
+lookups, comprehensions and presence tests. The runtime receives validated
+values as data. It can decide a disjunction with one true operand even if
+another is missing. Only the CEL runtime decides a condition.
+
+Some graph operations need independent proof of a relationship. A listener
+requiring the same source must exclude unrelated sources on every successful
+arm. Finding the field name somewhere in a condition proves too little.
+Inspect the [checked CEL tree](https://github.com/cel-expr/cel-spec/tree/18643d305660e8db1c6f13d6d176c33b5241edda/proto/cel/expr)
+for necessary relationships. Retain the whole program for evaluation. If
+a required proof cannot be established, withhold the dependent operation.
+This conservative check can reject a logically equivalent phrasing.
+
+Use the [offline migration](../../pipeline/pipeline/transforms/strategy/ability_migration.py)
+for saved v28 declarations. Never guess an unknown field, substitute
+another supplier or change a sealed answer. The historical instruction
+reader and token identity calculation retain compatibility with earlier
+serializations. The live author accepts only the current schema.
 
 ## Calculations on bound evidence
 
@@ -75,9 +133,9 @@ preserve wider exact integers. See the [adversarial controls](../../pipeline/pip
   and set predicates. Native domain checks and evidence adapters remain.
   Changing evaluators cannot recover a missing operand.
 - A schema can validate a string while accepting an expression with an
-  impossible reference. Keep operators and operand types closed. Compile
-  application-owned programs and pass identifiers and inference values as
-  data. Never execute authored expressions.
+  missing reference. Compile each condition against the closed field set.
+  This catches invalid names and incompatible types. Independent examples
+  still need to verify that the chosen condition expresses the source.
 - Adapters must preserve exact numeric order and opaque identities across
   the runtime boundary. This costs more than comparing values directly.
   A new backend or platform needs its own parity evidence.
@@ -104,6 +162,10 @@ Run these controls when extending the boundary.
   exercise supported subjects, invalid terms and missing characteristics.
 - [Assignments](../../pipeline/pipeline/transforms/strategy/tests/test_participant_assignments.py)
   test split choices, incomplete pools, wrong suppliers and exact budgets.
+- [Authored programs](../../pipeline/pipeline/transforms/strategy/tests/test_cel_program.py)
+  check the admission boundary, required relationships and cast provenance.
+- [Offline migration](../../pipeline/pipeline/transforms/strategy/tests/test_guard_migration.py)
+  preserves supported legacy conditions and rejects invalid bindings.
 - [CEL](../../pipeline/pipeline/transforms/strategy/tests/test_cel_predicates.py)
   checks adjacent integers around 2^53, mixed numeric types, opaque IDs,
   unknowns and evaluator faults.

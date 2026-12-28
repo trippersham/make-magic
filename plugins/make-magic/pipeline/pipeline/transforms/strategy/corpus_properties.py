@@ -7,6 +7,7 @@ evaluate one restriction at a time, without predicting an action or a game state
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
@@ -84,16 +85,18 @@ for _term in ('Banding', 'Fear', 'Hexproof', 'Intimidate', 'Landwalk', 'Protecti
 # CR 702.5a. A creature card in a graveyard is a different participant
 # from a creature on the battlefield. A player has no card characteristics.
 CONTROLLED_OBJECTS = {
-    'creature you control': Guard(fragment='t:creature', bind={'actor': 'you'}),
-    'basic land you control': Guard(fragment='t:basic t:land', bind={'actor': 'you'}),
-    'artifact you control': Guard(fragment='t:artifact', bind={'actor': 'you'}),
+    'creature you control': Guard(fragment='t:creature', condition='event.actor == "you"'),
+    'basic land you control': Guard(fragment='t:basic t:land', condition='event.actor == "you"'),
+    'artifact you control': Guard(fragment='t:artifact', condition='event.actor == "you"'),
 }
 _ENCHANT = {
     **CONTROLLED_OBJECTS,
     'creature': Guard(fragment='t:creature'),
     'creature or vehicle': Guard(fragment='t:creature or t:vehicle'),
-    'creature with another aura attached to it': Guard(fragment='t:creature', bind={'another_aura': True}),
-    'creature card in a graveyard': Guard(fragment='t:creature', bind={'origin': 'graveyard', 'token': False}),
+    'creature with another aura attached to it': Guard(fragment='t:creature', condition='event.another_aura'),
+    'creature card in a graveyard': Guard(
+        fragment='t:creature', condition='event.origin == "graveyard" && !event.token'
+    ),
     'player': None,
 }
 _COLORS = {'white': 'c:w', 'blue': 'c:u', 'black': 'c:b', 'red': 'c:r', 'green': 'c:g'}
@@ -128,7 +131,7 @@ def _partner(line: int, name: str) -> list[dict]:
         'origin': 'library',
         'actor': 'either',
         'fragment': '',
-        'guards': [{'bind': {'object_name': name}}],
+        'guards': [{'condition': f'event.object_name == {json.dumps(name, ensure_ascii=False)}'}],
     }
     return [
         _property(line, 'Partner with'),
@@ -156,7 +159,7 @@ def _infect(line: int) -> list[dict]:
     keep the player side or the creature identity on the corresponding result.
     Combat damage uses the attacking or blocking creature as its subject.
     """
-    dealer = [{'bind': {'dealer': '$listener'}}]
+    dealer = [{'condition': 'event.dealer == event.listener'}]
     results = [_property(line, 'Infect')]
     for actor in ('you', 'opponent'):
         player = {'subject': 'player', 'actor': actor, 'fragment': ''}
@@ -176,7 +179,7 @@ def _infect(line: int) -> list[dict]:
                 'subject': 'self',
                 'actor': 'you',
                 'fragment': 't:creature',
-                'guards': [{'bind': {'victim_type': 'player'}}],
+                'guards': [{'condition': 'event.victim_type == "player"'}],
             },
             'conditions': [
                 'This creature deals combat damage to an opponent. Give that player that many poison counters.'
@@ -356,7 +359,7 @@ def enchant_eligible(
     if guard is None or recipient is None:
         return guard is None and recipient is None
     facts = {'object': 'recipient', 'actor': actor, 'origin': origin, 'token': token, 'another_aura': another_aura}
-    if origin != guard.bind.get('origin', 'battlefield'):
+    if origin != guard.requirements.get('origin', 'battlefield'):
         return False
     return guard.check(facts, {'recipient': recipient})
 

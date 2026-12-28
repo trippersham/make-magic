@@ -306,7 +306,7 @@ def test_new_author_examples_are_closed_and_executable():
         ('{"id":"target_1"', NamedParticipant),
         ('{"id":"selected"', LibraryParticipant),
         ('{"kind":"local"', LocalReplacement),
-        ('{"fragment":"","bind":[{"left"', Guard),
+        ('{"fragment":"","condition":"candidate.resolution.mana_value <= trigger.', Guard),
     ):
         (raw,) = [line for line in lines if line.startswith(prefix)]
         assert model.model_validate_json(raw).model_dump(by_alias=True) == json.loads(raw)

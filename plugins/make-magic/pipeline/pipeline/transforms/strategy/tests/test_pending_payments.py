@@ -31,9 +31,9 @@ def test_equivalent_controller_guard_is_an_executable_constraint(monkeypatch):
     from pipeline.transforms.strategy.tests.test_named_counters import guard
 
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
-    controlled = {**BATCH, 'actor': 'either', 'guards': [*BATCH['guards'], guard('controller', 'you')]}
+    controlled = {**BATCH, 'actor': 'either', 'guards': [*BATCH['guards'], guard('event.controller == "you"')]}
     for side in ('you', 'opponent'):
-        match = {**controlled, 'guards': [*BATCH['guards'], guard('controller', side)]}
+        match = {**controlled, 'guards': [*BATCH['guards'], guard(f'event.controller == "{side}"')]}
         graph = druid(Cost(put_counter='-1/-1', put_count=1), modifier('Vizier', VIZIER, match, MINUS))
         if side == 'opponent':
             assert graph.gaps

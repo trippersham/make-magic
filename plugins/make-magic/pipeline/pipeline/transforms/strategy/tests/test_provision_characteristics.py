@@ -73,10 +73,9 @@ def test_existing_named_union_accepts_two_object_predicates_without_combining_fa
             guards=[
                 {
                     'fragment': '',
-                    'bind': [{'fact': fact, 'op': 'eq', 'value': True}],
+                    'condition': f'event.{fact}',
                     'slot': 'object',
                     'snapshot': 'resolution',
-                    'mv_above': None,
                 }
             ],
         )
@@ -97,13 +96,9 @@ def build(kind='static', **patch):
         )
         guard = {
             'fragment': '',
-            'bind': [
-                {'fact': 'counter_kind', 'op': 'eq', 'value': 'slime'},
-                {'fact': 'counters', 'op': 'min', 'value': 1},
-            ],
+            'condition': 'event.counter_kind == "slime" && event.counters >= 1',
             'slot': 'object',
             'snapshot': 'resolution',
-            'mv_above': None,
         }
         value = rule(
             clause='lose all abilities and have base power and toughness 2/2',
@@ -131,10 +126,9 @@ def build(kind='static', **patch):
         def option(fact):
             guard = {
                 'fragment': '',
-                'bind': [{'fact': fact, 'op': 'eq', 'value': True}],
+                'condition': f'event.{fact}',
                 'slot': 'object',
                 'snapshot': 'resolution',
-                'mv_above': None,
             }
             return dict(
                 OBJ,
@@ -475,10 +469,9 @@ def test_compiled_homogeneous_or_keeps_whole_branches_and_roundtrips_native_guar
             guards=[
                 {
                     'fragment': '',
-                    'bind': [{'fact': fact, 'op': 'eq', 'value': True}],
+                    'condition': f'event.{fact}',
                     'slot': 'object',
                     'snapshot': 'resolution',
-                    'mv_above': None,
                 }
             ],
         )
@@ -570,7 +563,7 @@ def test_inference_guard_contract_does_not_admit_native_disjunction_fields():
     assert 'any_of' not in p.Guard.model_json_schema()['properties']
     with pytest.raises(ValidationError):
         p.Guard.model_validate(
-            {'fragment': '', 'bind': [], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None, 'any_of': []}
+            {'fragment': '', 'condition': None, 'slot': 'object', 'snapshot': 'objects', 'any_of': []}
         )
 
 
@@ -588,19 +581,13 @@ def test_non_event_provision_cannot_pass_through_ordinary_event_lowering():
 def test_homogeneous_or_retains_nested_typed_trigger_dependencies():
     from pipeline.transforms.strategy.bindings import Guard
     from pipeline.transforms.strategy.conditional_edges import Path, _reads_trigger
-    from pipeline.transforms.strategy.typed_guards import ObjectComparison
 
     graph, _bound = build('group')
     (edge,) = [e for e in graph.abilities if e.output and e.output.event == 'untap']
     assert edge.output is not None
-    comparison = ObjectComparison.model_validate(
-        {
-            'left': {'from': 'candidate', 'property': 'identity'},
-            'op': 'eq',
-            'right': {'from': 'trigger', 'property': 'identity'},
-        }
+    guard = Guard(
+        any_of=[[Guard(condition='candidate.identity == trigger.identity')], [Guard(condition='event.suspected')]]
     )
-    guard = Guard(any_of=[[Guard(predicates=[comparison])], [Guard(bind={'suspected': True})]])
     producer = edge.output.model_copy(update={'guards': [guard]})
     path = Path(edge, edge, 'untap', 'deck', 1, producer, edge.output)
     assert _reads_trigger(path) is True

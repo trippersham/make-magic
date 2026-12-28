@@ -21,7 +21,7 @@ def _require_token(fields: dict[str, Any]) -> None:
     """Check the actual participant where the endpoint denotes a printed candidate."""
     if fields.get('token') is True:
         fields.pop('token')
-        fields['guards'] = [*fields.get('guards', []), Guard(bind={'token': True})]
+        fields['guards'] = [*fields.get('guards', []), Guard(condition='event.token')]
 
 
 @dataclass(frozen=True)
@@ -119,13 +119,13 @@ def _controlled_by_attack_destination(slot: p.Declaration | p.Participant) -> bo
 
 def _participant_guard(guard: Guard, slot: str, authored: str, resolved: str) -> Guard:
     """Rename the role and its local fact together, leaving other participants alone."""
-    facts = guard.bind.copy()
+    facts = guard.requirements.copy()
     if authored in facts:
         value = facts.pop(authored)
         if resolved in facts and facts[resolved] != value:
             raise ValueError(f'A participant cannot have conflicting restrictions on {resolved}')
         facts[resolved] = value
-    return guard.model_copy(update={'slot': slot, 'bind': facts})
+    return guard.renamed({authored: resolved}).model_copy(update={'slot': slot})
 
 
 def _attack_destination(guard: Guard) -> Guard:
@@ -133,7 +133,7 @@ def _attack_destination(guard: Guard) -> Guard:
     if guard.slot != 'destination':
         return guard
     bound = _participant_guard(guard, 'attack_target', 'kind', 'attack_target_kind')
-    if bound.bind.get('player') in ('you', 'opponent'):
+    if bound.requirements.get('player') in ('you', 'opponent'):
         return _participant_guard(bound, 'attack_target', 'player', 'attack_target_actor')
     return bound
 
@@ -142,8 +142,8 @@ def _damage_guard(guard: Guard) -> Guard:
     """Keep the action's source distinct from the object dealing damage."""
     if guard.slot == 'source':
         return _participant_guard(guard, 'dealer', 'source_controller', 'dealer_controller')
-    if guard == Guard(slot='recipient', bind={'kind': 'player'}):
-        return Guard(bind={'victim_type': 'player'})
+    if guard == Guard(slot='recipient', condition='event.kind == "player"'):
+        return Guard(condition='event.victim_type == "player"')
     return guard
 
 
@@ -153,7 +153,7 @@ def _damage_source(port: Endpoint, *, attached: bool) -> Endpoint:
     The action may instruct a different permanent to deal the damage. Its
     source ID and controller cannot substitute for those of the dealer.
     """
-    recipient = Guard(slot='recipient', bind={'kind': 'player'})
+    recipient = Guard(slot='recipient', condition='event.kind == "player"')
     others = [g for g in port.guards if g.slot != 'source']
     player = others == [recipient]
     if (
@@ -165,12 +165,14 @@ def _damage_source(port: Endpoint, *, attached: bool) -> Endpoint:
         or (not player and (others or not attached))
     ):
         raise ValueError('Damage source needs a separate player recipient and an assignable dealer')
-    bindings: dict[str, Any] = {} if port.actor == 'either' else {'dealer_controller': port.actor}
+    tests = [] if port.actor == 'either' else [f'event.dealer_controller == "{port.actor}"']
     if attached:
-        bindings['attached_to'] = '$dealer'
+        tests.append('event.attached_to == event.dealer')
     if port.subject == 'self':
-        bindings['dealer'] = '$listener'
-    guards = [Guard(slot='dealer', fragment=port.fragment, snapshot=port.snapshot, bind=bindings)]
+        tests.append('event.dealer == event.listener')
+    guards = [
+        Guard(slot='dealer', fragment=port.fragment, snapshot=port.snapshot, condition=' && '.join(tests) or None)
+    ]
     # Keep the recipient before source restrictions in published evidence,
     # regardless of the order in which the author supplied the two roles.
     if player:
@@ -240,7 +242,7 @@ def qualified_trigger(
             )
         if entry.role != 'source':
             port = Endpoint.model_validate(
-                {**port.model_dump(), 'guards': [*port.guards, Guard(bind={'attached_to': '$object'})]}
+                {**port.model_dump(), 'guards': [*port.guards, Guard(condition='event.attached_to == event.object')]}
             )
     if entry.role in ('source', 'copy', 'original'):
         if (entry.same_as and not attached) or not isinstance(ability, ac.TriggeredAbility) or ability.created_by:
@@ -305,8 +307,11 @@ def qualified_trigger(
         guards = [
             *port.guards,
             Guard(
-                bind={'attack_target_kind': 'player'},
-                any_of=[[Guard(bind={'attack_target_actor': 'opponent'})], [Guard(bind={'attack_target': 'opponent'})]],
+                condition='event.attack_target_kind == "player"',
+                any_of=[
+                    [Guard(condition='event.attack_target_actor == "opponent"')],
+                    [Guard(condition='event.attack_target == "opponent"')],
+                ],
             ),
         ]
     else:
@@ -341,7 +346,7 @@ def participant(
             and trigger.actor == 'you'
         ):
             controller = 'opponent'
-            guards.append(Guard(bind={'object_controller': '$attack_target'}))
+            guards.append(Guard(condition='event.object_controller == event.attack_target'))
         elif (
             isinstance(declaration, p.NamedParticipant)
             and scope
@@ -358,7 +363,7 @@ def participant(
                 raise ValueError('A referenced controller needs a player selection in scope')
             # Preserve a dependent controller even when the side is known.
             # An isolated traversal cannot choose which opponent was selected.
-            guards.append(Guard(bind={'object_controller': f'$selection_{name}'}))
+            guards.append(Guard(selection=name, condition='event.object_controller == event.selected_controller'))
             controller = player.fields['actor']
         else:
             raise ValueError('A controller reference needs a separate player assignment')
@@ -382,7 +387,7 @@ def selector(supply: Supply) -> Endpoint:
     _require_token(fields)
     guards = list(fields.get('guards', []))
     if fields['actor'] != 'either':
-        guards.append(Guard(bind={'object_controller': fields['actor']}))
+        guards.append(Guard.equals('object_controller', fields['actor']))
     fields.update(actor='you', guards=guards)
     return Endpoint(event='became-target', **fields)
 
@@ -432,7 +437,9 @@ def _entry_owner(trigger: Endpoint) -> Supply | None:
         return Supply('player', {'subject': 'player', 'actor': trigger.actor, 'fragment': ''})
     if trigger.event not in BATTLEFIELD_ENTRY_EVENTS or trigger.subject not in ('any', 'other', 'deck'):
         return None
-    owners = [(g, side) for g in trigger.guards for key, side in g.bind.items() if key in ('owner', 'object_owner')]
+    owners = [
+        (g, side) for g in trigger.guards for key, side in g.requirements.items() if key in ('owner', 'object_owner')
+    ]
     if len(owners) != 1:
         return None
     guard, side = owners[0]
@@ -544,7 +551,10 @@ class Scope:
                             )
                         if value.via == 'enchanted' and self.initial_enchant is not None:
                             fields = self.initial_enchant.fields.copy()
-                            fields['guards'] = [*fields.get('guards', []), Guard(bind={'attached_to': '$object'})]
+                            fields['guards'] = [
+                                *fields.get('guards', []),
+                                Guard(condition='event.attached_to == event.object'),
+                            ]
                             values.append(Supply('object', fields))
                             continue
                         option = Supply(
@@ -554,7 +564,7 @@ class Scope:
                                 'actor': 'either',
                                 'fragment': '',
                                 'origin': 'battlefield',
-                                'guards': [Guard(bind={'attached_to': '$object'})],
+                                'guards': [Guard(condition='event.attached_to == event.object')],
                             },
                         )
                     values.append(option)

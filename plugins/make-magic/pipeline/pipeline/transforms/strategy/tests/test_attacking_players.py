@@ -20,25 +20,24 @@ from pipeline.transforms.strategy.tests.test_trigger_links import record
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 
-def guard(snapshot, **conditions):
+def guard(snapshot, condition=None):
     return {
         'slot': 'object',
         'snapshot': snapshot,
         'fragment': '',
-        'mv_above': None,
-        'bind': [{'fact': k, 'op': 'eq', 'value': v} for k, v in conditions.items()],
+        'condition': condition,
     }
 
 
 def reward(monkeypatch, *, token=False, event='creature-attacks', **changes):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
-    condition = guard('resolution', attack_target='$trigger_destination') | changes
+    condition = guard('resolution', 'event.attack_target == event.trigger_destination') | changes
     group = named(
         'players',
         count={'kind': 'each'},
         eligible={'kind': 'player', 'player': 'opponent', 'guards': [condition]},
     )
-    observed = guard('objects', attack_target_kind='player', attached_to='$attack_target')
+    observed = guard('objects', 'event.attack_target_kind == "player" && event.attached_to == event.attack_target')
     subject = 'player' if event == 'player-is-attacked' else 'any'
     start = trigger(event, actor='either', subject=subject, guards=[observed])
     if token:
@@ -138,7 +137,7 @@ def test_trigger_and_outer_facts_cannot_supply_resolution_attacker(monkeypatch):
         {'event': 'creature-enters-battlefield'},
         {'snapshot': 'objects'},
         {'slot': 'source'},
-        {'bind': [{'fact': 'attack_target', 'op': 'eq', 'value': '$source'}]},
+        {'condition': 'event.attack_target == event.source'},
     ],
 )
 def test_invalid_supplier_does_not_release_unqualified_reward(monkeypatch, changes):

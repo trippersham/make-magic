@@ -170,26 +170,29 @@ def check_grant(effect: InheritedGrantEffect, text: str, card: dict | None) -> N
     if not card or not effect.output or not effect.requires:
         raise ValueError('Missing source for the grant')
     need = effect.requires
-    label = need.endpoint.guards[0].bind['counter_kind']
+    if not need.endpoint.guards:
+        raise ValueError('Missing the recipient counter condition')
+    label = need.endpoint.guards[0].requirements.get('counter_kind')
     recipient = effect.output.fragment.removeprefix('t:') + 's'
     clause = need.clause.casefold()
     links = [s.casefold() for s in effect.conditions if s != need.clause]
     if (
-        not label
+        not isinstance(label, str)
+        or not label
         or need.endpoint
         != Endpoint(
             event='counter-placed',
             subject='self',
             actor='either',
             fragment='',
-            guards=[Guard(bind={'counter_kind': label})],
+            guards=[Guard.equals('counter_kind', label)],
         )
         or len(links) != 1
         or clause != f'{recipient} you control with {label} counters on them'
         or text.removesuffix('.') != f'{clause} have all activated abilities of {links[0]}'
     ):
         guard = need.endpoint.guards[0]
-        extra = sorted(guard.model_dump(exclude={'bind'}, exclude_defaults=True))
+        extra = sorted(guard.model_dump(exclude={'condition'}, exclude_defaults=True))
         complete = clause == f'{recipient} you control with {label} counters on them'
         matches = len(links) == 1 and text.removesuffix('.') == f'{clause} have all activated abilities of {links[0]}'
         raise RuleViolation(
@@ -197,12 +200,12 @@ def check_grant(effect: InheritedGrantEffect, text: str, card: dict | None) -> N
             code='inherited-grant-condition',
             expected=(
                 'requires[0].clause covers the complete recipient, controller and counter condition. '
-                'requires[0].endpoint.guards[0].bind has only counter_kind. One other entry in conditions '
+                'requires[0].endpoint.guards[0].condition tests only event.counter_kind. One other entry in conditions '
                 'cites the linked cards and completes the printed grant.'
             ),
             observed=(
                 f'requires[0].clause complete recipient={complete}, counter_kind present={bool(label)}, '
-                f'guard bindings={len(guard.bind)}, extra guard fields={extra}, '
+                f'guard bindings={len(guard.requirements)}, extra guard fields={extra}, '
                 f'other conditions={len(links)}, complete grant={matches}'
             ),
         )

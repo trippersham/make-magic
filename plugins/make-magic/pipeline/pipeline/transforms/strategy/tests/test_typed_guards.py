@@ -10,22 +10,14 @@ from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Observation, SourceAbilityId
 
 
-def operand(origin, property, snapshot=None):
-    return {'from': origin, 'property': property, **({'snapshot': snapshot} if snapshot else {})}
-
-
-def predicate(left, op, right):
-    return {'left': left, 'op': op, 'right': right}
-
-
-def guard(*rules):
+def guard(source=None):
     return Guard.model_validate(
-        {'fragment': '', 'bind': list(rules), 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}
+        {'fragment': '', 'slot': 'object', 'snapshot': 'objects', 'condition': source}
     ).as_guard()
 
 
 def test_typed_numeric_sources_use_the_selected_object_and_snapshot():
-    rule = predicate(operand('candidate', 'mana_value', 'resolution'), 'lt', operand('source', 'power', 'objects'))
+    rule = 'candidate.resolution.mana_value < source.objects.power'
     check = guard(rule)
     facts = {'object': 'body', 'source': 'holder'}
     objects = {'body': {'cmc': 200}, 'holder': {'power': '3', 'cmc': 0}, 'decoy': {'cmc': 1}}
@@ -37,10 +29,7 @@ def test_typed_numeric_sources_use_the_selected_object_and_snapshot():
 
 
 def test_owner_controller_and_controller_before_move_are_distinct():
-    rules = [
-        predicate(operand('candidate', prop), 'eq', operand('actor', 'identity'))
-        for prop in ('owner', 'controller', 'controller-before-move')
-    ]
+    rules = [f'candidate.{prop} == actor.identity' for prop in ('owner', 'controller', 'controller_before_move')]
     facts = {
         'object': 'a',
         'actor': 'you',
@@ -55,7 +44,7 @@ def test_owner_controller_and_controller_before_move_are_distinct():
 
 
 def test_cause_compares_the_actual_ability_not_the_same_card_or_line():
-    rule = predicate(operand('event', 'source_ability'), 'ne', operand('action', 'source_ability'))
+    rule = 'event.source_ability != action.source_ability'
     port = Endpoint(event='permanent-enters-battlefield', subject='any', actor='you', fragment='', guards=[guard(rule)])
     current = SourceAbilityId(0, None, None, 2, None)
     facts = {'object': 'entrant', 'actor': 'you', 'source': '0'}
@@ -73,9 +62,7 @@ def test_cause_compares_the_actual_ability_not_the_same_card_or_line():
 
 
 def test_trigger_operand_needs_the_bound_incoming_event():
-    rule = predicate(
-        operand('candidate', 'mana_value', 'resolution'), 'lte', operand('trigger', 'mana_value', 'resolution')
-    )
+    rule = 'candidate.resolution.mana_value <= trigger.resolution.mana_value'
     port = Endpoint(
         event='permanent-enters-battlefield', subject='deck', actor='you', fragment='', guards=[guard(rule)]
     )
@@ -97,12 +84,12 @@ def test_trigger_operand_needs_the_bound_incoming_event():
 @pytest.mark.parametrize(
     'rule',
     [
-        predicate(operand('candidate', 'mana_value', 'objects'), 'eq', operand('candidate', 'identity')),
-        predicate(operand('candidate', 'controller'), 'eq', operand('source', 'identity')),
-        predicate(operand('event', 'source_ability'), 'lt', operand('action', 'source_ability')),
-        predicate(operand('candidate', 'mana_value', 'objects'), 'eval', operand('source', 'power', 'objects')),
-        predicate(operand('other_action', 'source_ability'), 'eq', operand('action', 'source_ability')),
-        predicate(operand('candidate', 'mana_value'), 'eq', operand('source', 'power', 'objects')),
+        'candidate.objects.mana_value == candidate.identity',
+        'candidate.controller == source.identity',
+        'event.source_ability < action.source_ability',
+        'candidate.objects.mana_value eval source.objects.power',
+        'other_action.source_ability == action.source_ability',
+        'candidate.mana_value == source.objects.power',
     ],
 )
 def test_malformed_or_mixed_domain_predicates_are_rejected(rule):
@@ -118,21 +105,27 @@ def test_provider_schema_has_no_optional_keys_and_old_guard_bytes_round_trip():
         'snapshot': 'objects',
         'mv_above': None,
     }
-    assert Guard.model_validate(old).model_dump() == old
+    from pipeline.transforms.strategy.guard_migration import upgrade_guard
+
+    original = deepcopy(old)
+    current = upgrade_guard(old)
+    assert original == old
+    assert Guard.model_validate_json(Guard.model_validate(current).model_dump_json()).model_dump() == current
+    with pytest.raises(ValidationError):
+        Guard.model_validate(old)
     assert guard(*[]).check({}, {}) is True
     schema = Guard.model_json_schema()
     for item in [schema, *schema.get('$defs', {}).values()]:
         if item.get('type') == 'object':
             assert item['additionalProperties'] is False
             assert set(item.get('required', [])) == set(item.get('properties', {}))
-    rule = predicate(operand('candidate', 'mana_value', 'objects'), 'lte', operand('source', 'power', 'objects'))
-    raw = deepcopy(old)
-    raw['bind'] = [rule]
+    rule = 'candidate.objects.mana_value <= source.objects.power'
+    raw = current | {'condition': rule}
     assert Guard.model_validate_json(Guard.model_validate(raw).model_dump_json()).model_dump() == raw
 
 
 def test_listener_source_is_the_checked_ability_holder_not_the_event_producer():
-    rule = predicate(operand('candidate', 'mana_value', 'objects'), 'lt', operand('source', 'power', 'objects'))
+    rule = 'candidate.objects.mana_value < source.objects.power'
     port = Endpoint(event='spell-cast', subject='any', actor='you', fragment='', guards=[guard(rule)])
     facts = {'object': 'spell', 'source': 'spell', 'actor': 'you'}
     objects = {'spell': {'cmc': 2, 'power': '99'}, 'watcher': {'power': '1'}}

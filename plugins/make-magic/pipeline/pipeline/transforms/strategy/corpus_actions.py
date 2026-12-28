@@ -126,7 +126,7 @@ def resolve(term: str, clause: str, line: int) -> dict:
                     'actor': 'you',
                     'fragment': restrictions[prefix.casefold()],
                     # CR 301.5c excludes the source even when it is a creature.
-                    'guards': [{'bind': {'object': {'ne': '$source'}}}],
+                    'guards': [{'condition': 'event.object != event.source'}],
                     'origin': 'battlefield',
                 },
                 'conditions': ['The target must be legal and the Equipment must not already be attached to it.'],

@@ -198,14 +198,14 @@ def test_distinct_roll_rows_are_not_duplicate_modes():
 
 
 @pytest.mark.parametrize('payment', ['sacrifice another artifact', 'each player sacrifices all other artifacts'])
-@pytest.mark.parametrize('reference', ['$source', '$listener', None])
+@pytest.mark.parametrize('reference', ['event.source', 'event.listener', None])
 def test_other_excludes_the_ability_source_without_filling_missing_evidence(payment, reference):
-    guards = [{'bind': {'object': {'ne': reference}}}] if reference else []
+    guards = [{'condition': f'event.object != {reference}'}] if reference else []
     row = action(end('permanent-sacrificed', 'deck', 't:artifact', guards=guards), trigger=ATTACK, kind='triggered')
     text = f'Whenever this creature attacks, {payment}.'
-    if reference == '$source':
+    if reference == 'event.source':
         (branch,) = supported(text, row)
-        assert branch.output and [g.bind for g in branch.output.guards] == [{'object': {'ne': '$source'}}]
+        assert branch.output and [g.condition for g in branch.output.guards] == ['event.object != event.source']
     else:
         with pytest.raises(ValueError, match='source'):
             supported(text, row)
@@ -214,7 +214,9 @@ def test_other_excludes_the_ability_source_without_filling_missing_evidence(paym
 @pytest.mark.parametrize('status', [True, False])
 def test_typed_entry_uses_only_the_printed_status_and_object(status):
     text = 'Whenever a land enters tapped, you may untap it.'
-    trigger = end('land-enters-battlefield', 'any', guards=[{'bind': {'tapped': status}}])
+    trigger = end(
+        'land-enters-battlefield', 'any', guards=[{'condition': 'event.tapped' if status else '!event.tapped'}]
+    )
     row = action(end('untap', 'deck'), trigger=trigger, kind='triggered')
     row['effects'][0]['relation'] = 'same'
     (branch,) = supported(text, row)
@@ -226,7 +228,7 @@ def test_typed_entry_uses_only_the_printed_status_and_object(status):
 
 @pytest.mark.parametrize('relation', [None, 'independent'])
 def test_entry_cannot_untap_arbitrary_objects_without_identity(relation):
-    trigger = end('permanent-enters-battlefield', 'any', guards=[{'bind': {'tapped': True}}])
+    trigger = end('permanent-enters-battlefield', 'any', guards=[{'condition': 'event.tapped'}])
     row = action(end('untap', 'deck'), trigger=trigger, kind='triggered')
     row['effects'][0]['relation'] = relation
     text = 'Whenever an artifact enters tapped, untap it.'

@@ -188,7 +188,7 @@ def test_library_slot_cannot_supply_its_own_prior_owner():
 def test_library_eligibility_rejects_guards_and_alternatives():
     wire = library_slot()
     obj = dict(wire['eligible'])
-    obj['guards'] = [{'fragment': '', 'bind': [], 'slot': 'object', 'snapshot': 'objects', 'mv_above': None}]
+    obj['guards'] = [{'fragment': '', 'condition': None, 'slot': 'object', 'snapshot': 'objects'}]
     with pytest.raises(ValidationError):
         p.LibraryParticipant.model_validate(wire | {'eligible': obj})
     with pytest.raises(ValidationError):

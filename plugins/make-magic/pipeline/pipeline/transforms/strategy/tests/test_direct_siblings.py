@@ -172,9 +172,8 @@ def test_mana_restriction_does_not_depend_on_a_card_or_type_name():
                         {
                             'fragment': 't:creature',
                             'slot': 'object',
-                            'bind': [],
+                            'condition': None,
                             'snapshot': 'objects',
-                            'mv_above': None,
                         }
                     ],
                 )
