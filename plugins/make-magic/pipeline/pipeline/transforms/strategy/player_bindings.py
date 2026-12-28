@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from pipeline.transforms.strategy.ability_resolution import _DAMAGE
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
+from pipeline.transforms.strategy.combat_events import _identity
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
@@ -29,7 +30,7 @@ def trigger_player(edge: Ability, context: PredicateContext | None, *, damage: b
             return False, None
         # The damage source and the ability holder are distinct from the victim.
         role, domain = 'object', 'victim_type'
-    elif port.event in ('creature-attacks', 'player-is-attacked'):
+    elif port.event in ('creature-attacks', 'player-is-attacked', 'creature-unblocked'):
         role, domain = 'attack_target', 'attack_target_kind'
     else:
         return False, None
@@ -47,10 +48,8 @@ def trigger_player(edge: Ability, context: PredicateContext | None, *, damage: b
         action=edge.source_id,
     )
     kind = compare_values('eq', incoming.facts.get(domain), 'player')
-    identity = incoming.facts.get(role)
-    # The generic domain produced by a static walk is not an individual player.
-    if not isinstance(identity, str) or not identity.strip() or identity == 'player' or kind is not True:
-        identity = None
+    # An actor category cannot identify an individual opposing seat.
+    identity = _identity(incoming.facts.get(role)) if kind is True else None
     if port.event == 'player-is-attacked' and incoming.event is None:
         return None, None
     return conjunction((kind, witness.check(port, holder=edge.object_id), True if identity else None)), identity

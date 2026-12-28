@@ -86,7 +86,7 @@ class Supply:
         }
 
 
-_DAMAGE = {'combat-damage-dealt', 'damage-dealt'}
+_DAMAGE = {'combat-damage-dealt', 'damage-dealt', 'damage-prevented'}
 
 
 def _controlled_by_attack_destination(slot: p.Declaration | p.Participant) -> bool:
@@ -118,14 +118,24 @@ def _controlled_by_attack_destination(slot: p.Declaration | p.Participant) -> bo
 
 
 def _participant_guard(guard: Guard, slot: str, authored: str, resolved: str) -> Guard:
-    """Rename the role and its local controller together, leaving other participants alone."""
+    """Rename the role and its local fact together, leaving other participants alone."""
     facts = guard.bind.copy()
     if authored in facts:
         value = facts.pop(authored)
         if resolved in facts and facts[resolved] != value:
-            raise ValueError('A participant cannot have conflicting controller restrictions')
+            raise ValueError(f'A participant cannot have conflicting restrictions on {resolved}')
         facts[resolved] = value
     return guard.model_copy(update={'slot': slot, 'bind': facts})
+
+
+def _attack_destination(guard: Guard) -> Guard:
+    """A defender's kind, side and identity are three independent facts."""
+    if guard.slot != 'destination':
+        return guard
+    bound = _participant_guard(guard, 'attack_target', 'kind', 'attack_target_kind')
+    if bound.bind.get('player') in ('you', 'opponent'):
+        return _participant_guard(bound, 'attack_target', 'player', 'attack_target_actor')
+    return bound
 
 
 def _damage_guard(guard: Guard) -> Guard:
@@ -267,6 +277,12 @@ def qualified_trigger(
         and not entry.same_as
     ):
         port = port.for_trigger_holder()
+    if port.event in ('creature-attacks', 'creature-unblocked', 'player-is-attacked') and any(
+        g.slot == 'destination' for g in port.guards
+    ):
+        # Bind the attacked participant before adding any restrictions from dependent selections.
+        guards = [_attack_destination(g) for g in port.guards]
+        port = Endpoint.model_validate({**port.model_dump(), 'guards': guards})
     if damage or port.event == 'player-takes-combat-damage':
         # A third party can cause another object to deal damage. The graph
         # reserves source for that third party and dealer for the object.
@@ -285,7 +301,14 @@ def qualified_trigger(
     ):
         # CR 508.1b. A destination that controls a permanent must itself be
         # a player. Defending a planeswalker or battle does not qualify.
-        guards = [*port.guards, Guard(bind={'attack_target_kind': 'player', 'attack_target': 'opponent'})]
+        # A side-only observation can establish eligibility, never a seat.
+        guards = [
+            *port.guards,
+            Guard(
+                bind={'attack_target_kind': 'player'},
+                any_of=[[Guard(bind={'attack_target_actor': 'opponent'})], [Guard(bind={'attack_target': 'opponent'})]],
+            ),
+        ]
     else:
         return port
     return Endpoint.model_validate({**port.model_dump(), 'guards': guards})
@@ -398,6 +421,15 @@ class PlayerLink(p.Closed):
 
 def _entry_owner(trigger: Endpoint) -> Supply | None:
     """Use a literal owner of the entering object. Its controller can be different."""
+    # A card entering its graveyard from anywhere belongs to that
+    # graveyard's owner (CR 400.3), even after an opponent controlled it.
+    if (
+        trigger.event == 'card-enters-graveyard'
+        and trigger.subject == 'self'
+        and trigger.origin is None
+        and trigger.actor != 'either'
+    ):
+        return Supply('player', {'subject': 'player', 'actor': trigger.actor, 'fragment': ''})
     if trigger.event not in BATTLEFIELD_ENTRY_EVENTS or trigger.subject not in ('any', 'other', 'deck'):
         return None
     owners = [(g, side) for g in trigger.guards for key, side in g.bind.items() if key in ('owner', 'object_owner')]
@@ -535,6 +567,20 @@ class Scope:
             )
         return values
 
+    def attack_destination(self, ref: p.Ref, event: str) -> None:
+        """Only the attacked player's role on this route can supply that same opponent."""
+        incoming = self.names.get('trigger', [])
+        if (
+            ref.origin != 'trigger'
+            or ref.role != 'destination'
+            or ref.via
+            or len(incoming) != 1
+            or incoming[0].event != event
+            or incoming[0].fields['actor'] != 'you'
+            or incoming[0].fields['subject'] != 'self'
+        ):
+            raise ValueError(f'Expected the destination of your {event} trigger')
+
     def damage_source(self, ref: p.Ref) -> bool:
         """Only a damage trigger can supply this secondary object."""
         if ref.origin != 'trigger' or ref.role != 'source' or ref.via:
@@ -595,11 +641,13 @@ class Scope:
         if not isinstance(ref, p.Ref) or ref.via not in ('controller', 'owner', 'controller-before-move'):
             return None
         if (
-            isinstance(effect, ev.CountedResult)
-            and ref.origin == 'trigger'
+            ref.origin == 'trigger'
             and ref.via == 'owner'
             and self.entry_owner
-            and not isinstance(effect.quantity, ev.PowerOf)
+            and (
+                (isinstance(effect, ev.CountedResult) and not isinstance(effect.quantity, ev.PowerOf))
+                or (isinstance(effect, ev.PlayerResult) and effect.event == 'library-shuffled')
+            )
         ):
             # The trigger checks ownership on the incoming permanent. There
             # is no target receipt and the player is not that permanent.

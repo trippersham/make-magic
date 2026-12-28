@@ -32,76 +32,88 @@ type ObjectSource = Literal['candidate', 'source', 'listener', 'trigger']
 class Characteristic(Closed):
     """Read one characteristic from the specified object's own snapshot."""
 
-    origin: ObjectSource = Field(alias='from')
-    property: Literal['mana_value', 'power']
-    snapshot: Literal['objects', 'resolution']
+    origin: ObjectSource = Field(
+        alias='from', description='Choose the candidate, source, listener or triggering object.'
+    )
+    property: Literal['mana_value', 'power'] = Field(description='Numeric characteristic of that object.')
+    snapshot: Literal['objects', 'resolution'] = Field(
+        description='Use the specified snapshot even if a different snapshot has a known value.'
+    )
 
 
 class NumericLiteral(Closed):
     """A finite number is a value, never an inferred action supplier."""
 
-    origin: Literal['literal'] = Field(alias='from')
-    value: int | float
+    origin: Literal['literal'] = Field(alias='from', description='Use a literal only for a fixed number.')
+    value: int | float = Field(description='Number printed in the condition.')
 
 
 class ObjectIdentity(Closed):
-    """Identify one bound object; matching printed characteristics do not suffice."""
+    """Identify a bound object even when several objects have identical printed characteristics."""
 
-    origin: ObjectSource = Field(alias='from')
-    property: Literal['identity']
+    origin: ObjectSource = Field(
+        alias='from', description='Object bound in this comparison. Trigger reads the incoming Event.'
+    )
+    property: Literal['identity'] = Field(description='Compare the objects themselves.')
 
 
 class PlayerRelationship(Closed):
     """Keep ownership, current control and control before a move separate."""
 
-    origin: ObjectSource = Field(alias='from')
-    property: Literal['controller', 'owner', 'controller-before-move']
+    origin: ObjectSource = Field(alias='from', description='Object supplying the player relationship.')
+    property: Literal['controller', 'owner', 'controller-before-move'] = Field(
+        description='Use controller-before-move for control immediately before a zone change.'
+    )
 
 
 class ActorIdentity(Closed):
     """The acting player belongs to the current Event, not its ability holder."""
 
-    origin: Literal['actor'] = Field(alias='from')
-    property: Literal['identity']
+    origin: Literal['actor'] = Field(alias='from', description='Acting player of the bound Event.')
+    property: Literal['identity'] = Field(description='Compare this player directly.')
 
 
 class AbilityIdentity(Closed):
     """Distinguish an Event's immediate cause from the ability being checked."""
 
-    origin: Literal['event', 'action'] = Field(alias='from')
-    property: Literal['source_ability']
+    origin: Literal['event', 'action'] = Field(
+        alias='from', description='Event selects its immediate cause. Action selects the ability being checked.'
+    )
+    property: Literal['source_ability'] = Field(
+        description='Compare full source ability identities, including holder, grant and occurrence.'
+    )
 
 
 class NumericComparison(Closed):
     """Numeric operators accept only numeric operands."""
 
-    left: Characteristic | NumericLiteral
-    op: Operator
-    right: Characteristic | NumericLiteral
+    left: Characteristic | NumericLiteral = Field(description='First number in the comparison.')
+    op: Operator = Field(description='Compare left to right using the printed relation.')
+    right: Characteristic | NumericLiteral = Field(description='Second number from its own binding.')
 
 
 class ObjectComparison(Closed):
     """Objects compare only with objects, independently of their controllers."""
 
-    left: ObjectIdentity
-    op: Literal['eq', 'ne']
-    right: ObjectIdentity
+    left: ObjectIdentity = Field(description='First object in the comparison.')
+    op: Literal['eq', 'ne'] = Field(description='Use eq for the same object and ne for a different one.')
+    right: ObjectIdentity = Field(description='Second object from its own binding.')
 
 
 class PlayerComparison(Closed):
     """A player relationship compares with another player identity."""
 
-    left: PlayerRelationship | ActorIdentity
-    op: Literal['eq', 'ne']
-    right: PlayerRelationship | ActorIdentity
+    left: PlayerRelationship | ActorIdentity = Field(description='First player in the comparison.')
+    op: Literal['eq', 'ne'] = Field(description='Use eq for the same player and ne for a different one.')
+    right: PlayerRelationship | ActorIdentity = Field(description='Second player from its own binding.')
 
 
 class CauseComparison(Closed):
     """Ability identity includes the holder, grant, clause and occurrence."""
 
-    left: AbilityIdentity
-    op: Literal['eq', 'ne']
-    right: AbilityIdentity
+    left: AbilityIdentity = Field(description='First ability in the comparison.')
+    op: Literal['eq', 'ne'] = Field(description='Use eq for the same ability and ne for a different one.')
+    right: AbilityIdentity = Field(description='Second ability from its own binding.')
 
 
 type Predicate = NumericComparison | ObjectComparison | PlayerComparison | CauseComparison

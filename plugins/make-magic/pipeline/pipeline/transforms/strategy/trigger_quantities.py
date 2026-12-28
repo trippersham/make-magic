@@ -38,17 +38,22 @@ def _supply(edge: Ability, incoming: Observation, actor: str | None) -> tuple[bo
     read = edge.trigger_amount
     assert read and edge.trigger
     facts = incoming.facts
-    checks = [
-        incoming.check(edge.trigger, holder=edge.object_id),
-        incoming.action == edge.source_id if incoming.action else None,
-        _identity(facts.get('object')),
-    ]
+    checks: list[bool | None] = [_identity(facts.get('object'))]
     if read.property == 'amount':
+        from pipeline.transforms.strategy.damage_rules import listens
+
+        # A completed receipt names its producer. Only a separately bound
+        # observation requires the caller to identify this listening action.
+        checks.append(listens(edge, incoming))
+        if not incoming.completed and incoming.event != 'damage-prevented' and not incoming.action:
+            checks.append(None)
         checks.extend((_identity(facts.get('dealer')), incoming.cast_payment is None))
         if edge.trigger.subject == 'player':
             checks.append(compare_values('eq', facts.get('victim_type'), 'player'))
         amount = facts.get('amount')
     else:
+        checks.append(incoming.check(edge.trigger, holder=edge.object_id))
+        checks.append(incoming.action == edge.source_id if incoming.action else None)
         payment = incoming.cast_payment
         amount = payment.mana_spent if payment else None
         if payment:

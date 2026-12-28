@@ -15,7 +15,7 @@ from pipeline.transforms.strategy.card_rules import (
     TargetPlayer,
 )
 from pipeline.transforms.strategy.casting_costs import CastingCost
-from pipeline.transforms.strategy.combat_events import COMBAT_GROUPS, member_evidence
+from pipeline.transforms.strategy.combat_events import COMBAT_GROUPS, _identity, attack_evidence, member_evidence
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
@@ -93,7 +93,9 @@ class Ability:
     granted_by: AbilityKey | None = None
     counter_kind: str | None = None
     # A token's local action numbers have a separate scope from those of its maker.
-    payment_id: tuple[int | AbilityKey, int] | None = None
+    payment_id: ActionId | None = None
+    # Only the price itself has an ordinal. Its effects share the payment ID.
+    payment_component: int | None = None
     token_card: TokenSpec | None = None
     casting: CastingCost | None = None
     base_mana: str | None = None
@@ -103,6 +105,9 @@ class Ability:
     activation: Endpoint | None = None
     occurrence: int = 1
     created_by: AbilityKey | None = None
+    # The reflexive listener and the prevention it cites are different
+    # occurrences on the same printed line, including on a token holder.
+    prevention_from: int | None = None
     # A resolution supplies this schedule, independently of its result succeeding.
     next_upkeep_from: str | None = None
     requires: tuple[RequiredEvent, ...] = ()
@@ -135,6 +140,7 @@ class Ability:
     payment_evidence: PaymentBindings | None = None
     replacement: ReplacementEvidence | None = None
     restrictions: tuple[ability_events.Restriction | OnceOwnTurn, ...] = ()
+    linked_face: bool = False
 
     @property
     def exile_port(self) -> Endpoint | None:
@@ -227,10 +233,19 @@ class Ability:
         )
 
     @property
+    def trigger_source_id(self) -> SourceAbilityId:
+        """Resolve an explicit same-line prevention supplier on the bound holder."""
+        if self.prevention_from is not None:
+            return self.source_id._replace(occurrence=self.prevention_from)
+        return self.source_id
+
+    @property
     def object_id(self) -> str:
         """The object with this ability can be distinct from the printed source."""
         if self.command_source:
             return f'command:{self.command_source}'
+        if self.linked_face:
+            return f'linked:{self.holder}'
         return f'token:{self.holder}' if self.holder else str(self.position)
 
     def subject(self, cards: list[dict], tokens: dict[AbilityKey, dict]) -> dict:
@@ -305,6 +320,13 @@ class Observation:
     action: SourceAbilityId | None = None
     trigger: Observation | None = None
     cast_payment: CastPaymentTotal | None = None
+    # Sibling results can share a source citation. A committed outcome cannot
+    # be offered again to a replacement as if it were a new pending Event.
+    producer_key: AbilityKey | None = None
+    completed: bool = False
+    # Supplied damage can have no producer key. Keep its pending form
+    # distinct from a separately supplied observation even after rebinding.
+    pending_damage: bool = False
 
     def context(self):
         """Keep the incoming occurrence and both snapshots together."""
@@ -340,12 +362,55 @@ class Observation:
         # group payload. Only the graph can count the distinct occurrences.
         results: list[bool | None] = []
         supplied = self.facts
-        if port.event in COMBAT_GROUPS:
+        if port.event == 'creature-attacks':
+            results.append(attack_evidence(supplied, declaration=True))
+        if port.event in COMBAT_GROUPS or port.event == 'creature-unblocked':
             if producer:
                 return False
             eligible, supplied = member_evidence(port, self)
             results.append(eligible)
         facts = {**supplied, 'listener': holder}
+        if self.event == 'card-enters-graveyard' and port.subject == 'self' and not port.origin and not producer:
+            # A from-anywhere observation names the graveyard's owner. A
+            # supplied former controller cannot override that assignment.
+            for name in ('owner', 'object_owner'):
+                if facts.get(name) is not None:
+                    results.append(compare_values('eq', facts[name], facts.get('actor')))
+        if self.event == 'damage-prevented':
+            # A prevention attempt is not an Event. CR 615.12 permits
+            # applying a shield to unpreventable damage with zero prevented.
+            amount = facts.get('amount')
+            results.append(None if amount is None else type(amount) is int and compare_values('gt', amount, 0))
+            if port.amount is not None:
+                results.append(compare_values('eq', amount, port.amount, strict=True))
+            from pipeline.transforms.strategy.damage_rules import recipient
+
+            results.append(recipient(self))
+            dealer = facts.get('dealer')
+            if not isinstance(dealer, str) or not dealer.strip() or dealer == 'player':
+                results.append(None)
+            if port.subject == 'player':
+                results.append(compare_values('eq', facts.get('victim_type'), 'player'))
+            elif port.subject != 'any' or port.fragment:
+                results.append(compare_values('ne', facts.get('victim_type'), 'player'))
+        if producer and (port.is_battlefield_entry or self.event == 'life-total-set'):
+            role = 'attack_target' if port.is_battlefield_entry else 'object'
+            if any(g.bind.get(role) == '$trigger_destination' for g in port.guards):
+                # Only the incoming attack can bind this role. A side or a
+                # value supplied by the result itself cannot identify a seat.
+                trigger = self.trigger
+                facts['trigger_destination'] = None
+                facts[role] = _identity(facts.get(role))
+                if trigger:
+                    if self.action and trigger.action and self.action != trigger.action:
+                        return False
+                    event = 'creature-attacks' if port.is_battlefield_entry else 'creature-unblocked'
+                    attack = Endpoint(event=event, subject='self', actor='you', fragment='')
+                    results.append(trigger.check(attack, holder=facts.get('source')))
+                    results.append(compare_values('eq', trigger.facts.get('attack_target_kind'), 'player'))
+                    if port.is_battlefield_entry:
+                        results.append(compare_values('eq', trigger.facts.get('attack_target_actor'), 'opponent'))
+                    facts['trigger_destination'] = _identity(trigger.facts.get('attack_target'))
         if producer and self.event == 'damage-dealt':
             # Only the incoming occurrence can supply a referenced dealer.
             if any(g.bind.get('dealer') == '$trigger_dealer' for g in port.guards):
@@ -389,6 +454,11 @@ class Observation:
                     return False
                 facts['object_controller'] = facts['actor']
             # Both guard spellings refer to the same object, including in $references.
+            if self.event == 'counter-placed' and facts.get('object_controller') is not None:
+                controller = facts['object_controller']
+                if 'controller' in facts and compare_values('eq', facts['controller'], controller) is not True:
+                    return False
+                facts['controller'] = controller
             object_owner = facts.get('object_owner', facts.get('owner'))
             if object_owner is not None:
                 if facts.get('owner', object_owner) != object_owner:
@@ -435,7 +505,7 @@ class Observation:
             bound = facts
             if (
                 guard.slot == 'dealer'
-                and self.event in ('damage-dealt', 'combat-damage-dealt')
+                and self.event in ('damage-dealt', 'combat-damage-dealt', 'damage-prevented')
                 and ('commander' in guard.bind or 'controller' in guard.bind)
             ):
                 bound = self._dealer_facts(facts)

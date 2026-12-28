@@ -435,3 +435,27 @@ def test_trigger_quantity_changes_proof_even_when_the_event_is_unchanged():
     supplied = snapshot(placement().traverse())
     missing = snapshot(placement(None).traverse())
     assert compare_graphs(supplied, missing).abilities.lost
+
+
+def test_absent_optional_identity_fields_are_not_new_witnesses(tmp_path):
+    current = snapshot(lighthouse(tmp_path))
+    old = deepcopy(current)
+    for row in old['refs']:
+        for key in ('linked_face', 'prevention_from', 'payment_component'):
+            if not row.get(key):
+                row.pop(key, None)
+    assert not compare_graphs(old, current).paths.lost
+    # A printed ability cannot become a linked face or gain a prevention supplier by accident.
+    for key, value in (('linked_face', True), ('prevention_from', 1), ('payment_component', 2)):
+        changed = deepcopy(current)
+        changed['refs'][changed['paths'][0]['source']][key] = value
+        assert compare_graphs(old, changed).paths.lost
+
+
+def test_absent_gap_holder_is_compatible_only_with_an_unlinked_gap(tmp_path):
+    new = snapshot(lighthouse(tmp_path, partial=True))
+    old = deepcopy(new)
+    del old['source_gaps'][0]['holder']
+    assert not compare_graphs(old, new).source_gaps.lost
+    new['source_gaps'][0]['holder'] = [0, 1, 'other']
+    assert compare_graphs(old, new).source_gaps.lost

@@ -237,7 +237,13 @@ class Action(_Input):
             self.line, self.source_clause, self.kind, self.trigger, self.conditions, self.requires, self.effects, lines
         )
 
-    def payments(self, keyword_rule: str | None = None, *, bindings: PaymentBindings | None = None) -> list[Endpoint]:
+    def payments(
+        self,
+        keyword_rule: str | None = None,
+        *,
+        bindings: PaymentBindings | None = None,
+        price: ability_contract.Cost | None = None,
+    ) -> list[Endpoint]:
         from pipeline.transforms.strategy.ability_proof import payment_events
 
         # Only the complete cast can prove a symbolic cost's link to its result.
@@ -249,6 +255,7 @@ class Action(_Input):
             bindings=bindings,
             sacrifice_token=self.sacrifice_token,
             sacrifice_guards=self.sacrifice_guards,
+            order=price.payment_order() if price else None,
         )
 
     def _placeholders(self, lines: list[str], unsupported: list[int]) -> set[int]:
@@ -285,6 +292,8 @@ class Action(_Input):
         unsupported: list[int] | None = None,
         source_name: str | None = None,
         continuations: frozenset[int] = frozenset(),
+        declared_price: ability_contract.Cost | None = None,
+        bindings: PaymentBindings | None = None,
     ) -> list[Branch]:
         """Resolve a keyword once. Keep the cache free of independently editable derived effects."""
         if any(e.earthbend for e in self.effects):
@@ -350,13 +359,18 @@ class Action(_Input):
         validate_citations(self.line, self.effects, lines or [], self.casting, rows, continuations)
         # A complete line can also omit a counter or return payment. Check the
         # cited activation, never the result text or the author's conditions.
-        bindings = None
         selected = self
-        if lines and self.line <= len(lines) and not self.trigger:
+        if bindings is None and lines and self.line <= len(lines) and not self.trigger:
             body = self.source_clause or lines[self.line - 1].rpartition(' | ')[2]
             price, colon, _ = body.partition('"')[0].partition(':')
             cited = any(part.startswith(('Remove ', 'Return ')) or ' and return ' in part for part in price.split(', '))
-            if (colon and cited) or (self.cost and self.cost.return_permanent is not None):
+            counted = self.cost and (
+                self.cost.return_permanent is not None
+                or self.cost.put_counter
+                or self.cost.tap_count
+                or self.cost.remove_count
+            )
+            if (colon and (cited or ('Put ' in price and ' counter' in price))) or counted:
                 bindings = payment_bindings(price, self.cost, source_name=source_name)
                 if self.kind != 'activated' or not colon or bindings is None:
                     return []
@@ -372,7 +386,7 @@ class Action(_Input):
                     if bindings is None:
                         return []
                     selected = self.model_copy(update={'cost': candidate})
-        branches = selected._branches(index, None, skipped, rows, bindings=bindings)
+        branches = selected._branches(index, None, skipped, rows, bindings=bindings, price=declared_price)
         if not branches:
             raise ValueError('An unsupported outcome alone supplies no action')
         return branches
@@ -385,12 +399,14 @@ class Action(_Input):
         rows: dict[int, tuple[int, int | None]] | None = None,
         *,
         bindings: PaymentBindings | None = None,
+        price: ability_contract.Cost | None = None,
     ) -> list[Branch]:
         """Attach the same ability and payment to every outcome, preserving alternatives."""
         from pipeline.transforms.strategy.ability_permissions import PermissionBranch, PermissionEffect
+        from pipeline.transforms.strategy.ability_proof import payment_quantity
 
         prefix = f'instruction-{index}'
-        payments = self.payments(keyword_rule, bindings=bindings)
+        payments = self.payments(keyword_rule, bindings=bindings, price=price)
         event = self.trigger.event if self.trigger else None
         kind = self.kind
         produces = any(e.output and e.output.event == 'mana-produced' for e in self.effects)
@@ -454,12 +470,13 @@ class Action(_Input):
             Branch(
                 line=self.line,
                 branch=f'{prefix}-pay-{i}',
+                payment_component=i,
                 action=index,
                 source_clause=self.source_clause,
                 payment=index,
                 trigger=self.trigger,
                 output=port,
-                quantity=bindings.return_count if bindings and port.event == 'permanent-returned' else None,
+                quantity=payment_quantity(price, i, port, bindings, payment),
                 keyword_rule=keyword_rule,
                 cost=payment,
                 casting=casting,
@@ -604,6 +621,7 @@ def derive_events(
     *,
     links: dict[str, tuple[str, ...]] | None = None,
     continuations: dict[int, frozenset[int]] | None = None,
+    prices: dict[int, tuple[ability_contract.Cost | None, PaymentBindings | None]] | None = None,
 ) -> Extraction:
     """Apply the same printed rules to live routes and archived instructions.
 
@@ -660,12 +678,15 @@ def derive_events(
             if source in activations:
                 raise ValueError('Keep every result of a single activation under one payment')
             activations.add(source)
+        price, proof = (prices or {}).get(index, (None, None))
         expanded = ins.expand(
             index,
             lines,
             unsupported=unsupported,
             source_name=source_name,
             continuations=(continuations or {}).get(index, frozenset()),
+            declared_price=price,
+            bindings=proof,
         )
         refs = {ins.line, *(e.line for e in ins.effects if e.line)}
         if not expanded:

@@ -1,9 +1,146 @@
-"""Upgrade already decoded, archived target declarations for offline replay only."""
+"""Upgrade already decoded, archived declarations for offline replay only."""
 
 from copy import deepcopy
 
-from pipeline.transforms.strategy.ability_contract import Extraction, Selecting
+from pipeline.transforms.strategy.ability_contract import Cost, Extraction, Selecting
 from pipeline.transforms.strategy.participant_assignments import named_participant
+from pipeline.transforms.strategy.token_rules import Cost as Price
+
+# A partial dictionary must never pick up defaults and become a new price.
+_V26_COST = {
+    'mana',
+    'tap',
+    'tap_permanent',
+    'remove_counter',
+    'exile_self_from_hand',
+    'exile_self_from_graveyard',
+    'exile_from_graveyard',
+    'exile_from_hand',
+    'unattach',
+    'return_permanent',
+    'sacrifice_count',
+    'exile_count',
+    'loyalty',
+    'crew_power',
+    'sacrifice_self',
+    'discard',
+    'sacrifice_token',
+    'sacrifice',
+    'life',
+    'additional',
+}
+
+
+def cost_declaration(data: dict) -> dict:
+    """Recover operations from a complete v26 declaration or native Python price.
+
+    A flat archive cannot establish the written order. Use the native projection
+    order consistently and leave every absent amount unspecified.
+    """
+    if data.keys() != _V26_COST and data.keys() != Price.model_fields.keys():
+        raise ValueError('Expected a complete archived payment')
+    cost = Price.model_validate(data)
+    events: list[dict] = []
+    holder = {'from': 'self', 'role': None, 'via': None}
+
+    def selected(fragment: str, zone: str = 'battlefield', token: bool | None = None) -> dict:
+        return {
+            'kind': 'object',
+            'fragment': fragment,
+            'guards': [],
+            'zone': zone,
+            'destination': None,
+            'token': token,
+            'snapshot': 'objects',
+            'controller': 'you',
+        }
+
+    if cost.tap:
+        events.append({'event': 'became-tapped', 'subject': holder, 'symbol': '{T}'})
+    if cost.tap_permanent is not None:
+        events.append(
+            {
+                'event': 'became-tapped',
+                'subject': selected(cost.tap_permanent),
+                'symbol': None,
+                'quantity': cost.tap_count,
+            }
+        )
+    if cost.exile_self_from_graveyard:
+        events.append({'event': 'card-exiled', 'origin': 'graveyard', 'subject': holder})
+    for zone, fragment in [('hand', cost.exile_from_hand), ('graveyard', cost.exile_from_graveyard)]:
+        if fragment is not None:
+            events.append({'event': 'card-exiled', 'subject': selected(fragment, zone), 'quantity': cost.exile_count})
+    if cost.unattach is not None:
+        events.append({'event': 'equipment-unattached', 'subject': selected(cost.unattach)})
+    if cost.remove_counter is not None:
+        events.append(
+            {
+                'event': 'counter-removed',
+                'subject': holder,
+                'counter_kind': cost.remove_counter,
+                'quantity': cost.remove_count,
+            }
+        )
+    if cost.put_counter is not None:
+        events.append(
+            {'event': 'counter-placed', 'subject': holder, 'counter_kind': cost.put_counter, 'quantity': cost.put_count}
+        )
+    if cost.return_permanent is not None:
+        events.append(
+            {'event': 'permanent-returned', 'subject': selected(cost.return_permanent), 'quantity': cost.return_count}
+        )
+    if cost.exile_self_from_hand:
+        events.append({'event': 'card-exiled', 'origin': 'hand', 'subject': holder})
+    if cost.discard:
+        events.append(
+            {
+                'event': 'discard',
+                'subject': selected('', 'hand'),
+                'quantity': None if cost.discard is True else cost.discard,
+            }
+        )
+    if cost.life:
+        events.append(
+            {'event': 'life-loss-drain', 'subject': {'from': 'you', 'role': None, 'via': None}, 'quantity': cost.life}
+        )
+    if cost.sacrifice_self:
+        events.append({'event': 'permanent-sacrificed', 'subject': holder})
+    if cost.sacrifice is not None:
+        events.append(
+            {
+                'event': 'permanent-sacrificed',
+                'subject': selected(cost.sacrifice, token=cost.sacrifice_token),
+                'quantity': cost.sacrifice_count,
+            }
+        )
+    return {
+        'mana': cost.mana,
+        'events': events,
+        'loyalty': cost.loyalty,
+        'crew_power': cost.crew_power,
+        'additional': cost.additional,
+    }
+
+
+def migrate_costs(payload: dict) -> dict:
+    """Upgrade only price slots in a verified decoded archive, including token actions.
+
+    Keep other declarations and unknowns intact for independent migrations.
+    A current price must pass validation in full. Never infer it from prose.
+    """
+    copy = deepcopy(payload)
+    for actions in (copy['abilities'], *(item['token']['abilities'] for item in copy['tokens'])):
+        for action in actions:
+            slots = [action, *action['payments']]
+            if action.get('additional') is not None:
+                slots.append(action['additional'])
+            if action['choices'] is not None:
+                slots.extend(action['choices']['options'])
+            for slot in slots:
+                if slot.get('cost') is not None:
+                    slot['cost'] = Cost.model_validate(slot['cost']).model_dump(mode='json')
+    return copy
 
 
 def migrate_outcomes(payload: dict) -> dict:

@@ -26,6 +26,8 @@ def event_kinds() -> dict[str, str]:
         'card-moved-from-exile': 'object',
         'investigate': 'player',
         'equipment-unattached': 'object',
+        'creature-unblocked': 'object',
+        'life-total-set': 'player',
         'player-is-attacked': 'player',
         'player-takes-combat-damage': 'player',
     }

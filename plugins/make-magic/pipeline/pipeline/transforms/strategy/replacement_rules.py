@@ -6,6 +6,8 @@ an Event, selects a board, or turns a static modifier into an independent output
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -21,10 +23,12 @@ from pipeline.transforms.strategy.ability_events import (
 )
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.cel_predicates import compare_values
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 
 
@@ -39,9 +43,150 @@ class ReplacementEvidence:
     role: Literal['cause', 'original', 'replacement', 'modifier']
 
 
-def _citation(value: ReplacementResult, text: str) -> None:
-    import re
+def _scale(command: str, factor: int) -> bool:
+    from pipeline.transforms.strategy.corpus_spells import _COUNTS
 
+    return (factor == 2 and 'twice' in command) or any(
+        re.search(r'\b' + word + r' times\b', command)
+        for word, n in {**_COUNTS, str(factor): factor}.items()
+        if n == factor
+    )
+
+
+def _counter_recipient(port: Endpoint, command: str) -> None:
+    """Corroborate simple printed recipients without creating a missing selector."""
+    from pipeline.transforms.strategy.branch_coverage import counter_kind
+    from pipeline.transforms.strategy.corpus_properties import CONTROLLED_OBJECTS
+    from pipeline.transforms.strategy.fragments import _CARD_TYPES, _tokens, matches_type_union
+
+    if not re.search(r'\bcounters?\b', command):
+        raise ValueError('Placement needs a printed counter instruction')
+    kind = counter_kind(command)
+    if kind and not any(g.slot == 'object' and g.bind.get('counter_kind') == kind for g in port.guards):
+        raise ValueError('The counter kind must qualify the pending placement')
+    if 'players' in command and (port.subject != 'player' or port.actor != 'either'):
+        raise ValueError('Preserve the printed player domain')
+    descriptor = command.partition(',')[0].partition(' would be put on a ')[2]
+    if required := CONTROLLED_OBJECTS.get(descriptor):
+        terms = {t.replace('type:', 't:') for t in _tokens(port.fragment) if t not in ('(', ')')}
+        # Both wire forms test the same controller on this placement.
+        sides = [g.bind['controller'] for g in port.guards if g.slot == 'object' and 'controller' in g.bind]
+        if port.actor != 'either':
+            sides.append(port.actor)
+        if (
+            not sides
+            or any(side != required.bind['actor'] for side in sides)
+            or terms != set(required.fragment.split())
+        ):
+            raise ValueError('Preserve the printed counter recipient and controller')
+    # An unqualified list of permanent types applies on entry too.
+    tail = command.partition(' be put on ')[2].rstrip('.')
+    nouns = {w.removesuffix('s') for w in tail.replace(',', '').split() if w != 'or'}
+    if (
+        nouns
+        and nouns <= _CARD_TYPES
+        and (
+            port.actor != 'either'
+            or port.subject not in ('any', 'deck')
+            or port.origin
+            or port.token is not None
+            or not matches_type_union(port.fragment, {'t:' + t for t in nouns})
+        )
+    ):
+        raise ValueError('Preserve all and only the specified types on the pending placement')
+
+
+def _damage_scope(port: Endpoint, value: ReplacementResult, text: str) -> None:
+    """Veto a widened damage selector. Never supply a guard from the citation.
+
+    The dealer can differ from the producing ability. A restriction on its
+    controller cannot be discharged by the side of the damage recipient.
+    """
+    from pipeline.transforms.strategy.ability_resolution import _damage_guard
+    from pipeline.transforms.strategy.corpus_rules import _printed
+    from pipeline.transforms.strategy.fragments import matches_type_union
+
+    # A mid-sentence citation cannot shed its printed source restriction.
+    prefix, clause, _ = _printed(text).partition(value.replace.clause)
+    header = (prefix.rpartition('. ')[2] + clause).casefold().partition(',')[0].partition('. ')[0]
+    dealer, _, recipient = header.partition('damage')
+    guards = [*port.guards, *(_damage_guard(g.as_guard()) for g in value.guards)]
+    if 'noncombat damage' in header and (
+        port.event == 'combat-damage-dealt' or not any(g.bind.get('combat') is False for g in guards)
+    ):
+        raise ValueError('A noncombat restriction needs the combat=false guard')
+    if 'to another ' in recipient and port.subject != 'other':
+        raise ValueError('Another recipient must exclude the holder')
+    for wording, side in (('you control', 'you'), ('an opponent controls', 'opponent')):
+        if f'source {wording}' in dealer and not any(
+            g.slot == 'dealer' and (g.bind.get('controller') == side or g.bind.get('dealer_controller') == side)
+            for g in guards
+        ):
+            raise ValueError('Preserve the damage source controller on the dealer')
+        if f'creature {wording}' in recipient and (
+            port.actor != side or not matches_type_union(port.fragment, {'t:creature'})
+        ):
+            raise ValueError('Preserve the damage recipient type and controller')
+
+
+def _pending_citation(claim: ev.PendingReplacement, command: str) -> None:
+    """Veto unsupported claims. Only the typed declaration can supply a rule."""
+    from pipeline.transforms.strategy.corpus_spells import _COUNTS
+
+    change, port = claim.disposition, claim.match.as_endpoint()
+    event = port.event
+    command = command.replace('\u2019', "'")
+    if isinstance(change, ev.Prohibit):
+        if not re.search(r"\b(?:can't|cannot)\b", command):
+            raise ValueError('A prohibition needs its printed restriction')
+        if '. ' in command:
+            raise ValueError('A prohibition cannot cover a separate printed instruction')
+        if re.search(r"\b(?:get counters|counters? (?:can't|cannot) be put)\b", command) and event != 'counter-placed':
+            raise ValueError('A placement prohibition needs the counter placement Event')
+        if ('prevented' in command) != (event == 'damage-prevented'):
+            raise ValueError('Forbidding prevention cannot prohibit the underlying damage')
+        if ('gain life' in command) != (event == 'lifegain'):
+            raise ValueError('Preserve the prohibited life gain')
+    elif isinstance(change, ev.AsWither):
+        if not re.search(r'\bas though\b[^.]*\bwither\b', command):
+            raise ValueError('As-wither requires the printed damage rule')
+    elif isinstance(change, ev.Prevent):
+        if not re.search(r'\bprevent\b[^.]*\bdamage\b', command):
+            raise ValueError('Prevention needs its printed damage instruction')
+        limit = re.search(r'\bprevent (?:the next )?(\d+) damage\b', command)
+        if (int(limit[1]) if limit else None) != change.amount:
+            raise ValueError('Preserve the printed prevention amount')
+    elif 'would' not in command or 'instead' not in command:
+        raise ValueError('A pending change needs a printed displacement clause')
+    if event == 'counter-placed':
+        _counter_recipient(port, command)
+    if event == 'token-created' and (
+        'token' not in command or ('under your control' in command and port.actor != 'you')
+    ):
+        raise ValueError('Preserve the printed creation and controller')
+    if isinstance(change, ev.AdjustQuantity):
+        sign = 'plus' if change.delta > 0 else 'minus'
+        if not any(
+            re.search(r'\b' + sign + ' ' + word + r'\b', command)
+            for word, n in {**_COUNTS, str(abs(change.delta)): abs(change.delta)}.items()
+            if n == abs(change.delta)
+        ):
+            raise ValueError('Preserve the printed quantity adjustment')
+    if isinstance(change, ev.MultiplyQuantity) and not _scale(command, change.factor):
+        raise ValueError('Preserve the printed multiplier')
+    if isinstance(change, (ev.Prevent, ev.Substitute)) and (result := change.result):
+        if isinstance(result, ev.ReplacementPlacement):
+            if (
+                not result.counter_kind
+                or result.counter_kind.casefold() + ' counter' not in command
+                or 'damage' not in command
+            ):
+                raise ValueError('Preserve the printed damage and counter kind')
+        elif 'graveyard' not in command or 'exile' not in command:
+            raise ValueError('A substituted graveyard move needs its printed destination')
+
+
+def _citation(value: ReplacementResult, text: str) -> None:
     from pipeline.transforms.strategy.corpus_rules import _printed
 
     clause = value.replace.clause
@@ -54,7 +199,9 @@ def _citation(value: ReplacementResult, text: str) -> None:
         raise ValueError('Quoted replacement requires its own admitted holder')
     command = re.sub(r'"[^"]*"', '', clause).casefold()
     claim = value.replace
-    if isinstance(claim, EntryCopy):
+    if isinstance(claim, ev.PendingReplacement):
+        _pending_citation(claim, command)
+    elif isinstance(claim, EntryCopy):
         if not re.search(r'\benters?(?: the battlefield)? as (?:a )?copy\b', command):
             raise ValueError('Entry copy requires a printed entry-copy replacement')
         if claim.added_ability and claim.added_ability not in clause:
@@ -64,12 +211,10 @@ def _citation(value: ReplacementResult, text: str) -> None:
     if isinstance(claim, TokenMultiplier):
         if 'under your control' in command and claim.match.actor != 'you':
             raise ValueError('Token creation must preserve the printed controller')
-        factor = {2: 'twice', 3: 'three times'}.get(claim.factor)
-        scales = (factor, f'{claim.factor} times') if factor else (f'{claim.factor} times',)
         if (
             not re.search(r'\btokens?\b', command)
             or not re.search(r'\bwould\b[^.]*\bcreat(?:e|ed)\b', command)
-            or not any(re.search(r'\b' + re.escape(term) + r'\b', command) for term in scales)
+            or not _scale(command, claim.factor)
         ):
             raise ValueError('Token multiplier requires printed pending creation and scale')
     if isinstance(claim, ManaRetention) and not re.search(r'\bwould lose unspent mana\b', command):
@@ -95,7 +240,7 @@ def qualify_local(edges: list[Ability], value: ReplacementResult, index: int, te
     _citation(value, text)
     claim = value.replace
     if not isinstance(claim, LocalReplacement):
-        raise ValueError('An external replacement must be declared as a static modifier')
+        raise ValueError('An external replacement needs its own modifier')
     named: dict[str, list[Ability]] = {}
     for edge in edges:
         result = edge.printed_result
@@ -288,8 +433,6 @@ def self_copy(
         or value.line not in (None, template.line)
     ):
         raise ValueError('Unsupported token copy binding or scope')
-    import re
-
     names = ('this creature', 'this permanent', card['name'])
     if not any(re.search(r'\bcopy of ' + re.escape(name) + r'(?=[ .,";]|$)', text, re.IGNORECASE) for name in names):
         raise ValueError('The source must be identified by the printed copy instruction')
@@ -327,27 +470,122 @@ def self_copy(
     )
 
 
-def static_edge(
-    action: ac.Ability, value: ReplacementResult, index: int, card: dict, position: int, number: int, text: str
+def _temporary_prevention(
+    action: ac.Ability, value: ReplacementResult, card: dict, text: str, trigger: Endpoint | None
+) -> None:
+    """Corroborate the declared duration, source and recipient without supplying missing facts."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy.corpus_rules import _printed
+    from pipeline.transforms.strategy.fragments import compile_fragment
+
+    claim = value.replace
+    if (
+        not isinstance(action, (ac.SpellAbility, ac.TriggeredAbility))
+        or action.targets
+        or action.moves_library
+        or not isinstance(claim, ev.PendingReplacement)
+        or not isinstance(claim.disposition, ev.Prevent)
+        or claim.disposition.amount is not None
+        or claim.disposition.result
+        or value.guards
+        or [*action.conditions, *value.conditions] != ['this turn']
+    ):
+        raise ValueError('Expected an independent prevention instruction for this turn')
+
+    # Compare a complete command against the typed proposal. A substring
+    # cannot discard an additional price, a source restriction or a condition.
+    from pipeline.transforms.strategy.bindings import Guard
+
+    port = claim.match.as_endpoint()
+    # A player recipient is already explicit in the subject. Ignore only
+    # that exact redundant constraint when checking the printed command.
+    # The compiled selector retains it and checks it against the hit.
+    if port.subject == 'player':
+        player = Guard(slot='recipient', bind={'kind': 'player'})
+        port = port.model_copy(update={'guards': [g for g in port.guards if g != player]})
+    # A combat restriction may be the Event itself or a predicate on damage.
+    # Normalize only for corroboration. The original selector remains executable.
+    if (
+        port.event == 'damage-dealt'
+        and port.guards == [Guard(bind={'combat': True})]
+        and port.guards[0].bind['combat'] is True
+    ):
+        port = port.model_copy(update={'event': 'combat-damage-dealt', 'guards': []})
+    if (port.subject, port.actor) not in (('player', 'you'), ('any', 'either')) or port != Endpoint(
+        event=port.event, subject=port.subject, actor=port.actor, fragment=''
+    ):
+        raise ValueError('Unsupported temporary damage selector')
+    combat = 'combat ' if port.event == 'combat-damage-dealt' else ''
+    recipient = ' to you' if port.subject == 'player' else ''
+    command = f'prevent all {combat}damage that would be dealt{recipient} this turn.'
+    source = _printed(text)
+    if isinstance(action, ac.SpellAbility):
+        if action.additional or trigger or compile_fragment('t:instant or t:sorcery')(card) is not True:
+            raise ValueError('Expected an independent resolving spell')
+        expected = command
+    else:
+        if (
+            action.created_by
+            or action.missing_trigger
+            or len(action.triggers) != 1
+            or not isinstance(entry := action.triggers[0], ac.Trigger)
+            or entry.same_as
+            or trigger != Endpoint(event='creature-enters-battlefield', subject='self', actor='you', fragment='')
+            or compile_fragment('t:creature')(card) is not True
+        ):
+            raise ValueError('Expected one verified self entry trigger')
+        expected = 'when this creature enters, ' + command
+    if source.casefold() != expected or claim.clause.casefold() not in (command, expected):
+        raise ValueError('The declared prevention scope must match the complete printed instruction')
+
+
+def modifier_edge(
+    action: ac.Ability,
+    value: ReplacementResult,
+    index: int,
+    card: dict,
+    position: int,
+    number: int,
+    text: str,
+    trigger: Endpoint | None,
 ) -> Ability:
-    """Publish a cited input match without a trigger or production port."""
+    """Keep the source of an external modifier without issuing a production port."""
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy.event_evidence import Ability
 
     _citation(value, text)
     if (
-        not isinstance(action, ac.StaticAbility)
-        or action.modifies
-        or action.payments
+        action.payments
         or action.choices
         or action.requires
         or action.source_clause
         or value.line not in (None, action.line)
         or isinstance(value.replace, LocalReplacement)
     ):
-        raise ValueError('External replacement needs its own unpriced static source')
+        raise ValueError('External replacement needs its own unpriced source')
     claim = value.replace
-    pending = claim.match.as_endpoint() if isinstance(claim, (TokenMultiplier, EntryCopy)) else None
+    if isinstance(action, ac.StaticAbility):
+        if action.modifies:
+            raise ValueError('A static modifier cannot have a trigger')
+        if isinstance(claim, ev.PendingReplacement) and isinstance(claim.disposition, ev.Prevent):
+            from pipeline.transforms.strategy.corpus_rules import _printed
+            from pipeline.transforms.strategy.fragments import compile_fragment
+
+            source = _printed(text).casefold()
+            if source.startswith(('when ', 'whenever ', 'at ')) or (
+                'this turn' in source and compile_fragment('t:instant or t:sorcery')(card) is True
+            ):
+                raise ValueError('Temporary prevention cannot omit its resolving source')
+    else:
+        _temporary_prevention(action, value, card, text, trigger)
+    pending = (
+        claim.match.as_endpoint() if isinstance(claim, (TokenMultiplier, EntryCopy, ev.PendingReplacement)) else None
+    )
+    if pending and pending.event in ('damage-dealt', 'combat-damage-dealt', 'damage-prevented'):
+        from pipeline.transforms.strategy.ability_resolution import _damage_guard
+
+        pending = pending.model_copy(update={'guards': [_damage_guard(g) for g in pending.guards]})
+        _damage_scope(pending, value, text)
     if isinstance(claim, TokenMultiplier) and pending and pending.event != 'token-created':
         raise ValueError('Token multiplier must match pending token creation')
     if isinstance(claim, EntryCopy) and (not pending or not pending.is_battlefield_entry):
@@ -360,6 +598,10 @@ def static_edge(
         text,
         card.get('oracle_id'),
         declaration=action,
+        trigger=trigger,
+        kind=None if action.kind == 'static' else action.kind,
+        action_id=None if action.kind == 'static' else (position, number),
+        route_index=None if action.kind == 'static' else 0,
         result_index=index,
         occurrence=action.occurrence,
         conditions=(*action.conditions, *value.conditions),
@@ -371,7 +613,7 @@ def coverage_lines(edges: list[Ability], lines: list[str]) -> list[str]:
     """A verified modifier accounts for its clause, not unrelated source commands.
 
     The ordinary omission checker treats unsupported would/instead prose as a
-    gap. Exclude only the exact clause already represented by a checked static
+    gap. Exclude only the exact clause already represented by a checked
     replace edge, then let that same checker inspect the remainder.
     """
     reviewed = list(lines)
@@ -443,16 +685,64 @@ def enabled(edge: Ability, observation: Observation) -> bool | None:
     return verdict
 
 
-def match_modifier(modifier: Ability, observation: Observation) -> bool | None:
+def match_modifier(modifier: Ability, observation: Observation, *, player: bool | None = None) -> bool | None:
     """Require a pending occurrence of the right kind, actor and participant."""
     evidence = modifier.replacement
     if not evidence or evidence.role != 'modifier' or not evidence.pending:
         return False
-    guards = [*evidence.pending.guards, *(g.as_guard() for g in evidence.declaration.guards)]
-    pending = evidence.pending.model_copy(update={'guards': guards})
+    if observation.completed:
+        return False
+    port = evidence.pending
+    if observation.event == 'combat-damage-dealt' and port.event in ('damage-dealt', 'combat-damage-dealt'):
+        # Keep combat as a bound property even when matching a broader damage rule.
+        if observation.facts.get('combat') is False:
+            return False
+        observation = replace(observation, event=port.event, facts={**observation.facts, 'combat': True})
+    if observation.event != port.event:
+        return False
+    if observation.facts.get('amount') == 0 and port.event in (
+        'counter-placed',
+        'token-created',
+        'damage-dealt',
+        'combat-damage-dealt',
+        'damage-prevented',
+    ):
+        return False
+    if player is None and port.event == 'counter-placed':
+        # A shared consequence may have no separate graph producer. Only
+        # classify it from a supplied recipient or an explicit participant kind.
+        obj = observation.facts.get('object')
+        if isinstance(obj, str) and obj in observation.objects:
+            player = False
+        elif obj in ('you', 'opponent'):
+            player = True
+        else:
+            return None
+    damage = port.event in ('damage-dealt', 'combat-damage-dealt', 'damage-prevented')
+    if damage and player is None and observation.facts.get('victim_type'):
+        player = observation.facts['victim_type'] == 'player'
+    if (
+        player is not None
+        and player != (port.subject == 'player')
+        and not (damage and port.subject == 'any' and not port.fragment and port.token is None)
+    ):
+        return False
+    if port.amount is not None:
+        amount = compare_values('eq', observation.facts.get('amount'), port.amount, strict=True)
+    else:
+        amount = True
+    extra = [g.as_guard() for g in evidence.declaration.guards]
+    if damage and extra:
+        from pipeline.transforms.strategy.ability_resolution import _damage_guard
+
+        extra = [_damage_guard(g) for g in extra]
+    pending = port.model_copy(update={'guards': [*port.guards, *extra]})
     bound = replace(observation, action=modifier.source_id)
-    verdict = bound.check(pending, holder=modifier.object_id)
-    if modifier.conditions and not evidence.declaration.guards:
+    verdict = conjunction((amount, bound.check(pending, holder=modifier.object_id)))
+    # Supplying a verified temporary modifier asserts its resolution and
+    # current window for this proposal alone. Other conditions stay open.
+    temporary = modifier.kind in ('spell', 'triggered') and modifier.conditions == ('this turn',)
+    if modifier.conditions and not temporary and not evidence.declaration.guards:
         return conjunction((verdict, None))
     return verdict
 
@@ -475,7 +765,8 @@ def apply_modifier(
     evidence = modifier.replacement
     if (
         not evidence
-        or not isinstance(evidence.declaration.replace, TokenMultiplier)
+        or not isinstance(change := _disposition(modifier), (TokenMultiplier, ev.MultiplyQuantity))
+        or observation.event != 'token-created'
         or modifier.key in applied
         or producer.unresolved_actor
         or not producer.output
@@ -486,7 +777,7 @@ def apply_modifier(
         return None
     quantity = producer.quantity
     if quantity is not None:
-        quantity *= evidence.declaration.replace.factor
+        quantity *= change.factor
     return ModifiedOccurrence(producer, replace(producer, quantity=quantity), (*applied, modifier.key))
 
 
@@ -549,3 +840,303 @@ def copy_entry(
     if compile_fragment(selected.fragment)(original) is not True:
         return None
     return ModifiedOccurrence(producer, producer, (modifier.key,), original, claim.added_ability)
+
+
+@dataclass(frozen=True)
+class ReplacementOutcome:
+    """Evidence for a single proposal, never an assertion of game-state success.
+
+    Permitted answers whether the operation can start under these rules. A
+    permitted payment can leave no observed Event (CR 118.11). Only surviving
+    receipts can qualify listeners. Unknown evidence proves neither outcome.
+    """
+
+    producer: Ability | None  # A supplied combat hit has no printed producer.
+    proposed: Observation
+    observed: Observation | None
+    permitted: bool | None
+    applied: tuple[AbilityKey, ...]
+    status: Literal['unchanged', 'modified', 'prohibited', 'prevented', 'substituted', 'unknown', 'rejected']
+    prevented: int | None = None
+    consequences: tuple[Observation, ...] = ()
+
+
+def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
+    """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
+    from pipeline.transforms.strategy.named_counters import placement_alias
+
+    port = producer.output
+    if port and port.event != pending.event:
+        port = placement_alias(producer)
+    facts = dict(pending.facts)
+    if (
+        not port
+        or port.event != pending.event
+        or pending.producer_key not in (None, producer.key)
+        or pending.cause not in (None, producer.source_id)
+        or pending.action not in (None, producer.source_id)
+        or facts.get('source', producer.object_id) != producer.object_id
+    ):
+        return False, pending
+    facts['source'] = producer.object_id
+    obj = facts.get('object')
+    checks: list[bool | None] = [
+        True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
+        None if producer.unresolved_actor else True,
+    ]
+    if port.subject == 'player' and obj in ('you', 'opponent'):
+        checks.append(compare_values('eq', obj, facts.get('actor')))
+    if port.event == 'counter-placed' or producer.counter_kind is not None:
+        if port.subject != 'player' and facts.get('object_controller') is not None:
+            checks.append(compare_values('eq', facts.get('actor'), facts['object_controller']))
+        if producer.counter_kind is not None:
+            if facts.get('counter_kind') is not None:
+                checks.append(compare_values('eq', facts['counter_kind'], producer.counter_kind))
+            facts['counter_kind'] = producer.counter_kind
+
+    occurrence = replace(
+        pending, cause=producer.source_id, action=producer.source_id, producer_key=producer.key, facts=facts
+    )
+    amount = port.amount if port.amount is not None else producer.quantity
+    if producer.trigger_amount:
+        proof = graph.trigger_quantity(producer, pending.trigger, occurrence)
+        checks.append(proof.possible)
+        amount = proof.amount
+    for field in ('amount', 'quantity'):
+        supplied = facts.get(field)
+        if supplied is None:
+            continue
+        if type(supplied) is not int or supplied < 0:
+            return False, pending
+        if amount is not None:
+            checks.append(compare_values('eq', supplied, amount, strict=True))
+        elif producer.trigger_amount:
+            checks.append(None)
+        else:
+            amount = supplied
+    if amount is not None:
+        facts['amount'] = amount
+        if 'quantity' in facts:
+            facts['quantity'] = amount
+    checks.extend((occurrence.check(port, holder=producer.object_id, producer=True), enabled(producer, occurrence)))
+    return conjunction(checks), occurrence
+
+
+def _disposition(modifier: Ability):
+    """Share the application rule with existing printed token multipliers."""
+    assert modifier.replacement
+    claim = modifier.replacement.declaration.replace
+    return claim.disposition if isinstance(claim, ev.PendingReplacement) else claim
+
+
+def matches_pending(modifier: Ability, producer: Ability | None, occurrence: Observation) -> bool | None:
+    """An alternative resource name and its placement identify a single proposal."""
+    from pipeline.transforms.strategy.named_counters import placement_alias
+
+    if producer is None:
+        # Supplied hits and their consequences have their own participants.
+        player = None
+        if occurrence.event == 'counter-placed' and occurrence.trigger:
+            player = occurrence.trigger.facts.get('victim_type') == 'player'
+        return match_modifier(modifier, occurrence, player=player)
+    assert producer.output and modifier.replacement
+    need = modifier.replacement.pending
+    if need and need.event != occurrence.event:
+        alias = placement_alias(producer)
+        if alias and {alias.event, producer.output.event} == {need.event, occurrence.event}:
+            occurrence = replace(occurrence, event=need.event)
+    return match_modifier(modifier, occurrence, player=producer.output.subject == 'player')
+
+
+def _prohibition(
+    modifiers: Sequence[Ability], occurrence: Observation, producer: Ability | None
+) -> tuple[bool | None, tuple[AbilityKey, ...]]:
+    """A demonstrated prohibition takes precedence over an unresolved one."""
+    possible = True
+    for modifier in modifiers:
+        if not isinstance(_disposition(modifier), ev.Prohibit):
+            continue
+        verdict = matches_pending(modifier, producer, occurrence)
+        if verdict is True:
+            return False, (modifier.key,)
+        if verdict is None:
+            possible = None
+    return possible, ()
+
+
+def payment_permission(
+    graph: CompiledGraph,
+    effect: Ability,
+    occurrence: Observation,
+    modifiers: Sequence[Ability],
+    proposals: Sequence[Observation],
+) -> tuple[bool | None, tuple[AbilityKey, ...]]:
+    """Check the right to propose the price, independently of what survives.
+
+    An operation on self can use the printed holder. A selected payment
+    needs its own proposal, never the object receiving the effect. Each
+    proposal names its exact graph component. Do not assume affordability.
+    """
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.named_counters import placement_alias
+
+    if not effect.payment_id or effect.payment_component:
+        return not proposals, ()
+    components = {p.key: p for p in graph.payment_components if p.payment_id == effect.payment_id}
+    supplied = {p.producer_key: p for p in proposals}
+    if len(supplied) != len(proposals) or not supplied.keys() <= components.keys():
+        return False, ()
+    possible = True
+    for key, component in components.items():
+        port = component.output
+        assert port
+        alias = placement_alias(component)
+        events = {port.event, alias.event if alias else port.event}
+        bans = [
+            m
+            for m in modifiers
+            if m.replacement
+            and m.replacement.pending
+            and m.replacement.pending.event in events
+            and isinstance(_disposition(m), ev.Prohibit)
+        ]
+        proposal = supplied.get(key)
+        if proposal is None:
+            if not bans:
+                continue
+            if port.subject not in ('self', 'player') or port.actor == 'either':
+                possible = None
+                continue
+            player = port.subject == 'player'
+            recipient = port.actor if player else component.object_id
+            facts = {'object': recipient, 'actor': port.actor, 'origin': port.origin}
+            objects = occurrence.objects
+            if not player:
+                facts['object_controller'] = port.actor
+                if recipient not in objects and not component.holder:
+                    objects = {**objects, recipient: graph._cards[component.position]}
+            proposal = Observation(port.event, facts, objects)
+        valid, receipt = graph.bind_pending(component, proposal)
+        if valid is False:
+            return False, ()
+        if valid is None:
+            possible = None
+            continue
+        allowed, blocked = _prohibition(bans, receipt, component)
+        if blocked:
+            return False, blocked
+        if allowed is None:
+            possible = None
+    return possible, ()
+
+
+def apply_pending(producer: Ability | None, pending: Observation, modifiers: Sequence[Ability]) -> ReplacementOutcome:
+    """Evaluate a caller's proposed order on the current batch, without searching for one."""
+    permitted, blocked = _prohibition(modifiers, pending, producer)
+    if permitted is not True:
+        return ReplacementOutcome(producer, pending, None, permitted, blocked, 'prohibited' if blocked else 'unknown')
+
+    applied: tuple[AbilityKey, ...] = ()
+    current = pending
+    for modifier in modifiers:
+        change = _disposition(modifier)
+        if isinstance(change, ev.Prohibit):
+            continue
+        if current.facts.get('amount') == 0:
+            break
+        match = matches_pending(modifier, producer, current)
+        if match is False:
+            continue
+        if match is None:
+            return ReplacementOutcome(producer, pending, None, True, applied, 'unknown')
+        if isinstance(change, (ev.AdjustQuantity, ev.MultiplyQuantity, TokenMultiplier)):
+            amount = current.facts.get('amount')
+            if amount is None:
+                return ReplacementOutcome(producer, pending, None, True, applied, 'unknown')
+            n = max(0, amount + change.delta) if isinstance(change, ev.AdjustQuantity) else amount * change.factor
+            facts = {**current.facts, 'amount': n}
+            if 'quantity' in facts:
+                facts['quantity'] = n
+            current = replace(current, facts=facts)
+        elif isinstance(change, ev.Substitute) and isinstance(change.result, ev.ObjectResult):
+            current = replace(current, event=change.result.event, facts={**current.facts, 'destination': 'exile'})
+            allowed, blocked = _prohibition(modifiers, current, producer)
+            if allowed is not True:
+                return ReplacementOutcome(
+                    producer,
+                    pending,
+                    None,
+                    True,
+                    (*applied, modifier.key, *blocked),
+                    'substituted' if blocked else 'unknown',
+                )
+        else:
+            # Entry copies require a separate election and an eligible original.
+            # A verified damage receipt requires the damage-specific rules.
+            return ReplacementOutcome(producer, pending, None, True, applied, 'unknown')
+        applied = (*applied, modifier.key)
+    observed = None if current.facts.get('amount') == 0 else replace(current, facts=dict(current.facts), completed=True)
+    return ReplacementOutcome(
+        producer,
+        pending,
+        observed,
+        True,
+        applied,
+        'substituted' if pending.event != current.event else 'modified' if applied else 'unchanged',
+    )
+
+
+def matches_outcome(listener: Ability, outcome: ReplacementOutcome) -> bool | None:
+    """Bind listener guards to the changed facts without rechecking a displaced amount."""
+    from pipeline.transforms.strategy.conditional_edges import candidate_events, event_accepts
+    from pipeline.transforms.strategy.named_counters import placement_alias
+    from pipeline.transforms.strategy.trigger_links import matches_trigger
+
+    if outcome.proposed.event in ('damage-dealt', 'combat-damage-dealt'):
+        from pipeline.transforms.strategy.damage_rules import matches
+
+        return matches(listener, outcome)
+    if outcome.producer is None:
+        return False
+    source, need = outcome.producer, listener.trigger
+    port = source.output
+    if not need or not port or not compatible(source, listener):
+        return False
+    if (
+        outcome.proposed.completed
+        or outcome.proposed.producer_key != source.key
+        or outcome.proposed.cause != source.source_id
+    ):
+        return False
+    seen = outcome.observed
+    if seen is not None and (not seen.completed or seen.producer_key != source.key or seen.cause != source.source_id):
+        return False
+    if not matches_trigger(source, listener, port, listener.trigger_from):
+        return False
+    if (port.subject == 'player') != (need.subject == 'player'):
+        return False
+    if seen is None:
+        if outcome.status != 'unknown':
+            return False
+        alias = placement_alias(source)
+        if need.event in candidate_events(port) or (alias and need.event == alias.event):
+            return None
+        if port.event == 'card-enters-graveyard' and need.event == 'card-exiled':
+            return None
+        return False
+    eligible = True
+    if seen.event != need.event:
+        alias = placement_alias(source)
+        if alias and {alias.event, port.event} == {seen.event, need.event}:
+            seen = replace(seen, event=need.event)
+        elif seen.event == port.event and need.event in candidate_events(port):
+            # A secondary port has the same participant. Keep entry and type
+            # checks, and never project from the displaced operation.
+            obj = seen.facts.get('object')
+            subject = seen.objects.get(obj, {}) if isinstance(obj, str) else {}
+            eligible = event_accepts(port.event, subject, need.event, token=seen.facts.get('token'))
+            seen = replace(seen, event=need.event)
+        else:
+            return False
+    bound = replace(seen, action=listener.source_id)
+    return conjunction((eligible, bound.check(need, holder=listener.object_id)))

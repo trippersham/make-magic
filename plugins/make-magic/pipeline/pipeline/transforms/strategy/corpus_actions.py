@@ -151,6 +151,9 @@ def derive[T: Branch | Ability](source: T, *, condition: str | None = None, **ch
     """Keep graph evidence immutable and retain the list of conditions on a Branch."""
     from pipeline.transforms.strategy.event_evidence import Ability
 
+    # A new consequence shares the payment ID but cannot pay its cause again.
+    if source.payment_component and 'branch' in changes:
+        changes['payment_component'] = None
     if isinstance(source, Ability):
         if condition is not None:
             changes['conditions'] = (*source.conditions, condition)

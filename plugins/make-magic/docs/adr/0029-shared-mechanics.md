@@ -65,6 +65,26 @@ leaves the dependent route unresolved. See the controls for
 [nested creation](../../pipeline/pipeline/transforms/strategy/tests/test_nested_token_creation.py)
 and [inherited abilities](../../pipeline/pipeline/transforms/strategy/tests/test_inherited_activations.py).
 
+### A linked face needs both components
+
+Treat [meld](../../pipeline/pipeline/transforms/strategy/provision_meld.py)
+as a shared rule on the ability. Reuse the two named exile results and
+the ordinary permanent entry. Give the resulting face a holder tied to
+that entry and zero deck slots. Its printed abilities, including casting
+restrictions, become available only through that holder.
+
+[Resolution](../../pipeline/pipeline/transforms/strategy/meld_rules.py)
+checks the catalog links, distinct objects, ownership and control at
+the required points and both exile receipts. Preserve each exile verdict
+if the combined entry fails. A missing face, a different print or a
+stale occurrence cannot supply the linked abilities. The caller supplies
+the relevant card records. This path does not establish support for
+every occurrence in the legacy mechanic inventory.
+
+The [controls](../../pipeline/pipeline/transforms/strategy/tests/test_meld.py)
+include changing the partner, withholding an exile and replaying a
+completed occurrence.
+
 ## A single payment per action
 
 Model additional costs explicitly on the original spell. For Harrow the sacrifice

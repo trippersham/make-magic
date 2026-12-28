@@ -5,18 +5,19 @@ for intake. The caller owns card identity and numbered lines across faces. The
 compiler resolves references, checks citations and derives the qualified results.
 """
 
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal
 
-from pydantic import ConfigDict, Field, RootModel, model_validator
+from pydantic import ConfigDict, Field, RootModel
+from pydantic.json_schema import DEFAULT_REF_TEMPLATE, GenerateJsonSchema, JsonSchemaMode, JsonSchemaValue
 
 from pipeline.transforms.strategy import ability_events as ev
-from pipeline.transforms.strategy import keyword_rules, token_rules
+from pipeline.transforms.strategy import keyword_rules
+from pipeline.transforms.strategy.ability_costs import Cost as Cost
 from pipeline.transforms.strategy.ability_events import Color, Effect, Endpoint, Evidence
 from pipeline.transforms.strategy.ability_participants import (
     Closed,
     Declaration,
     FalseFlag,
-    Fragment,
     Guards,
     Line,
     NamedParticipant,
@@ -28,46 +29,8 @@ from pipeline.transforms.strategy.ability_participants import (
     Text,
 )
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
-from pipeline.transforms.strategy.payment_expressions import AdditionalPayment
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
-
-
-class Cost(Closed):
-    """Explicit wire fields keep unknown values distinct from an empty selection filter.
-
-    The shared Cost checker enforces nonempty prices, selection counts, mutually
-    exclusive zones and the scope of symbolic payments.
-    """
-
-    mana: Annotated[str, Field(pattern=r'^(\{[A-Z0-9/]+\})+$')] | None
-    tap: bool
-    tap_permanent: Fragment | None
-    remove_counter: Text | None
-    exile_self_from_hand: bool
-    exile_self_from_graveyard: bool
-    exile_from_graveyard: Fragment | None
-    exile_from_hand: Fragment | None
-    unattach: Fragment | None
-    return_permanent: Fragment | None
-    sacrifice_count: Line | None
-    exile_count: Line | None
-    loyalty: int | None
-    crew_power: Annotated[int, Field(ge=0)] | None
-    sacrifice_self: bool
-    discard: bool | Line
-    sacrifice_token: bool | None
-    sacrifice: Fragment | None
-    life: Line | None
-    additional: AdditionalPayment | None
-
-    def as_cost(self) -> token_rules.Cost:
-        return token_rules.Cost.model_validate(self.model_dump())
-
-    @model_validator(mode='after')
-    def check_payment(self) -> Self:
-        self.as_cost()
-        return self
 
 
 class _Keyword(Closed):
@@ -113,15 +76,21 @@ type KeywordUse = NumberedKeyword | Cycling | Populate | PrintedKeyword
 
 
 class SubjectTrigger(Closed):
-    match: Endpoint
-    role: Literal['subject'] | None
-    same_as: ObjectRef | None
+    """Observe the ordinary subject of one incoming Event."""
+
+    match: Endpoint = Field(description='Restrict the incoming Event here, before choosing any results.')
+    role: Literal['subject'] | None = Field(description='Null selects the Event subject.')
+    same_as: ObjectRef | None = Field(
+        description='Require the specific earlier result or attached object identified by the text.'
+    )
 
 
 class _NamedTrigger[Match: Endpoint, Name: Role](Closed):
-    match: Match
-    role: Name
-    same_as: ObjectRef | None
+    """Observe a particular participant of a compound Event."""
+
+    match: Match = Field(description='Apply the selector to the named role of this Event.')
+    role: Name = Field(description='Choose the participant the trigger observes, such as the damage source.')
+    same_as: ObjectRef | None = Field(description='Link that role to the required object, or null if independent.')
 
 
 class Trigger(
@@ -137,11 +106,7 @@ class Trigger(
         | _NamedTrigger[ev.FlexibleMatch[Literal['counter-placed']], Literal['placer']]
     ]
 ):
-    """Bind the role to the observed Event on the wire, including for token abilities.
-
-    A result reference has a different set of possible roles. Its supplier can
-    only be verified after resolving the reference in its owning ability.
-    """
+    """Choose a role supplied by the incoming Event. A later result can have different roles."""
 
     model_config = ConfigDict(frozen=True, strict=True)
 
@@ -159,38 +124,48 @@ class Trigger(
 
 
 class Step(Closed):
+    """A scheduled trigger names the step and whose turn supplies it."""
+
     step: Literal['beginning-of-combat', 'end-step', 'draw-step', 'precombat-main', 'postcombat-main', 'cleanup']
     player: Side
 
 
 class Payment(Closed):
-    id: ResultName
-    line: Line
+    """Declare one price once. Paying it can enable several results even if a payment Event is replaced."""
+
+    id: ResultName = Field(description='Local name used by results that depend on accepting this price.')
+    line: Line = Field(description='One-based line printing the price, even when the result is on another line.')
     cost: Cost
-    sacrifice_guards: Guards
-    optional: bool
+    sacrifice_guards: Guards = Field(description='Restrictions on what may be sacrificed for this price.')
+    optional: bool = Field(description='True when the payer may decline. Do not predict the decision.')
 
 
 class Mode(Closed):
-    id: RuleId
-    line: Line
+    """Group selections and results that belong to one printed option."""
+
+    id: RuleId = Field(description='Local mode name shared by its participants and results.')
+    line: Line = Field(description='One-based line of this option under the modal header.')
     cost: Cost | None
 
 
 class Choices(Closed):
-    options: list[Mode] = Field(min_length=1)
-    minimum: int = Field(ge=0)
-    maximum: Line
-    repeatable: bool
+    """Record the allowed choices without choosing modes for the player."""
+
+    options: list[Mode] = Field(min_length=1, description='Printed modes of this ability in source order.')
+    minimum: int = Field(ge=0, description='Fewest modes the player must choose.')
+    maximum: Line = Field(description='Most modes the player may choose.')
+    repeatable: bool = Field(description='Whether the same mode can be chosen more than once.')
 
 
 class Citation(Evidence):
     """Clause and occurrence distinguish actions sharing a numbered source line."""
 
-    line: Line
-    source_clause: Text | None
-    occurrence: Line
-    id: ResultName | None
+    line: Line = Field(description='One-based source line across faces. Cite the header for modes or die rows.')
+    source_clause: Text | None = Field(description='Verbatim embedded ability or scheduled clause, otherwise null.')
+    occurrence: Line = Field(
+        description='Number abilities on the same line from 1. A second result keeps its ability number.'
+    )
+    id: ResultName | None = Field(description='Local name for a referenced ability, distinct from its result IDs.')
 
 
 class Keyword(Citation):
@@ -223,31 +198,82 @@ class Keyword(Citation):
 
 # References can only point backward. Give the author all inputs, selections
 # and prices before asking it to declare their dependent results.
-type Results = Annotated[list[Effect], Field(min_length=1, max_length=64)]
+type Results = Annotated[
+    list[Effect],
+    Field(min_length=1, max_length=64, description='Keep each printed result, including gaps, after its suppliers.'),
+]
 
 
 class Shared[LibraryMove: bool | None](Citation):
-    payments: list[Payment]
-    choices: Choices | None
-    moves_library: LibraryMove
+    payments: list[Payment] = Field(description='Contingent prices shared by dependent results.')
+    choices: Choices | None = Field(description='Printed mode choices, or null for a nonmodal ability.')
+    moves_library: LibraryMove = Field(
+        description='True for movement to or from a library in costs or results. Use false for none.'
+    )
 
 
 class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
-    targets: list[Declaration]
+    targets: list[Declaration] = Field(
+        description='In targets declare each selection once. Reuse its id for results affecting that selection.',
+        examples=[
+            [
+                {
+                    'id': 'target_1',
+                    'eligible': {
+                        'kind': 'object',
+                        'zone': 'battlefield',
+                        'destination': None,
+                        'controller': 'either',
+                        'token': None,
+                        'fragment': 't:creature',
+                        'guards': [],
+                        'snapshot': 'objects',
+                    },
+                    'count': {'kind': 'exact', 'amount': 1},
+                    'targeting': True,
+                    'mode': None,
+                    'distinct_from': [],
+                    'group_by': None,
+                },
+                {
+                    'id': 'chosen',
+                    'eligible': {
+                        'kind': 'object',
+                        'zone': 'battlefield',
+                        'destination': None,
+                        'controller': 'you',
+                        'token': None,
+                        'fragment': 't:artifact',
+                        'guards': [],
+                        'snapshot': 'objects',
+                    },
+                    'count': {'kind': 'any'},
+                    'targeting': False,
+                    'mode': None,
+                    'distinct_from': [],
+                    'group_by': None,
+                },
+            ]
+        ],
+    )
 
 
 class _AbilityKind[K](Closed):
     """Ask which kind of action this is before its price, participants or effects."""
 
-    kind: K
+    kind: K = Field(description='Classify the whole ability before listing its results.')
 
 
 class SpellAbility(Selecting[bool | None], _AbilityKind[Literal['spell']]):
+    """Group the instructions of a resolving spell with any additional casting payment."""
+
     additional: Payment | None
     effects: Results
 
 
 class ActivatedAbility(Selecting[bool], _AbilityKind[Literal['activated']]):
+    """Keep the full price before the colon and every result of that activation together."""
+
     # Activation classification (CR 605.1a) cannot use an unknown library
     # movement flag as evidence that no such movement occurs.
     cost: Cost
@@ -256,29 +282,58 @@ class ActivatedAbility(Selecting[bool], _AbilityKind[Literal['activated']]):
 
 
 class TriggeredAbility(Selecting[bool | None], _AbilityKind[Literal['triggered']]):
-    """Alternative inputs lead to the same action and shared payments."""
+    """One triggered ability can start in several ways. All alternatives share the same results and payments."""
 
-    triggers: list[Trigger | Step] = Field(min_length=1)
-    missing_trigger: Text | None
-    created_by: Operation[Literal['action']] | None
+    triggers: list[Trigger | Step] = Field(
+        min_length=1,
+        description='List every alternative Event or step. Use same_as to bind the specific result observed.',
+        examples=[
+            [
+                {
+                    'match': {
+                        'event': 'permanent-sacrificed',
+                        'actor': 'you',
+                        'subject': 'self',
+                        'fragment': '',
+                        'guards': [],
+                        'snapshot': 'objects',
+                        'origin': None,
+                        'ordinal': None,
+                        'token': None,
+                    },
+                    'role': None,
+                    'same_as': {'from': 'paid', 'role': None, 'via': None},
+                }
+            ]
+        ],
+    )
+    missing_trigger: Text | None = Field(description='Exact unsupported trailing alternative of a modal trigger.')
+    created_by: Operation[Literal['action']] | None = Field(
+        description='Name the action creating a delayed or reflexive trigger. Use null for an independent trigger.',
+        examples=[{'from': 'entry', 'role': 'action', 'via': None}],
+    )
     effects: Results
 
 
 class StaticAbility(Shared[bool | None], _AbilityKind[Literal['static']]):
-    modifies: Trigger | None
+    """A continuous rule or replacement can constrain an Event without causing it."""
+
+    modifies: Trigger | None = Field(description='Incoming Event modified by this ability, if applicable.')
     effects: Results
 
 
 class StaticParticipant(NamedParticipant):
     """A static operation can use a collection or choose without targeting."""
 
-    targeting: FalseFlag  # pyright: ignore[reportIncompatibleVariableOverride]
+    targeting: FalseFlag = Field(description='Static selections do not target.')  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 class StaticSelection(StaticAbility, Selecting[bool | None]):
     """Continuous effects can refer to a non-targeting collection on their own holder."""
 
-    targets: list[StaticParticipant] = Field(min_length=1)  # pyright: ignore[reportIncompatibleVariableOverride]
+    targets: list[StaticParticipant] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        min_length=1, description='Declare each non-targeted selection once for this static rule.'
+    )
 
 
 type Ability = SpellAbility | ActivatedAbility | TriggeredAbility | StaticAbility | StaticSelection
@@ -309,13 +364,40 @@ class TokenCreation(Closed):
 
 
 class Gap(Closed):
-    line: Line
-    reason: Text
+    """Identify a mechanical instruction the contract cannot express."""
+
+    line: Line = Field(description='One-based line containing the unsupported text.')
+    reason: Text = Field(description='Identify the missing operation or restriction.')
+
+
+class _AuthorSchema(GenerateJsonSchema):
+    """Keep field documentation outside bare references for strict structured output."""
+
+    def handle_ref_overrides(self, json_schema: JsonSchemaValue) -> JsonSchemaValue:
+        field = super().handle_ref_overrides(json_schema)
+        if '$ref' in field and len(field) > 1:
+            field = field.copy()
+            field['anyOf'] = [{'$ref': field.pop('$ref')}]
+        return field
 
 
 class Extraction(Closed):
-    abilities: list[Ability]
-    keywords: list[Keyword]
-    tokens: list[TokenCreation]
-    unsupported: list[Gap]
-    ignored: list[Line]
+    """Account for every supplied line of one card. Keep supported results alongside specific gaps."""
+
+    abilities: list[Ability] = Field(description='Declare each ability once, before anything that references it.')
+    keywords: list[Keyword] = Field(description='Standalone printed keywords with shared rule definitions.')
+    tokens: list[TokenCreation] = Field(description='Custom token definitions referenced by their creators.')
+    unsupported: list[Gap] = Field(description='Report unrepresented mechanics without dropping independent evidence.')
+    ignored: list[Line] = Field(description='Line numbers with no separate mechanical instruction.')
+
+    @classmethod
+    def model_json_schema(
+        cls,
+        by_alias: bool = True,
+        ref_template: str = DEFAULT_REF_TEMPLATE,
+        schema_generator: type[GenerateJsonSchema] = _AuthorSchema,
+        mode: JsonSchemaMode = 'validation',
+        *,
+        union_format: Literal['any_of', 'primitive_type_array'] = 'any_of',
+    ) -> JsonSchemaValue:
+        return super().model_json_schema(by_alias, ref_template, schema_generator, mode, union_format=union_format)

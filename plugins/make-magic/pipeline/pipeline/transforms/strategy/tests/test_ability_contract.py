@@ -39,6 +39,7 @@ SELECT = {
 FILTER = {'controller': None, 'fragment': '', 'guards': []}
 REF = {'from': 'target_1', 'role': None, 'via': None}
 SPELL = dict(**ACTION, kind='spell', targets=[], additional=None)
+TAP_SYMBOL = {'event': 'became-tapped', 'subject': {'from': 'self', 'role': None, 'via': None}, 'symbol': '{T}'}
 MATCH = {
     'subject': 'any',
     'actor': 'you',
@@ -169,8 +170,8 @@ def test_rebuff_requires_qualified_counter_even_with_a_valid_sibling():
     accepted(response(dict(plain, unrestricted=True)))
 
 
-# These Events are derived only from members of a combat occurrence.
-COMBAT_OBSERVATIONS = {'player-is-attacked', 'player-takes-combat-damage'}
+# These Events require a combat witness or successful prevention.
+DERIVED_OBSERVATIONS = {'player-is-attacked', 'player-takes-combat-damage', 'creature-unblocked', 'damage-prevented'}
 
 
 def catalog_results():
@@ -202,7 +203,7 @@ def catalog_results():
             'placer': REF,
         },
         'spell-countered ability-countered spell-or-ability-countered': {'unrestricted': True},
-        'lifegain life-loss-drain draw-a-card discard mill scry': {'quantity': 1},
+        'lifegain life-loss-drain life-total-set draw-a-card discard mill scry': {'quantity': 1},
         'card-played': {
             'actor': 'you',
             'attribute': 'play-additional-land',
@@ -217,7 +218,7 @@ def catalog_results():
         },
         'recursion-from-graveyard': {'tapped': True, 'destination': 'battlefield'},
     }
-    for event in sorted(inventory - COMBAT_OBSERVATIONS):
+    for event in sorted(inventory - DERIVED_OBSERVATIONS):
         roles = next((keys for keys, names in shapes.items() if event in names.split()), ('subject',))
         details = next((data for names, data in extra.items() if event in names.split()), {})
         result: dict = dict(OUTCOME, event=event, **dict.fromkeys(roles, REF), **details)
@@ -252,9 +253,9 @@ def test_catalog_coverage_and_role_layouts():
         return set(node['enum']) if 'enum' in node else {node['const']}
 
     defs = SCHEMA['$defs']
-    for event in COMBAT_OBSERVATIONS:
+    for event in DERIVED_OBSERVATIONS:
         rejected(dict(EMPTY, abilities=[dict(SPELL, effects=[dict(OUTCOME, event=event, subject=REF)])]))
-    assert labels(defs['SpellAbility']['properties']['effects']) == inventory - {'became-target'} - COMBAT_OBSERVATIONS
+    assert labels(defs['SpellAbility']['properties']['effects']) == inventory - {'became-target'} - DERIVED_OBSERVATIONS
     inputs = [defs[option['$ref'].split('/')[-1]] for option in defs['Trigger']['anyOf']]
     assert set().union(*(labels(item['properties']['match']) for item in inputs)) == inventory
     assert labels(defs['RequiredEvent']['properties']['endpoint']) == inventory
@@ -289,13 +290,32 @@ def test_paid_modes_abilities_and_nested_token_scopes():
     from pipeline.transforms.strategy.keyword_rules import KeywordUse
     from pipeline.transforms.strategy.token_rules import Cost
 
-    price = Cost.model_validate({'mana': '{1}'}).model_dump()
+    price = {'mana': '{1}', 'events': [], 'loyalty': None, 'crew_power': None, 'additional': None}
     mode = {'line': 2, 'id': 'search', 'cost': price}
     choices = {'options': [mode], 'minimum': 1, 'maximum': 1, 'repeatable': False}
     payment = {
         'id': 'land',
         'line': 1,
-        'cost': Cost.model_validate({'sacrifice': 't:land'}).model_dump(),
+        'cost': dict(
+            price,
+            mana=None,
+            events=[
+                {
+                    'event': 'permanent-sacrificed',
+                    'subject': dict(
+                        FILTER,
+                        kind='object',
+                        fragment='t:land',
+                        zone='battlefield',
+                        token=None,
+                        controller='you',
+                        destination=None,
+                        snapshot='objects',
+                    ),
+                    'quantity': 1,
+                }
+            ],
+        ),
         'sacrifice_guards': [],
         'optional': False,
     }
@@ -316,7 +336,7 @@ def test_paid_modes_abilities_and_nested_token_scopes():
         ACTION,
         kind='activated',
         moves_library=False,
-        cost=Cost.model_validate({'tap': True}).model_dump(),
+        cost=dict(price, mana=None, events=[TAP_SYMBOL]),
         targets=[],
         effects=[mana],
         sacrifice_guards=[],
@@ -341,7 +361,7 @@ def test_paid_modes_abilities_and_nested_token_scopes():
     assert parsed.keywords[0].keyword.as_keyword() == KeywordUse.model_validate(keyword['keyword'])
     selected = parsed.abilities[0].choices
     assert selected and selected.options[0].cost
-    assert selected.options[0].cost.as_cost() == Cost.model_validate(price)
+    assert selected.options[0].cost.as_cost() == Cost(mana='{1}')
     activation['cost'] = {}
     rejected(doc)
     activation['cost'] = dict(price, mana=None)
@@ -418,7 +438,7 @@ def test_trigger_and_prior_events_are_read_before_legacy_conversion():
         match = {**MATCH, **endpoint}
         if name in {'search-library', 'permanent-returned', 'recursion-from-graveyard', 'card-moved-from-exile'}:
             match['destination'] = 'hand' if name == 'card-moved-from-exile' else None
-        elif name == 'damage-dealt':
+        elif name in ('damage-dealt', 'damage-prevented'):
             match['amount'] = 2
         elif name == 'type-granted':
             match.update(subject='self', granted_type='Elf')
@@ -427,7 +447,7 @@ def test_trigger_and_prior_events_are_read_before_legacy_conversion():
         trigger = {'match': match, 'role': None, 'same_as': None}
         triggers.validate(trigger)
         assert contract.Trigger.model_validate(trigger).match.as_endpoint().event == name
-        if name != 'damage-dealt':
+        if name not in ('damage-dealt', 'damage-prevented'):
             assert not triggers.is_valid(dict(trigger, match=dict(match, amount=1)))
 
 
@@ -497,9 +517,7 @@ def test_player_cannot_be_a_physical_object_in_a_requirement_or_trigger(event):
 
 
 def test_generation_cannot_omit_mana_classification_evidence():
-    from pipeline.transforms.strategy.token_rules import Cost
-
-    price = Cost.model_validate({'tap': True}).model_dump()
+    price = {'mana': None, 'events': [TAP_SYMBOL], 'loyalty': None, 'crew_power': None, 'additional': None}
     mana = dict(
         OUTCOME, event='mana-produced', subject=dict(REF, **{'from': 'self'}), symbol='G', quantity=1, spell_filter=None
     )

@@ -14,12 +14,13 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self, cast
 from pydantic import Field, model_validator
 
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, number
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.event_evidence import Observation
 
 
 type PermanentType = Literal[
@@ -43,6 +44,14 @@ class CastProhibition(p.Closed):
     kind: Literal['cast-prohibition']
     clause: p.Text
     during: Literal['controller-turn']
+
+
+class CastManaValueProhibition(p.Closed):
+    """A continuous ban on opponents casting spells up to an inclusive mana value."""
+
+    kind: Literal['cast-mana-value-prohibition'] = Field(description='Restrict proposed casts by opponents.')
+    clause: p.Text = Field(description='Cite the complete printed restriction including the upper limit.')
+    maximum: int = Field(ge=0, description='Inclusive mana value limit on the proposed spell.')
 
 
 class ActivationProhibition(p.Closed):
@@ -81,7 +90,36 @@ class BlockingProhibition(p.Closed):
     until: Literal['uninterrupted-control']
 
 
-type Rule = CastingAsFlash | CastProhibition | ActivationProhibition | ActivationManaAnyColor | BlockingProhibition
+class AttackAlone(p.Closed):
+    """This permanent can only be declared as an attacker alone. Entry attacking remains legal."""
+
+    kind: Literal['attack-alone'] = Field(description='Restrict the declaration of this attacker.')
+    clause: p.Text = Field(
+        description='Cite the printed attack restriction.', examples=['This creature can only attack alone.']
+    )
+
+
+class CombatAssignmentProhibition(p.Closed):
+    """On resolution, the unblocked attacker assigns no combat damage for the rest of this combat."""
+
+    kind: Literal['combat-assignment-prohibition'] = Field(description='Apply to the holder of this unblocked trigger.')
+    clause: p.Text = Field(
+        description='Cite the printed restriction on combat damage assignment.',
+        examples=['This creature assigns no combat damage this combat.'],
+    )
+    until: Literal['end-of-combat'] = Field(description='Expire at the end of the triggering combat.')
+
+
+type Rule = (
+    CastingAsFlash
+    | CastProhibition
+    | CastManaValueProhibition
+    | ActivationProhibition
+    | ActivationManaAnyColor
+    | BlockingProhibition
+    | AttackAlone
+    | CombatAssignmentProhibition
+)
 
 
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
@@ -99,6 +137,17 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
                 expected='spells-you-cast requires a spell, activated or triggered ability and until=end-of-turn.',
                 observed=f'kind={ability.kind!r}, scope={rule.scope!r}, until={rule.until!r}',
             )
+    elif isinstance(rule, CombatAssignmentProhibition):
+        from pipeline.transforms.strategy.ability_contract import Trigger, TriggeredAbility
+
+        if not (
+            isinstance(ability, TriggeredAbility)
+            and len(ability.triggers) == 1
+            and isinstance(witness := ability.triggers[0], Trigger)
+            and witness.match.event == 'creature-unblocked'
+            and witness.match.subject == 'self'
+        ):
+            raise ValueError('The unblocked attacker must be the holder of this trigger')
     elif isinstance(rule, BlockingProhibition):
         if ability.kind == 'static':
             raise ValueError('Uninterrupted control begins on resolution')
@@ -113,19 +162,27 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
                 raise ValueError('Block restriction must recheck the selected object at resolution')
     elif ability.kind != 'static':
         raise ValueError('This permission or prohibition is continuous and static')
+    elif isinstance(rule, CastManaValueProhibition) and (
+        rule.clause != f"Your opponents can't cast spells with mana value {rule.maximum} or less."
+        or lines[ability.line - 1] != rule.clause
+    ):
+        raise ValueError('The opponent restriction and mana value must agree with the printed static ability')
 
 
 @dataclass(frozen=True)
 class ProposedAction:
     """One proposed action with concrete occurrence identities, never a game move."""
 
-    kind: Literal['cast', 'activate', 'block', 'attack', 'play-land']
+    kind: Literal['cast', 'activate', 'block', 'attack', 'play-land', 'enter-attacking', 'assign-combat-damage']
     actor: str | None
     subject: str | None
     source_types: tuple[PermanentType, ...] | None = None
     source_zone: str | None = None
     source_controller: str | None = None
     mana_ability: bool | None = None
+    declared_attackers: int | None = None
+    combat: str | None = None
+    mana_value: int | float | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +209,7 @@ class PermissionFacts:
     uninterrupted_control: bool | None = None
     opponents: tuple[str, ...] | None = None
     resolution: dict[str, dict] | None = None
+    trigger: Observation | None = None
 
 
 @dataclass(frozen=True)
@@ -197,7 +255,17 @@ def evaluate(
         raise ValueError('Permission does not match its owning effect')
     rule = cast(Rule, bound.rule)
     if not isinstance(
-        rule, (CastingAsFlash, CastProhibition, ActivationProhibition, ActivationManaAnyColor, BlockingProhibition)
+        rule,
+        (
+            CastingAsFlash,
+            CastProhibition,
+            CastManaValueProhibition,
+            ActivationProhibition,
+            ActivationManaAnyColor,
+            BlockingProhibition,
+            AttackAlone,
+            CombatAssignmentProhibition,
+        ),
     ):
         raise ValueError('Not a permission provision')
     checks: list[bool | None] = [
@@ -206,6 +274,9 @@ def evaluate(
         facts.result_eligible,
     ]
     dependencies = ['source-identity', 'proposed-identity', 'result-eligible']
+    if bound.edge.linked_face:
+        checks.append(_equal(facts.source, bound.edge.object_id))
+        dependencies.append('linked-holder')
     continuous = bound.declaration.kind == 'static'
     checks.append(facts.applies if continuous else facts.resolved)
     dependencies.append('source-applies' if continuous else 'owning-action-resolved')
@@ -219,16 +290,21 @@ def evaluate(
         else:
             checks.append(_equal(facts.current_turn, facts.effect_turn))
             dependencies.append('resolution-turn')
-    elif isinstance(rule, (CastProhibition, ActivationProhibition)):
+    elif isinstance(rule, (CastProhibition, CastManaValueProhibition, ActivationProhibition)):
         checks.extend(
             [
-                action.kind == ('cast' if isinstance(rule, CastProhibition) else 'activate'),
-                None if facts.opponents is None or action.actor is None else action.actor in facts.opponents,
+                action.kind == ('activate' if isinstance(rule, ActivationProhibition) else 'cast'),
+                None if facts.opponents is None else covers(facts.opponents, (action.actor,)),
                 None if same_actor is None else not same_actor,
-                _equal(facts.turn_player, facts.controller),
             ]
         )
-        dependencies.append('source-controller-turn')
+        if isinstance(rule, CastManaValueProhibition):
+            value = action.mana_value
+            checks.append(compare_values('lte', value, rule.maximum) if number(value) and value >= 0 else None)
+            dependencies.append('spell-mana-value')
+        else:
+            checks.append(_equal(facts.turn_player, facts.controller))
+            dependencies.append('source-controller-turn')
         effect_kind = 'prohibition'
         if isinstance(rule, ActivationProhibition):
             checks.extend([_equal(action.source_zone, 'battlefield'), _types(action, rule.source_types)])
@@ -245,6 +321,33 @@ def evaluate(
         )
         dependencies.append('controlled-creature-activation')
         effect_kind = 'mana-color-permission'
+    elif isinstance(rule, AttackAlone):
+        count = action.declared_attackers
+        checks.extend(
+            [
+                action.kind == 'attack',
+                same_actor,
+                _equal(action.subject, facts.source),
+                compare_values('gt', count, 1) if type(count) is int and count > 0 else None,
+            ]
+        )
+        dependencies.extend(['same-source-occurrence', 'declared-attackers'])
+        effect_kind = 'prohibition'
+    elif isinstance(rule, CombatAssignmentProhibition):
+        checks.extend([action.kind == 'assign-combat-damage', _equal(action.subject, facts.source)])
+        trigger = facts.trigger
+        if trigger and bound.edge.trigger:
+            checks.extend(
+                [
+                    trigger.action is None or trigger.action == bound.edge.source_id,
+                    trigger.check(bound.edge.trigger, holder=facts.source),
+                    _equal(action.combat, trigger.facts.get('occurrence')),
+                ]
+            )
+        else:
+            checks.append(None)
+        dependencies.extend(['unblocked-attacker', 'triggering-combat'])
+        effect_kind = 'prohibition'
     else:
         assert isinstance(rule, BlockingProhibition) and isinstance(rule.subject.origin, str)
         chosen = (assignments or {}).get(rule.subject.origin)

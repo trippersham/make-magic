@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo, field_validator, model_validator
 
 from pipeline.transforms.strategy.ability_participants import DiscardDestination, DiscardOrigin, Zone
 from pipeline.transforms.strategy.bindings import Guard, conjunction
@@ -43,6 +43,7 @@ _HOLDER_EVENTS = frozenset(
         *BATTLEFIELD_ENTRY_EVENTS,
         'creature-attacks',
         'creature-becomes-blocked',
+        'creature-unblocked',
         'became-tapped',
         'untap',
         'permanent-destroyed',
@@ -160,7 +161,7 @@ class Endpoint(_Record):
             or self.subject not in ('self', 'deck')
         ):
             raise ValueError('A return destination needs a selected object from the graveyard')
-        if self.amount is not None and self.event != 'damage-dealt':
+        if self.amount is not None and self.event not in ('damage-dealt', 'damage-prevented'):
             raise ValueError('Damage amount belongs to a damage Event')
         if self.granted_keyword and self.event != 'ability-granted':
             raise ValueError('A granted keyword needs an ability grant')
@@ -299,6 +300,12 @@ class Branch(_Record):
     incomplete_alternatives: bool = False
     activation: Endpoint | None = None
     branch: str = Field(pattern=r'^[a-z][a-z0-9-]{0,79}$')
+    payment_component: int | None = Field(
+        default=None,
+        validate_default=True,
+        ge=1,
+        description='One-based price component. Absent on effects and consequences.',
+    )
     trigger: Endpoint | None
     output: Endpoint | None
     relation: Literal['same', 'copy', 'independent', 'modify'] | None = None
@@ -329,11 +336,28 @@ class Branch(_Record):
     ability_line: int | None = Field(default=None, ge=1)
     mode: RuleId | None = None
 
+    @field_validator('payment_component')
+    @classmethod
+    def archived_component(cls, value: int | None, info: ValidationInfo) -> int | None:
+        """Only an exact indexed payment ID can supply a historical branch's role."""
+        payment = info.data.get('payment')
+        branch = info.data.get('branch', '')
+        if value is None and payment and (match := re.fullmatch(rf'instruction-{payment}-pay-([1-9][0-9]*)', branch)):
+            return int(match[1])
+        return value
+
     def missing_response(self, lines: list[str]) -> bool:
         return _missing_response(self, lines)
 
     @model_validator(mode='after')
     def check_instruction(self) -> Self:
+        if self.payment_component and (
+            not self.payment
+            or not self.cost
+            or not self.output
+            or self.branch != f'instruction-{self.payment}-pay-{self.payment_component}'
+        ):
+            raise ValueError('A payment component belongs only to its indexed price branch')
         _check_instruction(self)
         return self
 
@@ -444,8 +468,20 @@ def _check_instruction(edge: Branch | Ability) -> None:
         'draw-a-card',
         'lifegain',
         'life-loss-drain',
+        'life-total-set',
         'mana-produced',
     }
+    if edge.payment_component and out and edge.cost:
+        if out.event == 'became-tapped' and out.subject == 'deck':
+            amount = edge.quantity == edge.cost.tap_count
+        if out.event == 'counter-removed':
+            amount = edge.quantity == edge.cost.remove_count
+        if out.event == 'permanent-sacrificed' and out.subject == 'deck':
+            amount = edge.quantity == (edge.cost.sacrifice_count or 1)
+        if out.event == 'card-exiled' and out.subject == 'deck':
+            amount = edge.quantity == (edge.cost.exile_count or 1)
+        if out.event == 'discard' and out.subject == 'deck':
+            amount = edge.cost.discard is not True and edge.quantity == edge.cost.discard
     entry = out and out.is_battlefield_entry
     if (
         (edge.rule or (edge.quantity and not amount) or (edge.tapped is not None and not entry))
@@ -566,13 +602,31 @@ class PaymentBindings(NamedTuple):
     @property
     def needs_port_filter(self) -> bool:
         """The plain Cost fields cannot express these participant restrictions."""
-        return bool(self.discard_fragment or self.discard_hand or self.tap_count or self.variable_sacrifice)
+        return bool(self.discard_fragment or self.discard_hand or self.tap_count == 2 or self.variable_sacrifice)
 
 
-def _counter_cost(clause: str) -> tuple[str, str] | None:
-    """The typed cost removes one named counter from the holder (CR 122.1, 700.7)."""
-    match = re.fullmatch(r'Remove an? ([\w+/\u2212-]+) counter from this ([\w-]+)', clause)
-    return (match[1], match[2]) if match else None
+def _counter_cost(clause: str, count: int | None = None, *, placing: bool = False) -> tuple[str, str] | None:
+    """Corroborate the declared number, kind and holder of a counter price (CR 122.1)."""
+    from pipeline.transforms.strategy.payment_selectors import _quantity
+
+    verb, preposition = ('Put', 'on') if placing else ('Remove', 'from')
+    phrase, sep, holder = clause.partition(f' {preposition} this ')
+    if not sep or not phrase.startswith(verb + ' ') or not re.fullmatch(r'[\w-]+', holder):
+        return None
+    if placing and holder not in (
+        'permanent',
+        'artifact',
+        'battle',
+        'creature',
+        'enchantment',
+        'land',
+        'planeswalker',
+        'token',
+    ):
+        return None
+    noun = _quantity(phrase.removeprefix(verb + ' '), count)
+    match = re.fullmatch(r'([\w+/\u2212-]+) counter', noun or '')
+    return (match[1], holder) if match else None
 
 
 def _return_selection(clause: str, holder: str | None) -> tuple[str, Literal['self', 'deck', 'other']] | None:
@@ -679,13 +733,13 @@ def payment_bindings(
             r'\g<1>Sacrifice this permanent',
             price,
         )
-    if source_name and cost.remove_counter:
+    if source_name and (cost.remove_counter or cost.put_counter):
         # CR 201.5 and 201.5c. Match the complete name before splitting on
         # commas. A shorter citation must equal the full pre-comma name.
         short = source_name.partition(',')[0]
         price = re.sub(
-            rf'(?<= counter from )(?:{re.escape(source_name)}|{re.escape(short)})(?=, |$)',
-            'this permanent',
+            rf'( counters? (?:from|on) )(?:{re.escape(source_name)}|{re.escape(short)})(?=, |$)',
+            r'\g<1>this permanent',
             price,
         )
     remaining = set(cost.model_dump(exclude_defaults=True)) - {'sacrifice_token'}
@@ -695,18 +749,26 @@ def payment_bindings(
         part, joined, tail = clause.partition(' and return ')
         holder = None
         if part.startswith('Remove '):
-            counter = _counter_cost(part)
+            counter = _counter_cost(part, cost.remove_count)
             if not counter or counter[0] != cost.remove_counter or 'remove_counter' not in remaining:
                 return None
             holder = counter[1]
             remaining.remove('remove_counter')
+            remaining.discard('remove_count')
             bindings = bindings._replace(counter_on_self=True)
             if not joined:
                 continue
             part = f'Return {tail}'
         elif joined:
             return None
-        if part == cost.mana:
+        if part.startswith('Put '):
+            counter = _counter_cost(part, cost.put_count, placing=True)
+            if not counter or counter[0] != cost.put_counter or 'put_count' not in remaining:
+                return None
+            bindings = bindings._replace(counter_on_self=True)
+            remaining.remove('put_count')
+            field = 'put_counter'
+        elif part == cost.mana:
             field = 'mana'
         elif part == '{T}':
             field = 'tap'
@@ -771,16 +833,32 @@ def payment_bindings(
             field = 'unattach'
         elif part.startswith('Tap '):
             noun = part.removeprefix('Tap ')
-            if not tap_matches(noun, cost.tap_permanent):
+            if cost.tap_count is not None:
+                if not tap_matches(noun, cost.tap_permanent, cost.tap_count):
+                    return None
+                remaining.discard('tap_count')
+                bindings = bindings._replace(tap_count=cost.tap_count)
+            elif not tap_matches(noun, cost.tap_permanent):
                 if part not in conditions or not cost.tap_permanent or not tap_matches(noun, cost.tap_permanent, 2):
                     return None
                 bindings = bindings._replace(tap_count=2)
             field = 'tap_permanent'
         elif part.startswith('Return '):
-            pair = re.fullmatch(r"Return two ([\w-]+)s you control to their owner['\u2019]s hand", part)
-            if pair:
-                part = f"Return a {pair[1]} you control to its owner's hand"
-                bindings = bindings._replace(return_count=2)
+            from pipeline.transforms.strategy.payment_selectors import _quantity
+
+            group = re.fullmatch(
+                r"Return (.+) you control to their (?:owner['\u2019]s hand|owners['\u2019] hands)", part
+            )
+            if group:
+                count = cost.return_count or 2
+                noun = _quantity(group[1], count)
+                if not noun or count < 2:
+                    return None
+                part = f"Return a {noun} you control to its owner's hand"
+                bindings = bindings._replace(return_count=count)
+            elif cost.return_count not in (None, 1):
+                return None
+            remaining.discard('return_count')
             selection = _return_selection(part, holder)
             if not selection or cost.return_permanent is None or cost.return_permanent.casefold() != selection[0]:
                 return None

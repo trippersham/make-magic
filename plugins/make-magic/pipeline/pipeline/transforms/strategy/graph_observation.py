@@ -106,7 +106,7 @@ class Selector:
         )
 
 
-type SelectedObject = int | tuple[Literal['token'], AbilityKey]
+type SelectedObject = int | tuple[Literal['token', 'linked'], AbilityKey]
 type Participant = SelectedObject | Literal['you', 'opponent']
 
 
@@ -169,7 +169,12 @@ def _complete(deck: CompiledGraph, results: Iterable[Ability]) -> bool:
         if result.key in seen:
             continue
         seen.add(result.key)
-        if any(g.position == result.position and (not g.lines or result.line in g.lines) for g in deck.gaps):
+        if any(
+            g.position == result.position
+            and (g.holder is None or g.holder == result.holder)
+            and (not g.lines or result.line in g.lines)
+            for g in deck.gaps
+        ):
             return False
         pending.extend(deck.dependencies(result))
     return True
@@ -230,7 +235,11 @@ def observe(
         if isinstance(item, int):
             positions.append(item)
         elif isinstance(item, tuple):
-            if not any(item == ('token', t.maker) for t in deck.tokens):
+            if item[0] == 'linked':
+                maker = deck._makers.get(item[1])
+                if not maker or not maker.output or not maker.output.is_battlefield_entry:
+                    return Interaction('missing')
+            elif not any(item == ('token', t.maker) for t in deck.tokens):
                 return Interaction('missing')
         elif item not in ('you', 'opponent', None):
             return Interaction('missing')

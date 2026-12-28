@@ -180,6 +180,34 @@ without selecting a particular game order. A multiplier alone supplies
 no creation. The same principle keeps retention of unspent mana separate
 from new production.
 
+`PendingReplacement` uses the typed Event selector. The disposition
+constrains what can happen to that Event. Adjustments and multipliers
+change amounts, prohibitions block an operation, and substitutions
+identify a supported alternate result. Prevention and damage dealt as
+though the source had wither have distinct consequences. A supported
+selector alone never authorizes an arbitrary transformation.
+
+Use `replace_pending` for a compiled producer and `external_damage`
+for a supplied hit without a printed producer. The caller supplies
+applicable modifiers and their order, including temporary prevention
+effects. Keep the original source, recipient, amount and occurrence
+through [damage resolution](../../pipeline/pipeline/transforms/strategy/damage_rules.py).
+Successful prevention supplies `damage-prevented` with the preventer
+and the amount actually prevented. An unpreventable hit cannot supply
+that observation. `matches_outcome` checks the surviving result and
+its producer. A pending proposal or a different sibling's receipt
+cannot stand in for a completed result.
+
+### Attacking and declaring an attacker
+
+An entrant can be attacking the defender of a triggering attack.
+`graph.attacking_entry` binds the entrant and defender to that combat.
+It supplies no second attack declaration. `creature-unblocked` needs
+evidence of the blocker declaration for that occurrence. A printed
+`life-total-set` result preserves the player and value independently
+of any combat damage assignment prohibition. Verify these distinctions
+with the [combat controls](../../pipeline/pipeline/transforms/strategy/tests/test_combat_entry.py).
+
 ### One quantity has one supplier
 
 Keep a fixed amount on the producing relationship. When several results
@@ -294,7 +322,21 @@ as a changed proof and check the exclusions. A missing path alone never
 proves incompatibility. Keep the signed differences for prerequisites,
 unresolved assignments and source gaps alongside those for positive paths.
 
+Treat an absent neutral holder or a false linked-face flag as the
+historical default. Keep changes to component identity, amounts,
+counter kinds and trigger restrictions visible in the evidence diff.
+
 ## Migration limits
+
+Extraction version 27 declares Event costs and pending dispositions.
+Derivation version 43 carries component identity, damage receipts,
+linked faces and combat bindings. Pydantic types own the descriptions
+and examples used by the author. The provider schema wraps documented
+references in a single-alternative `anyOf` where the provider forbids
+siblings of `$ref`. Verify generated examples and provider compatibility
+with [guidance tests](../../pipeline/pipeline/transforms/strategy/tests/test_author_guidance.py).
+Source citations, resolved names and compatible assignments still
+need deterministic checks. The direct builder remains opt-in.
 
 Extraction version 22 introduces named declarations and replacement
 results. Derivation version 31 carries them into the direct graph.

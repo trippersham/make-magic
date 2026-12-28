@@ -105,7 +105,7 @@ def test_every_result_role_requires_an_available_compatible_supplier():
             continue  # Produced only by selection, never authored.
         value = packet(dict(SPELL, effects=[result])).abilities[0].effects[0]
         subject = 'pick'
-        if isinstance(value, (ev.CountedResult, ev.PlayerResult, ev.SearchResult, ev.VoteResult)):
+        if isinstance(value, (ev.CountedResult, ev.PlayerResult, ev.LifeTotalResult, ev.SearchResult, ev.VoteResult)):
             subject = 'you'
         elif isinstance(value, (ev.ActivationResult, ev.CounterAbility)):
             subject = 'skill'
@@ -186,6 +186,9 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
     # The role a field may receive is independent of a particular card's
     # ability to supply it. For example, a player can be enchanted.
     by_field = {
+        'attacking': direct,
+        'source_exile': direct,
+        'partner_exile': direct,
         'after': direct,
         'optional': direct,
         'pending': direct,
@@ -239,6 +242,10 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
             'DetachmentResult': attached,
         },
         'subject': {
+            **dict.fromkeys(
+                ('TapSymbol', 'RemoveCounter', 'PlaceCounter', 'SacrificeSelf', 'ExileSelf', 'PayLife'), direct
+            ),
+            'ReplacementPlacement': direct,
             'BlockingProhibition': direct,
             'ParticipantChange': direct,
             **dict.fromkeys(
@@ -248,6 +255,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
             **dict.fromkeys(
                 (
                     'EntryResult',
+                    'AttackingEntryResult',
                     'ManaResult',
                     'ObjectResult',
                     'StatChangeResult',
@@ -261,7 +269,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
                 ),
                 attached,
             ),
-            **dict.fromkeys(('CountedResult', 'PlayerResult', 'SearchResult', 'VoteResult'), player),
+            **dict.fromkeys(('CountedResult', 'PlayerResult', 'LifeTotalResult', 'SearchResult', 'VoteResult'), player),
             **dict.fromkeys(('GrantResult', 'PlacementResult'), either),
         },
     }

@@ -34,6 +34,17 @@ class Cost(_Fact):
     mana: str | None = Field(default=None, pattern=r'^(\{[A-Z0-9/]+\})+$')
     tap: bool = False
     tap_permanent: str | None = None
+    tap_count: int | None = Field(
+        default=None, gt=0, description='Number of selected permanents to tap, excluding {T}.'
+    )
+    remove_count: int | None = Field(default=None, gt=0, description='Counters removed from the holder as a price.')
+    put_counter: str | None = Field(
+        default=None,
+        pattern=r'^(?:[A-Za-z][A-Za-z-]*|[+\u2212-]\d+/[+\u2212-]\d+)$',
+        description='Printed kind of counter to place on this permanent as a cost.',
+    )
+    put_count: int | None = Field(default=None, gt=0, description='Exact number placed on the holder in one payment.')
+    return_count: int | None = Field(default=None, gt=0, description='Number of permanents returned as a price.')
     remove_counter: str | None = Field(default=None, min_length=1)
     exile_self_from_hand: bool = False
     exile_self_from_graveyard: bool = False
@@ -58,6 +69,16 @@ class Cost(_Fact):
             if self.model_dump(exclude={'additional'}, exclude_defaults=True):
                 raise ValueError('An additional expression must describe the whole payment')
             return self
+        if self.tap_count is not None and self.tap_permanent is None:
+            raise ValueError('A counted tap requires a selection separate from the tap symbol')
+        if self.return_count is not None and self.return_permanent is None:
+            raise ValueError('A counted return needs a permanent selection')
+        if self.remove_count is not None and self.remove_counter is None:
+            raise ValueError('A counted removal needs a counter kind')
+        if (self.put_count is None) != (self.put_counter is None):
+            raise ValueError('A placement price needs both counter kind and quantity')
+        if self.put_counter and (self.exile_self_from_hand or self.exile_self_from_graveyard):
+            raise ValueError('A self placement requires the source on the battlefield')
         if self.sacrifice_count and self.sacrifice is None:
             raise ValueError('A counted sacrifice needs a selection')
         if self.exile_count and (self.exile_from_hand is None) == (self.exile_from_graveyard is None):
@@ -75,6 +96,7 @@ class Cost(_Fact):
             or self.life
             or self.tap_permanent is not None
             or self.remove_counter
+            or self.put_counter
             or self.exile_self_from_hand
             or self.exile_self_from_graveyard
             or self.exile_from_graveyard is not None

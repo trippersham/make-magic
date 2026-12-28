@@ -1,4 +1,4 @@
-"""Derive player combat Events from the individual observations of one declaration or damage step.
+"""Bind attackers, blockers and damage to supplied combat occurrences.
 
 The host supplies a shared occurrence identity, independent of the printed
 ability, action, ordinal and amount. No static card or phase implies one.
@@ -17,9 +17,12 @@ from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import Endpoint
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
+    from pipeline.transforms.strategy.participant_assignments import Member
 
 COMBAT_GROUPS = {'player-is-attacked': 'creature-attacks', 'player-takes-combat-damage': 'combat-damage-dealt'}
+ATTACK_EVENTS = {'creature-attacks', 'creature-unblocked'}
 COMBAT_PROJECTIONS = {member: group for group, member in COMBAT_GROUPS.items()}
 
 
@@ -39,11 +42,9 @@ class CombatTrigger:
         assert port
         first = self.members[0]
         source = (
-            None
-            if port.event in COMBAT_GROUPS
-            else first.facts['object' if first.event == 'creature-attacks' else 'dealer']
+            None if port.event in COMBAT_GROUPS else first.facts['object' if first.event in ATTACK_EVENTS else 'dealer']
         )
-        target = first.facts['attack_target' if first.event == 'creature-attacks' else 'object']
+        target = first.facts['attack_target' if first.event in ATTACK_EVENTS else 'object']
         return self.edge.source_id, port.event, self.occurrence, target, source
 
     def context(self) -> PredicateContext:
@@ -67,11 +68,36 @@ def _identity(value: object) -> str | None:
     return value
 
 
+def attack_evidence(facts: dict, *, declaration: bool | None) -> bool | None:
+    """Keep the attacked seat separate from its relationship to the attacker.
+
+    CR 508.4. Entry attacking is never a declaration. Partial observations
+    need not name a seat, but an identified player cannot be both sides.
+    """
+    tests = []
+    if declaration is not None and 'declared' in facts:
+        tests.append(compare_values('eq', facts['declared'], declaration))
+    if facts.get('attack_target_kind') == 'player':
+        controller = _identity(facts.get('object_controller'))
+        target = _identity(facts.get('attack_target'))
+        side = facts.get('attack_target_actor')
+        if controller and target:
+            tests.append(compare_values('ne', controller, target))
+        if facts.get('actor') == 'you':
+            if target == 'you':
+                return False
+            if side is not None:
+                tests.append(compare_values('eq', side, 'opponent'))
+        if side is not None and facts.get('attack_target') in ('you', 'opponent'):
+            tests.append(compare_values('eq', side, facts['attack_target']))
+    return conjunction(tests)
+
+
 def member_evidence(port: Endpoint, member: Observation) -> tuple[bool | None, dict]:
     """Project the roles of one member. The ordinary Observation checks its listener guards."""
     facts = member.facts
     tests: list[bool | None] = [True if _identity(facts.get('occurrence')) else None]
-    if member.event == 'creature-attacks':
+    if member.event in ATTACK_EVENTS:
         source = _identity(facts.get('object'))
         controller = _identity(facts.get('object_controller'))
         destination = _identity(facts.get('attack_target'))
@@ -82,12 +108,17 @@ def member_evidence(port: Endpoint, member: Observation) -> tuple[bool | None, d
                 compile_fragment('t:creature')(member.objects.get(source, {}) if source else {}),
             )
         )
-        if 'declared' in facts:
-            tests.append(compare_values('eq', facts['declared'], True))
-        if kind == 'player':
-            tests.append(compare_values('ne', controller, destination))
-            if facts.get('actor') == 'you' and facts.get('attack_target_actor') is not None:
-                tests.append(compare_values('eq', facts['attack_target_actor'], 'opponent'))
+        unblocked = member.event == 'creature-unblocked'
+        tests.append(attack_evidence(facts, declaration=None if unblocked else True))
+        if unblocked:
+            # CR 509. A blocker removed after declaration still counted.
+            tests.extend(
+                (
+                    compare_values('eq', facts.get('attacking'), True),
+                    compare_values('eq', facts.get('declared_blockers'), 0, strict=True),
+                    compare_values('eq', facts.get('blocked', False), False),
+                )
+            )
         if port.event == 'player-is-attacked':
             tests.append(compare_values('eq', kind, 'player'))
             # An attack's actor controls the creature. On the player Event
@@ -120,11 +151,14 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
     Each Observation supplies a nonempty string occurrence in its facts.
     Attacks bind object, object_controller, attack_target and attack_target_kind.
     The attacker's side is actor and the defender's side is attack_target_actor.
+    For creature-unblocked, supply attacking=true and a declared_blockers
+    count for this attacker at blocker declaration. Use the combat identity
+    as occurrence. Entry attacking and ordinary declaration can both qualify.
     Damage binds dealer, dealer_controller, object (victim), victim_type and
     the victim's side as actor. Amount is independent of trigger cardinality.
     """
     port = edge.trigger
-    if not port or (port.event not in COMBAT_GROUPS and port.event not in COMBAT_PROJECTIONS):
+    if not port or port.event not in {*COMBAT_GROUPS, *COMBAT_PROJECTIONS, 'creature-unblocked'}:
         raise ValueError('Expected an attack or combat damage listener')
     groups: dict[tuple[str, str | None, str | None], list[Observation]] = {}
     seen: dict[tuple[str, str, str | None], Observation] = {}
@@ -135,7 +169,7 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
             continue
         if member.action is not None and member.action != edge.source_id:
             continue
-        attack = member.event == 'creature-attacks'
+        attack = member.event in ATTACK_EVENTS
         facts = member.facts
         occurrence = _identity(facts.get('occurrence'))
         source = _identity(facts.get('object' if attack else 'dealer'))
@@ -153,7 +187,7 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
                 continue
             seen[key] = member
         eligible = member.check(port, holder=edge.object_id)
-        if port.event not in COMBAT_GROUPS:
+        if port.event in COMBAT_PROJECTIONS:
             # Ordinary single-Event checks also support partial observations.
             # Counting one such trigger needs the member's concrete identity.
             eligible = conjunction((eligible, member_evidence(port, member)[0]))
@@ -164,7 +198,125 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
             groups.setdefault((occurrence, target, None if port.event in COMBAT_GROUPS else source), []).append(member)
     triggers = []
     for (occurrence, target, _), members in groups.items():
-        kind = 'attack_target_kind' if members[0].event == 'creature-attacks' else 'victim_type'
+        kind = 'attack_target_kind' if members[0].event in ATTACK_EVENTS else 'victim_type'
         player = target if members[0].facts.get(kind) == 'player' else None
         triggers.append(CombatTrigger(edge, occurrence, player, tuple(members)))
     return CombatMatches(tuple(triggers), tuple(unresolved))
+
+
+@dataclass(frozen=True)
+class EntryEvidence:
+    """The creature can enter even if it can no longer attack the original player."""
+
+    enters: bool | None
+    attacking: bool | None
+    defender: str | None
+    attacker: str | None
+    combat: str | None
+
+    def matches(self, trigger: CombatTrigger) -> bool | None:
+        """A conditional entry alone cannot certify a later unblocked occurrence."""
+        member = trigger.members[0]
+        if member.event != 'creature-unblocked':
+            return False
+        return conjunction(
+            (
+                self.attacking,
+                compare_values('eq', self.attacker, member.facts.get('object')),
+                compare_values('eq', self.defender, trigger.player),
+                compare_values('eq', self.combat, trigger.occurrence),
+                compare_values('eq', member.facts.get('declared', False), False),
+            )
+        )
+
+
+def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry: Observation | None) -> EntryEvidence:
+    """Check the named selection and both endpoints without manufacturing a declaration.
+
+    Without an observation the destination stays symbolic. A caller checking
+    an occurrence must supply the attack on entry.trigger and the entrant's
+    actual destination and declared flag. Only that attack binds the player.
+    """
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.participant_assignments import _member_card
+    from pipeline.transforms.strategy.player_bindings import trigger_player
+
+    result = edge.printed_result
+    if not (
+        isinstance(result, ev.AttackingEntryResult)
+        and isinstance(result.subject, ev.Ref)
+        and isinstance(result.subject.origin, str)
+        and edge.trigger
+        and edge.output
+        and edge.result_index is not None
+    ):
+        raise ValueError('Expected an entry attacking the triggering player destination')
+    selected = graph.participants(edge, {result.subject.origin: (entrant,)}, actor='you').possible
+    if entry is None:
+        # Test the required relation, without inventing a particular seat,
+        # an occurrence ID, a blocker count or a resolution snapshot.
+        source = edge.object_id
+        trigger = Observation(
+            'creature-attacks',
+            {
+                'object': source,
+                'actor': 'you',
+                'object_controller': 'you',
+                'attack_target_kind': 'player',
+                'attack_target_actor': 'opponent',
+                'declared': True,
+            },
+            {source: edge.subject(list(graph.cards), graph._subjects)},
+        )
+        facts = {
+            'object': entrant.identity,
+            'actor': 'you',
+            'source': source,
+            'object_owner': entrant.owner,
+            'origin': entrant.zone,
+            'token': entrant.token,
+            'tapped': edge.tapped,
+            'declared': False,
+        }
+        snapshot = {entrant.identity: entrant.resolution} if entrant.identity and entrant.resolution else None
+        # Use the same object as the participant check. Only the caller supplies resolution characteristics.
+        objects = {entrant.identity: _member_card(graph, entrant)} if entrant.identity else {}
+        candidate = Observation(edge.output.event, facts, objects, snapshot, trigger=trigger)
+        eligible = conjunction(
+            (
+                selected,
+                trigger.check(edge.trigger, holder=source),
+                candidate.check(edge.output, holder=source, producer=True),
+            )
+        )
+        return EntryEvidence(eligible, eligible, None, entrant.identity, None)
+
+    valid, defender = trigger_player(edge, entry.context(), damage=False)
+    facts = entry.facts
+    checks = [
+        selected,
+        valid,
+        entry.check(edge.output, holder=edge.object_id, producer=True),
+        compare_values('eq', facts.get('object'), entrant.identity),
+        compare_values('eq', facts.get('source'), edge.object_id),
+        compare_values('eq', facts.get('destination', 'battlefield'), 'battlefield'),
+    ]
+    if entry.cause is not None:
+        checks.append(entry.cause == edge.source_id)
+    if edge.tapped is not None and 'tapped' in facts:
+        checks.append(compare_values('eq', facts['tapped'], edge.tapped))
+    enters = conjunction(checks)
+    attacking = conjunction(
+        (
+            enters,
+            compare_values('eq', facts.get('defender_present', True), True),
+            compare_values('eq', facts.get('attacking', True), True),
+            compare_values('eq', facts.get('declared'), False),
+            compare_values('eq', facts.get('attack_target_kind', 'player'), 'player'),
+            compare_values('eq', facts.get('attack_target_actor', 'opponent'), 'opponent'),
+            compare_values('eq', _identity(facts.get('attack_target')), defender),
+        )
+    )
+    combat = _identity(entry.trigger.facts.get('occurrence')) if entry.trigger else None
+    return EntryEvidence(enters, attacking, defender if valid else None, entrant.identity, combat)

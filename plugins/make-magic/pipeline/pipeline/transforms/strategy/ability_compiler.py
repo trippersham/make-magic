@@ -96,6 +96,7 @@ class Receipt(p.Closed):
     on_payment: str | None = None
     choice_from: str | None = None
     bindings: PaymentBindings | None = None
+    price: ac.Cost | None = None
     trigger_checks: tuple[Guard, ...] = ()
     created_from: tuple[str, ...] = ()
     after: tuple[str, ...] = ()
@@ -180,6 +181,9 @@ class ResolvedCard(p.Closed):
         lines = list(self.source_lines)
         links = {key: r.created_from for key, r in self.evidence.items() if r.created_from}
         continuations = {i: _continuations(action, lines) for i, action in self.numbered()}
+        owners = {
+            index: self.evidence[f'instruction-{index}-effect-1'] for index, row in self.numbered() if not row.keyword
+        }
         raw = derive_events(
             list(self.numbered()),
             self.unsupported,
@@ -189,13 +193,11 @@ class ResolvedCard(p.Closed):
             True,
             links=links,
             continuations=continuations,
+            prices={index: (owner.price, owner.bindings) for index, owner in owners.items()},
         )
         branches = []
         # A contingent price splits the shared instructions, never the action.
         # Include the derived payment events, which have no individual receipt.
-        owners = {
-            index: self.evidence[f'instruction-{index}-effect-1'] for index, row in self.numbered() if not row.keyword
-        }
         actions: dict[tuple[int, int], int] = {}
         for branch in raw.branches:
             receipt = self.evidence.get(branch.branch)
@@ -204,8 +206,8 @@ class ResolvedCard(p.Closed):
                 occurrence = self.declaration.abilities[owner.ability].occurrence
                 branch = branch.model_copy(update={'action': action, 'occurrence': occurrence})
                 if not receipt and branch.output and owner.bindings:
-                    port, quantity = selected_payment(branch.output, owner.bindings)
-                    branch = branch.model_copy(update={'output': port, 'quantity': quantity})
+                    port = selected_payment(branch.output, owner.bindings)
+                    branch = branch.model_copy(update={'output': port})
                 if owner.on_payment:
                     # Only the derived payment Event occurs on acceptance.
                     if receipt:
@@ -306,7 +308,7 @@ def _cost(row: ac.Payment | ac.ActivatedAbility) -> dict[str, Any]:
         )
         if second not in guards:
             guards.append(second)
-    return {'cost': cost, 'sacrifice_guards': guards}
+    return {'cost': cost, 'sacrifice_guards': guards, 'declared_price': row.cost}
 
 
 def _outside_battlefield(body: str, conditions: list[str]) -> bool:
@@ -355,6 +357,7 @@ def _instruction_cost(fields: dict[str, Any], bindings: PaymentBindings | None =
         if cost.sacrifice_count == 2:
             guards.append(Guard(slot='second', bind={'second': {'ne': '$source'}}))
     return {
+        'declared_price': fields['declared_price'],
         'cost': cost.model_copy(update={'sacrifice_token': None}),
         'sacrifice_token': cost.sacrifice_token,
         'sacrifice_guards': guards,
@@ -724,6 +727,40 @@ def _schedule(a: ac.TriggeredAbility, text: str) -> str:
     return schedule
 
 
+def _graveyard_owner(
+    port: Endpoint, values: list[tuple[int, ev.Effect]]
+) -> tuple[Endpoint, list[tuple[int, ev.Effect]]]:
+    """Bind a shuffle to the owner of the source arriving from anywhere.
+
+    The card is already in its owner's graveyard when its own ability
+    triggers (CR 400.3, 603.3a, 603.6c). Its former controller and the
+    success of a subsequent return cannot supply this player.
+    """
+    if (
+        port.event != 'card-enters-graveyard'
+        or port.subject != 'self'
+        or port.origin is not None
+        or port.actor == 'opponent'
+        or port.token
+    ):
+        return port, values
+    projected = []
+    for ordinal, effect in values:
+        if (
+            isinstance(effect, ev.PlayerResult)
+            and effect.event == 'library-shuffled'
+            and isinstance(effect.subject, p.Ref)
+            and effect.subject.origin in ('self', 'trigger')
+            and effect.subject.role in (None, 'subject')
+            and effect.subject.via == 'owner'
+        ):
+            port = port.model_copy(update={'actor': 'you'})
+            owner = p.Player(kind='player', player='you', guards=[])
+            effect = effect.model_copy(update={'subject': owner})
+        projected.append((ordinal, effect))
+    return port, projected
+
+
 def _assignments(scope: Scope, values: list[tuple[int, ev.Effect]]) -> Iterator[tuple[int, ev.Effect, Scope]]:
     """Any target is a single slot. Its alternative roles share one action and price."""
     for i, e in values:
@@ -945,6 +982,8 @@ class Routes(ABC):
                             f'conditions={a.conditions!r}'
                         ),
                     )
+            if cost.put_counter and _outside_battlefield(body, a.conditions):
+                raise ValueError('A placement on this permanent requires a battlefield activation')
             if bindings and cost.sacrifice and _outside_battlefield(body, a.conditions):
                 # An ability used from another zone cannot sacrifice its
                 # own source. Use the ordinary non-self assignment check.
@@ -1023,7 +1062,7 @@ class Routes(ABC):
                 # The shared verifier retains the unpriced evidence behind
                 # the disputed header, withholding the disputed choice.
                 values = [(i, e) for i, e in values if not e.payment]
-                for key in ('cost', 'casting', 'sacrifice_token', 'sacrifice_guards'):
+                for key in ('cost', 'casting', 'sacrifice_token', 'sacrifice_guards', 'declared_price'):
                     base.pop(key, None)
                 base['line'] = a.line
         on_payment = declined_payment(a, self.lines[a.line - 1]) if a.payments and not paid else None
@@ -1040,6 +1079,7 @@ class Routes(ABC):
             if base.get('cost') or base.get('casting'):
                 raise ValueError('Cannot bind a second price to this action')
             base.update(paid)
+        price = base.pop('declared_price', None)
         rolls = roll_ranges(self.lines, a.line)
         face = self.lines[a.line - 1].rpartition(' | ')[0]
         visible = {
@@ -1064,7 +1104,13 @@ class Routes(ABC):
                 base['_aura_departure'] = True
                 base['source_clause'] = None
         elif isinstance(a, ac.TriggeredAbility) and a.created_by:
-            if isinstance(entry, ac.Step):
+            if (
+                isinstance(entry, ac.Trigger)
+                and entry.match.event == 'damage-prevented'
+                and self.independent_prerequisites
+            ):
+                creator = self.creator(a, a.line)
+            elif isinstance(entry, ac.Step):
                 creator = scheduled_transfer(index, self.doc, visible, self.evidence) or self.creator(a, a.line)
             elif isinstance(entry, ac.Trigger) and upkeep_continuation(a, entry, _printed(self.lines[a.line - 1])):
                 # A continuation is a separate delayed action. Its creator
@@ -1091,6 +1137,15 @@ class Routes(ABC):
         # export an identity to dependent uses or discard unrelated results.
         predicate_only = isinstance(entry, ac.Trigger) and entry.role in ('copy', 'original')
         scope = route_scope(visible, a.kind, None if predicate_only else base['trigger'])
+        # Project the owner only for the shuffle. Keep the original scope
+        # so this result cannot authorize an unrelated player reference.
+        if (
+            isinstance(a, ac.TriggeredAbility)
+            and isinstance(entry, ac.Trigger)
+            and entry.role in (None, 'subject')
+            and not (self.token_definition or creator or a.created_by or entry.same_as)
+        ):
+            base['trigger'], values = _graveyard_owner(base['trigger'], values)
         if holder:
             scope.put(holder[1], scope.names['self'])
         scope.initial_enchant = initial_enchant(a, tuple(self.lines))
@@ -1399,6 +1454,11 @@ class Routes(ABC):
             # result name, selection or derived outcome may escape this route.
             append(Effect(output=None), Receipt(ability=index, route=route))
         if effects:
+            if price:
+                # Keep the original declaration on the owning receipt even when
+                # the first surviving result belongs to another paragraph.
+                key = next(iter(receipts))
+                receipts[key] = receipts[key].model_copy(update={'price': price})
             self.commit(base, effects, receipts, bindings)
             self.evidence.update(receipts)
             self.number += 1
@@ -1757,6 +1817,8 @@ class _Compiler(Routes):
     def prepare(self, a: ac.Ability) -> ac.Ability:
         if a.restrictions or any(effect.restrictions for effect in a.effects):
             raise ValueError('Static restrictions require direct graph construction')
+        if any(isinstance(effect, ev.AttackingEntryResult) for effect in a.effects):
+            raise ValueError('An entry tied to the attacked player requires direct graph construction')
         if any(isinstance(effect, ev.ProvisionResult) for effect in a.effects):
             raise ValueError('A typed provision requires the direct graph builder')
         # The archived instruction reader cannot suppress a displaced result.

@@ -68,7 +68,7 @@ from pipeline.transforms.strategy.typed_guards import needs_trigger
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.ability_restrictions import RestrictionCheck, RestrictionFacts
-    from pipeline.transforms.strategy.combat_events import CombatMatches
+    from pipeline.transforms.strategy.combat_events import CombatMatches, EntryEvidence
     from pipeline.transforms.strategy.counted_choices import CountProposal
     from pipeline.transforms.strategy.delayed_draws import DelayedDraw, Upkeep
     from pipeline.transforms.strategy.graph_observation import Selector
@@ -136,7 +136,7 @@ class Path:
     result_binds_input: bool = False
     # A player can be identified by the last controller of a particular
     # permanent. Keep that earlier participant distinct from the player.
-    prior_object: tuple[Literal['printed'], int] | tuple[Literal['token'], AbilityKey] | None = None
+    prior_object: tuple[Literal['printed'], int] | tuple[Literal['token', 'linked'], AbilityKey] | None = None
 
     delayed_draw: DelayedDraw | None = None
     # A follow-up keeps its exact incoming Event and explicitly supplied snapshot.
@@ -151,6 +151,8 @@ class Path:
             return ('printed', self.position)
         if self.producer.subject == 'created':
             return ('token', self.source.created_by or self.source.key)
+        if self.support and self.support.output and self.support.output.is_battlefield_entry:
+            return ('linked', self.support.key)
         if self.support and self.support.output and self.support.output.event == 'token-created':
             return ('token', self.support.key)
         return None
@@ -196,7 +198,7 @@ class Path:
                 *self.origin_support.conditions,
                 f'Apply {self.origin_support.card} ({self.origin_support.branch}) in the source zone.',
             )
-        if self.support:
+        if self.support and self.support is not self.source:
             extra = (*extra, *self.support.conditions, f'Apply {self.support.card} ({self.support.branch}) first.')
         if self.producer.event == 'permanent-sacrificed' and self.event in ('permanent-dies', 'card-enters-graveyard'):
             extra += ('The sacrificed permanent must reach the graveyard.',)
@@ -349,7 +351,7 @@ def _path_subject(path: Path, cards: list[dict], subjects: dict[AbilityKey, dict
     participant = path.participant
     if path.position is not None:
         return cards[path.position] if path.position < len(cards) else None
-    if participant and participant[0] == 'token':
+    if participant and participant[0] in ('token', 'linked'):
         return subjects.get(participant[1])
     if path.producer.subject == 'player':
         return {'name': path.player_role or path.producer.actor}
@@ -492,7 +494,8 @@ def _qualifies(
         return False
     if not path.prerequisite and not matches_trigger(path.source, path.target, out, path.target.trigger_from):
         return False
-    if path.target.holder and need.subject == 'self' and path.participant != ('token', path.target.holder):
+    holder_kind = 'linked' if path.target.linked_face else 'token'
+    if path.target.holder and need.subject == 'self' and path.participant != (holder_kind, path.target.holder):
         return False
     # Native use establishes a potential attacker, never a declaration or
     # destination. Only combat_triggers can bind the actual player and group.
@@ -516,6 +519,31 @@ def _qualifies(
         return False
     participant = path.participant
     token = participant is not None and participant[0] == 'token'
+    # Creator, holder and affected object have distinct identities even on the same Oracle line.
+    key = (
+        f'{participant[0]}:{participant[1]}'
+        if participant and participant[0] in ('token', 'linked')
+        else str(path.position)
+        if path.position is not None
+        else out.subject
+    )
+    # A supplied movement binds one object on one branch, including for
+    # prerequisites without a listener. Never lend its snapshot to a sibling.
+    movement = receipts.movements.get(path.source.key) if receipts and out is path.source.output else None
+    if movement:
+        succeeded, member = movement
+        if succeeded is not True:
+            return succeeded
+        if member is None:
+            return None
+        if token or member.token:
+            if not token or not participant or member.identity != f'token:{participant[1]}':
+                return False
+        elif path.position != member.position:
+            return False
+        if member.resolution is not None:
+            subject = member.resolution
+            path = replace(path, resolution={key: subject})
     base = event_accepts(out.event, subject, path.event, token=token)
     if base is False:
         return False
@@ -525,14 +553,6 @@ def _qualifies(
         and path.source.cost.additional.requires_x_limit(path.source.line)
     ):
         base = None
-    # Creator, holder and affected object have distinct identities even on the same Oracle line.
-    key = (
-        f'token:{participant[1]}'
-        if participant and token
-        else str(path.position)
-        if path.position is not None
-        else out.subject
-    )
     source = path.source.object_id
     listener = '' if path.target is _RECEIPT else path.target.object_id
     objects = {source: path.source.subject(cards, holders)}
@@ -579,6 +599,9 @@ def _qualifies(
             'object_name': subject.get('name'),
             'source': source,
         }
+        if movement:
+            # Both members must be owned and controlled by the acting player.
+            facts.update(object_owner=actor, object_controller=actor)
         # This producer is the cost itself. Its verified scope allows a
         # card in hand to participate, independent of hand size or timing.
         if out.event == 'discard' and path.source.payment_evidence and path.source.payment_evidence.discard_hand:
@@ -598,7 +621,9 @@ def _qualifies(
             elif out.subject == 'created' or out.is_battlefield_entry or out.event in _FACE_DOWN:
                 facts['cast'] = False
         # A typed placement constrains the producer as well as the listener.
-        if path.source.declaration and (out.event == 'counter-placed' or out.event in PLAYER_COUNTERS):
+        if path.source.payment_component and out.event == 'counter-placed':
+            facts.update(counter_kind=path.source.counter_kind, amount=path.source.quantity, object_controller=actor)
+        elif path.source.declaration and (out.event == 'counter-placed' or out.event in PLAYER_COUNTERS):
             facts['counter_kind'] = path.source.counter_kind
         if 'tapped' in occurrence:
             facts['tapped'] = occurrence['tapped']
@@ -734,6 +759,11 @@ def _qualifies(
             if path.event in ('permanent-leaves-battlefield', 'card-enters-graveyard'):
                 origin = 'battlefield'
             facts = {**facts, 'ordinal': None, 'origin': origin}
+            # A sacrifice uses the controller. A from-anywhere trigger on
+            # the resulting graveyard move observes its owner's graveyard.
+            # Keep the original proposal intact for the producer check.
+            if path.event == 'card-enters-graveyard' and path.listener.subject == 'self' and not path.listener.origin:
+                facts['actor'] = facts.get('object_owner')
         if face_down:
             effective = {**objects, key: _face_down_card(out.event)}
             facts['object_name'] = ''
@@ -750,7 +780,10 @@ def _qualifies(
             effective = {**effective, key: {**effective[key], 'type_line': line}}
         facts = {**facts, **occurrence}
         support = True
-        if path.support:
+        if path.support and participant and participant[0] == 'linked':
+            # A linked card enters only on a route with both moves already verified.
+            support = controlling == 'you'
+        elif path.support:
             zone = 'battlefield' if path.support.output and path.support.output.granted_type else None
             support = apply_support(path.support, zone)
         before = apply_support(path.origin_support, out.origin) if path.origin_support else True
@@ -872,11 +905,22 @@ def _self_entry(trigger: Endpoint | None, card: dict) -> Endpoint | None:
 def _counter_kind(branch: Branch | Ability, card: dict, evidence: str) -> str | None:
     from pipeline.transforms.strategy import corpus_actions, corpus_properties, corpus_spells, corpus_triggers
 
+    if branch.payment_component and branch.cost and branch.output:
+        if branch.output.event == 'counter-placed':
+            return branch.cost.put_counter
+        if branch.output.event == 'counter-removed':
+            return branch.cost.remove_counter
     declared = declared_counter_kind(branch) if isinstance(branch, Ability) else None
     if isinstance(branch, Ability) and branch.declaration and branch.output and branch.output.subject == 'player':
         return declared
     counter = None
     if branch.output and branch.output.event == 'counter-placed':
+        if branch.cost and (branch.cost.put_counter or branch.cost.remove_counter):
+            # A named price cannot identify the kind placed by its result.
+            body = branch.source_clause or evidence
+            _, colon, effect = body.partition(':')
+            if colon:
+                evidence = effect
         counter = (
             definitions()['fabricate'].counter_kind if branch.keyword_rule == 'fabricate' else counter_kind(evidence)
         )
@@ -949,6 +993,7 @@ def _bind(
         counter_kind=counter,
         cost=branch.cost,
         payment_id=(holder or pos, branch.payment) if branch.payment else None,
+        payment_component=branch.payment_component,
         action_id=(holder or pos, branch.action) if branch.action else None,
         source_clause=branch.source_clause,
         roll_range=branch.roll_range,
@@ -1081,38 +1126,18 @@ def conditional_graph(
 
 
 def _payment_events(abilities: Sequence[Ability]) -> Iterator[Ability]:
-    """Locate the actual paid ports of a bound instruction before counting its consequences.
+    """Return the original components once in declaration order within each payment.
 
-    The price is shared with every effect. Use the reader's typed projection
-    to locate each payment once, even if an effect supplies the same Event.
-    A symbolic cast places its single payment on the casting header.
+    The shared price can appear on many effects. Neither their port shapes nor
+    their position in a filtered list can establish a missing component.
     """
-    from pipeline.transforms.strategy.ability_proof import payment_events
-    from pipeline.transforms.strategy.card_rules import PaymentBindings
-
-    groups: dict[ActionId, list[Ability]] = defaultdict(list)
-    for a in abilities:
-        if a.payment_id and a.cost and a.output:
-            groups[a.payment_id].append(a)
+    groups: dict[ActionId, dict[int, Ability]] = defaultdict(dict)
+    for edge in abilities:
+        if edge.payment_id and edge.payment_component and edge.cost and edge.output:
+            groups[edge.payment_id].setdefault(edge.payment_component, edge)
     for group in groups.values():
-        first = group[0]
-        cost = first.cost
-        assert cost
-        if cost.additional:
-            yield from (a for a in group if a.casting and a.line == a.casting.line)
-            continue
-        # Ask only for the cost projection of the admitted price. Return
-        # and discard can acquire a narrower subject at source validation.
-        bindings = PaymentBindings(counter_on_self=bool(cost.remove_counter))
-        for port in payment_events(cost, first.keyword_rule, bindings=bindings):
-            for a in group:
-                out = a.output
-                if not out or out.event != port.event or out.origin != port.origin:
-                    continue
-                if out.subject != port.subject and out.event not in ('permanent-returned', 'discard'):
-                    continue
-                yield a
-                break
+        for index in sorted(group):
+            yield group[index]
 
 
 type Port = tuple[Ability, Endpoint]
@@ -1136,6 +1161,7 @@ class Gap:
     position: int
     reason: Literal['unnamed', 'missing', 'stale', 'face', 'unsupported', 'token']
     lines: tuple[int, ...] = ()
+    holder: AbilityKey | None = None
 
 
 @dataclass(frozen=True)
@@ -1157,6 +1183,12 @@ class CompiledGraph:
     _missing_enchant: frozenset[str] = field(repr=False)
     _observed: Observation | None = field(repr=False)
     _opposing: frozenset[int] = field(repr=False)
+    _movements: Mapping[AbilityKey, tuple[bool | None, Member | None]] = field(default_factory=dict, repr=False)
+
+    @property
+    def payment_components(self) -> tuple[Ability, ...]:
+        """The ordered price alone. Payments also expose the consequences it produces."""
+        return tuple(_payment_events(self.payments))
 
     @property
     def cards(self) -> tuple[dict, ...]:
@@ -1202,8 +1234,30 @@ class CompiledGraph:
 
         return evaluate(self, edge, facts)
 
+    def attacking_entry(self, edge: Ability, entrant: Member, *, entry: Observation | None = None) -> EntryEvidence:
+        """Check a possible shared defender, or verify the supplied entry and its attack trigger."""
+        from pipeline.transforms.strategy.combat_events import attacking_entry
+
+        if not any(edge is a for a in self.abilities):
+            raise ValueError('Entry must belong to this graph')
+        return attacking_entry(self, edge, entrant, entry)
+
+    def damage_listener(self, edge: Ability, occurrence: Observation) -> bool | None:
+        """Test one observed hit or prevention against its own listening ability.
+
+        Bind the listener independently of the immediate cause. A source
+        identity predicate can constrain prevention to this exact ability.
+        """
+        from pipeline.transforms.strategy.ability_resolution import _DAMAGE
+
+        if not any(edge is a for a in self.abilities) or not edge.trigger or edge.trigger.event not in _DAMAGE:
+            raise ValueError('Expected a damage listener in this graph')
+        from pipeline.transforms.strategy.damage_rules import listens
+
+        return listens(edge, occurrence)
+
     def combat_triggers(self, edge: Ability, observations: Sequence[Observation]) -> CombatMatches:
-        """Resolve an admitted listener against proposed declarations or simultaneous hits."""
+        """Resolve an admitted listener against declarations, unblocked attackers or simultaneous hits."""
         from pipeline.transforms.strategy.combat_events import combat_triggers
 
         if not any(edge is a for a in self.abilities):
@@ -1212,7 +1266,9 @@ class CompiledGraph:
 
     def dependency_roles(self, result: Ability) -> dict[str, tuple[Ability | None, ...]]:
         """Each required role accepts any one of its suppliers. None marks an unresolved reference."""
-        roles: dict[str, tuple[Ability | None, ...]] = {}
+        from pipeline.transforms.strategy.provision_meld import suppliers
+
+        roles = suppliers(self.derived_from(result) or result, self.abilities)
         if result.next_upkeep_from:
             roles['created-by'] = (self._results.get(_result_key(result, result.next_upkeep_from)),)
         if result.trigger_from:
@@ -1324,26 +1380,22 @@ class CompiledGraph:
         """These abilities require a pending operation, so they never supply an Event themselves."""
         return tuple(a for a in self.abilities if a.replacement and a.replacement.role == 'modifier')
 
-    def matches_replacement(self, modifier: Ability, producer: Ability, pending: Observation) -> bool | None:
-        """Check both ends of a replace edge against the same proposed occurrence."""
-        from pipeline.transforms.strategy.bindings import conjunction
-
-        if not any(producer is a for a in self.abilities) or not any(modifier is m for m in self.modifiers):
-            raise ValueError('Producer and modifier must belong to this graph')
-        if not producer.output or (pending.cause is not None and pending.cause != producer.source_id):
-            return False
-        if pending.facts.get('source', producer.object_id) != producer.object_id:
-            return False
+    def bind_pending(self, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
+        """Check one graph occurrence and bind its original producer before any change."""
+        if not any(producer is a for a in self.abilities):
+            raise ValueError('Producer must belong to this graph')
+        if not producer.output or pending.completed:
+            return False, pending
         obj = pending.facts.get('object')
         if pending.event == 'token-created' and producer.output.token_type:
             if not isinstance(obj, str) or not obj:
-                return None
+                return None, pending
             if pending.facts.get('token') is False:
-                return False
+                return False, pending
             observed = pending.objects.get(obj, {})
             actual = observed.get('type_line')
             if actual and actual.removeprefix('Token ') != producer.output.token_type.removeprefix('Token '):
-                return False
+                return False, pending
             # Observational evidence can narrow a token definition but
             # cannot replace its known characteristics with another token's.
             known = self._subjects.get(producer.key, {})
@@ -1353,19 +1405,75 @@ class CompiledGraph:
                     continue
                 if name == 'colors':
                     if set(observed_value) != set(expected):
-                        return False
+                        return False, pending
                 elif str(observed_value) != str(expected):
-                    return False
-        occurrence = replace(pending, cause=producer.source_id, facts={**pending.facts, 'source': producer.object_id})
-        return conjunction(
-            (
-                # The pending object's side cannot establish a missing participant assignment.
-                None if producer.unresolved_actor else True,
-                occurrence.check(producer.output, holder=producer.object_id, producer=True),
-                replacement_rules.enabled(producer, occurrence),
-                replacement_rules.match_modifier(modifier, occurrence),
+                    return False, pending
+        valid, occurrence = replacement_rules.bind_pending(self, producer, pending)
+        if occurrence.event in ('damage-dealt', 'combat-damage-dealt'):
+            from pipeline.transforms.strategy.damage_rules import qualify, selections
+
+            valid = conjunction((valid, qualify(occurrence), selections(self, producer, occurrence)))
+        return valid, occurrence
+
+    def matches_replacement(self, modifier: Ability, producer: Ability, pending: Observation) -> bool | None:
+        """Check both ends of a replace edge against the same proposed occurrence."""
+        if not any(modifier is m for m in self.modifiers):
+            raise ValueError('Modifier must belong to this graph')
+        valid, occurrence = self.bind_pending(producer, pending)
+        if not producer.output:
+            return False
+        return conjunction((valid, replacement_rules.matches_pending(modifier, producer, occurrence)))
+
+    def replace_pending(
+        self,
+        producer: Ability,
+        pending: Observation,
+        modifiers: Sequence[Ability],
+        *,
+        payments: Sequence[Observation] = (),
+    ) -> replacement_rules.ReplacementOutcome:
+        """Check one proposed result under the supplied rules in the supplied order.
+
+        Pass selected price objects as pending observations keyed by the
+        corresponding graph payment. Do not supply completed receipts.
+        """
+        if any(not any(m is member for member in self.modifiers) for m in modifiers):
+            raise ValueError('Each modifier must belong to this graph')
+        valid, occurrence = self.bind_pending(producer, pending)
+        if valid is False or len({m.key for m in modifiers}) != len(modifiers):
+            return replacement_rules.ReplacementOutcome(producer, occurrence, None, False, (), 'rejected')
+        allowed, blocked = replacement_rules.payment_permission(self, producer, occurrence, modifiers, payments)
+        if allowed is False:
+            return replacement_rules.ReplacementOutcome(
+                producer, occurrence, None, False, blocked, 'prohibited' if blocked else 'rejected'
             )
-        )
+        if allowed is None or valid is None:
+            return replacement_rules.ReplacementOutcome(producer, occurrence, None, None, (), 'unknown')
+        if occurrence.event in ('damage-dealt', 'combat-damage-dealt'):
+            from pipeline.transforms.strategy.damage_rules import resolve_damage
+
+            return resolve_damage(self, producer, occurrence, modifiers)
+        return replacement_rules.apply_pending(producer, occurrence, modifiers)
+
+    def external_damage(
+        self, pending: Observation, modifiers: Sequence[Ability]
+    ) -> replacement_rules.ReplacementOutcome:
+        """Check supplied damage, including combat, without inventing a printed ability.
+
+        Use replace_pending for a compiled producer. The caller supplies the
+        dealer, controller, recipient, side, kind, amount and combat status.
+        """
+        from pipeline.transforms.strategy.damage_rules import resolve_damage
+
+        return resolve_damage(self, None, pending, modifiers)
+
+    def matches_outcome(self, listener: Ability, outcome: replacement_rules.ReplacementOutcome) -> bool | None:
+        """Check a listener against the surviving occurrence on this particular route."""
+        if not any(listener is a for a in self.abilities) or (
+            outcome.producer is not None and not any(outcome.producer is a for a in self.abilities)
+        ):
+            raise ValueError('Listener and producer must belong to this graph')
+        return replacement_rules.matches_outcome(listener, outcome)
 
     def modified_creation(
         self, producer: Ability, pending: Observation, modifiers: Sequence[Ability]
@@ -1484,6 +1592,8 @@ def compile_graph(
                 from pipeline.transforms.strategy.library_evidence import qualify_ordered
 
                 primary = record.raw.cite(primary, branch.action)
+                if not primary.counter_kind and (kind := declared_counter_kind(primary)):
+                    primary = replace(primary, counter_kind=kind)
                 try:
                     primary = qualify_ordered(primary, abilities)
                 except ValueError:
@@ -1666,14 +1776,23 @@ def compile_graph(
         replace(card_def, attributes=tuple(sorted(derive_full_card_attributes(card_def.subject(), catalog))))
         for card_def in token_cards.values()
     )
-    payments = {a.key for a in _payment_events([a for a in abilities if a.key not in causes])}
+    from pipeline.transforms.strategy import provision_meld
+
+    movements = {
+        a.key: (None, None)
+        for edge in abilities
+        for group in provision_meld.suppliers(edge, abilities).values()
+        for a in group
+        if a
+    }
     return CompiledGraph(
+        _movements=movements,
         sources=tuple(citations),
         gaps=tuple(missing),
         abilities=tuple(abilities),
         _ordinary=tuple(supplies),
         _causes=causes,
-        payments=tuple(a for a in abilities if causes.get(a.key, a).key in payments),
+        payments=tuple(a for a in abilities if causes.get(a.key, a).payment_component is not None),
         tokens=tuple(derived),
         token_cards=definitions_with_attributes,
         _crew=tuple(_crew_attacks(abilities, cards)),
@@ -1720,7 +1839,7 @@ def _joins(
         ]
         if not relevant:
             continue
-        controller = holders[source.holder].actor if source.holder else 'you'
+        controller = holders[source.holder].actor if source.holder and not source.linked_face else 'you'
         for bound, subject in _candidates(
             source, out, controller, relevant, listeners, cards, subjects, makers, opposing_targeters, receipts
         ):
@@ -1799,12 +1918,14 @@ def _traverse(
         # per maker. A cycle without an independent input cannot seed itself.
         while True:
             count = sum(map(len, pending.values()))
-            trial = _Receipts(dict(relevant), creators=pending)
+            trial = _Receipts(dict(relevant), creators=pending, movements=deck._movements)
             for _ in _joins(deck, rules, linked, trial, None, preparing=True):
                 pass
             if count == sum(map(len, pending.values())):
                 break
-    receipts = _Receipts(selections, creators=pending, draws={draw.ability.key: draw for draw in draws})
+    receipts = _Receipts(
+        selections, creators=pending, movements=deck._movements, draws={draw.ability.key: draw for draw in draws}
+    )
     mana_inputs = [(a, t) for a, t in consumers.get('mana-produced', ()) if t.tapped_for_mana and a.binds_input]
     if mana_inputs or any(a.after for a in abilities):
         # A native input can precede the listener's prerequisite in deck order.
@@ -2004,6 +2125,7 @@ class _Receipts:
     triggers: TriggerWitnesses = field(default_factory=TriggerWitnesses)
     creators: dict[AbilityKey, set[str]] = field(default_factory=dict)
     draws: dict[AbilityKey, DelayedDraw] = field(default_factory=dict)
+    movements: Mapping[AbilityKey, tuple[bool | None, Member | None]] = field(default_factory=dict)
 
     def prerequisite(self, ability: Ability, cards: list[dict], selected: tuple | None = None) -> bool | None:
         """Filter the actual earlier witness. A shared selection cannot borrow a sibling."""
@@ -2175,7 +2297,10 @@ def _selection(
             # A battlefield listener cannot observe a later result from exile.
             # A token definition alone cannot establish two distinct instances.
             if source.player_link.moved and path.target.kind != 'delayed':
-                if path.target.holder and path.prior_object == ('token', path.target.holder):
+                if path.target.holder and path.prior_object == (
+                    'linked' if path.target.linked_face else 'token',
+                    path.target.holder,
+                ):
                     unknown = True
                     continue
                 if not path.target.holder and path.prior_object == ('printed', path.target.position):
@@ -2573,7 +2698,9 @@ def _participants(
     makers: dict[tuple[int, int, str], Ability],
 ) -> Iterator[tuple[int | None, dict, Ability | None]]:
     """Use the same derived characteristics at entry and on subsequent use."""
-    if out.subject == 'self':
+    if source.key in holders and out.is_battlefield_entry:
+        yield None, holders[source.key], source
+    elif out.subject == 'self':
         if source.holder:
             yield None, holders[source.holder], makers[source.holder]
         else:

@@ -7,6 +7,7 @@ a loose query for a carrier attribute.
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import Iterable
 from copy import deepcopy
@@ -15,7 +16,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from pipeline.transforms.strategy import ability_contract, machine_vocab
+from pipeline.transforms.strategy import ability_contract, ability_events, machine_vocab
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Extraction, return_filters
 from pipeline.transforms.strategy.corpus_rules import event_kinds
@@ -50,7 +51,7 @@ _ORIGINAL_EVENTS = frozenset(
 )
 
 
-EXTRA_EVENTS = _ORIGINAL_EVENTS.union(event_kinds())
+EXTRA_EVENTS = _ORIGINAL_EVENTS.union(event_kinds(), {'damage-prevented'})
 
 
 def card_input(card: dict[str, Any]) -> dict[str, Any]:
@@ -89,10 +90,49 @@ def fresh(record: CardRecord, data: dict) -> bool:
 
 def ability_prompt(data: dict[str, Any]) -> str:
     """Supply grounding separately from the provider-enforced response shape."""
+    from pipeline.transforms.strategy.ability_participants import Object
+    from pipeline.transforms.strategy.provision_meld import Meld
+
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
+    for marker, model in (
+        ('pending_rule', ability_events.PendingReplacement),
+        ('linked_placement', ability_events.ReplacementPlacement),
+        ('meld_rule', Meld),
+        ('zone_binding', Object),
+        ('return_controller', ability_events.ControlledReturnToPlay),
+    ):
+        rules = rules.replace('{{' + marker + '}}', inspect.getdoc(model) or '')
+    # Render from the fields so example keys retain their intended order in the prompt.
+    cost_examples = ability_contract.Cost.model_config.get('json_schema_extra')
+    dispositions = ability_events.PendingReplacement.model_fields['disposition'].examples
+    assert isinstance(cost_examples, dict) and dispositions
+    prices = cost_examples['examples']
+    assert isinstance(prices, list) and prices
+    rules = rules.replace('{{cost_example}}', json.dumps(prices[0], separators=(',', ':')))
+    rules = rules.replace(
+        '{{disposition_examples}}', ' '.join(json.dumps(item, separators=(',', ':')) for item in dispositions)
+    )
+    selections = ability_contract.SpellAbility.model_fields['targets']
+    guard = ability_events.Test.model_fields['guard']
+    trigger = ability_contract.TriggeredAbility.model_fields
+    assert selections.description and selections.examples and guard.description and guard.examples
+    links = {}
+    for name in ('created_by', 'triggers'):
+        examples = trigger[name].examples
+        assert examples
+        links[name] = examples[0]
+
+    rules = rules.replace('{{selection_guidance}}', selections.description)
+    rules = rules.replace(
+        '{{selection_examples}}',
+        '\n'.join(json.dumps(item, separators=(',', ':')) for item in selections.examples[0]),
+    )
+    rules = rules.replace('{{reflexive_example}}', json.dumps(links, separators=(',', ':')))
+    rules = rules.replace('{{guard_guidance}}', guard.description)
+    rules = rules.replace('{{guard_example}}', json.dumps(guard.examples[0], separators=(',', ':')))
     if returns := return_filters(data['lines']):
         rules += (
-            '\nFor return_permanent use the printed type filter below, including when returning this card. '
+            '\nFor a return payment use the printed subject fragment below, including when returning this card. '
             'The cost verifier binds the holder. Never use a role name as a filter.'
             '\nReturn filters by activation line: ' + json.dumps(returns, separators=(',', ':'))
         )

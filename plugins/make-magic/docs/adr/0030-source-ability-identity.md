@@ -59,6 +59,35 @@ listener without treating every sacrifice as payment. A universal rewrite
 of costs into Events remains open. See [payment evidence](../../pipeline/pipeline/transforms/strategy/tests/test_payment_evidence.py)
 and [resolution choices](0032-structured-ability-evidence.md#choices-during-resolution).
 
+## A cost can supply several Events
+
+[Cost](../../pipeline/pipeline/transforms/strategy/ability_costs.py)
+declares `mana`, `events`, `loyalty`, `crew_power` and `additional`.
+The ordered Events identify the participants and any printed counts.
+Keep a tap symbol distinct from selecting a permanent to tap.
+Use a positive count when known and preserve an unspecified count.
+Project supported costs into `token_rules.Cost` for existing consumers.
+Reject ambiguous or lossy projections. Translate archived costs only
+on an offline copy using `ability_migration.migrate_costs`.
+
+Each primary payment Event has a one-based `payment_component` within
+its `payment_id`. Derived consequences keep the cause and payment
+identity. They never acquire another component number. For example, a
+sacrifice can cause a departure. `graph.payments` includes both, while
+`graph.payment_components` enumerates the actual price.
+
+Before releasing a paid outcome, `replace_pending` checks prohibitions
+against the price components of that action. Supply the selected
+objects through `payments` when the price needs them. A sibling price
+cannot substitute for the chosen occurrence. Reducing a placement of
+one counter to zero can leave the cost payable. Forbidding placement
+blocks the action and its downstream listeners. Missing evidence stays
+unknown. No check estimates whether a player can afford the price.
+
+See the [component](../../pipeline/pipeline/transforms/strategy/tests/test_payment_components.py)
+and [permission](../../pipeline/pipeline/transforms/strategy/tests/test_pending_payments.py)
+controls.
+
 ## Verification and limits
 
 Supply an independently reviewed grouping to `verify_payments`. Compare multisets

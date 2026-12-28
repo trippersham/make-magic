@@ -25,6 +25,7 @@ from pipeline.transforms.strategy.mana_rules import SourceKind
 from pipeline.transforms.strategy.token_rules import Cost
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_contract import Cost as CostDeclaration
     from pipeline.transforms.strategy.event_evidence import Ability
     from pipeline.transforms.strategy.instructions import Effect
 
@@ -54,28 +55,52 @@ def activation_source(line: int, source_clause: str | None, cost: Cost | None, l
     return None
 
 
-def selected_payment(port: Endpoint, bindings: PaymentBindings | None) -> tuple[Endpoint, int | None]:
+def payment_quantity(
+    price: CostDeclaration | None, index: int, port: Endpoint, bindings: PaymentBindings | None, cost: Cost | None
+) -> int | None:
+    """Read only this component, including explicit singleton selections folded in the shared price."""
+    if price and price.events:
+        operation = price.events[index - 1]
+        if operation.event != port.event:
+            raise ValueError('Payment projection differs from its declared Event')
+        if quantity := getattr(operation, 'quantity', None):
+            return quantity
+    # Native instructions lack the ordered declaration. Retain only the
+    # supplied count for the specific role, never the selected tap on {T}.
+    if cost:
+        if port.event == 'counter-placed':
+            return cost.put_count
+        if port.event == 'counter-removed':
+            return cost.remove_count
+        if port.event == 'became-tapped' and port.subject == 'deck':
+            return cost.tap_count
+        if port.event == 'permanent-returned' and cost.return_count is not None:
+            return cost.return_count
+    if port.event == 'permanent-returned' and bindings:
+        return bindings.return_count
+    return None
+
+
+def selected_payment(port: Endpoint, bindings: PaymentBindings | None) -> Endpoint:
     """Attach restrictions that belong to a verified price, never to a sibling effect."""
     if not bindings:
-        return port, None
-    if port.event == 'permanent-returned':
-        return port, bindings.return_count
+        return port
     if port.event == 'permanent-sacrificed' and port.subject == 'deck' and bindings.variable_sacrifice:
         guard = Guard(bind={'x': {'min': 1}})
-        return port.model_copy(update={'guards': [*port.guards, guard]}), None
+        return port.model_copy(update={'guards': [*port.guards, guard]})
     if port.event == 'discard':
         if bindings.discard_hand:
             # One observed discard cannot establish that the whole hand was paid.
             guard = Guard(bind={'discard_hand': True})
-            return port.model_copy(update={'guards': [*port.guards, guard]}), None
+            return port.model_copy(update={'guards': [*port.guards, guard]})
         if bindings.discard_fragment:
-            return port.model_copy(update={'fragment': bindings.discard_fragment}), None
+            return port.model_copy(update={'fragment': bindings.discard_fragment})
     if port.event == 'became-tapped' and port.subject == 'deck' and bindings.tap_count == 2:
         second = Guard(
             slot='second', fragment=port.fragment, bind={'object': {'ne': '$second'}, 'second_controller': 'you'}
         )
-        return port.model_copy(update={'guards': [*port.guards, second]}), None
-    return port, None
+        return port.model_copy(update={'guards': [*port.guards, second]})
+    return port
 
 
 def archived_prices(branches: list[Branch], lines: list[str], gaps: set[int]) -> tuple[list[Branch], frozenset[int]]:
@@ -103,7 +128,7 @@ def archived_prices(branches: list[Branch], lines: list[str], gaps: set[int]) ->
             continue
         body = head.source_clause or lines[head.line - 1].rpartition(' | ')[2]
         price, colon, _ = body.partition(':')
-        ports = [b for b in group if b.branch.startswith(f'instruction-{index}-pay-') and b.output]
+        ports = [b for b in group if b.payment_component and b.output]
         if not colon or not ports:
             continue
         guards = tuple(
@@ -118,7 +143,7 @@ def archived_prices(branches: list[Branch], lines: list[str], gaps: set[int]) ->
         changes = {}
         for b in ports:
             if b.output and b.output.subject == 'deck':
-                out, _ = selected_payment(b.output, proof)
+                out = selected_payment(b.output, proof)
                 if out != b.output:
                     changes[b.branch] = b.model_copy(update={'output': out})
         if changes or not proof.needs_port_filter:
@@ -134,94 +159,108 @@ def payment_events(
     bindings: PaymentBindings | None = None,
     sacrifice_token: bool | None = None,
     sacrifice_guards: Sequence[Guard] = (),
+    order: tuple[str, ...] | None = None,
 ) -> list[Endpoint]:
     """CR 107.5, 118.3b, 701.9a and 701.21a. A cost can act on several objects."""
     if (not cost or cost.sacrifice is None) and (sacrifice_token is not None or sacrifice_guards):
         raise ValueError('A payment restriction requires a selected sacrifice')
     if not cost:
+        if order:
+            raise ValueError('A payment component requires its own price')
         return []
     if cost.additional:
         # Symbolic payments require a link to the cast and its effects.
         raise ValueError('An additional payment belongs to a cast')
     bindings = bindings or PaymentBindings()
-    ports = []
+    ports: dict[str, Endpoint] = {}
     if cost.tap:
-        ports.append(Endpoint(event='became-tapped', subject='self', actor='you', fragment=''))
+        ports['tap'] = Endpoint(event='became-tapped', subject='self', actor='you', fragment='')
     other = Guard(bind={'object': {'ne': '$source'}})
     if cost.tap_permanent is not None:
         guards = [other] if keyword_rule else []
-        ports.append(
-            Endpoint(event='became-tapped', subject='deck', actor='you', fragment=cost.tap_permanent, guards=guards)
+        ports['tap_permanent'] = Endpoint(
+            event='became-tapped', subject='deck', actor='you', fragment=cost.tap_permanent, guards=guards
         )
     if cost.exile_self_from_graveyard:
-        ports.append(Endpoint(event='card-exiled', subject='self', actor='you', fragment='', origin='graveyard'))
+        ports['exile_self_from_graveyard'] = Endpoint(
+            event='card-exiled', subject='self', actor='you', fragment='', origin='graveyard'
+        )
     exiles: tuple[tuple[Literal['hand', 'graveyard'], str | None], ...] = (
         ('hand', cost.exile_from_hand),
         ('graveyard', cost.exile_from_graveyard),
     )
     for zone, fragment in exiles:
         if fragment is not None:
-            ports.append(
-                Endpoint(
-                    event='card-exiled', subject='deck', actor='you', fragment=fragment, origin=zone, guards=[other]
-                )
+            ports[f'exile_from_{zone}'] = Endpoint(
+                event='card-exiled', subject='deck', actor='you', fragment=fragment, origin=zone, guards=[other]
             )
     if cost.unattach is not None:
-        ports.append(
-            Endpoint(
-                event='equipment-unattached',
-                subject='deck',
-                actor='you',
-                fragment=cost.unattach,
-                origin='battlefield',
-            )
+        ports['unattach'] = Endpoint(
+            event='equipment-unattached',
+            subject='deck',
+            actor='you',
+            fragment=cost.unattach,
+            origin='battlefield',
         )
-    if bindings.counter_on_self:
-        ports.append(Endpoint(event='counter-removed', subject='self', actor='you', fragment='', origin='battlefield'))
+    if cost.remove_counter and bindings.counter_on_self:
+        ports['remove_counter'] = Endpoint(
+            event='counter-removed', subject='self', actor='you', fragment='', origin='battlefield'
+        )
+    if cost.put_counter:
+        if not bindings.counter_on_self or cost.put_count is None:
+            raise ValueError('A placement payment requires a verified self reference and quantity')
+        ports['put_counter'] = Endpoint(
+            event='counter-placed',
+            subject='self',
+            actor='you',
+            fragment='',
+            origin='battlefield',
+            guards=[Guard(bind={'counter_kind': cost.put_counter, 'amount': cost.put_count})],
+        )
     if cost.return_permanent is not None:
-        ports.append(
-            Endpoint(
-                event='permanent-returned',
-                subject='self' if bindings.returned == 'self' else 'deck',
-                actor='you',
-                fragment=cost.return_permanent,
-                origin='battlefield',
-                guards=[other] if keyword_rule or bindings.returned == 'other' else [],
-            )
+        ports['return_permanent'] = Endpoint(
+            event='permanent-returned',
+            subject='self' if bindings.returned == 'self' else 'deck',
+            actor='you',
+            fragment=cost.return_permanent,
+            origin='battlefield',
+            guards=[other] if keyword_rule or bindings.returned == 'other' else [],
         )
     if cost.exile_self_from_hand:
-        ports.append(Endpoint(event='card-exiled', subject='self', actor='you', fragment='', origin='hand'))
+        ports['exile_self_from_hand'] = Endpoint(
+            event='card-exiled', subject='self', actor='you', fragment='', origin='hand'
+        )
     if cost.discard:
         subject = 'self' if keyword_rule == 'cycling' else 'deck'
-        ports.append(
-            Endpoint(
-                event='discard',
-                subject=subject,
-                actor='you',
-                fragment='',
-                origin='hand',
-                guards=[other] if (keyword_rule or cost.sacrifice_self) and subject == 'deck' else [],
-            )
+        ports['discard'] = Endpoint(
+            event='discard',
+            subject=subject,
+            actor='you',
+            fragment='',
+            origin='hand',
+            guards=[other] if (keyword_rule or cost.sacrifice_self) and subject == 'deck' else [],
         )
     if cost.life:
-        ports.append(Endpoint(event='life-loss-drain', subject='player', actor='you', fragment=''))
+        ports['life'] = Endpoint(event='life-loss-drain', subject='player', actor='you', fragment='')
     if cost.sacrifice_self:
-        ports.append(Endpoint(event='permanent-sacrificed', subject='self', actor='you', fragment=''))
+        ports['sacrifice_self'] = Endpoint(event='permanent-sacrificed', subject='self', actor='you', fragment='')
     if cost.sacrifice is not None:
         guards = list(sacrifice_guards)
         if cost.sacrifice_self or keyword_rule:
             guards.append(Guard(bind={'object': {'ne': '$source'}}))
-        ports.append(
-            Endpoint(
-                event='permanent-sacrificed',
-                subject='deck',
-                actor='you',
-                fragment=cost.sacrifice,
-                token=sacrifice_token,
-                guards=guards,
-            )
+        ports['sacrifice'] = Endpoint(
+            event='permanent-sacrificed',
+            subject='deck',
+            actor='you',
+            fragment=cost.sacrifice,
+            token=sacrifice_token,
+            guards=guards,
         )
-    return ports
+    if order is None:
+        return list(ports.values())
+    if len(order) != len(ports) or set(order) != ports.keys():
+        raise ValueError('Every declared payment component must have exactly one projected port')
+    return [ports[field] for field in order]
 
 
 def check_targets(
@@ -250,7 +289,9 @@ def check_targets(
     text = ' '.join(outer(s) for s in sources)
     if 'target' not in text and not any(e.earthbend for e in effects):
         raise ValueError('Target details need a printed selection')
-    if target_player and not any(term in text for term in ('target player', 'any target', f'target {target_player}')):
+    if target_player and not any(
+        term in text for term in ('target player', 'any target', 'any other target', f'target {target_player}')
+    ):
         raise RuleViolation(
             'Cite the player target of this action',
             code='player-target-citation',
@@ -378,6 +419,9 @@ def _prior_selection(edge: Ability, body: str, required: RequiredEvent, fact: st
 def qualify_participants(edge: Ability, prior: list[Ability] | None = None) -> Ability:
     """Check the precise source clause of a resolved declaration, including reflexive triggers."""
     body = _printed(edge.source_clause or edge.evidence).partition('"')[0].casefold()
+    if edge.payment_component and edge.output and edge.output.event == 'counter-placed':
+        # A later target or counted exile qualifies the effect alone.
+        body = body.partition(':')[0]
     _check_participants(body, edge.trigger, edge.output)
     for required in edge.requires:
         if fact := _selection_fact(required):
@@ -747,6 +791,18 @@ def check_scope(
     """Check quoted actions and incomplete alternatives at their original source."""
     from pipeline.transforms.strategy.result_table import mode_line
 
+    if trigger and trigger.event == 'damage-prevented' and line <= len(lines):
+        from pipeline.transforms.strategy.typed_guards import CauseComparison
+
+        text = source_clause or _printed(lines[line - 1]).partition('"')[0]
+        if 'prevented this way' in text.casefold() and not any(
+            isinstance(test, CauseComparison)
+            and test.op == 'eq'
+            and {test.left.origin, test.right.origin} == {'event', 'action'}
+            for guard in trigger.guards
+            for test in guard.predicates
+        ):
+            raise ValueError('Prevention this way requires the same source ability')
     if not (missing_trigger or source_clause):
         return
     if line > len(lines):

@@ -67,6 +67,14 @@ from other evidence. Reject invalid references during admission. Surface CEL
 compilation and execution errors to the caller. Silently switching evaluators
 would make the same evidence yield different answers.
 
+A card filter can narrow the candidate type. Bind ownership, current
+control and the controller after entry separately. A controller test
+cannot satisfy an owner requirement. Likewise a defending player's
+role does not identify a concrete seat. Bind the attack destination's
+kind and identity to the same combat. A player damage recipient cannot
+also be an object from the permanent pool. Keep these facts on the
+Participants so CEL receives the intended operands.
+
 Run these controls when extending the boundary.
 
 - [Fragments](../../pipeline/pipeline/transforms/strategy/tests/test_fragments.py)

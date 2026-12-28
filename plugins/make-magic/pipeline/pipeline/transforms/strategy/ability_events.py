@@ -6,7 +6,7 @@ own evidence. In particular, a prior observation never declares a quantity.
 
 from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, NegativeInt, PositiveInt, model_validator
 
 from pipeline.transforms.strategy import card_rules, provision_schema
 from pipeline.transforms.strategy.ability_participants import (
@@ -103,7 +103,9 @@ Entry = Literal[
 ]
 Return = Literal['card-moved-from-exile', 'permanent-returned']
 # These player Events can be observed only through their combat witnesses.
-PlayerObservation = Literal[PlayerOnly, CountedEvent, 'vote', 'player-is-attacked', 'player-takes-combat-damage']
+PlayerObservation = Literal[
+    PlayerOnly, CountedEvent, 'life-total-set', 'vote', 'player-is-attacked', 'player-takes-combat-damage'
+]
 ObjectObservation = Literal[
     ObjectEvent,
     AbilityEvent,
@@ -115,6 +117,7 @@ ObjectObservation = Literal[
     'card-revealed',
     'creature-copied',
     'creature-exploited',
+    'creature-unblocked',
     'creature-fought',
     'equipment-unattached',
     'mana-produced',
@@ -151,14 +154,14 @@ class _Event[E](Closed):
     introduces the discriminator without a separate wire-schema rewrite.
     """
 
-    event: E
+    event: E = Field(description='Identify the printed operation.')
 
 
 class _Selector[Origin: Zone | None](Closed):
-    actor: Side
-    fragment: Fragment
-    origin: Origin
-    token: bool | None
+    actor: Side = Field(description='Acting side. Use either if unrestricted.')
+    fragment: Fragment = Field(description='Scryfall filter on this role, empty if unrestricted.')
+    origin: Origin = Field(description='Required starting zone, if any.')
+    token: bool | None = Field(description='True for tokens, false for nontokens, null for either.')
 
 
 class PriorEndpoint(
@@ -166,31 +169,40 @@ class PriorEndpoint(
 ):
     """A prerequisite points to one earlier participant, without a count or output fields."""
 
-    subject: Literal['self', 'other', 'any']
+    subject: Literal['self', 'other', 'any'] = Field(
+        description='Self denotes the holder. Other excludes it. Any allows either.'
+    )
 
 
 class FlexiblePrior(
-    _Selector[Zone | None], _Event[Literal[FlexibleEvent, 'search-library', 'ability-granted', 'damage-dealt']]
+    _Selector[Zone | None],
+    _Event[Literal[FlexibleEvent, 'search-library', 'ability-granted', 'damage-dealt', 'damage-prevented']],
 ):
-    subject: Literal['self', 'other', 'any', 'player']
+    """A prior condition can refer to an object or a player."""
+
+    subject: Literal['self', 'other', 'any', 'player'] = Field(description='Choose the subject named in the condition.')
 
 
 class DiscardPrior(_Selector[DiscardOrigin], _Event[Literal['discard']]):
-    subject: Literal['self', 'other', 'any', 'player']
+    """Require an earlier discard by a player or of a specific card."""
+
+    subject: Literal['self', 'other', 'any', 'player'] = Field(
+        description='Select the discarded object or the discarding player.'
+    )
 
 
 class _PlayerSelector(Closed):
-    event: PlayerObservation
-    actor: Side
-    fragment: Literal['']
-    origin: None
-    token: None
+    event: PlayerObservation = Field(description='Player Event named in the condition.')
+    actor: Side = Field(description='Side of the player experiencing this Event.')
+    fragment: Literal[''] = Field(description='Players have no card filter.')
+    origin: None = Field(description='Players have no starting zone.')
+    token: None = Field(description='Players have no token status.')
 
 
 class PlayerPrior(_PlayerSelector):
     """A player cannot be selected by a card fragment, zone or token constraint."""
 
-    subject: Literal['player']
+    subject: Literal['player'] = Field(description='Require an earlier Event affecting this player.')
 
 
 class HolderEndpoint(Closed):
@@ -199,14 +211,22 @@ class HolderEndpoint(Closed):
     event: Literal['counter-placed']
     actor: Literal['either']
     fragment: Literal['']
-    guards: list[Guard] = Field(min_length=1, max_length=1)
+    guards: list[Guard] = Field(
+        min_length=1, max_length=1, description='Identify the required kind of counter on this holder.'
+    )
     subject: Literal['self']
 
 
 class RequiredEvent(Closed):
-    endpoint: PriorEndpoint | DiscardPrior | FlexiblePrior | PlayerPrior | HolderEndpoint
-    window: Literal['this-turn', 'on-holder']
-    clause: Text
+    """A prerequisite can enable a result without triggering it or proving a payment."""
+
+    endpoint: PriorEndpoint | DiscardPrior | FlexiblePrior | PlayerPrior | HolderEndpoint = Field(
+        description='Specify which earlier Event qualifies.'
+    )
+    window: Literal['this-turn', 'on-holder'] = Field(
+        description='Use on-holder for counter evidence on this holder and this-turn for a prior occurrence.'
+    )
+    clause: Text = Field(description='Quote the full condition from the cited line.')
 
     def as_required(self) -> card_rules.RequiredEvent:
         """Check graph representability during lowering, before using any dependent result.
@@ -230,9 +250,9 @@ class RequiredEvent(Closed):
 class _Observation(Closed):
     """A trigger or replacement observes a filtered role supplied by the incoming Event."""
 
-    snapshot: Snapshot
-    guards: Guards
-    ordinal: Line | None
+    snapshot: Snapshot = Field(description='When to apply the incoming filter.')
+    guards: Guards = Field(description='Tests on the same incoming occurrence.')
+    ordinal: Line | None = Field(description='Printed occurrence number such as the second draw, otherwise null.')
 
     def as_endpoint(self) -> card_rules.Endpoint:
         fields = self.model_dump(exclude={'guards'})
@@ -246,40 +266,69 @@ class _Match[Origin: Zone | None](_Observation, _Selector[Origin]):
 
 
 class EventMatch[E: ObjectObservation](_Match[Zone | None], _Event[E]):
-    subject: Literal['self', 'other', 'any', 'deck']
+    """Observe an Event on a qualifying object, spell or ability."""
+
+    subject: Literal['self', 'other', 'any', 'deck'] = Field(
+        description='Self denotes the holder. Other excludes it. Any allows either.'
+    )
 
 
 class DiscardMatch(_Match[DiscardOrigin], _Event[Literal['discard']]):
-    subject: Literal['self', 'other', 'any', 'player', 'deck']
+    """Observe the card discarded or the discarding player."""
+
+    subject: Literal['self', 'other', 'any', 'player', 'deck'] = Field(
+        description='Use player for the discarding player.'
+    )
 
 
 class _FlexibleMatch(_Match[Zone | None]):
-    subject: Literal['self', 'other', 'any', 'player', 'deck']
+    subject: Literal['self', 'other', 'any', 'player', 'deck'] = Field(
+        description='Identify the observed subject. Self refers to the holder.'
+    )
 
 
 class FlexibleMatch[E: FlexibleEvent](_FlexibleMatch, _Event[E]):
-    pass
+    """Select the printed subject of an Event with more than one possible participant kind."""
 
 
 class PlayerMatch(_Observation, _PlayerSelector):
-    subject: Literal['player']
+    """Observe what happens to a player."""
+
+    subject: Literal['player'] = Field(description='Bind the player identified by actor.')
 
 
 class MoveMatch(_FlexibleMatch, _Event[MoveEvent]):
-    destination: Literal['hand', 'battlefield', 'library', 'exile'] | None
+    """Check the same object across the required move."""
+
+    destination: Literal['hand', 'battlefield', 'library', 'exile'] | None = Field(
+        description='Required ending zone, if specified.'
+    )
 
 
-class DamageMatch(_FlexibleMatch, _Event[Literal['damage-dealt']]):
-    amount: Line | None
+class DamageMatch(_FlexibleMatch, _Event[Literal['damage-dealt', 'damage-prevented']]):
+    """Observe the recipient of a hit or of successful prevention.
+
+    A source guard selects the dealer. For prevention "this way", compare
+    event.source_ability with action.source_ability in a typed guard.
+    """
+
+    amount: Line | None = Field(
+        description='Exact damage dealt or actually prevented. Use null for any positive amount.',
+        examples=[None, 2],
+    )
 
 
 class AbilityGrantMatch(_FlexibleMatch, _Event[Literal['ability-granted']]):
-    granted_keyword: RuleId | None
-    grant_amount: Line | None
+    """Observe the grant independently of any later activation."""
+
+    granted_keyword: RuleId | None = Field(description='Shared keyword granted, if specified.')
+    grant_amount: Line | None = Field(description='Printed keyword value, if specified.')
 
 
 class TypeGrantMatch(_FlexibleMatch, _Event[Literal['type-granted']]):
-    granted_type: Text
+    """Observe an object gaining a type."""
+
+    granted_type: Text = Field(description='Exact type the subject must gain.')
 
 
 type Endpoint = (
@@ -317,8 +366,10 @@ type Restriction = Threshold | SorceryTiming | DurationRestriction
 
 
 class Evidence(Closed):
-    conditions: list[Text] = Field(max_length=16)
-    requires: list[RequiredEvent | Restriction]
+    """Cite restrictions where they apply, on the ability or on an individual result."""
+
+    conditions: list[Text] = Field(max_length=16, description='Quote applicable conditions and unresolved quantities.')
+    requires: list[RequiredEvent | Restriction] = Field(description='Prior Events or typed restrictions at this scope.')
 
     @property
     def restrictions(self) -> tuple[Restriction, ...]:
@@ -326,8 +377,27 @@ class Evidence(Closed):
 
 
 class Test(Closed):
-    participant: Ref
-    guard: Guard
+    """Restrict a result using evidence about one referenced participant."""
+
+    participant: Ref = Field(description='Name the participant whose qualification controls this result.')
+    guard: Guard = Field(
+        description='Bind each operand to its own source and snapshot. Missing evidence leaves the comparison unknown.',
+        examples=[
+            {
+                'fragment': '',
+                'bind': [
+                    {
+                        'left': {'from': 'candidate', 'property': 'mana_value', 'snapshot': 'resolution'},
+                        'op': 'lte',
+                        'right': {'from': 'trigger', 'property': 'mana_value', 'snapshot': 'resolution'},
+                    }
+                ],
+                'slot': 'object',
+                'snapshot': 'objects',
+                'mv_above': None,
+            }
+        ],
+    )
 
 
 # A named choice shares an election, not a prerequisite on the first
@@ -338,30 +408,38 @@ Optionality = bool | Operation[Literal['action']] | None
 class _OutcomeFields(Evidence):
     """A result may cite a mode or depend on an earlier payment, result or participant."""
 
-    line: Line | None
-    result_id: ResultName | None
-    mode: RuleId | None
-    payment: ResultName | None
-    guards: Guards
-    after: list[Operation[Role]] = Field(max_length=1)
-    check: list[Test]
+    line: Line | None = Field(description='Cite a separate result line or null to use the header.')
+    result_id: ResultName | None = Field(description='Name this result only for later references.')
+    mode: RuleId | None = Field(description='Owning mode or null if shared.')
+    payment: ResultName | None = Field(description='Name the price or offered result that must be accepted.')
+    guards: Guards = Field(description='Tests on participants of this result.')
+    after: list[Operation[Role]] = Field(
+        max_length=1, description='Name one earlier result that must succeed. Leave empty for ordinary sequence.'
+    )
+    check: list[Test] = Field(description='Test a referenced participant for this result only.')
 
 
 class Outcome(_OutcomeFields):
     """An instruction can itself be elective or share an earlier election."""
 
-    optional: Optionality
+    optional: Optionality = Field(
+        description='True for an offer, false if mandatory, null if unknown. Refer to an earlier shared choice.'
+    )
 
 
 class TriggerAmount(Closed):
     """A property of the incoming occurrence on this route."""
 
-    origin: Literal['trigger'] = Field(alias='from')
-    property: Literal['amount', 'mana-spent']
+    origin: Literal['trigger'] = Field(alias='from', description='Use the incoming Event on this route.')
+    property: Literal['amount', 'mana-spent'] = Field(
+        description='Read damage from that hit or mana actually spent on that cast.'
+    )
 
 
 class PowerOf(Closed):
-    power_of: ObjectRef
+    """Keep a variable amount linked to the object supplying it."""
+
+    power_of: ObjectRef = Field(description='Object whose power sets the amount.')
 
 
 class InheritedGrant(Closed):
@@ -371,7 +449,9 @@ class InheritedGrant(Closed):
 
 
 class ObjectResult(Outcome, _Event[Literal[ObjectEvent, Return]]):
-    subject: Object | ObjectRef
+    """Identify the object affected by the operation, reusing any earlier selection."""
+
+    subject: Object | ObjectRef = Field(description='Affected object or reference to the same object.')
 
 
 class CollectionSize(Closed):
@@ -390,17 +470,35 @@ class StatDelta(Closed):
 
 
 class StatChangeResult(Outcome, _Event[Literal['power-toughness-changed']]):
-    subject: Object | ObjectRef
-    delta: StatDelta
+    """Apply a signed change to the existing characteristics of an object."""
+
+    subject: Object | ObjectRef = Field(description='Object receiving the change.')
+    delta: StatDelta = Field(description='Printed adjustments, including any count reference.')
 
 
 class PlayerResult(Outcome, _Event[PlayerEvent]):
-    subject: Player | PlayerRef
+    """Identify the affected player independently of the source controller."""
+
+    subject: Player | PlayerRef = Field(description='Player experiencing this Event.')
+
+
+class LifeTotalResult(Outcome, _Event[Literal['life-total-set']]):
+    """Set a player's life to a fixed positive total. This alone establishes no damage or life loss."""
+
+    subject: Player | PlayerRef = Field(
+        description='For the player attacked by an unblocked creature, reference the trigger destination.',
+        examples=[{'from': 'trigger', 'role': 'destination', 'via': None}],
+    )
+    quantity: Line = Field(description='The resulting life total, independent of the previous total.', examples=[1])
 
 
 class CountedResult(Outcome, _Event[CountedEvent]):
-    subject: Player | PlayerRef
-    quantity: Line | PowerOf | BoundedCount | None
+    """Preserve the operation when its magnitude is unknown."""
+
+    subject: Player | PlayerRef = Field(description='Player drawing, gaining, losing or handling cards.')
+    quantity: Line | PowerOf | BoundedCount | None = Field(
+        description='Printed amount, bound or supplier. Cite unresolved amounts in conditions and use null.'
+    )
 
 
 class DiscardObject(Object[DiscardOrigin, DiscardDestination]):
@@ -408,74 +506,110 @@ class DiscardObject(Object[DiscardOrigin, DiscardDestination]):
 
 
 class DiscardResult(Outcome, _Event[Literal['discard']]):
-    subject: DiscardObject | DirectRef
-    quantity: Line | PowerOf | None
+    """Identify the discarded cards independently of who ordered the discard."""
+
+    subject: DiscardObject | DirectRef = Field(description='Card in hand or reference to that selection.')
+    quantity: Line | PowerOf | None = Field(description='Number to discard, or null for an unresolved count.')
 
 
 class SpellResult(Outcome, _Event[SpellEvent]):
-    subject: Spell | DirectRef
+    """A spell cast or on the stack requires more than permission to cast."""
+
+    subject: Spell | DirectRef = Field(description='Spell undergoing this operation.')
 
 
 class ActivationResult(Outcome, _Event[AbilityEvent]):
-    subject: AbilityParticipant | DirectRef
+    """Keep activation separate from the grant of an ability."""
+
+    subject: AbilityParticipant | DirectRef = Field(description='Ability being activated.')
 
 
 class CounterResult(Outcome):
     """Plain counters require an explicit claim checked against the command at admission."""
 
-    unrestricted: TrueFlag
+    unrestricted: TrueFlag = Field(description='Assert only when the counter has no protected-target condition.')
 
 
 class CounterSpell(CounterResult, _Event[Literal['spell-countered']]):
-    subject: Spell | DirectRef
+    """Counter a spell without also countering its abilities."""
+
+    subject: Spell | DirectRef = Field(description='Spell to counter.')
 
 
 class CounterAbility(CounterResult, _Event[Literal['ability-countered']]):
-    subject: AbilityParticipant | DirectRef
+    """Counter an ability independently of its source."""
+
+    subject: AbilityParticipant | DirectRef = Field(description='Ability to counter.')
 
 
 class CounterEither(CounterResult, _Event[Literal['spell-or-ability-countered']]):
-    subject: Spell | AbilityParticipant | DirectRef
+    """Keep alternatives for the same counter instruction together."""
+
+    subject: Spell | AbilityParticipant | DirectRef = Field(description='Selected spell or ability.')
 
 
 class EntryResult(Outcome, _Event[Entry]):
-    subject: Object | ObjectRef
-    tapped: bool | None
+    """A returning object can enter by reference to an earlier move."""
+
+    subject: Object | ObjectRef = Field(description='Object entering the battlefield.')
+    tapped: bool | None = Field(description='Printed tapped state on entry, or null if unspecified.')
+
+
+class AttackingEntryResult(EntryResult):
+    """Enter attacking the player attacked on the trigger, if still present. This never declares an attacker."""
+
+    attacking: DirectRef = Field(
+        description='Reference that opponent as the destination of the incoming creature-attacks Event.',
+        examples=[{'from': 'trigger', 'role': 'destination', 'via': None}],
+    )
 
 
 class ReturnToPlay(Outcome, _Event[Literal['recursion-from-graveyard']]):
-    subject: Object | ObjectRef
-    destination: Literal['battlefield']
-    tapped: bool | None
+    """Move a card from a graveyard to the battlefield."""
+
+    subject: Object | ObjectRef = Field(description='Card returning from a graveyard.')
+    destination: Literal['battlefield'] = Field(description='Where this card enters play.')
+    tapped: bool | None = Field(description='Printed tapped state on entry, or null if unspecified.')
 
 
 class ControlledReturnToPlay(ReturnToPlay):
-    """The receiving player at entry, independent of later control changes."""
+    """For a card you return from your graveyard to the battlefield use
+    entry_controller you unless the text specifies a different controller.
+    Zone ownership and control on entry are independent facts.
+    """
 
     entry_controller: Literal['you']
 
 
 class ReturnToZone(Outcome, _Event[Literal['recursion-from-graveyard']]):
-    subject: Object | ObjectRef
-    destination: Literal['hand', 'library', 'exile']
-    tapped: None
+    """Move a card from a graveyard to a zone outside the battlefield."""
+
+    subject: Object | ObjectRef = Field(description='Card leaving the graveyard.')
+    destination: Literal['hand', 'library', 'exile'] = Field(description='Printed destination of the returned card.')
+    tapped: None = Field(description='This move has no battlefield entry state.')
 
 
 class SearchResult(Outcome, _Event[Literal['search-library']]):
-    subject: Player | PlayerRef
-    found: Object | None
-    library_owner: Player | PlayerRef | None
-    maximum: Line | None
+    """Keep the searcher, library owner and any card found distinct."""
+
+    subject: Player | PlayerRef = Field(description='Searching player.')
+    found: Object | None = Field(description='Object eligible to be found. Later uses select the found role.')
+    library_owner: Player | PlayerRef | None = Field(description='Whose library is searched, if separately specified.')
+    maximum: Line | None = Field(description='Printed upper bound on cards found.')
 
 
 class VoteResult(Outcome, _Event[Literal['vote']]):
-    subject: Player | PlayerRef
-    choice: Object | Player | Ref | Text | None
+    """Keep the voter distinct from the option they can choose."""
+
+    subject: Player | PlayerRef = Field(description='Player voting.')
+    choice: Object | Player | Ref | Text | None = Field(description='Eligible choice without predicting a vote.')
 
 
 class RevealResult(Outcome, _Event[Literal['card-revealed']]):
-    subject: Object | ObjectRef
-    from_top: TrueFlag | None
+    """Identify the card shown without assuming a zone change."""
+
+    subject: Object | ObjectRef = Field(description='Revealed card.')
+    from_top: TrueFlag | None = Field(description='True only for the top of a library.')
 
 
 class _PlayEvent(_Event[Literal['card-played']]):
@@ -483,7 +617,9 @@ class _PlayEvent(_Event[Literal['card-played']]):
 
 
 class PlayResult(Outcome, _PlayEvent):
-    subject: Object | ObjectRef
+    """Keep a land play distinct from putting a land onto the battlefield."""
+
+    subject: Object | ObjectRef = Field(description='Card to play.')
     attribute: Literal['play-additional-land'] | None
     additional_plays: Line | None
     until: Duration | None
@@ -491,61 +627,79 @@ class PlayResult(Outcome, _PlayEvent):
 
 
 class TokenResult(Outcome, _Event[Literal['token-created']]):
-    subject: Object | LinkedToken | ObjectRef
+    """Identify the new token independently of its creator."""
+
+    subject: Object | LinkedToken | ObjectRef = Field(description='New token or the referenced template for a copy.')
     rule: RuleId | None
-    definition: ResultName | None
-    quantity: Line | CollectionSize | None
+    definition: ResultName | None = Field(description='Name of a custom token definition, if used.')
+    quantity: Line | CollectionSize | None = Field(description='Fixed count, population size or null if unresolved.')
     tapped: bool | None
 
 
 class TypeGrantResult(Outcome, _Event[Literal['type-granted']]):
-    subject: Object | Spell | ObjectRef
+    """Associate the printed type change with its recipient."""
+
+    subject: Object | Spell | ObjectRef = Field(description='Object or spell gaining a type.')
     granted_type: Text | None
 
 
 class GrantResult(Outcome, _Event[Literal['ability-granted']]):
-    subject: Object | Player | Spell | Ref
+    """Name the recipient and the ability it gains. Using that ability is a separate operation."""
+
+    subject: Object | Player | Spell | Ref = Field(description='Participant gaining the ability.')
     granted_keyword: RuleId | None
     grant_amount: Line | None
-    granted_ability: ResultName | None
+    granted_ability: ResultName | None = Field(description='Name of the declared ability being granted, if applicable.')
     inherit: InheritedGrant | None
     until: Duration | None
 
 
 class ManaResult(Outcome, _Event[Literal['mana-produced']]):
-    subject: Object | Spell | ObjectRef
-    symbol: Symbol
-    spell_filter: Fragment | None
-    quantity: Line | None
+    """Preserve the producer and each possible symbol even when the amount varies."""
+
+    subject: Object | Spell | ObjectRef = Field(description='Use self for mana this card produces.')
+    symbol: Symbol = Field(description='Mana symbol produced.')
+    spell_filter: Fragment | None = Field(description='Scryfall filter on permitted spells, if spending is restricted.')
+    quantity: Line | None = Field(description='Units produced, or null if unresolved.')
 
 
 class PlacementResult(Outcome, _Event[Placement]):
-    subject: Object | Player | Ref
-    counter_kind: Text | None
-    quantity: Line | TriggerAmount | None
-    placer: Player | PlayerRef | None
+    """Keep the recipient and the player placing counters distinct."""
+
+    subject: Object | Player | Ref = Field(description='Object or player whose counters change.')
+    counter_kind: Text | None = Field(description='Printed kind of counter.')
+    quantity: Line | TriggerAmount | None = Field(description='Number of counters or the supplying trigger amount.')
+    placer: Player | PlayerRef | None = Field(description='Player placing counters, or null for the default actor.')
 
 
 class AttachmentResult(Outcome, _Event[Literal['permanent-attached']]):
-    recipient: Object | Player | Ref
-    source: Object | ObjectRef
+    """Preserve both ends of the attachment."""
+
+    recipient: Object | Player | Ref = Field(description='Object or player receiving the attachment.')
+    source: Object | ObjectRef = Field(description='Object being attached.')
 
 
 class DetachmentResult(Outcome, _Event[Literal['equipment-unattached']]):
-    recipient: Object | ObjectRef
-    source: Object | ObjectRef
+    """Identify the specific attachment that ends."""
+
+    recipient: Object | ObjectRef = Field(description='Object losing the Equipment.')
+    source: Object | ObjectRef = Field(description='Equipment being detached.')
 
 
 class CombatDamageResult(Outcome, _Event[Literal['combat-damage-dealt']]):
-    recipient: Object | Player | Ref
-    amount: Line | PowerOf | None
-    source: Object | ObjectRef
+    """Use only when the damage is combat damage."""
+
+    recipient: Object | Player | Ref = Field(description='Object or player dealt damage.')
+    amount: Line | PowerOf | None = Field(description='Damage from this hit, or null if unresolved.')
+    source: Object | ObjectRef = Field(description='Participant dealing this damage.')
 
 
 class DamageResult(Outcome, _Event[Literal['damage-dealt']]):
-    recipient: Object | Player | Ref
-    amount: Line | PowerOf | TriggerAmount | None
-    source: Object | Spell | ObjectRef
+    """Identify the dealer separately from the ability causing the damage."""
+
+    recipient: Object | Player | Ref = Field(description='Object or player dealt damage.')
+    amount: Line | PowerOf | TriggerAmount | None = Field(description='Damage from this hit, or null if unresolved.')
+    source: Object | Spell | ObjectRef = Field(description='Participant dealing this damage.')
 
 
 class TargetObservation(Outcome, _Event[Literal['became-target']]):
@@ -556,23 +710,31 @@ class TargetObservation(Outcome, _Event[Literal['became-target']]):
 
 
 class CreatureCopy(Outcome, _Event[Literal['creature-copied']]):
-    original: Object | ObjectRef
-    copy_result: Object | ObjectRef = Field(alias='copy')
+    """Keep the original creature distinct from its copy."""
+
+    original: Object | ObjectRef = Field(description='The creature being copied.')
+    copy_result: Object | ObjectRef = Field(alias='copy', description='New copy with its own identity.')
 
 
 class SpellCopy(Outcome, _Event[Literal['spell-copied']]):
-    original: Spell | DirectRef
-    copy_result: Spell | DirectRef = Field(alias='copy')
+    """Keep the original spell distinct from its copy."""
+
+    original: Spell | DirectRef = Field(description='The spell being copied.')
+    copy_result: Spell | DirectRef = Field(alias='copy', description='New copy with its own identity.')
 
 
 class Fight(Outcome, _Event[Literal['creature-fought']]):
-    first: Object | ObjectRef
-    second: Object | ObjectRef
+    """Bind both creatures participating in one fight."""
+
+    first: Object | ObjectRef = Field(description='First fighter.')
+    second: Object | ObjectRef = Field(description='Other fighter in that same fight.')
 
 
 class Exploit(Outcome, _Event[Literal['creature-exploited']]):
-    exploiter: Object | ObjectRef
-    sacrificed: Object | ObjectRef
+    """Bind the creature using exploit and the sacrifice it requires."""
+
+    exploiter: Object | ObjectRef = Field(description='Creature with exploit.')
+    sacrificed: Object | ObjectRef = Field(description='Creature sacrificed for that exploit.')
 
 
 type EventResult = (
@@ -580,6 +742,7 @@ type EventResult = (
     | StatChangeResult
     | PlayerResult
     | CountedResult
+    | LifeTotalResult
     | DiscardResult
     | SpellResult
     | ActivationResult
@@ -587,6 +750,7 @@ type EventResult = (
     | CounterAbility
     | CounterEither
     | EntryResult
+    | AttackingEntryResult
     | ControlledReturnToPlay
     | ReturnToPlay
     | ReturnToZone
@@ -663,7 +827,9 @@ class KeywordEffect(Outcome):
 
 
 class MissingResult(_NonEvent):
-    unavailable: Text
+    """Preserve the other results when a single instruction cannot be represented."""
+
+    unavailable: Text = Field(description='Identify the unsupported part of this effect.')
 
 
 class LocalReplacement(Closed):
@@ -710,7 +876,143 @@ class EntryCopy(Closed):
     clause: Text
 
 
-type Replacement = LocalReplacement | TokenMultiplier | ManaRetention | EntryCopy
+class AdjustQuantity(Closed):
+    """Apply one printed change to the whole pending batch, with a floor of zero."""
+
+    kind: Literal['adjust'] = Field(description='Add to or subtract from the same quantity.')
+    delta: NegativeInt | PositiveInt = Field(
+        description='Signed nonzero change per batch. Minus one is -1.', examples=[-1]
+    )
+
+
+class MultiplyQuantity(Closed):
+    """Multiply the pending quantity without changing its cause or participant."""
+
+    kind: Literal['multiply'] = Field(description='Scale the batch once.')
+    factor: int = Field(ge=2, description='Printed whole-number multiplier.', examples=[2])
+
+
+class Prohibit(Closed):
+    """The matching operation cannot begin, even as payment."""
+
+    kind: Literal['prohibit'] = Field(description='Forbid this Event. For unpreventable damage match damage-prevented.')
+
+
+class AsWither(Closed):
+    """Keep the damage occurrence, changing how its consequences are determined."""
+
+    kind: Literal['as-wither'] = Field(description='Apply the printed as-though-wither rule to surviving damage.')
+
+
+class MatchedRecipient(Closed):
+    """Re-use the damaged recipient. No new choice or targeting occurs."""
+
+    origin: Literal['trigger'] = Field(alias='from')
+    role: Literal['recipient']
+    via: None
+
+
+class ReplacementPlacement(Outcome, _Event[Literal['counter-placed']]):
+    """The original recipient gets one counter per point replaced or actually prevented.
+
+    Inherit all conditions from the pending rule. Leave conditions, requires,
+    after, check and guards empty. The placement itself is mandatory.
+    """
+
+    conditions: list[Text] = Field(max_length=0, description='The pending rule already supplies the scope.')
+    subject: MatchedRecipient = Field(description='The original damage recipient, even across a change of Event.')
+    counter_kind: Text = Field(description='Printed kind of counter.')
+    quantity: TriggerAmount = Field(description='Read amount from the incoming trigger.')
+    placer: Player = Field(description='The player instructed to put the counters. Use you with no guards.')
+
+
+class Prevent(Closed):
+    """Only the damage actually prevented can supply a linked result."""
+
+    kind: Literal['prevent'] = Field(description='Prevent pending damage on the identified recipient.')
+    amount: Line | None = Field(description='Maximum prevented on this hit, or null for all.')
+    result: ReplacementPlacement | None = Field(
+        description='Optional placement on the same recipient per damage prevented this way.'
+    )
+
+
+class Substitute(Closed):
+    """Displace the matched operation even if the replacement cannot succeed."""
+
+    kind: Literal['substitute'] = Field(description='Perform the cited result instead of the matched Event.')
+    result: ReplacementPlacement | ObjectResult = Field(
+        description='Use the matched recipient for damage or the same subject for a displaced graveyard move.'
+    )
+
+
+class PendingReplacement(Closed):
+    """Match the pending Event, before checking its listeners.
+
+    Use a static effect with modifies null for a continuous rule. A temporary
+    prevention shield can instead be the effect of the spell or entry trigger
+    that establishes it. Cite its duration. Use actor for the affected side,
+    including the recipient's controller. Put restrictions on the damage
+    dealer in a source guard. For noncombat include combat=false on the
+    occurrence. Use subject other to exclude the holder.
+    """
+
+    kind: Literal['pending'] = Field(description='Modify one eligible occurrence supplied by another operation.')
+    match: Endpoint = Field(description='Pending Event and affected participant, including any counter kind guard.')
+    clause: Text = Field(description='Exact printed text covering the restriction and disposition.')
+    disposition: AdjustQuantity | MultiplyQuantity | Prohibit | Prevent | Substitute | AsWither = Field(
+        description='Apply the printed change once. A legal quantity change to zero still allows payment.',
+        examples=[
+            {'kind': 'adjust', 'delta': -1},
+            {'kind': 'multiply', 'factor': 2},
+            {'kind': 'prohibit'},
+            {'kind': 'prevent', 'amount': None, 'result': None},
+            {'kind': 'as-wither'},
+        ],
+    )
+
+    @model_validator(mode='after')
+    def legal_change(self) -> Self:
+        event, change = self.match.event, self.disposition
+        damage = event in ('damage-dealt', 'combat-damage-dealt')
+        counted = ('counter-placed', 'token-created', 'lifegain', 'life-loss-drain', 'draw-a-card', 'mill')
+        if isinstance(change, (AdjustQuantity, MultiplyQuantity)) and not damage and event not in counted:
+            raise ValueError('A quantity change requires a counted Event')
+        if isinstance(change, AsWither) and not damage:
+            raise ValueError('Wither needs a damage occurrence')
+        if isinstance(change, Prevent) and not damage:
+            raise ValueError('Only damage can be prevented')
+        if isinstance(change, (Prevent, Substitute)) and (result := change.result):
+            if (
+                result.line
+                or result.result_id
+                or result.mode
+                or result.guards
+                or result.after
+                or result.check
+                or result.payment
+                or result.conditions
+                or result.requires
+                or result.optional is not False
+            ):
+                raise ValueError('The replacement supplies the entire scope of its linked result')
+            ref = result.subject
+            if not isinstance(ref, (Ref, MatchedRecipient)) or ref.origin != 'trigger' or ref.via:
+                raise ValueError('A substitution must use the original participant')
+            if isinstance(result, ReplacementPlacement):
+                if not (
+                    damage
+                    and self.match.subject != 'player'
+                    and result.quantity.property == 'amount'
+                    and result.placer.player == 'you'
+                    and not result.placer.guards
+                ):
+                    raise ValueError('Place counters on the recipient for the matched or prevented damage amount')
+            elif event != 'card-enters-graveyard' or result.event != 'card-exiled' or ref.role not in ('subject', None):
+                raise ValueError('Only the same card moving to a graveyard can be exiled instead')
+        return self
+
+
+type Replacement = LocalReplacement | PendingReplacement | TokenMultiplier | ManaRetention | EntryCopy
 
 
 class ReplacementResult(_NonEvent):

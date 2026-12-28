@@ -10,6 +10,7 @@ from pipeline.transforms.strategy import (
     provision_copies,
     provision_exile,
     provision_foundry,
+    provision_meld,
     provision_permissions,
     provision_prices,
     provision_values,
@@ -25,6 +26,7 @@ type Rule = (
     | provision_copies.Rule
     | provision_exile.Rule
     | provision_foundry.Rule
+    | provision_meld.Meld
     | provision_permissions.Rule
     | provision_prices.Rule
     | provision_values.Rule
@@ -49,6 +51,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         return provision_characteristics.validate(rule, ability, index, lines)
     if isinstance(rule, (provision_copies.EntryCopyValues, provision_copies.SharedName, provision_copies.CopyTargets)):
         return provision_copies.validate(rule, ability, index, lines)
+    if isinstance(rule, provision_meld.Meld):
+        return provision_meld.validate(rule, ability, index, lines)
     if isinstance(rule, (provision_exile.ExileCast, provision_exile.Emblem)):
         return provision_exile.validate(rule, ability, index, lines)
     if isinstance(rule, (provision_foundry.PaidSpellResolutionExile, provision_foundry.LinkedPaidExileOffer)):
@@ -58,9 +62,12 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         (
             provision_permissions.CastingAsFlash,
             provision_permissions.CastProhibition,
+            provision_permissions.CastManaValueProhibition,
             provision_permissions.ActivationProhibition,
             provision_permissions.ActivationManaAnyColor,
             provision_permissions.BlockingProhibition,
+            provision_permissions.AttackAlone,
+            provision_permissions.CombatAssignmentProhibition,
         ),
     ):
         return provision_permissions.validate(rule, ability, index, lines)

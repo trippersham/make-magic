@@ -101,6 +101,11 @@ def _key(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(',', ':'))
 
 
+def _gap_key(gap: dict) -> str:
+    """A missing holder denotes a printed position. A linked holder is distinct."""
+    return _key({'holder': None, **gap})
+
+
 def _pair(left: Iterable[Hashable], right: Iterable[Hashable]) -> Delta:
     pools: dict[Hashable, deque[int]] = defaultdict(deque)
     for j, key in enumerate(right):
@@ -169,8 +174,11 @@ class _Index:
                 row.pop(field, None)
         # Historical snapshots predate replacement edges. A missing edge
         # equals the explicit absence of one. Keep every actual constraint.
-        if row.get('replacement') is None:
-            row.pop('replacement', None)
+        for field in ('replacement', 'payment_component', 'prevention_from'):
+            if row.get(field) is None:
+                row.pop(field, None)
+        if row.get('linked_face') is False:
+            row.pop('linked_face')
         # A scheduled action cites a real creator. Compare that supplier
         # across snapshots even when local branch labels have changed.
         if creator := row.pop('next_upkeep_from', None):
@@ -378,5 +386,5 @@ def compare_graphs(before: ConditionalGraph | dict, after: ConditionalGraph | di
             if old.refs[left[i]]['is_mana_ability'] is None and new.refs[right[j]]['is_mana_ability'] is not None
         ),
         _pair(old.evidence(pairs), new.evidence(identity)),
-        _pair(map(_key, old.data['source_gaps']), map(_key, new.data['source_gaps'])),
+        _pair(map(_gap_key, old.data['source_gaps']), map(_gap_key, new.data['source_gaps'])),
     )

@@ -112,6 +112,7 @@ def _price(ability: Ability) -> str:
         'd': bool(cost.discard),
         'l': cost.life is not None,
         'r': cost.remove_counter is not None,
+        'c': cost.put_counter is not None,
         'b': cost.return_permanent is not None,
         'e': cost.exile_from_graveyard is not None,
         'h': cost.exile_from_hand is not None,
@@ -175,7 +176,8 @@ def project(snapshot: CompiledGraph, *, position: int = 0, mode_prices: frozense
                 additional_linked.add((a.line, 'out', f'{_port(port)}|{trigger}|{price}'))
             else:
                 group.add(_port(port))
-        if a.key in payments:
+        # An automatic consequence of paying a price is not a printed effect.
+        if (snapshot.derived_from(a) or a).key in payments:
             continue
         if a.property_name:
             group.add(f'property:{a.property_name}')

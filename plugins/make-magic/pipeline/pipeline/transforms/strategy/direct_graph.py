@@ -31,6 +31,7 @@ from pipeline.transforms.strategy.ability_permissions import PermissionEffect
 from pipeline.transforms.strategy.ability_proof import (
     check_scope,
     payment_events,
+    payment_quantity,
     qualify_participants,
     selected_payment,
     validate_effects,
@@ -79,7 +80,14 @@ def _known_permanent(edge: Ability, card: dict) -> bool:
     )
 
 
-def _price(base: dict, effects: list[Effect], lines: list[str], keyword: str | None, bindings: PaymentBindings | None):
+def _price(
+    base: dict,
+    effects: list[Effect],
+    lines: list[str],
+    keyword: str | None,
+    bindings: PaymentBindings | None,
+    price: ac.Cost | None,
+):
     """Project the verified activation or check the complete set of casting modes."""
     cost: Cost | None = base.get('cost')
     header = base['line']
@@ -94,6 +102,7 @@ def _price(base: dict, effects: list[Effect], lines: list[str], keyword: str | N
             bindings=bindings,
             sacrifice_token=base.get('sacrifice_token'),
             sacrifice_guards=base.get('sacrifice_guards', ()),
+            order=price.payment_order() if price else None,
         )
     if cost and base.get('sacrifice_token') is not None:
         cost = cost.model_copy(update={'sacrifice_token': base['sacrifice_token']})
@@ -143,6 +152,7 @@ def _emit(
     keyword: str | None = None,
     occurrence: int = 1,
     declaration: ac.Ability | None = None,
+    price: ac.Cost | None = None,
     bindings: PaymentBindings | None = None,
 ) -> list[Ability]:
     """Materialize payment and result Events on the same holder and source identity."""
@@ -151,7 +161,7 @@ def _emit(
     line = base['line']
     kind = base.get('kind')
     trigger = base.get('trigger')
-    cost, casting, ports = _price(base, effects, lines, keyword, bindings)
+    cost, casting, ports = _price(base, effects, lines, keyword, bindings, price)
     prefix = f'instruction-{number}'
     rows = roll_ranges(lines, line)
     conditions = tuple(base.get('conditions', ()))
@@ -192,12 +202,13 @@ def _emit(
         replace(
             shared,
             branch=f'{prefix}-pay-{i}',
-            output=port,
+            output=selected_payment(port, bindings),
             payment_evidence=bindings,
+            payment_component=i,
             conditions=pay_conditions,
-            quantity=quantity,
+            quantity=payment_quantity(price, i, port, bindings, cost),
         )
-        for i, (port, quantity) in enumerate((selected_payment(p, bindings) for p in ports), 1)
+        for i, port in enumerate(ports, 1)
     ]
     if only_payment:
         return edges
@@ -309,9 +320,9 @@ class _Graph(Routes):
             copied_event,
             copy_receipts,
             independent_siblings,
+            modifier_edge,
             qualify_local,
             self_copy,
-            static_edge,
         )
 
         if isinstance(a, ac.TriggeredAbility) and any(isinstance(e, ev.TokenResult) for _, e in values):
@@ -376,11 +387,19 @@ class _Graph(Routes):
                         pending.append(copied_event(creation, receipts[creation.result_index]))
                 self.edges[start:] = pending
                 return exported
-            if paid or entry or len(replacements) != 1:
-                raise ValueError('An external modifier needs one independent static declaration')
+            if paid or len(replacements) != 1:
+                raise ValueError('An external modifier needs one independent declaration')
             ordinal, value = replacements[0]
+            trigger = None
+            if not isinstance(a, ac.StaticAbility):
+                if a != self.doc.abilities[index] or len(a.effects) != 1:
+                    raise ValueError('A temporary modifier needs its own action')
+                base, _ = self.base(a, entry, {})
+                trigger = base['trigger']
             self.edges.append(
-                static_edge(a, value, ordinal, self.card, self.position, self.number + 1, self.lines[a.line - 1])
+                modifier_edge(
+                    a, value, ordinal, self.card, self.position, self.number + 1, self.lines[a.line - 1], trigger
+                )
             )
             self.number += 1
             return {}
@@ -483,6 +502,14 @@ class _Graph(Routes):
         ref = a.created_by
         if not ref or not isinstance(ref.origin, str) or ref.via or ref.role not in (None, 'action'):
             raise ValueError('Missing creator for a delayed trigger')
+        if (
+            len(a.triggers) == 1
+            and isinstance(entry := a.triggers[0], ac.Trigger)
+            and entry.match.event == 'damage-prevented'
+        ):
+            from pipeline.transforms.strategy.damage_rules import prevention_creator
+
+            return prevention_creator(self.edges, line, ref.origin, entry)
         candidates = [
             b.branch
             for b in self.edges
@@ -645,7 +672,15 @@ class _Graph(Routes):
         ):
             raise ValueError('An activation must share its payment')
         edges = _emit(
-            base, effects, self.lines, self.card, self.position, number, declaration=source, bindings=bindings
+            base,
+            effects,
+            self.lines,
+            self.card,
+            self.position,
+            number,
+            declaration=source,
+            bindings=bindings,
+            price=owner.price,
         )
         pending = []
         inherited = set()
@@ -721,6 +756,8 @@ class _Graph(Routes):
                 edge = replace(edge, granted_by=grant.key, after=(*edge.after, grant.branch))
             if origin.creator:
                 grant = next((e for e in self.edges if e.branch == origin.creator), None)
+                if grant and edge.trigger and edge.trigger.event == 'damage-prevented':
+                    edge = replace(edge, prevention_from=grant.occurrence)
                 if grant and edge.kind == 'delayed' and edge.trigger and edge.trigger.event == 'upkeep-begins':
                     from pipeline.transforms.strategy.delayed_draws import bind_upkeep
 
@@ -809,6 +846,8 @@ class _Graph(Routes):
 
     def finish(self) -> tuple[list[Ability], set[int]]:
         """A surviving result can only refer to other surviving results, in source order."""
+        from pipeline.transforms.strategy import provision_meld
+
         gaps = {g.line for g in self.gaps}
         ignored = set(self.doc.ignored)
         for line in sorted(earthbend.commands(self.lines) - self.commands.keys() - gaps):
@@ -943,6 +982,15 @@ class _Graph(Routes):
                     observed='No qualified producer.',
                 )
                 continue
+            if roles := provision_meld.suppliers(edge, result):
+                source = roles['source-exile'][0]
+                if source is None or source.output is None or roles['partner-exile'][0] is None:
+                    self._reject(gaps, edge, 'meld-exiles', 'Both prior exiles must survive on the same route')
+                    continue
+                # The instruction requires control of the source permanent before exile.
+                result[result.index(source)] = replace(
+                    source, output=source.output.model_copy(update={'origin': 'battlefield'})
+                )
             dependencies = {
                 'next upkeep': (edge.next_upkeep_from,) if edge.next_upkeep_from else (),
                 'shared choice': (edge.choice_from,) if edge.choice_from else (),

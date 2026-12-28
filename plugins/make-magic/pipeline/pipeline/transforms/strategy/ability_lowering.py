@@ -420,7 +420,7 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
 
 
 def _kinds(value: ev.EventResult) -> set[str]:
-    if isinstance(value, (ev.PlayerResult, ev.CountedResult, ev.VoteResult)):
+    if isinstance(value, (ev.PlayerResult, ev.CountedResult, ev.LifeTotalResult, ev.VoteResult)):
         return {'player'}
     if isinstance(value, ev.SpellResult) and value.event == 'spell-cast' and isinstance(value.subject, p.Ref):
         # Only a cast can put a selected card on the stack. Check the
@@ -741,6 +741,14 @@ def lower(
         if event == 'permanent-returned':
             fields['destination'] = 'hand'
         guards.append(Guard(bind={'object': '$dealer'}))
+    elif (
+        isinstance(value, ev.LifeTotalResult)
+        and isinstance(value.subject, p.Ref)
+        and value.subject.role == 'destination'
+    ):
+        scope.attack_destination(value.subject, 'creature-unblocked')
+        fields = {'subject': 'player', 'actor': 'opponent', 'fragment': ''}
+        guards.append(Guard(bind={'object': '$trigger_destination'}))
     elif isinstance(value, ev.SearchResult):
         fields = _search(value, scope, player_link, text)
     elif isinstance(
@@ -852,6 +860,14 @@ def lower(
                     raise ValueError('An exit into exile needs a printed exile instruction')
             fields.update(origin='graveyard', destination=value.destination)
             extra['tapped'] = value.tapped
+        if isinstance(value, ev.AttackingEntryResult):
+            scope.attack_destination(value.attacking, 'creature-attacks')
+            if (
+                event != 'creature-enters-battlefield'
+                or not isinstance(subject, p.Ref)
+                or not all(s.selection for s in suppliers)
+            ):
+                raise ValueError('Attacking entry needs a selected creature')
         if isinstance(value, ev.EntryResult):
             extra['tapped'] = value.tapped
             if isinstance(subject, p.Ref) and subject.role == 'found':
@@ -951,6 +967,8 @@ def lower(
             if any(s.fields.get('origin') not in (None, 'stack') for s in suppliers):
                 raise ValueError('A counter must select a stack object')
             fields['origin'] = 'stack'
+    if isinstance(value, ev.LifeTotalResult):
+        extra['quantity'] = value.quantity
     fields['guards'] = [*fields.get('guards', []), *guards]
     output = DealerEndpoint(event=event, dealer_from=dealer, **fields) if dealer else Endpoint(event=event, **fields)
     return Effect(output=output, **extra), origins

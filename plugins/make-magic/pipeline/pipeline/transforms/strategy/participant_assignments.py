@@ -19,6 +19,7 @@ from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.cel_predicates import compare_values, covers, disjoint, if_possible, number
 from pipeline.transforms.strategy.cel_predicates import conjunction as _all
 from pipeline.transforms.strategy.cel_predicates import disjunction as _any
+from pipeline.transforms.strategy.combat_events import _identity
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
 from pipeline.transforms.strategy.library_selection import evaluate_library
 from pipeline.transforms.strategy.player_bindings import attacking, trigger_player
@@ -78,7 +79,9 @@ def _side(wanted: p.Side | None, actual: str | None, actor: str | None) -> bool 
 def _member_card(graph: CompiledGraph, member: Member) -> dict:
     """A known derived occurrence uses its own characteristics, never its maker's."""
     for holder, card in graph._subjects.items():
-        if member.identity == f'token:{holder}':
+        maker = graph._makers.get(holder)
+        prefix = 'linked' if maker and maker.output and maker.output.is_battlefield_entry else 'token'
+        if member.identity == f'{prefix}:{holder}':
             return card
     if member.position is None:
         return {}
@@ -559,6 +562,16 @@ def evaluate_participants(
             role_tests.append(None)
             continue
         name = ref.origin
+        if (
+            name == 'trigger'
+            and ref.role == 'destination'
+            and isinstance(result, (ev.AttackingEntryResult, ev.LifeTotalResult))
+        ):
+            if ordinal != edge.result_index or len(proposed) != 1:
+                return AssignmentResult(False, results, ('Expected one destination on the admitted result',))
+            valid, defender = trigger_player(edge, context, damage=False)
+            role_tests.extend((valid, compare_values('eq', _identity(proposed[0]), defender)))
+            continue
         if name not in slots and role == 'subject' and ref.role in (None, 'subject'):
             alias = _library_alias(graph, edge, ordinal, name, slots)
             if alias:

@@ -53,14 +53,15 @@ sibling. Never omit a restriction to make an operation representable.
   payments also belong to the spell. An activation includes the complete
   cost before the colon. A triggered ability cites what starts it. List
   alternative triggers together. A static property or replacement is static.
-- Costs have false for absent flags and null for absent optional values.
-  Use an empty fragment for an unrestricted selection. Never invent a cost.
-  Preserve every printed mana symbol including hybrid and Phyrexian symbols
-  verbatim in mana. Tap, sacrifice and other parts of the same activation
-  share the same cost. The additional expression inside a cost is reserved
-  for a complete symbolic payment, never one component. For {2}{W/P}, {T}
+- Keep mana verbatim including hybrid and Phyrexian symbols. Put each
+  other payment Event in cost.events in printed order. Supply [] for mana
+  alone. A tap symbol on self differs from choosing permanents to tap.
+  Use an empty fragment for an unrestricted selection. Keep exact counts
+  including one. Null preserves an unspecified number. Counter placement
+  can itself pay an activation. Never repeat payment Events as effects.
+  The additional expression covers a whole symbolic price. For {2}{W/P}, {T}
 
-{"mana":"{2}{W/P}","tap":true,"tap_permanent":null,"remove_counter":null,"exile_self_from_hand":false,"exile_self_from_graveyard":false,"exile_from_graveyard":null,"exile_from_hand":null,"unattach":null,"return_permanent":null,"sacrifice_count":null,"exile_count":null,"loyalty":null,"crew_power":null,"sacrifice_self":false,"discard":false,"sacrifice_token":null,"sacrifice":null,"life":null,"additional":null}
+{{cost_example}}
 
 - Use payments for contingent costs and refer to them on dependent results.
   Keep modal choices separate from costs. Keep thresholds as conditions.
@@ -84,14 +85,12 @@ sibling. Never omit a restriction to make an operation representable.
 
 ## Participants
 
-- In targets declare one named participant per independent selection.
+- {{selection_guidance}}
   Set targeting true for a target, false for a choice without targeting.
-  Reuse its id for every result affecting the same selection. Put alternatives
-  for the same selection together in eligible.one_of. Keep the filter on
-  eligible. Do not redeclare self, the trigger, or a created result.
-  For example, target creature, and separately choose any number of artifacts
-{"id":"target_1","eligible":{"kind":"object","zone":"battlefield","destination":null,"controller":"either","token":null,"fragment":"t:creature","guards":[],"snapshot":"objects"},"count":{"kind":"exact","amount":1},"targeting":true,"mode":null,"distinct_from":[],"group_by":null}
-{"id":"chosen","eligible":{"kind":"object","zone":"battlefield","destination":null,"controller":"you","token":null,"fragment":"t:artifact","guards":[],"snapshot":"objects"},"count":{"kind":"any"},"targeting":false,"mode":null,"distinct_from":[],"group_by":null}
+  Put alternatives for the same selection together in eligible.one_of.
+  Do not redeclare self, the trigger, or a created result.
+  For example, target a creature and separately choose any number of artifacts you control.
+{{selection_examples}}
   Use exact for required counts, up-to for an upper limit, any for any
   number including zero, each for all, if-possible for a required choice
   when available. Use {"from":"X","at":"announcement"} for the declared
@@ -157,7 +156,7 @@ sibling. Never omit a restriction to make an operation representable.
   new ability and same_as on the matching trigger. For an ability named
   entry whose sacrifice result is named paid, the new ability includes
 
-{"created_by":{"from":"entry","role":"action","via":null},"triggers":[{"match":{"event":"permanent-sacrificed","actor":"you","subject":"self","fragment":"","guards":[],"snapshot":"objects","origin":null,"ordinal":null,"token":null},"role":null,"same_as":{"from":"paid","role":null,"via":null}}]}
+{{reflexive_example}}
 
   Use this only when that very result is observed. A scheduled upkeep
   instead uses the corresponding step and the printed schedule.
@@ -269,10 +268,10 @@ sibling. Never omit a restriction to make an operation representable.
   clause on the consequence of declining. Only a paid result references
   that payment. Never make the decline pay the price.
 
-- When comparing two participants, bind each operand to its own source and
-  snapshot. For example, at resolution a candidate with mana value at most
-  that of the triggering object uses this guard
-{"fragment":"","bind":[{"left":{"from":"candidate","property":"mana_value","snapshot":"resolution"},"op":"lte","right":{"from":"trigger","property":"mana_value","snapshot":"resolution"}}],"slot":"object","snapshot":"objects","mv_above":null}
+- {{guard_guidance}}
+  For example, at resolution a candidate with mana value at most that of
+  the triggering object uses this guard.
+{{guard_example}}
   A restriction excluding an Event caused by this same ability compares
   event.source_ability to action.source_ability with ne.
 
@@ -293,7 +292,32 @@ sibling. Never omit a restriction to make an operation representable.
 - On static replacements, multiply-tokens scales an existing creation,
   retain-mana replaces losing unspent mana, and copy-entry modifies the
   entrant. None independently creates a token, produces mana or triggers
-  on a completed Event. Keep the normal counter placement modifier below.
+  on a completed Event.
+- For replace.kind pending, cite the clause and apply one disposition.
+  {{pending_rule}}
+  Examples
+  {{disposition_examples}}
+  Use adjust for one fewer or extra, prohibit for an operation that cannot
+  happen, prevent for actual prevention, substitute for a different result
+  instead, and as-wither for a change to damage consequences. Damage that
+  cannot be prevented prohibits damage-prevented. Only observe successful
+  prevention, keeping “this way” linked to the responsible ability.
+- When a pending rule puts counters on the recipient
+  {{linked_placement}}
+- {{zone_binding}}
+- {{return_controller}}
+- {{meld_rule}}
+- For any other target, exclude the source only on the permanent arm of
+  a mixed player/permanent selection. Use an object guard there comparing
+  object ne $source. Keep distinct_from for same-domain selections.
+  A separate unquoted reflexive sentence on the same line has its own
+  occurrence and source_clause null.
+- Entering tapped and attacking is an entry with attacking referencing
+  the trigger destination. It does not declare another attacker. Filter
+  attack_target_kind player and attack_target_actor for the defending player's relationship. Distinguish
+  creature-unblocked from creature-attacks. Use life-total-set for an
+  exact total. Keep attack-alone and combat-assignment-prohibition as
+  restrictions on the relevant declaration or combat.
 
 ## Rules on an action or object
 
@@ -357,9 +381,7 @@ sibling. Never omit a restriction to make an operation representable.
   the header and cite each outcome row on its own effects. The rules attach
   the printed ranges. Do not emit a roll effect or an unsupported header
   for the die roll itself. We describe all rows without rolling the die.
-- A replacement that changes the number of counters entering a placement
-  uses counter-placed in modifies and counter-modified as the result.
-  A new placement is different. Leave placer null for the default actor.
+- For a new counter placement leave placer null for the default actor.
 - A modal header owns its effects. Preserve an extra permission to choose
   both instead in conditions. Keep selections local to their mode.
 - Use one_of for distinct eligible alternatives. For example a target player OR

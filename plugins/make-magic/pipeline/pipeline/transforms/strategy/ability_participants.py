@@ -63,9 +63,11 @@ type Relationship = Attachment | Ownership
 class Ref[Via: Relationship | None](Closed):
     """Several suppliers are alternatives for one role, never separate required roles."""
 
-    origin: ResultName | Annotated[list[ResultName], Field(min_length=2)] = Field(alias='from')
-    role: Role | None
-    via: Via
+    origin: ResultName | Annotated[list[ResultName], Field(min_length=2)] = Field(
+        alias='from', description='Name the supplier. A list permits any one of the distinct earlier suppliers.'
+    )
+    role: Role | None = Field(description='Select a role the supplier provides. Null uses its subject.')
+    via: Via = Field(description='Follow a printed relationship such as ownership, or null to keep the participant.')
 
     @model_validator(mode='after')
     def distinct_suppliers(self) -> Self:
@@ -84,11 +86,11 @@ PlayerRef = Ref[Ownership | Literal['enchanted'] | None]
 
 
 class Operation[Name: Role](Closed):
-    """One action or result must succeed. No participant transformation applies."""
+    """Identify one action or result directly. The field using this reference determines the dependency."""
 
-    origin: ResultName = Field(alias='from')
-    role: Name | None
-    via: None
+    origin: ResultName = Field(alias='from', description='Name one earlier ability or result in scope.')
+    role: Name | None = Field(description='Use action for the operation itself.')
+    via: None = Field(description='An operation cannot be transformed into a related participant.')
 
 
 # A list of typed comparisons closes the wire schema even though production
@@ -98,31 +100,46 @@ type Scalar = Text | bool | int | float
 
 
 class Comparison(Closed):
-    fact: Fact
-    op: Literal['eq', 'ne']
-    value: Scalar
+    """Compare a supplied fact with a value or another bound fact."""
+
+    fact: Fact = Field(description='Fact on this occurrence.')
+    op: Literal['eq', 'ne'] = Field(description='Require equality or inequality.')
+    value: Scalar = Field(description='A literal or $name referring to a supplied fact.')
 
 
 class Threshold(Closed):
-    fact: Fact
-    op: Literal['min', 'max']
-    value: int | float | Annotated[str, Field(pattern=r'^\$[a-z][a-z0-9_]*$')]
+    """Test an inclusive bound on a numeric fact."""
+
+    fact: Fact = Field(description='Numeric fact on this occurrence.')
+    op: Literal['min', 'max'] = Field(description='Use min for at least and max for at most.')
+    value: int | float | Annotated[str, Field(pattern=r'^\$[a-z][a-z0-9_]*$')] = Field(
+        description='Printed bound or $name of another fact.'
+    )
 
 
 class Membership(Closed):
-    fact: Fact
-    op: Literal['in']
-    value: list[Scalar] = Field(min_length=1)
+    """Require a fact to match one allowed value."""
+
+    fact: Fact = Field(description='Fact on this occurrence.')
+    op: Literal['in'] = Field(description='Test membership in the listed alternatives.')
+    value: list[Scalar] = Field(min_length=1, description='Allowed values for this fact.')
 
 
 class Guard(Closed):
-    """Keep the production guard evaluator authoritative for participant comparisons."""
+    """Apply all tests to one binding. A missing operand leaves its comparison unknown."""
 
-    fragment: Fragment
-    bind: list[Comparison | Threshold | Membership | bindings.Predicate] = Field(max_length=32)
-    slot: Fact
-    snapshot: Snapshot
-    mv_above: Fact | None
+    fragment: Fragment = Field(
+        description='Scryfall filter on the selected object. Use an empty string for no restriction.'
+    )
+    bind: list[Comparison | Threshold | Membership | bindings.Predicate] = Field(
+        max_length=32,
+        description='Compare supplied facts or typed operands. Use each fact key once. Never supply expression text.',
+    )
+    slot: Fact = Field(description='Bound object to which the filter applies, usually object.')
+    snapshot: Snapshot = Field(
+        description='Use resolution only for a check at resolution. Typed operands name their own snapshots.'
+    )
+    mv_above: Fact | None = Field(description='Name the counter fact that mana value must exceed, otherwise null.')
 
     def as_guard(self) -> bindings.Guard:
         old = [b for b in self.bind if isinstance(b, (Comparison, Threshold, Membership))]
@@ -146,16 +163,16 @@ Guards = Annotated[list[Guard], Field(max_length=8)]
 class Filter[K](Closed):
     """Choose the participant before describing which members qualify."""
 
-    kind: K
-    fragment: Fragment
-    guards: Guards
+    kind: K = Field(description='Choose the participant kind before its restrictions.')
+    fragment: Fragment = Field(description='Scryfall filter for this participant alone. Leave empty if unrestricted.')
+    guards: Guards = Field(description='Additional tests on the same binding.')
 
 
 class _Object[Origin: Zone | None, Destination: Zone | None](Filter[Literal['object']]):
-    zone: Origin
-    destination: Destination
-    token: bool | None
-    snapshot: Snapshot
+    zone: Origin = Field(description='Zone of the selected object before a move, if specified.')
+    destination: Destination = Field(description='Zone it moves to, if specified.')
+    token: bool | None = Field(description='True for tokens, false for nontokens, null if unrestricted.')
+    snapshot: Snapshot = Field(description='When to read characteristics of the object.')
 
 
 OriginT = TypeVar('OriginT', bound=Zone | None)
@@ -164,31 +181,47 @@ ControllerT = TypeVar('ControllerT', covariant=True, default=Side | None)
 
 
 class Object(_Object[OriginT, DestinationT], Generic[OriginT, DestinationT, ControllerT]):
-    controller: ControllerT
+    """Select a card, permanent or token by its own characteristics.
+
+    For a card from your hand or graveyard, use controller either and
+    token false. Bind object_owner eq $actor in an object guard on each
+    eligible alternative. Choose a target in objects. For a card chosen
+    as the effect resolves, use resolution for the type test.
+    """
+
+    controller: ControllerT = Field(
+        description='Keep control separate from ownership. Use either for unrestricted control.'
+    )
 
 
 class LinkedToken(_Object):
     """The controller depends on another participant. The created object has its own identity."""
 
-    controller: PlayerRef
+    controller: PlayerRef = Field(description='Bind the printed controller through the supplying participant.')
 
 
 class Player(Closed):
-    kind: Literal['player']
-    player: Side
-    guards: Guards
+    """A player has a side and restrictions independent of the objects they control."""
+
+    kind: Literal['player'] = Field(description='Select the player directly.')
+    player: Side = Field(description='Use either when either side qualifies.')
+    guards: Guards = Field(description='Apply these tests to the selected player.')
 
 
 class _Spell(Filter[Literal['spell']]):
-    zone: Zone | None
+    zone: Zone | None = Field(description='Zone restriction on the spell, if specified.')
 
 
 class Spell(_Spell, Generic[ControllerT]):
-    controller: ControllerT
+    """Select a spell separately from the card that became that spell."""
+
+    controller: ControllerT = Field(description='Player controlling the spell.')
 
 
 class AbilityParticipant(Filter[Literal['ability']], Generic[ControllerT]):
-    controller: ControllerT
+    """Select an ability independently of its source object."""
+
+    controller: ControllerT = Field(description='Player controlling the ability.')
 
 
 type Participant = Object | Player | Spell | AbilityParticipant
@@ -247,8 +280,10 @@ type Slot = ObjectSelection | PlayerSelection | SpellSelection | AbilitySelectio
 class CountReference(Closed):
     """A scalar supplied at announcement or by an earlier operation, never an invented bound."""
 
-    origin: ResultName | Literal['X'] = Field(alias='from')
-    at: Literal['announcement', 'result', 'payment']
+    origin: ResultName | Literal['X'] = Field(
+        alias='from', description='Use X for the announced variable or name the supplying operation.'
+    )
+    at: Literal['announcement', 'result', 'payment'] = Field(description='Identify where this count becomes available.')
 
 
 class AddedCountReference(CountReference):
@@ -261,14 +296,18 @@ type CountOperand = Annotated[int, Field(ge=0)] | CountReference | AddedCountRef
 
 
 class BoundedCount(Closed):
-    kind: Literal['exact', 'up-to']
-    amount: CountOperand
+    """Keep the printed bound separate from the actual number chosen."""
+
+    kind: Literal['exact', 'up-to'] = Field(description='Use up-to when zero through the bound are legal.')
+    amount: CountOperand = Field(description='Printed count or reference to its value.')
 
 
 class CountRange(Closed):
-    kind: Literal['range']
-    minimum: Annotated[int, Field(ge=0)]
-    maximum: Annotated[int, Field(ge=0)]
+    """The printed minimum and maximum are both inclusive."""
+
+    kind: Literal['range'] = Field(description='A choice between two bounds.')
+    minimum: Annotated[int, Field(ge=0)] = Field(description='Fewest participants allowed.')
+    maximum: Annotated[int, Field(ge=0)] = Field(description='Most participants allowed.')
 
     @model_validator(mode='after')
     def ordered(self) -> Self:
@@ -278,20 +317,24 @@ class CountRange(Closed):
 
 
 class UnboundedCount(Closed):
-    kind: Literal['any', 'each']
+    """Preserve an unlimited selection without guessing a count."""
+
+    kind: Literal['any', 'each'] = Field(description='Any permits zero. Each includes every eligible member.')
 
 
 class PossibleCount(Closed):
-    kind: Literal['if-possible']
-    amount: Annotated[int, Field(ge=1)]
+    """A required choice limited by availability."""
+
+    kind: Literal['if-possible'] = Field(description='Use for a choice required if possible.')
+    amount: Annotated[int, Field(ge=1)] = Field(description='Printed count before checking available choices.')
 
 
 class ManaValueBudget(Closed):
     """Choose a group whose summed characteristic does not exceed one supplied limit."""
 
     kind: Literal['total-mana-value']
-    maximum: CountOperand
-    snapshot: Snapshot
+    maximum: CountOperand = Field(description='Upper bound shared by the whole selection.')
+    snapshot: Snapshot = Field(description='When to read mana values for the group.')
 
 
 def _boolean(value: object) -> object:
@@ -343,7 +386,9 @@ type Eligible = EligibleObject | Player | EligibleSpell | EligibleAbility
 class EligibleAlternatives(Closed):
     """All alternatives establish one identity, not independently chosen participants."""
 
-    one_of: MixedTarget | Annotated[list[EligibleObject | EligibleSpell | EligibleAbility], Field(min_length=2)]
+    one_of: MixedTarget | Annotated[list[EligibleObject | EligibleSpell | EligibleAbility], Field(min_length=2)] = (
+        Field(description='Alternative ways to qualify for this one selection.')
+    )
 
     @property
     def options(self) -> list[Eligible]:
@@ -353,19 +398,23 @@ class EligibleAlternatives(Closed):
 
 
 class NamedParticipant(Closed):
-    """A scoped declaration; references reuse its identity and multiplicity.
+    """One selection can supply many results. Keep it even if another group may be empty."""
 
-    Targeting is independent of both eligibility and grouping. A choice can
-    establish an identity even when a later optional group contains no members.
-    """
-
-    id: ResultName
-    eligible: Eligible | EligibleAlternatives
-    count: ChoiceCount
-    targeting: bool
-    mode: RuleId | None
-    distinct_from: list[ResultName]
-    group_by: Literal['controller', 'owner'] | None
+    id: ResultName = Field(
+        description='Local name for this selection. Reuse it whenever the same participants are required.'
+    )
+    eligible: Eligible | EligibleAlternatives = Field(
+        description='Who or what qualifies. Put alternatives for the same selection in one_of.'
+    )
+    count: ChoiceCount = Field(description='Number to select, independent of how many results succeed.')
+    targeting: bool = Field(description='True only for a target. A choice alone does not cause targeting.')
+    mode: RuleId | None = Field(description='Mode owning this selection, or null if shared.')
+    distinct_from: list[ResultName] = Field(
+        description='Exclude self or earlier selections only where the text requires distinct participants.'
+    )
+    group_by: Literal['controller', 'owner'] | None = Field(
+        description='Apply the count separately per owner or controller, or null for one group.'
+    )
 
     @property
     def options(self) -> list[Eligible]:

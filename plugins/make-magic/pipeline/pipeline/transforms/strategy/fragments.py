@@ -208,10 +208,14 @@ def covers_all_permanents(fragment: str | None) -> bool:
         return False
     if fragment == '':
         return True
+    return matches_type_union(fragment, set(PERMANENT[1:-1].split(' or ')))
+
+
+def matches_type_union(fragment: str, required: set[str]) -> bool:
+    """Require exactly the specified positive type terms in any order."""
     terms = list(_tokens(fragment))
     if terms and terms[0] == '(' and terms[-1] == ')':
         terms = terms[1:-1]
-    required = set(PERMANENT[1:-1].split(' or '))
     return (
         len(terms) == 2 * len(required) - 1
         and all(operator == 'or' for operator in terms[1::2])
