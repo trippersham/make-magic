@@ -93,15 +93,20 @@ def _keyword_neighbor(item: str) -> bool:
     return _list_item(item) or (item.partition(' ')[2].isdecimal() and missed_keyword(item))
 
 
+def printed_keyword_items(source: str) -> list[str]:
+    """Preserve repeated list members and commas inside a single keyword price."""
+    body = _printed(source)
+    return [body] if _list_item(body) else body.split(', ')
+
+
 def printed_members(source: str) -> set[str]:
     """Veto silent omissions. This check never contributes an operation to a card."""
     from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
 
     try:
-        body = _printed(source)
+        items = printed_keyword_items(source)
     except ValueError:
         return set()
-    items = [body] if _list_item(body) else body.split(', ')
     if not all(_keyword_neighbor(item) for item in items):
         return set()
     # A reviewed standalone keyword needs its own receipt even when another

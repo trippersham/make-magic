@@ -67,7 +67,7 @@ from pipeline.transforms.strategy.card_rules import (
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, RuleViolation, describe
 from pipeline.transforms.strategy.contingent_payments import choice_source, verify_link, verify_price
-from pipeline.transforms.strategy.corpus_rules import _printed, check_trigger_action
+from pipeline.transforms.strategy.corpus_rules import _printed, check_trigger_action, printed_keyword_items
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.instruction_recovery import review
 from pipeline.transforms.strategy.instructions import Action, Effect, derive_events
@@ -1802,6 +1802,20 @@ class Routes(ABC):
                     printed = _printed(self.lines[keyword.line - 1])
                     if printed.partition('—')[2] == use.clause:
                         use = use.model_copy(update={'clause': printed})
+                # Expansion can supply several actions from one keyword. Only printed
+                # list members can justify a higher source occurrence.
+                if keyword.occurrence > 1:
+                    items = printed_keyword_items(self.lines[keyword.line - 1])
+                    if keyword.occurrence > len(items):
+                        self.gap(
+                            keyword.line,
+                            'Keyword occurrence exceeds the printed list',
+                            pointer=f'/keywords/{ki}/occurrence',
+                            code='keyword-occurrence',
+                            expected=f'At most {len(items)} printed keyword occurrences on this line.',
+                            observed=str(keyword.occurrence),
+                        )
+                        continue
                 self.keyword(keyword, use)
                 self.number += 1
             except ValueError as error:

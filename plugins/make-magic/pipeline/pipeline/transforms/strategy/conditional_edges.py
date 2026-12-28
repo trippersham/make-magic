@@ -443,6 +443,8 @@ def _occurrence(path: Path, subject: dict) -> dict:
     if path.event in ('mana-produced', 'ability-activated'):
         source = path.source
         return {
+            # A card may have several activations. Only the activated ability supplies its keyword.
+            'keyword': source.keyword_rule if path.event == 'ability-activated' else None,
             'mana_ability': source.is_mana_ability,
             'tapped_for_mana': source.is_mana_ability
             if source.kind == 'activated' and source.cost and source.cost.tap
