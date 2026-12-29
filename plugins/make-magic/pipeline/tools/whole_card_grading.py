@@ -140,6 +140,10 @@ def compare(before: Report, after: Report) -> Report:
     ):
         raise ValueError('comparison requires the same frozen questions and layer')
     previous, current = before['proofs'], after['proofs']
+    old = set(before['observations']['delivered'])
+    new = set(after['observations']['delivered'])
+    paired = old & new
+    paired_ids = {o['id'] for o in after['observations']['observations'] if o['source'] in paired}
 
     def additions(field: str) -> list[str]:
         # An extra has no frozen owner. Preserve a change of source even
@@ -148,20 +152,26 @@ def compare(before: Report, after: Report) -> Report:
             evidence = report['observations']
             wanted = set(report[field])
             return {
-                (r['source'], r['id']) for r in (*evidence['observations'], *evidence['extras']) if r['id'] in wanted
+                (r['source'], r['id'])
+                for r in (*evidence['observations'], *evidence['extras'])
+                if r['id'] in wanted and r['source'] in paired
             }
 
         return sorted(key for _, key in identities(after) - identities(before))
 
     return {
+        'paired_sources': sorted(paired),
+        'new_deliveries': sorted(new - old),
         'lost': sorted(set(before['passed']) & set(after['missed'])),
         'newly_blocked': sorted(set(after['blocked']) - set(before['blocked'])),
         'newly_undelivered': sorted(set(after['undelivered']) - set(before['undelivered'])),
         'new_false_positives': additions('false_positives'),
         'resolved_false_positives': sorted(set(before['false_positives']) & set(after['passed_exclusions'])),
         'new_unjudged': additions('unjudged'),
-        'restored_exclusions': sorted(set(after['passed_exclusions']) - set(before['passed_exclusions'])),
-        'gained': sorted(set(after['passed']) - set(before['passed'])),
+        'restored_exclusions': sorted(
+            (set(after['passed_exclusions']) - set(before['passed_exclusions'])) & paired_ids
+        ),
+        'gained': sorted((set(after['passed']) - set(before['passed'])) & paired_ids),
         'broken_exclusions': sorted(set(before['passed_exclusions']) & set(after['failed_exclusions'])),
         'broken_cards': sorted(set(before['complete']) - set(after['complete'])),
         'changed_proofs': sorted(k for k in previous.keys() & current.keys() if previous[k] != current[k]),

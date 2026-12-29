@@ -1,12 +1,14 @@
 """Explicit live delivery. Verify every frozen request and receipt before dispatch or resume."""
 
+import os
 from collections import Counter
 from collections.abc import Callable, Iterable
+from hashlib import file_digest
 from pathlib import Path
 from tempfile import gettempdir
 
 from pipeline.transforms.strategy.structured_author import CodexAuthor
-from tools.codex_receipt import identify_cli, ready, request_receipt
+from tools.codex_receipt import _SESSION, identify_cli, ready, request_receipt
 from tools.mechanical_capture import Capture, CaptureError, Request, Response
 from tools.verify_mechanics import study_object
 from tools.whole_card_inventory import RESERVE, record, require_storage
@@ -21,6 +23,8 @@ from tools.whole_card_requests import (
     read_plan,
     schedule,
 )
+
+_REVIEW = 'MAKE_MAGIC_REVIEWED_CAPTURE_SHA256'
 
 
 def require_probe(work: Path, config: Protocol, candidate: Bundle) -> None:
@@ -74,7 +78,12 @@ def verified_plan(work: Path, data: Sources, config: Protocol, evidence: Path | 
 def execute(
     root: Path, data: Sources, base: Bundle, config: Protocol, *, limit: int | None = None, evidence: Path | None = None
 ) -> dict[str, int]:
-    """Resume the complete paired schedule. A limit bounds new calls, never historical checks."""
+    """Resume the paired schedule. A limit bounds new calls, never historical checks.
+
+    After inspecting a stopped run, supply its exact capture.db SHA-256 in
+    MAKE_MAGIC_REVIEWED_CAPTURE_SHA256. Review again after any ledger change.
+    Remaining includes interrupted slots. Only untouched slots may proceed under review.
+    """
     if limit is not None and limit < 1:
         raise ValueError('limit must be positive')
     if not (root / 'requests.json').is_file():
@@ -106,6 +115,27 @@ def other_sessions(work: Path, storage: Path, *, strict: bool = False) -> set[st
     return sessions
 
 
+def _interrupted(reply: Response, config: Protocol) -> bool:
+    """Only bound, tool-free failures can close a slot without a verified delivery."""
+    if (
+        reply.model != config.model
+        or reply.effort != config.effort
+        or reply.tool is not False
+        or not isinstance(reply.session, str)
+        or not _SESSION.fullmatch(reply.session)
+    ):
+        return False
+    timeout = reply.timed_out is True and reply.exit_code is None
+    exited = reply.timed_out is False and type(reply.exit_code) is int
+    if reply.status == 'ambiguous':
+        return not reply.raw and reply.tokens is None and (timeout or (exited and reply.exit_code != 0))
+    if type(reply.tokens) is not int or not 0 <= reply.tokens < 10**18:
+        return False
+    if reply.status == 'refused':
+        return not reply.raw and exited and reply.exit_code == 0
+    return reply.status == 'delivered' and bool(reply.raw) and timeout
+
+
 def _dispatch(
     root: Path,
     config: Protocol,
@@ -117,6 +147,10 @@ def _dispatch(
     require_storage(root, IN_FLIGHT)
     binary = identify_cli()
     ledger = Capture(root / 'capture.db', min_free_bytes=RESERVE + IN_FLIGHT)
+    # A review applies only to the main paired history. Never inherit it for probes or repairs.
+    review = os.getenv(_REVIEW) if campaign is None else None
+    if review is not None and (not ledger.path.is_file() or not (root / 'started').is_file()):
+        raise CaptureError('Review requires an existing capture')
     if ledger.path.exists() and not (root / 'cli.json').is_file():
         raise CaptureError('Missing executable pin')
     record(root / 'cli.json', binary)
@@ -128,7 +162,20 @@ def _dispatch(
         ledger.create(requests(), model=config.model, effort=config.effort)
     work = campaign or root
     seen = other_sessions(work, root, strict=True)
-    prior = ledger.reconcile(requests(), settings=(config.model, config.effort), reserved=seen)
+    settings = (config.model, config.effort)
+    if review is None:
+        prior = ledger.reconcile(requests(), settings=settings, reserved=seen)
+    else:
+        # Hold a read lock through both checks. A main-file digest cannot cover a separate WAL.
+        with ledger.path.open('rb') as stream, ledger._transaction(readonly=True) as db:
+            if db.execute('SELECT paused FROM campaign').fetchall() != [(0,)]:
+                raise CaptureError('Paused or invalid campaign')
+            if (
+                db.execute('PRAGMA journal_mode').fetchone() != ('delete',)
+                or file_digest(stream, 'sha256').hexdigest() != review
+            ):
+                raise CaptureError('Unverified or changed capture review')
+            prior = ledger.reconcile(requests(), settings=settings, reserved=seen)
     author = CodexAuthor(
         model=config.model, effort=config.effort, timeout=config.timeout, executable=binary['executable']
     )
@@ -136,7 +183,10 @@ def _dispatch(
 
     def accept(pair: tuple[str, str], reply: Response) -> None:
         if not ready(reply, model=config.model, effort=config.effort, seen=seen):
-            raise CaptureError(f'Unverified first delivery for {pair}')
+            message = f'Unverified first delivery for {pair}'
+            if campaign is None and reply.session not in seen and _interrupted(reply, config):
+                message += f'. Audit all attempts before resuming with the reviewed capture.db digest in {_REVIEW}'
+            raise CaptureError(message)
         seen.add(reply.session)
         delivered[pair] = reply.tokens or 0
 
@@ -145,26 +195,43 @@ def _dispatch(
         prompt = source.decode()
         return request_receipt(author, prompt, study_object(schema))
 
+    interrupted = set()
     for pair, history in prior.items():
+        if review is not None and history and history[-1].status in ('quota', 'nondelivery'):
+            raise CaptureError(f'Review cannot authorize retry for {pair}')
         for reply in history:
             if reply.status in ('quota', 'nondelivery'):
                 if reply.session:
                     seen.add(reply.session)
+            elif review is not None and _interrupted(reply, config):
+                # Strict reconciliation permits this outcome only at the end of a history.
+                interrupted.add(pair)
+                seen.add(reply.session)
             else:
                 accept(pair, reply)
+    if review is not None and not interrupted:
+        raise CaptureError('No interrupted capture to review')
     calls = 0
     for arm, key, wire in requests():
-        if (arm, key) in delivered:
+        if (arm, key) in delivered or (arm, key) in interrupted:
             continue
         if (root / 'PAUSE').exists() or calls == limit:
             break
         require_storage(Path(gettempdir()), IN_FLIGHT)
         reply = ledger.capture(arm, key, wire, send)
         accept((arm, key), reply)
+        if interrupted:
+            prior[arm, key].append(reply)
         calls += 1
-    if len(delivered) == len(prior):
+    result = {'delivered': len(delivered), 'tokens': sum(delivered.values()), 'remaining': len(prior) - len(delivered)}
+    if interrupted:
+        # Recheck every claim. A reviewed interruption is still a missing delivery.
+        if ledger.reconcile(requests(), settings=settings, reserved=other_sessions(work, root, strict=True)) != prior:
+            raise CaptureError('Changed capture during reviewed dispatch')
+        result.update(interrupted=len(interrupted), untouched=result['remaining'] - len(interrupted))
+    elif len(delivered) == len(prior):
         ledger.audit(requests(), reserved=other_sessions(work, root))
-    return {'delivered': len(delivered), 'tokens': sum(delivered.values()), 'remaining': len(prior) - len(delivered)}
+    return result
 
 
 def report(root: Path, data: Sources, config: Protocol, *, arm: str, evidence: Path | None = None) -> dict:

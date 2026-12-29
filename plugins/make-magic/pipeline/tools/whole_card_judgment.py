@@ -4,6 +4,7 @@ The rubric and per-layer observations come from separately reviewed evidence.
 Never manufacture a proof (including an absence) from acceptance or wire shape.
 """
 
+from graphlib import TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
@@ -25,38 +26,68 @@ class _Record(BaseModel):
 
 
 class Probe(Check):
+    """One question per polarity. Proving an exclusion requires its working positive."""
+
     questions: list[Label] = Field(min_length=1)
     test: Label
+    control: Label | None = None
+
+
+class Obligation(_Record):
+    """An independently reviewed requirement, never an additional counted Event."""
+
+    source: Label
+    test: Label
+    depends: list[Label] = Field(default_factory=list)
 
 
 class Rubric(_Record):
-    """Several original statements can support a single independently tested behavior."""
-
     checks: list[Probe] = Field(min_length=1)
     context: dict[Label, Label]
+    guidance: Label | None = None
+    audit: dict[Label, Obligation] = Field(default_factory=dict)
 
     def verify(self, index: Report) -> None:
-        links = set()
-        ids = set()
-        witnesses = set()
+        by_id = {c.id: c for c in self.checks}
+        if len(by_id) != len(self.checks) or len({(c.source, c.witness) for c in self.checks}) != len(by_id):
+            raise ValueError('Repeated check or witness')
+        owners: set[tuple[str, bool]] = set()
         for c in self.checks:
-            if c.id in ids or (c.source, c.witness) in witnesses:
-                raise ValueError('Repeated check or witness')
-            if len(set(c.questions)) != len(c.questions) or any(
-                q not in index or index[q]['key'] != c.source for q in c.questions
+            positive = c.expect in ('compatible', 'conditional')
+            if positive:
+                if c.control is not None:
+                    raise ValueError('Unexpected positive dependency')
+            else:
+                control = by_id.get(c.control) if c.control else None
+                if (
+                    not control
+                    or control.expect not in ('compatible', 'conditional')
+                    or control.source != c.source
+                    or set(control.questions) != set(c.questions)
+                ):
+                    raise ValueError('An exclusion needs its positive control')
+            for q in c.questions:
+                if q not in index or index[q]['key'] != c.source or (q, positive) in owners:
+                    raise ValueError('Missing, repeated or crossed question')
+                owners.add((q, positive))
+        links = {q for q, _ in owners}
+        for uid, duty in self.audit.items():
+            if uid not in index or index[uid]['key'] != duty.source or uid in by_id:
+                raise ValueError('Unknown or crossed obligation')
+            if duty.depends != index[uid].get('depends', []) or any(
+                k not in self.audit or self.audit[k].source != duty.source for k in duty.depends
             ):
-                raise ValueError('Missing or crossed question')
-            ids.add(c.id)
-            witnesses.add((c.source, c.witness))
-            links.update(c.questions)
-        if links.intersection(self.context) or links.union(self.context) != set(index):
+                raise ValueError('A review dependency is missing or crossed')
+        tuple(TopologicalSorter({k: a.depends for k, a in self.audit.items()}).static_order())
+        material = links.union(self.audit)
+        if material.intersection(self.context) or material.union(self.context) != set(index):
             raise ValueError('Every question must map to behavior or have one reviewed context disposition')
         if {c.source for c in self.checks} != {q['key'] for q in index.values()}:
             raise ValueError('A source has no material checks')
 
 
 class Registration(_Record):
-    version: Literal['judgment-plan-v1']
+    version: Literal['judgment-plan-v2']
     campaign: Digest
     references: Digest
     requests: Digest
@@ -65,42 +96,129 @@ class Registration(_Record):
     graph: Rubric
 
 
+class Evidence(_Record):
+    """Locate the original observation in the reviewed artifact for this delivery."""
+
+    receipt: Digest
+    layer: Layer
+    location: Label
+
+
+class Finding(_Record):
+    status: Literal['supported', 'contradicted', 'unresolved']
+    detail: Label
+
+
 class Review(_Record):
     receipts: dict[Label, Digest]
     reviewer: Label
     observations: Observations
     extras_checked: list[Label]
+    findings: dict[Label, Finding] = Field(default_factory=dict)
+    evidence: dict[Label, Evidence]
+
+    def verify(self, book: Rubric, layer: Layer, receipts: dict[str, str]) -> None:
+        actual = self.observations
+        if (
+            self.receipts != receipts
+            or set(actual.delivered) != set(receipts)
+            or len(actual.delivered) != len(receipts)
+        ):
+            raise ValueError('Review and first delivery receipts differ')
+        checked = set(self.extras_checked)
+        if len(checked) != len(self.extras_checked) or not checked <= receipts.keys():
+            raise ValueError('Invalid extras review')
+        wanted = {c.id: c.source for c in book.checks if c.source in receipts}
+        duties = {k: a.source for k, a in book.audit.items() if a.source in receipts}
+        if self.findings.keys() != duties.keys() or actual.layer != layer:
+            raise ValueError('Incomplete audit or wrong layer')
+        if len(wanted) != len(actual.observations) or wanted != {o.id: o.source for o in actual.observations}:
+            raise ValueError('Missing or crossed observations')
+        claimed = wanted | duties
+        reserved = {c.id for c in book.checks}.union(book.audit)
+        for extra in actual.extras:
+            if extra.id in reserved or extra.id in claimed or extra.source not in receipts:
+                raise ValueError('Unknown or duplicated extra')
+            claimed[extra.id] = extra.source
+        if self.evidence.keys() != claimed.keys():
+            raise ValueError('Each reviewed item needs its own evidence')
+        for uid, source in claimed.items():
+            proof = self.evidence[uid]
+            if proof.receipt != receipts[source] or proof.layer != layer:
+                raise ValueError('Evidence belongs to a different layer or receipt')
+        scored = (*actual.observations, *actual.extras)
+        if len({(o.source, self.evidence[o.id].location.strip()) for o in scored}) != len(scored):
+            raise ValueError('Each scored observation needs a distinct witness')
+        for uid, finding in self.findings.items():
+            if finding.detail.strip() in {uid, finding.status} or not any(c.isalnum() for c in finding.detail):
+                raise ValueError('Each finding must explain its evidence or what remains unresolved')
+        for item in actual.observations:
+            if (
+                not item.detail
+                or item.detail.strip() in {item.proof, item.status}
+                or not any(c.isalnum() for c in item.detail)
+            ):
+                raise ValueError('Each observation must locate a result or explain an unresolved proof')
+
+
+def _audit(book: Rubric, review: Review, eligible: set[str]) -> Report:
+    duties = {k: a for k, a in book.audit.items() if a.source in eligible}
+    findings = {k: f for k, f in review.findings.items() if k in duties}
+    supported: set[str] = set()
+    dependent = []
+    for key in TopologicalSorter({k: a.depends for k, a in duties.items()}).static_order():
+        if key in findings and findings[key].status == 'supported':
+            if supported.issuperset(duties[key].depends):
+                supported.add(key)
+            else:
+                dependent.append(key)
+    return {
+        'supported': sorted(supported),
+        'contradicted': sorted(k for k, f in findings.items() if f.status == 'contradicted'),
+        'unresolved': sorted(k for k, f in findings.items() if f.status == 'unresolved'),
+        'undelivered': sorted(duties.keys() - findings.keys()),
+        'dependent': sorted(dependent),
+        'incomplete_sources': sorted({duties[k].source for k in duties.keys() - supported}),
+    }
 
 
 def score(book: Rubric, layer: Layer, subjects: list[str], receipts: dict[str, str], packet: Report) -> Report:
-    """Check identity against the entire arm before narrowing to a comparison cohort."""
+    """Grade paired cases. A card also needs every separate source obligation and extras review."""
     review = Review.model_validate(packet)
+    review.verify(book, layer, receipts)
     actual = review.observations
-    if review.receipts != receipts or set(actual.delivered) != set(receipts):
-        raise ValueError('Review and first delivery receipts differ')
-    checked = set(review.extras_checked)
-    if len(checked) != len(review.extras_checked) or not checked <= receipts.keys():
-        raise ValueError('Invalid extras review')
-    if any(
-        not item.detail or not item.detail.strip() or item.detail.strip() == item.proof for item in actual.observations
-    ):
-        raise ValueError('Each observation must identify supporting evidence or explain the unresolved proof')
-
     eligible = set(subjects)
+    checks = {c.id: c for c in book.checks}
+    roster = {c.source for c in book.checks}
+    if not receipts.keys() <= roster or not eligible <= roster:
+        raise ValueError('Unexpected source')
     reference = {
         'version': 'expectations-v1',
         'layer': layer,
         'subjects': subjects,
-        'checks': [c.model_dump(exclude={'questions', 'test'}) for c in book.checks if c.source in eligible],
+        'checks': [
+            c.model_dump(include={'id', 'source', 'expect', 'witness'}) for c in book.checks if c.source in eligible
+        ],
     }
     data = actual.model_dump()
     data['delivered'] = [s for s in actual.delivered if s in eligible]
     for name in ['observations', 'extras']:
         data[name] = [item for item in data[name] if item['source'] in eligible]
+    # Never turn a broken positive into a passing exclusion. Keep a witnessed
+    # false positive as an error even if its companion control failed.
+    healthy = {o.id for o in actual.observations if o.status == checks[o.id].expect and o.proof == checks[o.id].witness}
+    withheld = []
+    for item in data['observations']:
+        check = checks[item['id']]
+        if check.control and check.control not in healthy and item['status'] == check.expect:
+            withheld.append(check.id)
+            item['status'] = 'unknown'
     result = grade(reference, data)
-    unchecked = set(data['delivered']) - checked
+    result['withheld_exclusions'] = sorted(withheld)
+    result['audit'] = _audit(book, review, eligible)
+    unchecked = set(data['delivered']) - set(review.extras_checked)
     result['unchecked_extras'] = sorted(unchecked)
-    result['complete'] = sorted(set(result['complete']) - unchecked)
+    result['complete'] = sorted(set(result['complete']) - unchecked - set(result['audit']['incomplete_sources']))
     result['reviewer'] = review.reviewer
     return result
 
@@ -158,7 +276,7 @@ def deliveries(root: Path, work: Path, panel: Panel, config: Protocol) -> dict[s
 
 
 class _Judgments(_Record):
-    version: Literal['judgments-v1']
+    version: Literal['judgments-v2']
     registration: Digest
     extraction: dict[Label, Review]
     graph: dict[Label, Review]
@@ -198,6 +316,26 @@ def judge_campaign(
                 for name, values in ledger.items()
             }
             changes = {f'{a}/{b}': compare(arms[a], arms[b]) for a, b in comparisons}
+            for a, b in comparisons:
+                delta = changes[f'{a}/{b}']
+                current_layer = getattr(packets, layer)
+                first, second = current_layer[a], current_layer[b]
+                delta['changed_locations'] = sorted(
+                    k
+                    for k in arms[a]['proofs'].keys() & arms[b]['proofs'].keys()
+                    if first.evidence[k].location != second.evidence[k].location
+                )
+                earlier = set(arms[a]['audit']['supported'])
+                later = set(arms[b]['audit']['supported'])
+                paired = set(delta['paired_sources'])
+                delta['changed_audit_evidence'] = sorted(
+                    k
+                    for k in earlier & later
+                    if first.findings[k].detail != second.findings[k].detail
+                    or first.evidence[k].location != second.evidence[k].location
+                )
+                delta['audit_lost'] = sorted(k for k in earlier - later if rubric.audit[k].source in paired)
+                delta['audit_recovered'] = sorted(k for k in later - earlier if rubric.audit[k].source in paired)
             checked[cohort] = {'reports': arms, 'changes': changes}
         report[layer] = checked
     return report

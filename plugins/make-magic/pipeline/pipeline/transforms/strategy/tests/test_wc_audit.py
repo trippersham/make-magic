@@ -154,6 +154,10 @@ def test_judgment_binds_both_repeats_per_arm_and_refuses_reused_evidence(tmp_pat
         ]
         return {
             'receipts': ledger[name],
+            'evidence': {
+                o['id']: {'receipt': ledger[name][o['source']], 'layer': layer, 'location': 'probe/' + o['id']}
+                for o in observations
+            },
             'reviewer': 'reviewer',
             'extras_checked': list(inputs),
             'observations': {
@@ -166,7 +170,7 @@ def test_judgment_binds_both_repeats_per_arm_and_refuses_reused_evidence(tmp_pat
         }
 
     packets = {
-        'version': 'judgments-v1',
+        'version': 'judgments-v2',
         'registration': pin,
         **{layer: {name: review(layer, name) for name in ledger} for layer in ('extraction', 'graph')},
     }
