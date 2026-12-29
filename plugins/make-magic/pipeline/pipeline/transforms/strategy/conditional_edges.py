@@ -677,7 +677,7 @@ def _qualifies(
         if path.targeting:
             facts.update(path.targeting.facts(source))
             legal = (
-                legal_target(rules, path.targeting, path.source, objects[source], subject, key, token)
+                legal_target(rules, path.targeting, path.source, objects[source], subject, key, token, zone=out.origin)
                 if rules
                 else None
             )
@@ -767,7 +767,11 @@ def _qualifies(
         if path.targeting and path.targeting.opposing_source:
             producer_facts = {
                 **facts,
-                **{k: relative(facts[k], True) for k in ('actor', 'targeting_controller', 'object_controller')},
+                **{
+                    k: relative(facts[k], True)
+                    for k in ('actor', 'targeting_controller', 'object_controller')
+                    if facts[k] is not None
+                },
             }
             if 'object_owner' in facts:
                 producer_facts['object_owner'] = relative(facts['object_owner'], True)
@@ -1345,6 +1349,18 @@ class CompiledGraph:
         if not any(edge is a for a in self.abilities):
             raise ValueError('Combat listener must belong to this graph')
         return combat_triggers(edge, observations)
+
+    def requires(self, result: Ability) -> tuple[RequiredEvent | Ability | None, ...]:
+        """Present Event prerequisites and exact result dependencies as requires edges.
+
+        A RequiredEvent accepts a qualifying occurrence within its own window.
+        An Ability names the specific operation whose success is required. None
+        marks a missing supplier. This is a view of the existing dependencies,
+        not evidence of success. Traversal checks their witnesses.
+        """
+        if not any(result is edge for edge in self.abilities):
+            raise ValueError('A requirement must belong to this graph')
+        return (*result.requires, *self.dependency_roles(result).get('after', ()))
 
     def dependency_roles(self, result: Ability) -> dict[str, tuple[Ability | None, ...]]:
         """Each required role accepts any one of its suppliers. None marks an unresolved reference."""
@@ -2601,7 +2617,7 @@ def _candidates(
             for event in relevant:
                 for target, need in consumers[event]:
                     path = Path(source, target, event, subject.get('name', ''), pos, out, need, support, linked=linked)
-                    if event == 'became-target' and out.origin == 'graveyard':
+                    if event == 'became-target' and out.origin == 'graveyard' and source.property_name != 'enchant':
                         if pos != source.position and need.origin == 'graveyard':
                             yield path, subject
                     elif event == 'became-target':

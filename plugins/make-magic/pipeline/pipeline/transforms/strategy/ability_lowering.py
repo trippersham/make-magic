@@ -169,7 +169,16 @@ def _creation(
         template = rule
     else:
         if value.definition not in custom:
-            raise ValueError('Missing or incomplete custom token definition')
+            raise RuleViolation(
+                'Missing or incomplete custom token definition',
+                code='token-definition',
+                expected=(
+                    'Use a unique token definition with the matching name, verified '
+                    'characteristics and supported quoted abilities. Check the referenced token '
+                    'first.'
+                ),
+                observed=f'definition={value.definition!r}, admitted definitions={sorted(custom)!r}',
+            )
         fields, extra['token_card'] = custom[value.definition]
         template = extra['token_card']
     characteristics = {
@@ -239,8 +248,13 @@ def _search(value: ev.SearchResult, scope: Scope, link: PlayerLink | None, text:
             raise ValueError('Search needs a known controller of the selected permanent')
     else:
         actor = scope.single(value.subject, {'player'})
-        if value.library_owner and scope.single(value.library_owner, {'player'}).fields != actor.fields:
-            raise ValueError('Separate library owner requires its own assignment')
+        if value.library_owner:
+            owner = scope.single(value.library_owner, {'player'})
+            # Only a direct selector carries an explicit empty guard list.
+            if owner.fields != actor.fields and not (
+                p.is_unguarded_you(value.subject) and p.is_unguarded_you(value.library_owner)
+            ):
+                raise ValueError('Separate library owner requires its own assignment')
     if not value.found:
         return actor.fields.copy()
     if actor.fields.get('guards') or actor.fields['actor'] == 'either':
@@ -738,7 +752,20 @@ def lower(
                 or obj.controller not in (None, definition.controller)
                 or obj.guards
             ):
-                raise ValueError('Unsupported restriction on a token selection')
+                raise RuleViolation(
+                    'Unsupported restriction on a token selection',
+                    code='token-selection',
+                    expected=(
+                        'For a shared token selection rule use its direct token subject at the '
+                        'objects snapshot. The rule supplies its eligibility. Preserve additional '
+                        'restrictions as gaps if needed.'
+                    ),
+                    observed=(
+                        f'rule={value.rule!r}, subject={obj.model_dump(by_alias=True)}, quantity={value.quantity!r}, '
+                        f'definition={value.definition!r}, result_id={value.result_id!r}, '
+                        f'tapped={value.tapped!r}, guards={len(value.guards)}'
+                    ),
+                )
             return Effect(rule=value.rule, output=None, **extra), ()
         fields = _creation(value, custom, extra, player_link)
     elif (
@@ -930,6 +957,9 @@ def lower(
                 ):
                     raise ValueError('An exit into exile needs a printed exile instruction')
             fields.update(origin='graveyard', destination=value.destination)
+            if isinstance(value, ev.ControlledReturnToPlay):
+                # A graveyard card has no controller. The entry has its own declared actor.
+                fields['actor'] = value.entry_controller
             extra['tapped'] = value.tapped
         if isinstance(value, ev.AttackingEntryResult):
             scope.attack_destination(value.attacking, 'creature-attacks')

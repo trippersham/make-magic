@@ -16,25 +16,32 @@ from pipeline.transforms.strategy.ability_resolution import Scope, Supply
 from pipeline.transforms.strategy.attachment_roles import attached_role
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.source_citations import cites_only
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_compiler import Receipt
     from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey
 
 
+def _upkeep_error(field: str, expected: str, observed: object) -> RuleViolation:
+    """Locate the operand within the one declared schedule, before its route has a receipt."""
+    return RuleViolation(
+        f'Invalid delayed draw {field}',
+        code='delayed-draw',
+        suffix=f'/{field}',
+        expected=expected,
+        observed=str(observed),
+    )
+
+
 def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: str) -> bool:
-    """Corroborate a next-turn window on a separate command or a trailing clause."""
+    """A failed next-upkeep draw cannot be repaired with a reflexive object witness."""
     from pipeline.transforms.strategy.payment_selectors import cards_match
 
-    timing = "at the beginning of the next turn's upkeep"
+    if not action.created_by or trigger.match.event != 'upkeep-begins' or trigger.same_as:
+        return False
     if (
-        not action.created_by
-        or action.triggers != [trigger]
-        or trigger.same_as
-        or trigger.role
-        or trigger.match.as_endpoint() != Endpoint(event='upkeep-begins', subject='player', actor='either', fragment='')
-        or not action.source_clause
-        or action.conditions != [timing]
+        action.triggers != [trigger]
         or action.targets
         or action.requires
         or action.payments
@@ -44,60 +51,92 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
     ):
         return False
     result = action.effects[0]
+    if not isinstance(result, ev.CountedResult) or result.event != 'draw-a-card':
+        return False
+
+    if trigger.role:
+        raise _upkeep_error('triggers/0/role', 'Use null for the upkeep trigger role.', trigger.role)
+    match = Endpoint(event='upkeep-begins', subject='player', actor='either', fragment='')
+    if trigger.match.as_endpoint() != match:
+        raise _upkeep_error('triggers/0/match', 'Match the upkeep of either player.', trigger.match.model_dump())
+    timing = "at the beginning of the next turn's upkeep"
     clause = action.source_clause
     suffix = f' {timing}.'
-    if (
-        not isinstance(result, ev.CountedResult)
-        or result.event != 'draw-a-card'
-        or result.line not in (None, action.line)
-        or result.guards
-        or result.after
-        or result.payment
-        or result.check
-        or result.mode
-        or result.requires
-        or not clause.endswith(suffix)
-    ):
+    if not clause or not clause.endswith(suffix):
+        raise _upkeep_error('source_clause', f'Cite the whole command ending in {suffix!r}.', clause)
+    if not cites_only(action.conditions, clause, timing):
+        raise _upkeep_error('conditions', f'Cite the schedule as {[timing]!r}.', action.conditions)
+    if result.line not in (None, action.line):
+        raise _upkeep_error('effects/0/line', f'Use null or the schedule line {action.line}.', result.line)
+    if result.after:
+        raise _upkeep_error(
+            'effects/0/after',
+            'Use created_by for the creating spell. An after link requires a successful result in this same action.',
+            [link.model_dump(by_alias=True) for link in result.after],
+        )
+    if result.guards or result.payment or result.check or result.mode or result.requires:
         return False
-    if isinstance(result.subject, p.Ref):
-        if (
-            result.subject.via != 'controller-before-move'
-            or result.subject.role not in (None, 'subject')
-            or not isinstance(result.subject.origin, str)
-            or action.occurrence != 2
-            or text.partition('. ')[2] != clause
-            or '"' in text
-        ):
-            return False
-        prefix = 'Its controller '
-        verb = 'draws '
+
+    # The cited command identifies the recipient even when the submitted selector is wrong.
+    if clause.startswith('Its controller ') and text.partition('. ')[2] == clause and '"' not in text:
+        prefix, verb, occurrence = 'Its controller ', 'draws ', 2
+        subject = result.subject
+        if not isinstance(subject, p.Ref):
+            field = 'subject'
+        elif subject.via != 'controller-before-move':
+            field = 'subject/via'
+        elif subject.role not in (None, 'subject'):
+            field = 'subject/role'
+        elif not isinstance(subject.origin, str):
+            field = 'subject/from'
+        else:
+            field = None
+        if field:
+            raise _upkeep_error(
+                f'effects/0/{field}',
+                'Set subject.from to the single spell target of the creating spell, role to null or '
+                'subject and via to controller-before-move.',
+                f'created_by.from={action.created_by.origin!r}, subject={subject.model_dump(by_alias=True)!r}',
+            )
+    elif clause.startswith('You ') and text == clause:
+        prefix, verb, occurrence = 'You ', 'draw ', 1
+        if not p.is_unguarded_you(result.subject):
+            raise _upkeep_error(
+                'effects/0/subject',
+                'Use the caster of the creating spell as the draw recipient (player=you, guards=[]).',
+                result.subject.model_dump(by_alias=True),
+            )
     else:
-        if (
-            result.subject != p.Player(kind='player', player='you', guards=[])
-            or action.occurrence != 1
-            or text != clause
-        ):
-            return False
-        prefix = 'You '
-        verb = 'draw '
+        raise _upkeep_error('source_clause', f'Cite the separate or trailing draw command in {text!r}.', clause)
+    if action.occurrence != occurrence:
+        raise _upkeep_error('occurrence', f'Use occurrence {occurrence} for {clause!r}.', action.occurrence)
     command = clause.removesuffix(suffix).removeprefix(prefix)
-    if result.optional is True:
+    if command.startswith('may draw '):
         verb = 'may draw '
+        if result.optional is not True:
+            raise _upkeep_error('effects/0/optional', f'Use true for {command!r}.', result.optional)
         # The offer may retain the exact timing already verified on the action.
         if result.conditions not in ([command], [command + suffix]):
-            return False
-    elif result.optional or result.conditions:
-        return False
+            raise _upkeep_error(
+                'effects/0/conditions', f'Cite {command!r} with or without the schedule.', result.conditions
+            )
+    elif result.optional:
+        raise _upkeep_error('effects/0/optional', f'No offer appears in {command!r}.', result.optional)
+    elif result.conditions:
+        raise _upkeep_error('effects/0/conditions', f'No offer appears in {command!r}.', result.conditions)
     amount = result.quantity
     if isinstance(amount, p.BoundedCount) and amount.kind == 'up-to':
         verb += 'up to '
         amount = amount.amount
-    return (
-        clause.startswith(prefix)
-        and command.startswith(verb)
-        and isinstance(amount, int)
-        and cards_match(command.removeprefix(verb), amount, '')
-    )
+    if (
+        not command.startswith(verb)
+        or not isinstance(amount, int)
+        or not cards_match(command.removeprefix(verb), amount, '')
+    ):
+        raise _upkeep_error(
+            'effects/0/quantity', f'Match the count and any up-to bound in {command!r}.', result.quantity
+        )
+    return True
 
 
 def return_schedule(action: ac.TriggeredAbility) -> str | None:
@@ -108,7 +147,8 @@ def return_schedule(action: ac.TriggeredAbility) -> str | None:
         or action.created_by.via
         or action.created_by.role not in (None, 'action')
         or action.triggers != [ac.Step(step='end-step', player='either')]
-        or action.conditions != [timing]
+        or not action.source_clause
+        or not cites_only(action.conditions, action.source_clause, timing)
         or action.targets
         or len(action.effects) != 1
     ):
@@ -129,7 +169,7 @@ def return_schedule(action: ac.TriggeredAbility) -> str | None:
         ('that card', "under its owner's control"),
         ('the exiled cards', "under their owners' control"),
     ):
-        if entry.conditions == [owner] and action.source_clause == (
+        if cites_only(entry.conditions, action.source_clause, owner) and action.source_clause == (
             f'Return {subject} to the battlefield {tapped}{owner} {timing}.'
         ):
             return timing
@@ -213,6 +253,16 @@ def resolve_trigger(
     ref = entry.same_as
     if not ref:
         if creator:
+            # An unrecognized schedule cannot be made reflexive. Keep this alternative
+            # unavailable without asking a repair to discard another result or restriction.
+            if entry.match.event == 'upkeep-begins':
+                raise RuleViolation(
+                    'Unsupported delayed upkeep schedule',
+                    code='delayed-upkeep-unsupported',
+                    expected='Keep all printed results and restrictions. This route supports a single scheduled draw.',
+                    observed=f'created_by.from={creator.origin!r}, match.event={entry.match.event!r}, '
+                    f'effects={len(action.effects)}',
+                )
             results = [
                 (effect.result_id, getattr(effect, 'event', None), effect.line or owner.line)
                 for owner in declaration.abilities[:index]

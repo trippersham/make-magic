@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy import regulations
     from pipeline.transforms.strategy.casting_costs import SelectedCost
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
-    from pipeline.transforms.strategy.event_evidence import Ability, CastPaymentTotal, Observation
+    from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, CastPaymentTotal, Observation
     from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member
 
 EVENTS: dict[str, str] = {}
@@ -39,7 +39,7 @@ def _linked(edge: Ability, abilities: Sequence[Ability]) -> tuple[Ability, Abili
     """Bind one quality and a whole reveal to the same named search. Leave independent effects alone."""
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy import ability_events as ev
-    from pipeline.transforms.strategy.ability_participants import Player, Ref
+    from pipeline.transforms.strategy.ability_participants import Ref, is_unguarded_you
 
     spells = [
         e
@@ -63,9 +63,8 @@ def _linked(edge: Ability, abilities: Sequence[Ability]) -> tuple[Ability, Abili
         and result.found.zone == 'library'
         and result.found.token is False
         and result.found.destination in (None, 'hand')
-        and isinstance(result.subject, Player)
-        and result.subject.player == 'you'
-        and result.library_owner == result.subject
+        and is_unguarded_you(result.subject)
+        and is_unguarded_you(result.library_owner)
     ):
         return None
     uses = [e for e in spells if e.declaration is search.declaration and e.from_results == (search.branch,)]
@@ -82,9 +81,6 @@ def _linked(edge: Ability, abilities: Sequence[Ability]) -> tuple[Ability, Abili
         and isinstance(move.printed_result, ev.ObjectResult)
         and move.printed_result.event == 'card-put-into-hand'
         and move.printed_result.subject == shown.subject
-        and not move.conditions
-        and len(search.conditions) <= 1
-        and len(reveal.conditions) <= 1
     ):
         return None
     for e in (search, reveal, move):
@@ -93,13 +89,16 @@ def _linked(edge: Ability, abilities: Sequence[Ability]) -> tuple[Ability, Abili
     return search, reveal, move
 
 
-def qualify(edge: Ability, abilities: Sequence[Ability], lines: list[str]) -> bool:
-    """Check literal coverage, never interpret the contents of a bracket (CR 702.148b)."""
+def qualify(edge: Ability, abilities: Sequence[Ability], lines: list[str]) -> tuple[AbilityKey, ...]:
+    """Bind each printed bracket once. Its prose cannot change later eligibility (CR 702.148b)."""
     import re
 
     linked = _linked(edge, abilities)
     if not linked or edge.occurrence != 1:
-        return False
+        return ()
+    search, reveal, move = linked
+    if move.conditions or len(search.conditions) > 1 or len(reveal.conditions) > 1:
+        return ()
     face = lines[edge.line - 1].rpartition(' | ')[0]
     spans = []
     for n, text in enumerate(lines, 1):
@@ -108,9 +107,11 @@ def qualify(edge: Ability, abilities: Sequence[Ability], lines: list[str]) -> bo
             continue
         brackets = re.findall(r'\[[^\[\]]+\]', body)
         if body.count('[') != len(brackets) or body.count(']') != len(brackets):
-            return False
+            return ()
         spans.extend((n, bracket) for bracket in brackets)
-    return bool(spans) and spans == [(e.line, citation) for e in linked[:2] for citation in e.conditions]
+    if spans != [(e.line, citation) for e in (search, reveal) for citation in e.conditions]:
+        return ()
+    return tuple(e.key for e in (search, reveal) if e.conditions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,8 +238,8 @@ class Cleave:
             tests.append(payment_permission(graph, self.search, pending, graph.modifiers, extras)[0])
 
         # CR 701.23b,d,e. Remove only what the same election covers.
-        unrestricted = elected and bool(self.search.conditions)
-        omit_reveal = elected and bool(self.reveal.conditions)
+        unrestricted = elected and self.search.key in self.edge.bracketed
+        omit_reveal = elected and self.reveal.key in self.edge.bracketed
         found = result.found.model_copy(
             update={'controller': None, 'fragment': '' if unrestricted else result.found.fragment}
         )
@@ -278,5 +279,10 @@ def bound(graph: CompiledGraph, action: regulations.Cast | None = None) -> Itera
             continue
         if not any(e.object_id == edge.object_id and p.event == 'spell-cast' for e, p in graph.native):
             continue
-        if links := _linked(edge, graph.abilities):
-            yield Cleave(edge, *links, graph._cards[edge.position].get('mana_cost'))
+        links = _linked(edge, graph.abilities)
+        if not links or not edge.bracketed:
+            continue
+        search, reveal, _ = links
+        if edge.bracketed != tuple(e.key for e in (search, reveal) if e.key in edge.bracketed):
+            continue
+        yield Cleave(edge, *links, graph._cards[edge.position].get('mana_cost'))

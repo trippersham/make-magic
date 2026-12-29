@@ -160,7 +160,73 @@ class Trigger(
 ):
     """Choose a role supplied by the incoming Event. A later result can have different roles."""
 
-    model_config = ConfigDict(frozen=True, strict=True)
+    model_config = ConfigDict(
+        frozen=True,
+        strict=True,
+        json_schema_extra={
+            'examples': [
+                {
+                    'match': {
+                        'event': 'permanent-enters-battlefield',
+                        'subject': 'self',
+                        'actor': 'you',
+                        'fragment': '',
+                        'origin': None,
+                        'token': None,
+                        'snapshot': 'objects',
+                        'guards': [],
+                        'ordinal': None,
+                    },
+                    'role': None,
+                    'same_as': None,
+                },
+                {
+                    'match': {
+                        'event': 'became-target',
+                        'subject': 'any',
+                        'actor': 'opponent',
+                        'fragment': '',
+                        'origin': 'battlefield',
+                        'token': None,
+                        'snapshot': 'objects',
+                        'guards': [
+                            {
+                                'slot': 'object',
+                                'fragment': '',
+                                'snapshot': 'objects',
+                                'condition': 'event.object_controller == "you"',
+                            }
+                        ],
+                        'ordinal': None,
+                    },
+                    'role': 'target',
+                    'same_as': None,
+                },
+                {
+                    'match': {
+                        'event': 'spell-cast',
+                        'subject': 'any',
+                        'actor': 'either',
+                        'fragment': '',
+                        'origin': 'hand',
+                        'token': None,
+                        'snapshot': 'objects',
+                        'guards': [
+                            {
+                                'slot': 'object',
+                                'fragment': '',
+                                'snapshot': 'objects',
+                                'condition': 'event.object_owner == event.actor',
+                            }
+                        ],
+                        'ordinal': None,
+                    },
+                    'role': None,
+                    'same_as': None,
+                },
+            ]
+        },
+    )
 
     @property
     def match(self) -> Endpoint:

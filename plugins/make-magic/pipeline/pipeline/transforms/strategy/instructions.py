@@ -460,7 +460,8 @@ class Action(_Input):
         # A legacy targeting trigger can leave the restriction on the
         # targeting action in prose. Gate its payments as well as its results.
         unspecified = bool(
-            self.trigger
+            isinstance(self, Instruction)
+            and self.trigger
             and self.trigger.event == 'became-target'
             and not keyword_rule
             and not any('targeting_kind' in g.requirements for g in self.trigger.guards)

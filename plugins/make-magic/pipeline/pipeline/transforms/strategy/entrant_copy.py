@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.combat_events import _identity
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.participant_assignments import Member
+from pipeline.transforms.strategy.source_citations import cites_only
 from pipeline.transforms.strategy.typed_guards import _citation
 
 if TYPE_CHECKING:
@@ -29,7 +30,7 @@ def _subject(value: object, name: str) -> bool:
     return isinstance(value, p.Ref) and value.origin == name and value.role in (None, 'subject') and not value.via
 
 
-def lower_entrant(a: ac.Ability, value: ev.TokenResult, extra: dict) -> Effect:
+def lower_entrant(a: ac.Ability, value: ev.TokenResult, extra: dict, text: str) -> Effect:
     """Keep the paid trigger reference distinct from a fixed token definition."""
     if (
         not isinstance(a, ac.TriggeredAbility)
@@ -55,7 +56,7 @@ def lower_entrant(a: ac.Ability, value: ev.TokenResult, extra: dict) -> Effect:
         or value.after
         or value.check
         or value.requires
-        or value.conditions != ['If you do']
+        or (value.conditions and not cites_only(value.conditions, text, 'If you do'))
     ):
         raise ValueError('Expected a single paid copy of the entering permanent')
     entry = a.triggers[0].match
@@ -80,12 +81,13 @@ def lower_entrant(a: ac.Ability, value: ev.TokenResult, extra: dict) -> Effect:
     )
 
 
-def exile_schedule(a: ac.TriggeredAbility) -> str | None:
+def exile_schedule(a: ac.TriggeredAbility, text: str) -> str | None:
     timing = 'at the beginning of the next end step'
     if (
         a.created_by
+        and a.source_clause is not None
         and a.source_clause == f'Exile it {timing}.'
-        and a.conditions == ['If you do', timing]
+        and (cites_only(a.conditions, a.source_clause, timing) or cites_only(a.conditions, text, 'If you do', timing))
         and a.triggers == [ac.Step(step='end-step', player='either')]
         and len(a.effects) == 1
         and isinstance(a.effects[0], ev.ObjectResult)
@@ -106,9 +108,9 @@ def exile_schedule(a: ac.TriggeredAbility) -> str | None:
     return None
 
 
-def exile_creator(a: ac.TriggeredAbility, edges: list[Ability]) -> str | None:
+def exile_creator(a: ac.TriggeredAbility, edges: list[Ability], text: str) -> str | None:
     """The subject and creating action must identify the same earlier branch."""
-    if not a.created_by or not exile_schedule(a):
+    if not a.created_by or not exile_schedule(a, text):
         return None
     result = a.effects[0]
     assert isinstance(result, ev.ObjectResult)

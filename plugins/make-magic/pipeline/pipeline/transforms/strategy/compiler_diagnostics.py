@@ -10,7 +10,15 @@ from typing import Literal
 
 # The declaration may be valid even when a single edge cannot represent the joint check.
 # Retain the diagnostic and avoid asking the author to discard that restriction.
-GRAPH_LIMITATIONS = frozenset({'joint-assignment-required', 'joint-result-unsupported', 'copy-template-unsupported'})
+GRAPH_LIMITATIONS = frozenset(
+    {
+        'joint-assignment-required',
+        'joint-result-unsupported',
+        'copy-template-unsupported',
+        'delayed-upkeep-unsupported',
+        'granted-result-unsupported',
+    }
+)
 
 
 class AuthorOmission(ValueError):
@@ -18,13 +26,14 @@ class AuthorOmission(ValueError):
 
 
 class RuleViolation(ValueError):
-    """Attach the failed predicate without changing existing rejection semantics."""
+    """Attach the failed predicate and an optional JSON pointer suffix within the checked declaration."""
 
-    def __init__(self, reason: str, *, code: str, expected: str, observed: str) -> None:
+    def __init__(self, reason: str, *, code: str, expected: str, observed: str, suffix: str = '') -> None:
         super().__init__(reason)
         self.code = code
         self.expected = expected
         self.observed = observed
+        self.suffix = suffix
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,4 +66,6 @@ def describe(
         violation = error if isinstance(error, RuleViolation) else error.__cause__
         if isinstance(violation, RuleViolation):
             code, expected, observed = violation.code, violation.expected, violation.observed
+            if pointer is not None:
+                pointer += violation.suffix
     return Diagnostic(code, line, pointer, reason, expected, observed)

@@ -38,6 +38,8 @@ def test_mixed_self_exclusion_keeps_the_independent_prevention_only(monkeypatch)
         ('selection-self-exclusion', '/abilities/1/targets/0'),
         ('reference-unavailable', '/abilities/1/effects/0'),
     ]
+    assert 'event.object != event.source' in result.diagnostics[0].expected
+    assert 'arm alone' in result.diagnostics[0].expected
     assert len(deck((source, doc)).modifiers) == 1
     assert not any(e.output and e.output.event == 'damage-dealt' for e in result.abilities)
 

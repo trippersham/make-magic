@@ -26,6 +26,7 @@ from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, FACE_DOWN_ENTRIES, RESULT_ZONE, Endpoint
 from pipeline.transforms.strategy.cel_predicates import compare_values
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.source_citations import citation_body, cites_only
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract as ac
@@ -42,6 +43,7 @@ class ReplacementEvidence:
     source: AbilityKey | None
     group: tuple[AbilityKey, int]
     role: Literal['cause', 'original', 'replacement', 'modifier']
+    duration: Literal['this-turn'] | None = None
 
 
 def _scale(command: str, factor: int) -> bool:
@@ -212,7 +214,15 @@ def _citation(value: ReplacementResult, text: str) -> None:
         if not re.search(r'\benters?(?: the battlefield)? as (?:a )?copy\b', command):
             raise ValueError('Entry copy requires a printed entry-copy replacement')
         if claim.added_ability and claim.added_ability not in clause:
-            raise ValueError('An additional copied ability needs its own printed text')
+            raise RuleViolation(
+                'An additional copied ability needs its own printed text',
+                code='copy-citation',
+                expected=(
+                    'Use the exact printed text in replace.added_ability, not a reference ID. '
+                    'Keep the grant identity on its own link.'
+                ),
+                observed=f'added_ability={claim.added_ability!r}, clause={clause!r}',
+            )
     elif not re.search(r'\binstead\b', command):
         raise ValueError('Replacement requires a printed displacement clause')
     if isinstance(claim, TokenMultiplier):
@@ -340,7 +350,9 @@ def _direct_reference(value: object, name: str) -> bool:
     )
 
 
-def copy_receipts(values: list[tuple[int, ev.Effect]], copies: list[tuple[int, ev.TokenResult]]) -> dict[int, int]:
+def copy_receipts(
+    values: list[tuple[int, ev.Effect]], copies: list[tuple[int, ev.TokenResult]], text: str
+) -> dict[int, int]:
     """Match one later copy relationship to its exact token in this route.
 
     A reference to the holder identifies the original. A token descriptor
@@ -370,7 +382,8 @@ def copy_receipts(values: list[tuple[int, ev.Effect]], copies: list[tuple[int, e
             and not relation.after
             and not relation.requires
             and not relation.guards
-            and set(relation.conditions) <= set(token.conditions)
+            and {citation_body(q, text) for q in relation.conditions}
+            <= {citation_body(q, text) for q in token.conditions}
         ):
             receipts[i] = ordinal
     return receipts
@@ -405,7 +418,9 @@ def copied_source(edge: Ability) -> int | AbilityKey | None:
         if _direct_reference(result.subject, 'self'):
             return edge.holder if edge.holder is not None else edge.position
         if edge.declaration and edge.result_index is not None:
-            linked = copy_receipts(list(enumerate(edge.declaration.effects)), [(edge.result_index, result)])
+            linked = copy_receipts(
+                list(enumerate(edge.declaration.effects)), [(edge.result_index, result)], edge.evidence
+            )
             if edge.result_index in linked:
                 return edge.holder if edge.holder is not None else edge.position
     return None
@@ -528,7 +543,7 @@ def _temporary_prevention(
         or claim.disposition.amount is not None
         or claim.disposition.result
         or value.guards
-        or [*action.conditions, *value.conditions] != ['this turn']
+        or not cites_only([*action.conditions, *value.conditions], text, 'this turn')
     ):
         raise ValueError('Expected an independent prevention instruction for this turn')
 
@@ -649,7 +664,14 @@ def modifier_edge(
         occurrence=action.occurrence,
         conditions=(*action.conditions, *value.conditions),
     )
-    return replace(edge, replacement=ReplacementEvidence(value, pending, None, (edge.key, index), 'modifier'))
+    evidence = ReplacementEvidence(value, pending, None, (edge.key, index), 'modifier')
+    if (
+        not isinstance(action, ac.StaticAbility)
+        and isinstance(claim, ev.PendingReplacement)
+        and isinstance(claim.disposition, ev.Prevent)
+    ):
+        evidence = replace(evidence, duration='this-turn')
+    return replace(edge, replacement=evidence)
 
 
 def coverage_lines(edges: list[Ability], lines: list[str]) -> list[str]:
@@ -850,8 +872,7 @@ def match_modifier(
     verdict = conjunction((amount, zone, entry, _card_witness(bound), bound.check(pending, holder=modifier.object_id)))
     # Supplying a verified temporary modifier asserts its resolution and
     # current window for this proposal alone. Other conditions stay open.
-    temporary = modifier.kind in ('spell', 'triggered') and modifier.conditions == ('this turn',)
-    if modifier.conditions and not temporary and not evidence.declaration.guards:
+    if modifier.conditions and not evidence.duration and not evidence.declaration.guards:
         return conjunction((verdict, None))
     return verdict
 
@@ -1172,6 +1193,10 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         from pipeline.transforms.strategy.participant_assignments import exile_target
 
         checks.append(exile_target(graph, producer, occurrence))
+    if isinstance(result, ev.ControlledReturnToPlay):
+        from pipeline.transforms.strategy.participant_assignments import cast_return_target
+
+        checks.append(cast_return_target(graph, producer, occurrence))
     if producer.keyword_rule in ninjutsu.VARIANTS:
         checks.append(ninjutsu.bound_part(graph, producer, occurrence))
     return bind_selection(graph, producer, occurrence, conjunction(checks))

@@ -9,6 +9,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy import provision_regulation as terms
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.event_evidence import Ability as Edge
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.participant_assignments import Member
@@ -69,7 +70,19 @@ def validate(binding: terms.ExiledCard, ability: Ability, index: int) -> None:
         or exile.subject.via
         or not _after(exile, exile.subject.origin)
     ):
-        raise ValueError('Offer the earlier exile of the found card on this spell')
+        evidence = [(i, getattr(row, 'subject', None), [ref.origin for ref in row.after]) for i, row in earlier]
+        raise RuleViolation(
+            'Offer the earlier exile of the found card on this spell',
+            code='offer-exile',
+            expected=(
+                'The exile selects the search result with role found and requires that search '
+                'action in after. The offer requires the named exile action in after.'
+            ),
+            observed=(
+                f'exile={binding.exiled!r}, offer after={[ref.origin for ref in offer.after]!r}, '
+                f'earlier matching results={evidence!r}'
+            ),
+        )
     before = earlier[0][0]
     selections = [e for e in ability.effects[:before] if e.result_id == exile.subject.origin]
     if (

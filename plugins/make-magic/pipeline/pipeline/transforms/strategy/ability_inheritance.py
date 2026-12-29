@@ -17,6 +17,7 @@ from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, compile_fragment
 from pipeline.transforms.strategy.instructions import InheritedGrantEffect
+from pipeline.transforms.strategy.source_citations import citation_body
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -175,7 +176,7 @@ def check_grant(effect: InheritedGrantEffect, text: str, card: dict | None) -> N
     label = need.endpoint.guards[0].requirements.get('counter_kind')
     recipient = effect.output.fragment.removeprefix('t:') + 's'
     clause = need.clause.casefold()
-    links = [s.casefold() for s in effect.conditions if s != need.clause]
+    links = [citation_body(s.casefold(), text) for s in effect.conditions if s != need.clause]
     if (
         not isinstance(label, str)
         or not label

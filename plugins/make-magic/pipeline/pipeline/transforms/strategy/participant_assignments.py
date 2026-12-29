@@ -331,6 +331,76 @@ def exile_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> b
     return _current_target(graph, edge, pending, evidence, named_participant(slot), member)
 
 
+def cast_return_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
+    """Join a self-cast trigger to the one target it returns under your control."""
+    trigger, result, action = edge.trigger, edge.printed_result, edge.declaration
+    if (
+        not trigger
+        or (trigger.event, trigger.subject, trigger.actor) != ('spell-cast', 'self', 'you')
+        or not isinstance(action, ac.TriggeredAbility)
+        or not isinstance(result, ev.ControlledReturnToPlay)
+        or not isinstance(result.subject, p.Ref)
+        or not isinstance(result.subject.origin, str)
+        or result.subject.via
+        or not edge.single_target
+    ):
+        return True
+    slots = {s.id: s for s in action.targets if s.mode in (None, edge.mode)}
+    slot = slots.get(result.subject.origin)
+    if not slot or not (target := named_participant(slot)).targeting:
+        return True
+
+    incoming = pending.trigger
+    tests = [incoming.check(trigger, holder=edge.object_id) if incoming else None]
+    if incoming:
+        tests.append(incoming.action in (None, edge.source_id))
+        for key in ('cast_id', 'caster'):
+            if pending.facts.get(key) is not None:
+                tests.append(compare_values('eq', pending.facts[key], incoming.facts.get(key)))
+
+    evidence = pending.participants
+    if not evidence or edge.result_index is None:
+        return _all((*tests, None))
+    if evidence.edge is not edge or (set(evidence.assignments) | set(evidence.pools)) - slots.keys():
+        return False
+    # A side can contradict the self-cast without naming an opposing seat.
+    if evidence.actor == 'opponent':
+        return False
+    actor = _identity(evidence.actor)
+    if not actor:
+        return _all((*tests, None))
+    # A concrete selection needs the caster's seat, independently of entry control.
+    if actor != 'you':
+        caster = incoming.facts.get('caster') if incoming else None
+        tests.append(compare_values('eq', actor, _identity(caster)))
+    selected = evidence.assignments.get(target.id)
+    if selected is None:
+        return _all((*tests, None))
+    if len(selected) != 1:
+        return False
+    member = selected[0]
+    identity = _identity(pending.facts.get('object'))
+    if not identity:
+        tests.append(None)
+    assignment = graph.participants(
+        edge,
+        evidence.assignments,
+        pools=evidence.pools,
+        actor=actor,
+        context=pending.context(),
+        uses={(edge.result_index, 'subject'): (identity,)} if identity else None,
+    )
+    tests.append(assignment.possible)
+    # Changing controllers on entry never changes the owner of the chosen card.
+    owner = pending.facts.get('object_owner', pending.facts.get('owner'))
+    if owner in ('you', 'opponent'):
+        tests.append(_side(owner, member.owner, actor))
+    elif owner is not None:
+        tests.append(compare_values('eq', owner, member.owner))
+    tests.append(_current_target(graph, edge, pending, evidence, target, member))
+    return _all(tests)
+
+
 def token_controller(edge: Ability, pending: Observation) -> bool | None:
     """Check the creator and the new token's controller in the same frame of reference."""
     controller = pending.facts.get('object_controller')

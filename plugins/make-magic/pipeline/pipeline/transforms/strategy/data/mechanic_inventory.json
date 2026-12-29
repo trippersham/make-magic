@@ -34,7 +34,7 @@
     {"rule": "701.9", "name": "Discard", "disposition": "event", "via": ["discard"], "limit": "An identified discard payment acts from hand. Multiple cards in one payment do not generate repeated operations."},
     {"rule": "701.10", "name": "Double", "disposition": "partial", "limit": "Double. Requires a typed instruction with its participant and conditions. A mention alone supplies no Event.", "via": ["power-doubled", "counters-doubled", "counter-placed", "mana-doubled", "property:double-damage"]},
     {"rule": "701.11", "name": "Triple", "disposition": "partial", "limit": "Triple. Requires a typed instruction with its participant and conditions. A mention alone supplies no Event.", "via": ["property:triple-damage"]},
-    {"rule": "701.12", "name": "Exchange", "disposition": "unsupported", "limit": "No atomic exchange verifies that both sides can change hands."},
+    {"rule": "701.12", "name": "Exchange", "disposition": "partial", "limit": "Only exchange of control between two distinct targets. Both transfers must be possible.", "via": ["provision.exchange-control"]},
     {"rule": "701.13", "name": "Exile", "disposition": "event", "via": ["card-exiled"], "limit": "Match the identified card and known origin. No tracking through later moves out of exile."},
     {"rule": "701.14", "name": "Fight", "disposition": "partial", "limit": "Fight. Requires a typed instruction with its participant and conditions. A mention alone supplies no Event.", "via": ["creature-fought", "damage-dealt"]},
     {"rule": "701.15", "name": "Goad", "disposition": "partial", "limit": "Goad. Requires a typed instruction with its participant and conditions. A mention alone supplies no Event.", "via": ["creature-goaded"]},

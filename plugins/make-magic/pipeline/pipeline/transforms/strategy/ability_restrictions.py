@@ -14,10 +14,19 @@ from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
+from pipeline.transforms.strategy.source_citations import citation_body
 from pipeline.transforms.strategy.typed_guards import PredicateContext, _citation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+
+
+@dataclass(frozen=True, slots=True)
+class ChapterCrossing:
+    """One lore placement can cross more than one printed chapter."""
+
+    threshold: int
+    kind: Literal['chapter-crossing'] = 'chapter-crossing'
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,9 +239,15 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
             expected=f'Printed action restrictions {[(r.kind, r.clause) for r in expected]}',
             observed=f'Declared action restrictions {[r.model_dump() for r in declared]}',
         )
-    rules: tuple[ev.Restriction | OnceOwnTurn, ...] = (*declared, *limits, *presence)
+    rules: tuple[ev.Restriction | OnceOwnTurn | ChapterCrossing, ...] = (*declared, *limits, *presence)
+    if isinstance(action, ac.TriggeredAbility) and isinstance(edge.printed_result, ev.GrantResult):
+        from pipeline.transforms.strategy.chapter_grants import chapter_line, chapter_threshold
+
+        line = lines[action.line - 1]
+        if edge.printed_result.granted_ability and chapter_line(line):
+            rules += (ChapterCrossing(chapter_threshold(line)),)
     if _paid_offer(action) and (prefix := body.partition(', ')[0]).casefold() == 'once during each of your turns':
-        if prefix not in action.conditions:
+        if not any(citation_body(q, body) == prefix for q in action.conditions):
             raise ValueError('Missing once-per-own-turn offer prefix')
         rules += (OnceOwnTurn(prefix),)
     if result := edge.printed_result:
@@ -285,6 +300,9 @@ class RestrictionFacts:
     cleanup_reached: bool | None = None
     zone_at_trigger: str | None = None
     zone_at_resolution: str | None = None
+    # Optional endpoints of one placement on this holder. No history is reconstructed.
+    lore_before: int | None = None
+    lore_after: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +364,16 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
                         under_limit(_count(uses.count), rule.maximum if isinstance(rule, ev.ActivationLimit) else 1),
                     )
                 )
+        elif isinstance(rule, ChapterCrossing):
+            crossing = conjunction(
+                (
+                    holder,
+                    compare_values('lt', _count(facts.lore_before), rule.threshold),
+                    compare_values('gte', _count(facts.lore_after), rule.threshold),
+                )
+            )
+            trigger = crossing if trigger is None else conjunction((trigger, crossing))
+            checks.append(crossing)
         elif isinstance(rule, ev.SourcePresence):
             now = conjunction((holder, rule.matches(facts.zone_at_trigger)))
             trigger = now if trigger is None else conjunction((trigger, now))

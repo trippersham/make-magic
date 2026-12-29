@@ -102,6 +102,12 @@ def load_inventory(directory: Path = _DATA) -> Inventory:
             valid = row.disposition == status and via == (reference,)
         elif row.rule.startswith('111.'):
             valid = row.disposition == 'unsupported' and not via
+        elif row.rule == '701.12':
+            valid = (
+                row.disposition == 'partial'
+                and via == ('provision.exchange-control',)
+                and '701.12b' in sources['clauses']
+            )
         elif row.disposition == 'characteristic':
             valid = via == (f"keyword:'{row.name.lower()}'",)
         elif row.disposition == 'partial':

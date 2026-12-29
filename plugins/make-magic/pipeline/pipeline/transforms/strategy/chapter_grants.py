@@ -10,6 +10,13 @@ from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.token_rules import Cost
 
+_NUMERALS = ('I', 'II', 'III', 'IV', 'V', 'VI')
+
+
+def chapter_threshold(line: str) -> int:
+    """The chapter symbol fixes the threshold for a lore placement (CR 715.2)."""
+    return _NUMERALS.index(line.rpartition(' | ')[2].partition(' — ')[0]) + 1
+
 
 def chapter_line(line: str) -> bool:
     """A missing grant must not turn its quotation into an intrinsic action."""
@@ -54,12 +61,9 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
     issuer, grant = links[0]
     text = lines[action.line - 1].rpartition(' | ')[2]
     chapter, _, command = text.partition(' — ')
-    # Keep the crossing as cited evidence. Check that any declared
-    # thresholds and any named chapter on the use agree with the header.
     matches_quote = command == f'This Saga gains "{action.source_clause}"'
-    numerals = ('I', 'II', 'III', 'IV', 'V', 'VI')
     if (
-        chapter not in numerals
+        chapter not in _NUMERALS
         or 'Saga' not in (card.get('type_line') or '').split()
         or not isinstance(issuer, ac.TriggeredAbility)
         or issuer.line != action.line
@@ -75,7 +79,7 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
         or grant.optional
         or not action.source_clause
         or not matches_quote
-        or len(issuer.conditions) < 2
+        or not issuer.conditions
         or issuer.conditions[0] != chapter
         or any(
             label != chapter
@@ -87,17 +91,21 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
             'Unverified chapter grant or recipient',
             code='chapter-grant',
             expected='One trigger grants one unconditional quoted ability to self on this Saga line. '
-            'The issuer conditions start with the chapter numeral and its threshold crossing.',
+            'Cite the chapter numeral on the issuer. The chapter rule supplies its threshold.',
             observed=f'Chapter {chapter!r}, issuer line {issuer.line}, issuer kind {issuer.kind}, '
             f'self={_self(grant.subject)}, matching quote={matches_quote}, '
             f'issuer condition count={len(issuer.conditions)}, first matches={issuer.conditions[:1] == [chapter]}',
         )
-    threshold = numerals.index(chapter) + 1
-    if not re.search(rf'\bfrom less than {threshold} to at least {threshold}\b', issuer.conditions[1]):
+    # Archived answers also supplied a redundant explanation. Reject a
+    # conflicting legacy assertion without using it to set the threshold.
+    threshold = chapter_threshold(text)
+    if len(issuer.conditions) > 1 and not re.search(
+        rf'\bfrom less than {threshold} to at least {threshold}\b', issuer.conditions[1]
+    ):
         raise RuleViolation(
             'A lore count alone cannot establish the chapter crossing',
             code='chapter-threshold',
-            expected=f'The second condition must cite a shift from less than {threshold} to at least {threshold}.',
+            expected=f'Cite only the printed numeral {chapter}. Its threshold is {threshold}.',
             observed=f'Issuer on line {issuer.line}, conditions[1]={issuer.conditions[1]!r}',
         )
     trigger = issuer.triggers[0]
@@ -155,7 +163,15 @@ def chapter_origin(action: ac.ActivatedAbility, edges: list[Ability]) -> Ability
         and value.granted_ability == action.id
     ]
     if len(matches) != 1:
-        raise ValueError('Missing admitted chapter grant')
+        raise RuleViolation(
+            'Missing admitted chapter grant',
+            code='chapter-supplier',
+            expected=(
+                'An earlier admitted chapter grant on this line must name this quoted '
+                'activation by ID. Check the supplier before the use.'
+            ),
+            observed=f'activation={action.id!r}, matching grants={len(matches)}',
+        )
     return matches[0]
 
 

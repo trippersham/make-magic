@@ -9,6 +9,7 @@ from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.conditional_edges import _PERMANENT
 from pipeline.transforms.strategy.contingent_payments import _component
 from pipeline.transforms.strategy.fragments import _CARD_TYPES
+from pipeline.transforms.strategy.source_citations import citation_body
 
 _PERMANENT_SPELL = f'{_PERMANENT} -t:land'
 _ORIGIN = {'hand': 'your hand', 'graveyard': 'your graveyard', 'exile': 'exile'}
@@ -76,12 +77,29 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
         or cast.after
         or cast.requires
     ):
-        raise ValueError('Unverified sacrifice link for casting permission')
+        raise RuleViolation(
+            'Unverified sacrifice link for casting permission',
+            code='sacrifice-permission',
+            expected=(
+                'Use one spell-cast result with a spell selector, linked by payment to the '
+                'optional sacrifice on the same line. Preserve the printed restriction on the '
+                'offer.'
+            ),
+            observed=(
+                f'result={type(cast).__name__}, payment={cast.payment!r}, price={payment.id!r}, '
+                f'optional={payment.optional}, price line={payment.line}, result line={cast.line or ability.line}, '
+                f'sacrifice guards={len(payment.sacrifice_guards)}, mode={cast.mode!r}, '
+                f'guards={len(cast.guards)}, checks={len(cast.check)}, '
+                f'after={len(cast.after)}, requires={len(cast.requires)}'
+            ),
+        )
 
     command, spell = _spell(cast.subject)
     offer, _, price = body.partition(' by sacrificing ')
     # A leading restriction must remain attached to the whole action.
-    if offer != command and not any(offer == f'{c.casefold()}, {command}' for c in ability.conditions):
+    if offer != command and not any(
+        offer == f'{citation_body(c.casefold(), body)}, {command}' for c in ability.conditions
+    ):
         raise ValueError('Casting permission conflicts with the printed scope')
     if not price.endswith(_OTHER_COSTS) or payment.cost.sacrifice is None or payment.cost.sacrifice_self:
         raise ValueError('Missing additional sacrifice cost')

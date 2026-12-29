@@ -191,3 +191,36 @@ def test_chapter_requires_the_cited_crossing_and_created_holder(fault):
         tokens[0]['token']['lines'] = []
     result = graph((source, packet(issuer, use, tokens=tokens)))
     assert result.incomplete and not result.tokens and not any(a.kind == 'activated' for a in result.abilities)
+
+
+@pytest.mark.parametrize('token,threshold', [(False, 2), (True, 3)])
+def test_printed_chapter_supplies_its_own_crossing(token, threshold):
+    from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    source, issuer, use, tokens = chapter(token=token)
+    # The numeral, lore placement and linked grant are the entire evidence.
+    issuer['conditions'] = issuer['conditions'][:1]
+    use['conditions'] = []
+    snapshot = deck((source, packet(issuer, use, tokens=tokens)))
+    assert not snapshot.gaps
+    (grant,) = snapshot.select(Selector(0, 'ability-granted'))
+    (operation,) = snapshot.select(Selector(0, 'token-created' if token else 'mana-produced'))
+    assert snapshot.requires(operation) == (grant,)
+
+    def crossing(before, after, holder=grant.object_id):
+        facts = RestrictionFacts(grant.source_id, holder, lore_before=before, lore_after=after)
+        check = snapshot.check_restrictions(grant, facts)
+        assert check.at_trigger is check.possible
+        return check.possible
+
+    assert crossing(0, threshold + 1) is True
+    assert crossing(threshold, threshold + 1) is False
+    assert crossing(0, threshold - 1) is False
+    assert crossing(0, threshold, 'other') is False
+    assert crossing(None, threshold) is None
+    assert crossing(threshold - 1, None) is None
+    assert crossing(threshold - 1, threshold) is True
+    with pytest.raises(ValueError):
+        crossing(False, threshold)

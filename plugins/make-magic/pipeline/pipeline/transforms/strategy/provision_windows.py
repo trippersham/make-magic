@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, disjoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
@@ -80,6 +81,20 @@ def _same_scope(owner, other) -> None:
         raise ValueError('Window references a different mode or payment')
 
 
+def _hand_selector(card: p.EligibleObject, exclusions: list[str]) -> bool:
+    """The remaining hand already excludes the holder. No other restriction can narrow the choice."""
+    if card.controller == 'you':
+        return not card.guards and not exclusions
+    ownership = Guard(snapshot='resolution', condition='event.object_owner == event.actor')
+    return (
+        card.controller == 'either'
+        and card.snapshot == 'resolution'
+        and exclusions in ([], ['self'])
+        and len(card.guards) == 1
+        and card.guards[0].as_guard().same_constraints(ownership)
+    )
+
+
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     """Check semantic relationships without interpreting the source citation."""
     from pipeline.transforms.strategy import ability_contract as ac
@@ -132,19 +147,18 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
                 or slot.mode != consequence.mode
                 or slot.targeting
                 or slot.group_by
-                or slot.distinct_from
                 or not isinstance(slot.count, p.PossibleCount)
                 or not isinstance(slot.eligible, p.Object)
                 or slot.eligible.fragment
-                or slot.eligible.guards
+                or not _hand_selector(slot.eligible, slot.distinct_from)
                 or entry.optional is not True
                 or consequence.optional is not False
             ):
                 raise ValueError('An optional entry requires a mandatory choice from the remaining hand')
             subject = slot.eligible
-        if not isinstance(subject, p.Object) or subject.zone != 'hand' or subject.controller != 'you':
+        elif not isinstance(subject, p.Object) or subject.controller != 'you':
             raise ValueError('Pregame consequence must select a card from that same player hand')
-        if subject.destination != 'exile' or subject.token is not False:
+        if subject.zone != 'hand' or subject.destination != 'exile' or subject.token is not False:
             raise ValueError('Pregame consequence must exile a card')
         if len(consequence.after) != 1 or consequence.after[0].origin != rule.entry.origin:
             raise ValueError('Mandatory consequence must depend on the exact entry')
@@ -281,10 +295,17 @@ def _pregame_selection(graph: CompiledGraph, facts: PregameFacts, arrival: Edge,
     name = subject.origin
     hand = facts.opening_hand or ()
     remaining = tuple(i for i in hand if i != facts.source_identity and i.strip())
+    known = set(remaining)
     complete = facts.opening_hand is not None and facts.hand_complete and all(i.strip() for i in hand)
 
     def member(identity: str) -> Member:
-        return Member(identity, 'object', controller=facts.player, owner=facts.player, zone='hand', token=False)
+        if exile.output and exile.output.actor == 'you':
+            return Member(identity, 'object', controller=facts.player, zone='hand', token=False)
+        # The graph compares self to the holder key. Hand occurrence IDs can
+        # coincide with a printed position, so keep the other IDs separate.
+        key = exile.object_id if identity == facts.source_identity else f'hand:{identity}'
+        owner = facts.player if identity in known else None
+        return Member(key, 'object', owner=owner, zone='hand', token=False)
 
     pool = CandidatePool(tuple(member(i) for i in remaining), complete=complete)
     proposal = tuple(member(i) for i in facts.selected)

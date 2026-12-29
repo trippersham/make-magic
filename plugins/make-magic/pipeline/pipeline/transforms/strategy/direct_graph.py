@@ -168,8 +168,10 @@ def _emit(
     rows = roll_ranges(lines, line)
     conditions = tuple(base.get('conditions', ()))
     required = (base['requires'],) if base.get('requires') else ()
+    # Typed triggers put restrictions on the Event. A citation cannot narrow its action kind.
     unspecified = bool(
-        trigger
+        declaration is None
+        and trigger
         and trigger.event == 'became-target'
         and not keyword
         and not any('targeting_kind' in g.requirements for g in trigger.guards)
@@ -357,7 +359,7 @@ class _Graph(Routes):
         if not replacements:
             return super().route(index, a, route, entry, paid, values)
         copies = [(i, e) for i, e in values if isinstance(e, ev.TokenResult) and e.rule == 'copy']
-        receipts = copy_receipts(values, copies) if copies else {}
+        receipts = copy_receipts(values, copies, self.lines[a.line - 1]) if copies else {}
         ordinary: list[tuple[int, ev.Effect]] = [
             (i, e)
             for i, e in values
@@ -528,7 +530,7 @@ class _Graph(Routes):
             return prevention_creator(self.edges, line, ref.origin, entry)
         from pipeline.transforms.strategy.entrant_copy import exile_creator
 
-        if creator := exile_creator(a, self.edges):
+        if creator := exile_creator(a, self.edges, self.lines[a.line - 1]):
             return creator
         candidates = [
             b.branch
@@ -621,7 +623,10 @@ class _Graph(Routes):
         if use.name == 'cleave':
             from pipeline.transforms.strategy import cleave_rules
 
-            if len(edges) != 1 or not cleave_rules.qualify(edges[0], self.edges, self.lines):
+            bracketed = cleave_rules.qualify(edges[0], self.edges, self.lines) if len(edges) == 1 else ()
+            if bracketed:
+                edges = [replace(edges[0], bracketed=bracketed)]
+            else:
                 edges = [replace(edges[0], cost=None, payment_id=None)]
                 self.gap(line, 'Cleave needs every bracket linked to its result', code='keyword')
         if citation.conditions:

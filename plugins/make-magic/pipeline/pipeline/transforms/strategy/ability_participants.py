@@ -108,6 +108,7 @@ GUARD_EXAMPLES = {
     'tap_mana': 'event.tapped_for_mana',
     'other_cause': 'event.source_ability != action.source_ability',
     'other_object': 'event.object != event.source',
+    'already_attacking': 'event.attacking && !event.declared',
     'player_destination': 'event.attack_target_kind == "player"',
 }
 
@@ -152,7 +153,9 @@ class Filter[K](Closed):
     """Choose the participant before describing which members qualify."""
 
     kind: K = Field(description='Choose the participant kind before its restrictions.')
-    fragment: Fragment = Field(description='Scryfall filter for this participant alone. Leave empty if unrestricted.')
+    fragment: Fragment = Field(
+        description='Additional Scryfall filter. Leave empty for a permanent. Use -t:land for nonland.'
+    )
     guards: Guards = Field(description='Additional tests on the same binding.')
 
 
@@ -207,6 +210,17 @@ class Player(Closed):
     kind: Literal['player'] = Field(description='Select the player directly.')
     player: Side = Field(description='Use either when either side qualifies.')
     guards: Guards = Field(description='Apply these tests to the selected player.')
+
+
+def is_unguarded_you(value: Player | PlayerRef | None) -> bool:
+    """Match the intrinsic player without replacing the declaration or following a relationship.
+
+    A null role selects the supplier's subject. A named selection can impose
+    further constraints even when its player filter alone would match.
+    """
+    if isinstance(value, Ref):
+        return value.origin == 'you' and value.role in (None, 'subject') and value.via is None
+    return type(value) is Player and value.player == 'you' and not value.guards
 
 
 class _Spell(Filter[Literal['spell']]):

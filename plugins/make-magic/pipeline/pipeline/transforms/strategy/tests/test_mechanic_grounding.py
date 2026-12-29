@@ -220,3 +220,11 @@ def test_partial_keyword_support_cites_its_own_rule_and_port(term, text, rule, p
     assert port in entries[term]['ports']
     if term == 'Commander ninjutsu':
         assert 'Ninjutsu' not in entries
+
+
+def test_exchange_grounding_preserves_the_control_provision_without_claiming_other_exchanges():
+    ref = references('Exchange control of two target artifacts.')['Exchange']
+    assert ref['disposition'] == 'partial'
+    assert ref['via'] == ['provision.exchange-control']
+    assert 'two' in ref['limit'] and 'control' in ref['limit']
+    assert references('Exchange life totals with target opponent.')['Exchange']['limit'] == ref['limit']

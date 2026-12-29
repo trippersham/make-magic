@@ -36,10 +36,20 @@ sibling. Never omit a restriction to make an operation representable.
   the filter of a cost, trigger or previous slot to a new target.
   Preserve the exact keyword, lowercased with spaces replaced by hyphens.
   Check every repeated result for a distinct recipient, condition or effect.
-- Keep the relevant side explicit. A card in your graveyard or library
-  uses the selector for your side. An unrestricted graveyard uses either.
-  "This land enters tapped" modifies its own land-enters-battlefield
-  (subject self, actor you) and has the corresponding tapped entry result.
+- Separate holder identity, actor and ownership. Choose the incoming
+  Event before the result. Use these examples only for matching roles.
+  "When this creature enters" observes the holder entering, even if its
+  type changes. "Whenever a creature enters" requires creature entry.
+{{permanent-enters-battlefield}}
+  "Whenever a permanent you control becomes the target of a spell or
+  ability an opponent controls" binds the opponent and your permanent.
+{{became-target}}
+  "Whenever a player casts a spell from their hand" requires that player's
+  own card. Omit the ownership test for an unrestricted hand.
+{{spell-cast}}
+- For a card in your graveyard, distinguish zone ownership from who
+  controls the returned permanent. Use an object guard for ownership
+  and entry_controller for the controller on entry when applicable.
 - Keep all supported operations even when a sibling needs a separate
   unavailable result. Mark that specific result unavailable, with its
   source line. Do not declare an entire recognized instruction unsupported.
@@ -48,7 +58,8 @@ sibling. Never omit a restriction to make an operation representable.
 ## Abilities
 
 - Group results of one ability. Use occurrence 1 unless there are several
-  abilities on a line. Use source_clause for a literal embedded ability.
+  abilities on a line. Use source_clause for a quoted embedded ability
+  or a scheduled command. Leave it null on the surrounding ability.
 - A resolving instant or sorcery has spell instructions. Additional casting
   payments also belong to the spell. An activation includes the complete
   cost before the colon. A triggered ability cites what starts it. List
@@ -100,7 +111,9 @@ sibling. Never omit a restriction to make an operation representable.
   in distinct_from. For joint_condition, left is the first and right is the
   second. {{joint}}
   Set targeting true for a target, false for a choice without targeting.
-  Put alternatives for the same selection together in eligible.one_of.
+  Combine alternatives differing only by intrinsic type in one fragment
+  such as (t:creature or t:planeswalker). Use eligible.one_of for distinct
+  roles, zones or guards on the same selection.
   Do not redeclare self, the trigger, or a created result.
   For example, target a creature and separately choose any number of artifacts you control.
 {{selection_examples}}
@@ -133,10 +146,14 @@ sibling. Never omit a restriction to make an operation representable.
   targeting false. For a mandatory hand choice after optional entry, name
   the entry, bind the later result via after and use count kind if-possible
   on the remaining hand. Preserve the choice independently of the count.
+- An additional land play uses actor you and subject.controller null.
+  For a granted keyword price reference the grant with role null.
 - A limited draw uses quantity {"kind":"up-to","amount":N} for printed
   "up to N", with optional separately recording "may". Keep delayed draws
   separate and link each to its creating action. A spell's last controller
-  and the caster are different roles. Do not require successful countering
+  and the caster are different roles. For the controller of a target
+  spell that moves, reference that target via controller-before-move.
+  For your own draw use the player you. Do not require successful countering
   unless the printed text does.
 - On each Event or keyword result set optional to true only for a choice
   to perform that result. Cite the exact "may ..." clause in that result's
@@ -172,7 +189,7 @@ sibling. Never omit a restriction to make an operation representable.
 {{reflexive_example}}
 
   Use this only when that very result is observed. A scheduled upkeep
-  instead uses the corresponding step and the printed schedule.
+  uses upkeep-begins and the printed schedule, without a reflexive link.
 - Restrict an incoming Event at the trigger. For a result conditional on one
   of its participants use check on that participant. Keep the directed source
   and recipient of damage or attachment. A grant and use are distinct.
@@ -187,7 +204,8 @@ sibling. Never omit a restriction to make an operation representable.
 - Discard selects a card in hand. Graveyard is its implicit destination.
   Preserve a separately printed replacement as a separate operation.
 - Write intrinsic card filters as simple Scryfall fragments such as t:creature.
-  For any permanent use the complete union
+  For any battlefield permanent leave fragment empty. For a nonland
+  permanent use -t:land. For a permanent card in a library or hand use
   (t:artifact or t:battle or t:creature or t:enchantment or t:land or t:planeswalker).
   Keep controller, zone, participant and token restrictions separate. Use
   snapshot objects unless the text checks at resolution. Never infer controller
@@ -232,13 +250,15 @@ sibling. Never omit a restriction to make an operation representable.
   the controller, report the gap. Never substitute either for a missing link.
 - For a library search use maximum for the printed upper bound and found for
   the selection. A resulting entry uses the found role of that result.
-  Include a separate shuffle when printed. Do not model the success rate.
+  When exiling the found card for an immediate offer, bind its subject
+  to the found role and reference the search action in after. Keep the printed
+  offer on its provision. Include a separate shuffle when printed.
 - A move out of a graveyard uses recursion-from-graveyard. State the
   destination on the result itself, even for self or a named participant.
   For a destination other than battlefield, tapped must be null.
 - A card exiled then returned to the battlefield should have its entry cite
   the card-exiled result itself. Use the relevant battlefield entry Event.
-  Use card-moved-from-exile only when the card moves from exile to a hand.
+  Use card-moved-from-exile for a move to a hand or library. Preserve the destination.
   Preserve the ownership condition on the return.
 
 ## Preserve the operation separately from its magnitude
@@ -252,20 +272,26 @@ sibling. Never omit a restriction to make an operation representable.
 - For restricted mana include the complete spending sentence verbatim on
   the mana result as well as its spell_filter. Preserve any separately
   unsupported effect as unavailable.
-- A varying count, threshold, duration, or retained mana restriction goes in
-  conditions verbatim. Leave unknown quantity null. A dynamic count alone does
+- Encode counts, thresholds, durations and retained mana restrictions
+  with the available typed fields. Keep the printed evidence in conditions.
+  Mark an unrepresentable eligibility rule unavailable. Leave an unknown
+  quantity null. A dynamic count alone does
   not prevent recording a result. For an amount based on a payment such
   as the sacrificed creature’s power, preserve the expression verbatim in
   conditions and use null quantity. Never invent a result ID for a cost.
   Set moves_library to true for movement to
   or from the library in the cost or result and false when there is none.
 - An Event prerequisite in requires describes a separate occurrence
-  explicitly required earlier this turn. A scale ("for each"), quantity
+  explicitly required earlier this turn or on the holder. For the
+  success of a specific earlier result of this action use after.
+  A scale ("for each"), quantity
   already on a holder, or casting origin is not that prerequisite. Keep
   unsupported scales in conditions.
 - For "any target" use one slot with one_of containing one player and one
   battlefield object eligible under (t:creature or t:planeswalker or t:battle).
-  If "another" excludes the source permanent, use distinct_from ["self"].
+  For "another" in this mixed selection exclude the source on the
+  permanent alternative only, with object guard `{{other_object}}`.
+  For an object-only selection, use distinct_from ["self"].
   If it excludes an earlier target, use that slot's identifier instead.
 - Quote the full cumulative upkeep keyword and its cost, excluding reminders.
   A scheduled effect created by a spell uses a separate triggered ability
@@ -325,7 +351,9 @@ The guard qualifies the incoming activation. The draw is mandatory.
 {"kind":"local","pending":{"from":"countered","role":"action","via":null},"consequence":"counter-graveyard","outcome":"exiled","optional":false,"clause":"exile it instead of putting it into its owner's graveyard"}
 - For a local replacement creating a copy of this very permanent, use
   token-created with rule copy, definition null and subject referencing self.
-  Keep the ordinary token definition separate. Do not infer arbitrary copies.
+  For a creature copy also link creature-copied to the original self and
+  the exact replacement token result via copy. Keep the ordinary token
+  definition separate. Do not infer arbitrary copies.
 - On static replacements, multiply-tokens scales an existing creation,
   retain-mana replaces losing unspent mana, and copy-entry modifies the
   entrant. None independently creates a token, produces mana or triggers
@@ -344,13 +372,15 @@ The guard qualifies the incoming activation. The draw is mandatory.
 - {{zone_binding}}
 - {{return_controller}}
 - {{meld_rule}}
-- For any other target, exclude the source only on the permanent arm of
-  a mixed player/permanent selection. Use an object guard there with
-  `{{other_object}}`. Keep distinct_from for same-domain selections.
-  A separate unquoted reflexive sentence on the same line has its own
-  occurrence and source_clause null.
-- Entering tapped and attacking is an entry with attacking referencing
-  the trigger destination. It does not declare another attacker. Filter
+- To exclude this spell from a spell selection use `{{other_object}}`
+  on the spell, not distinct_from ["self"].
+  A reflexive trigger on an activation line can cite its own sentence
+  in source_clause when same_as links it to the earlier result. Keep
+  the cost on the activation. Leave ordinary unquoted source_clause null.
+- For tokens created tapped and attacking with free defenders, set
+  tapped true and guard the object at the objects snapshot with
+  `{{already_attacking}}`. When an entry instead fixes
+  the defender to the trigger destination, reference it in attacking. Filter
   with `{{player_destination}}` and use event.attack_target_actor
   for the defending player's relationship. Distinguish creature-unblocked
   from creature-attacks. Use life-total-set for an exact total. Keep
@@ -430,7 +460,11 @@ The guard qualifies the incoming activation. The draw is mandatory.
   the header and cite each outcome row on its own effects. The rules attach
   the printed ranges. Do not emit a roll effect or an unsupported header
   for the die roll itself. We describe all rows without rolling the die.
-- For a new counter placement leave placer null for the default actor.
+- For ordinary placement leave placer null for the default actor. A
+  replacement placement requires an explicit player.
+- For a Saga chapter granting a quoted activation, cite the chapter numeral
+  in the grant's conditions and match lore placement on self. The rule
+  supplies the threshold. Cite the quotation on the linked activation.
 - A modal header owns its effects. Preserve an extra permission to choose
   both instead in conditions. Keep selections local to their mode.
 - Use one_of for distinct eligible alternatives. For example a target player OR
@@ -441,7 +475,7 @@ The guard qualifies the incoming activation. The draw is mandatory.
     "snapshot":"objects","guards":[]}}.
   Use an array for other unions such as a spell or ability on the stack,
   or different whole sets of conditions on one selected object.
-  Do not duplicate one option. For any target use the full permanent filter.
+  Do not duplicate one option. Preserve the narrower set for "any target" above.
 - A spell or ability that changes a target to this card references self in
   replacement. Give the selected stack action its own slot. Preserve the
   literal response clause even when target eligibility is conditional.

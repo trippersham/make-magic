@@ -296,6 +296,20 @@ a shuffle can require a search while the land entry selects its `found`
 object. Neither an unrelated action nor an unresolved selection can prove
 that the search occurred.
 
+Present both kinds of prerequisite through `CompiledGraph.requires(result)`.
+An Event requirement accepts a qualifying occurrence in its scope. An
+`after` requirement points to the exact supplier in this graph. A missing
+supplier remains unresolved. Presenting a requirement never establishes
+success. Keep creator, participant identity and payment links distinct.
+
+Use printed text for provenance. A terminal comma or period on a cited
+clause may be included or omitted when the source supports that boundary.
+Keep the original quote. Derive mechanical requirements from bound facts
+and shared rules. For example, a Saga chapter numeral supplies its threshold
+and the grant depends on a qualifying lore placement on that Saga. A prose
+description of the crossing supplies no evidence that it occurred. Neither
+tracking turns nor estimating how often a requirement holds belongs here.
+
 A reference to an equipped or enchanted permanent can constrain a
 trigger as well as a result. When the attached creature deals damage,
 bind the source of damage. When it takes damage, bind the recipient.

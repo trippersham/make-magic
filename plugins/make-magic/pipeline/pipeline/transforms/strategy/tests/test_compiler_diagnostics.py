@@ -115,7 +115,7 @@ def test_granted_activation_reports_unavailable_issuer_and_dependent(monkeypatch
     source, issuer, use, tokens = chapter()
     lines = [source['oracle_text']]
     assert not direct_graph.compile_card(packet(issuer, use, tokens=tokens), lines, source, 0).gaps
-    issuer['conditions'].pop()
+    issuer['conditions'].pop(0)  # Explanatory prose cannot supply the missing printed numeral.
     report = direct_graph.compile_card(packet(issuer, use, tokens=tokens), lines, source, 0)
     by_code = {d.code: d for d in report.diagnostics}
     assert by_code['chapter-grant'].pointer == '/abilities/1'
@@ -151,3 +151,40 @@ def test_stat_duration_distinguishes_printed_pair_from_another_amount(monkeypatc
     assert issue.code == 'stat-duration'
     assert '+3/+1' in issue.observed and 'printed' in issue.expected
     assert issue.pointer == '/abilities/0/effects/0'
+
+
+def test_activation_citation_does_not_ask_for_an_unrelated_price():
+    """A copied trigger and its issuer can share a printed line."""
+    text = '{T}: Draw a card. When you do, draw a card.'
+    source = {'lines': [text], 'name': 'Study', 'type_line': 'Artifact'}
+    doc = packet(dict(SPELL, effects=[DRAW]))
+    report = direct_graph.compile_card(doc, [text], source, 0)
+    (issue,) = report.diagnostics
+    assert (issue.code, issue.pointer) == ('activation-header', '/abilities/0')
+    assert 'source_clause' in issue.expected and 'spell' in issue.observed
+
+
+def test_offer_diagnostic_names_the_missing_action_dependency():
+    from pipeline.transforms.strategy.tests.test_wc_immediate_exile import issuer
+
+    source, doc = issuer()
+    doc.abilities[0].effects[1].after.clear()
+    report = direct_graph.compile_card(doc, source['oracle_text'].splitlines(), source, 0)
+    reasons = [d for d in report.diagnostics if d.code == 'offer-exile']
+    assert reasons and any(d.pointer == '/abilities/0/effects/1' for d in reasons)
+    for d in reasons:
+        assert 'after' in d.expected and 'found' in d.expected
+        assert 'away' in d.observed and 'find' in d.observed
+
+
+def test_granted_activation_requires_an_admitted_supplier():
+    from pipeline.transforms.strategy.tests.test_chapter_and_face import chapter
+
+    source, issuer, use, tokens = chapter()
+    doc = packet(use, issuer, tokens=tokens)
+    report = direct_graph.compile_card(doc, [source['oracle_text']], source, 0)
+    (issue,) = report.diagnostics
+    assert (issue.code, issue.pointer) == ('chapter-supplier', '/abilities/0')
+    assert 'earlier' in issue.expected and 'use' in issue.observed
+    fixed = packet(issuer, use, tokens=tokens)
+    assert not direct_graph.compile_card(fixed, [source['oracle_text']], source, 0).gaps

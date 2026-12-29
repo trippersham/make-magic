@@ -347,6 +347,13 @@ def blocker_eligible(
     return conjunction((creature, allowed))
 
 
+def enchant_guard(ability: Ability) -> Guard | None:
+    """Return the cited restriction shared by the Aura spell and its attachment. None denotes a player."""
+    if ability.property_name != 'enchant':
+        raise ValueError('Expected an enchant property')
+    return _ENCHANT[_clause(ability).removeprefix('enchant ')]
+
+
 def enchant_eligible(
     ability: Ability,
     recipient: dict | None,
@@ -357,9 +364,7 @@ def enchant_eligible(
     another_aura: bool | None = None,
 ) -> bool | None:
     """Check a proposed recipient (None denotes a player) against this enchant restriction alone."""
-    if ability.property_name != 'enchant':
-        raise ValueError('Expected an enchant property')
-    guard = _ENCHANT[_clause(ability).removeprefix('enchant ')]
+    guard = enchant_guard(ability)
     if guard is None or recipient is None:
         return guard is None and recipient is None
     facts = {'object': 'recipient', 'actor': actor, 'origin': origin, 'token': token, 'another_aura': another_aura}

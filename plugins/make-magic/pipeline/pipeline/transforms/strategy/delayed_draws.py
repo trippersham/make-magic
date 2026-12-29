@@ -10,6 +10,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_selection import is_targeting, slot_bounds, slot_options
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 
 if TYPE_CHECKING:
@@ -24,7 +25,7 @@ def bind_upkeep(edge: Ability, creator: Ability) -> Ability:
     draw = edge.printed_result
     if not isinstance(action, ac.SpellAbility) or not isinstance(draw, ev.CountedResult):
         raise ValueError('Expected a creating spell and a delayed draw')
-    linked = isinstance(draw.subject, p.Ref)
+    linked = not p.is_unguarded_you(draw.subject)
     if action.targets:
         if len(action.targets) != 1:
             raise ValueError('Ambiguous target for a delayed action')
@@ -33,6 +34,14 @@ def bind_upkeep(edge: Ability, creator: Ability) -> Ability:
             raise ValueError('Expected one required target at resolution')
         options = slot_options(slot)
         result = creator.printed_result
+        if linked and isinstance(draw.subject, p.Ref) and draw.subject.origin != slot.id:
+            raise RuleViolation(
+                'Delayed recipient refers to a different selection',
+                code='delayed-draw',
+                suffix='/effects/0/subject/from',
+                expected=f"Use the creating spell's exact target {slot.id!r} for its last controller.",
+                observed=str(draw.subject.origin),
+            )
         if (linked or isinstance(result, ev.CounterSpell)) and (
             len(options) != 1
             or not isinstance(options[0], (p.Spell, p.SpellSelection))
@@ -46,7 +55,7 @@ def bind_upkeep(edge: Ability, creator: Ability) -> Ability:
             or result.subject.origin != slot.id
             or result.subject.via
             or result.subject.role not in (None, 'subject')
-            or (isinstance(draw.subject, p.Ref) and draw.subject.origin != slot.id)
+            or (linked and not isinstance(draw.subject, p.Ref))
         ):
             raise ValueError('Delayed action needs the original single targeted spell')
     elif linked or isinstance(creator.printed_result, ev.CounterSpell):

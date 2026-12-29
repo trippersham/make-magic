@@ -23,6 +23,7 @@ from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, _tokens, covers_all_permanents
 from pipeline.transforms.strategy.mana_rules import SourceKind
+from pipeline.transforms.strategy.source_citations import citation_body
 from pipeline.transforms.strategy.token_rules import Cost
 
 if TYPE_CHECKING:
@@ -417,7 +418,10 @@ def _prior_selection(edge: Ability, body: str, required: RequiredEvent, fact: st
     move = body.partition(required.clause.casefold())[2].partition('.')[0].partition(',')[0]
     control = 'under your control'
     placement = move.partition(f' the {use.destination} ')[2]
-    if control not in use.conditions or placement != ('tapped ' if use.tapped else '') + control:
+    if (
+        not any(citation_body(c.casefold(), body) == control for c in use.conditions)
+        or placement != ('tapped ' if use.tapped else '') + control
+    ):
         raise ValueError('Verify the declared battlefield assignment on the selected card')
     if shared:
         return edge

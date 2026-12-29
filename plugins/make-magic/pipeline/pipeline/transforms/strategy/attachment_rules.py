@@ -140,6 +140,28 @@ class AttachmentRules:
             checks.append(None if excluded is None else not excluded)
         return conjunction(checks)
 
+    def enchants(
+        self,
+        attachment_id: str,
+        recipient: dict | None,
+        *,
+        origin: str,
+        actor: str | None,
+        token: bool,
+    ) -> bool | None:
+        """Apply every restriction to one proposed recipient in the supplied zone."""
+        checks: list[bool | None] = []
+        clauses = self._enchant.get(attachment_id, ())
+        if not clauses or attachment_id in self._missing_enchant:
+            checks.append(None)
+        for clause in clauses:
+            try:
+                checks.append(enchant_eligible(clause, recipient, actor=actor, origin=origin, token=token))
+            except (KeyError, ValueError):
+                # An unsupported or missing citation cannot erase another restriction.
+                checks.append(None)
+        return conjunction(checks)
+
     def legal(
         self,
         attachment_id: str,
@@ -171,15 +193,7 @@ class AttachmentRules:
             # CR 303.4d and 702.5c. Every clause constrains the same recipient.
             if compile_fragment('t:creature')(attachment):
                 return False
-            clauses = self._enchant.get(attachment_id, ())
-            if not clauses or attachment_id in self._missing_enchant:
-                checks.append(None)
-            for clause in clauses:
-                try:
-                    checks.append(enchant_eligible(clause, recipient, actor=actor, token=token))
-                except (KeyError, ValueError):
-                    # An unsupported or missing citation cannot erase another restriction.
-                    checks.append(None)
+            checks.append(self.enchants(attachment_id, recipient, origin='battlefield', actor=actor, token=token))
         if equipment:
             # CR 301.5c. A keyword tag can flag an unsupported exception
             # (Reconfigure) but cannot establish permission to attach.

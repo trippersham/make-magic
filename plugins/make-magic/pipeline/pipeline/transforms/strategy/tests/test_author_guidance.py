@@ -237,3 +237,41 @@ def test_provider_search_guard_uses_only_x_announced_for_this_cast(monkeypatch):
     assert check(5, action=source._replace(position=1)) is None
     assert check(5, snapshot={}) is None
     assert check(5) is True
+
+
+def test_trigger_examples_bind_the_source_actor_target_and_owner_independently():
+    from pipeline.transforms.strategy.event_evidence import Observation
+
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    schema = ac.Extraction.model_json_schema()
+    trigger = schema['$defs']['Trigger']
+    examples = trigger['examples']
+    for raw in examples:
+        Draft202012Validator(schema).evolve(schema=trigger).validate(raw)
+        assert ac.Trigger.model_validate(raw).model_dump(mode='json', by_alias=True) == raw
+        assert ac.Trigger.model_validate(raw).model_dump_json(by_alias=True) in prompt
+    ports = {e['match']['event']: ac.Trigger.model_validate(e).match.as_endpoint() for e in examples}
+    target = ports['became-target']
+    own_hand = ports['spell-cast']
+    own_entry = ports['permanent-enters-battlefield']
+    assert own_entry.subject == 'self' and not own_entry.fragment
+
+    def eligible(port, actor, **roles):
+        facts = dict(actor=actor, object='item', origin=port.origin, **roles)
+        return Observation(port.event, facts, {'item': {'type_line': 'Kindred'}}).check(port, holder='source')
+
+    assert eligible(target, 'opponent', object_controller='you') is True
+    assert eligible(target, 'you', object_controller='you') is False
+    assert eligible(target, 'opponent', object_controller='opponent') is False
+    assert eligible(target, 'opponent') is None
+    assert eligible(own_hand, 'opponent', object_owner='opponent') is True
+    assert eligible(own_hand, 'opponent', object_owner='you') is False
+    assert eligible(own_hand, 'opponent') is None
+
+
+def test_guidance_does_not_widen_any_target_or_narrow_every_permanent():
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    assert 'For any permanent use the complete union' not in prompt
+    assert 'For any target use the full permanent filter' not in prompt
+    assert 't:creature or t:planeswalker or t:battle' in prompt
+    assert 'targeting_kind' in prompt

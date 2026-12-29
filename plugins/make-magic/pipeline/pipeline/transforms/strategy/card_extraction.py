@@ -271,6 +271,14 @@ def ability_prompt(data: dict[str, Any]) -> str:
         rules = rules.replace('{{' + marker + '}}', condition)
     rules = rules.replace('{{whole_card_example}}', _whole_card_example(conditions['nonmana']))
     rules = rules.replace('{{cel_fields}}', typed_guards.guidance())
+    examples_by_event = ability_contract.Trigger.model_config.get('json_schema_extra')
+    assert isinstance(examples_by_event, dict)
+    triggers = examples_by_event['examples']
+    assert isinstance(triggers, list)
+    for raw in triggers:
+        incoming = ability_contract.Trigger.model_validate(raw)
+        marker = '{{' + incoming.match.event + '}}'
+        rules = rules.replace(marker, incoming.model_dump_json(by_alias=True))
     trigger = ability_contract.TriggeredAbility.model_fields
     links = {}
     for name in ('created_by', 'triggers'):

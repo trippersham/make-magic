@@ -163,7 +163,7 @@ class _Event[E](Closed):
 
 
 class _Selector[Origin: Zone | None](Closed):
-    actor: Side = Field(description='Acting side. Use either if unrestricted.')
+    actor: Side = Field(description='On became-target use the targeting actor. Filter target control separately.')
     fragment: Fragment = Field(description='Scryfall filter on this role, empty if unrestricted.')
     origin: Origin = Field(description='Required starting zone, if any.')
     token: bool | None = Field(description='True for tokens, false for nontokens, null for either.')
@@ -175,7 +175,7 @@ class PriorEndpoint(
     """A prerequisite points to one earlier participant, without a count or output fields."""
 
     subject: Literal['self', 'other', 'any'] = Field(
-        description='Self denotes the holder. Other excludes it. Any allows either.'
+        description='Self identifies the holder, even if its types change. Other excludes it. Any allows either.'
     )
 
 
@@ -274,7 +274,7 @@ class EventMatch[E: ObjectObservation](_Match[Zone | None], _Event[E]):
     """Observe an Event on a qualifying object, spell or ability."""
 
     subject: Literal['self', 'other', 'any', 'deck'] = Field(
-        description='Self denotes the holder. Other excludes it. Any allows either.'
+        description='Self identifies the holder, even if its types change. Other excludes it. Any allows either.'
     )
 
 
@@ -495,7 +495,8 @@ class _OutcomeFields(Evidence):
     payment: ResultName | None = Field(description='Name the price or offered result that must be accepted.')
     guards: Guards = Field(description='Tests on participants of this result.')
     after: list[Operation[Role]] = Field(
-        max_length=1, description='Name one earlier result that must succeed. Leave empty for ordinary sequence.'
+        max_length=1,
+        description='Require one named result of this action to succeed. Use [] for ordinary sequence.',
     )
     check: list[Test] = Field(description='Test a referenced participant for this result only.')
 

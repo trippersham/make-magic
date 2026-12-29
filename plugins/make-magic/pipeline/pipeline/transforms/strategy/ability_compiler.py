@@ -464,7 +464,15 @@ def _grant(row: ac.Ability, lines: list[str]) -> Mana | ac.StaticAbility:
         )
     e = simple_mana(row, row.effects[0])
     if not e or e.conditions:
-        raise ValueError('Unsupported granted result')
+        raise RuleViolation(
+            'Unsupported granted result',
+            code='granted-result-unsupported',
+            expected=(
+                'This grant path supports only a self-contained single mana result on self. '
+                'Preserve other mechanics as gaps.'
+            ),
+            observed=f'id={row.id!r}, result={type(row.effects[0]).__name__}, conditions={row.conditions!r}',
+        )
     from pipeline.transforms.strategy.ability_proof import activation_source
 
     if not activation_source(row.line, row.source_clause, row.cost.as_cost(), lines):
@@ -698,12 +706,20 @@ def _schedule(a: ac.TriggeredAbility, text: str) -> str:
     if not comma and a.created_by:
         from pipeline.transforms.strategy.entrant_copy import exile_schedule
 
-        if timing := return_schedule(a) or exile_schedule(a):
+        if timing := return_schedule(a) or exile_schedule(a, printed):
             return timing
     schedule = schedule.rpartition(' — ')[2]
     steps = [t for t in a.triggers if isinstance(t, ac.Step)]
     if not comma or not schedule.casefold().startswith('at ') or len(steps) != len(a.triggers):
-        raise ValueError('A scheduled action needs its printed schedule')
+        raise RuleViolation(
+            'A scheduled action needs its printed schedule',
+            code='schedule',
+            expected=(
+                'Cite the full scheduled instruction and bind its printed step. For a linked '
+                'return or exile, check the creating result and participant.'
+            ),
+            observed=f'clause={clause!r}, step triggers={len(steps)}/{len(a.triggers)}, created_by={a.created_by!r}',
+        )
     timing = schedule.casefold()
     if 'next main phase' in timing:
         # Precombat and postcombat are alternatives for one future occurrence.
@@ -941,7 +957,15 @@ class Routes(ABC):
         # grants and reminder text do not price the enclosing action.
         header = a.source_clause or self.lines[a.line - 1]
         if not isinstance(a, ac.ActivatedAbility) and ':' in header and ':' in _printed(header).partition('"')[0]:
-            raise ValueError('A printed activation needs its own price')
+            raise RuleViolation(
+                'A printed activation needs its own price',
+                code='activation-header',
+                expected=(
+                    'An activation owns its cost. For a linked trigger embedded on the same line, '
+                    'cite its own sentence in source_clause and keep the price on the activation.'
+                ),
+                observed=f'kind={a.kind!r}, source_clause={a.source_clause!r}, header={header.partition(":")[0]!r}',
+            )
         bindings = None
         if isinstance(a, ac.ActivatedAbility):
             fields = _cost(a)
@@ -1129,7 +1153,18 @@ class Routes(ABC):
                     or a.line not in continuation_lines(previous, 'spell', False, {a.line}, self.lines)
                 ):
                     raise ValueError('The schedule must continue the creating spell')
-                creator = self.creator(a, previous)
+                try:
+                    creator = self.creator(a, previous)
+                except RuleViolation:
+                    raise
+                except ValueError as error:
+                    raise RuleViolation(
+                        _reason(error),
+                        code='delayed-creator',
+                        suffix='/created_by/from',
+                        expected=f'Name the earlier spell with one admitted result on line {previous}.',
+                        observed=f'created_by.from={a.created_by.origin!r}, delayed draw line={a.line}',
+                    ) from error
                 base.update(kind='delayed', source_clause=None)
         try:
             trigger_from = (
@@ -1384,7 +1419,7 @@ class Routes(ABC):
                             expected='Keep the template reference. Do not substitute a fixed token definition.',
                             observed=f'action={a.kind}, subject={value.subject.model_dump(by_alias=True)}',
                         )
-                    effect, links = lower_entrant(a, value, extras), ()
+                    effect, links = lower_entrant(a, value, extras, source), ()
                 elif self.independent_prerequisites and isinstance(value, ev.GrantResult) and value.inherit:
                     from pipeline.transforms.strategy.ability_inheritance import admit_grant
 

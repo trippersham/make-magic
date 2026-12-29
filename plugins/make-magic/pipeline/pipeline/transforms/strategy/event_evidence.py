@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract, ability_events
     from pipeline.transforms.strategy.ability_permissions import Permission
     from pipeline.transforms.strategy.ability_resolution import PlayerLink
-    from pipeline.transforms.strategy.ability_restrictions import OnceOwnTurn
+    from pipeline.transforms.strategy.ability_restrictions import ChapterCrossing, OnceOwnTurn
     from pipeline.transforms.strategy.action_values import ActionValues, SearchWitness
     from pipeline.transforms.strategy.participant_assignments import ParticipantEvidence
     from pipeline.transforms.strategy.typed_guards import AnnouncedValue
@@ -142,9 +142,11 @@ class Ability:
     # arbitrary observed discard cannot establish a whole-hand payment.
     payment_evidence: PaymentBindings | None = None
     replacement: ReplacementEvidence | None = None
-    restrictions: tuple[ability_events.Restriction | OnceOwnTurn, ...] = ()
+    restrictions: tuple[ability_events.Restriction | OnceOwnTurn | ChapterCrossing, ...] = ()
     linked_face: bool = False
     starting_deck: ability_contract.StartingDeckCondition | None = None
+    # A single alternative price can remove restrictions on several exact results.
+    bracketed: tuple[AbilityKey, ...] = ()
 
     @property
     def exile_port(self) -> Endpoint | None:

@@ -342,3 +342,41 @@ def test_relative_labels_do_not_identify_the_caster_or_library_owner():
     assert check(graph, rule, LAND, action=proposal().model_copy(update={'origin_player': 'Bob'})) is False
     assert check(graph, rule, LAND, action=proposal().model_copy(update={'origin_player': None})) is None
     assert check(graph, rule, LAND) is True
+
+
+def test_compiled_brackets_survive_removed_display_text_without_becoming_transferable():
+    graph = deck(study(), study())
+    (rule,) = graph.discover_regulations(proposal())
+    assert isinstance(rule, Cleave)
+    assert check(graph, rule, OTHER, elected=True) is True
+    stripped = replace(graph, abilities=tuple(replace(e, conditions=()) for e in graph.abilities))
+    (clean,) = stripped.discover_regulations(proposal())
+    assert isinstance(clean, Cleave)
+    assert check(stripped, clean, OTHER, elected=True) is True
+    assert check(stripped, clean, OTHER, elected=False) is False
+    assert check(stripped, clean, LAND, elected=True, revealed=(LAND.identity,)) is False
+    assert clean.edge.bracketed == (clean.search.key, clean.reveal.key)
+    # A matching branch name on the other copy cannot supply this permission.
+    foreign = tuple((1, line, branch) for _, line, branch in clean.edge.bracketed)
+    changed = replace(
+        stripped,
+        abilities=tuple(replace(e, bracketed=foreign) if e is clean.edge else e for e in stripped.abilities),
+    )
+    assert not changed.discover_regulations(proposal())
+
+
+def test_display_text_cannot_introduce_an_extra_cleave_omission():
+    source, doc = study()
+    source['oracle_text'] = source['oracle_text'].replace('[basic land]', 'basic land')
+    doc.abilities[0].effects[0].conditions.clear()
+    graph = deck((source, doc))
+    (rule,) = graph.discover_regulations(proposal())
+    assert isinstance(rule, Cleave)
+    changed = replace(
+        graph,
+        abilities=tuple(replace(e, conditions=('[basic land]',)) if e is rule.search else e for e in graph.abilities),
+    )
+    (display,) = changed.discover_regulations(proposal())
+    assert isinstance(display, Cleave)
+    assert check(changed, display, OTHER, elected=True) is False
+    assert check(changed, display, LAND, elected=True) is True

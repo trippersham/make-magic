@@ -222,9 +222,13 @@ def selection_slots(
                 gap(
                     line,
                     RuleViolation(
-                        f'Cannot apply a self exclusion to a mixed selection {slot.id}',
+                        f'Cannot apply a self exclusion to a selection with non-object alternatives: {slot.id}',
                         code='selection-self-exclusion',
-                        expected="A distinct_from entry of 'self' requires only object options.",
+                        expected=(
+                            "A distinct_from entry of 'self' requires only object options. "
+                            f'To exclude this source on a spell or on the permanent arm of a mixed target, '
+                            f'use {p.GUARD_EXAMPLES["other_object"]} on that arm alone.'
+                        ),
                         observed=f'slot={slot.id!r}, excluded={name!r}, kinds={[o.kind for o in options]}',
                     ),
                 )

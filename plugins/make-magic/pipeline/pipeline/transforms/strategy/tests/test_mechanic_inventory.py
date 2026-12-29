@@ -282,6 +282,8 @@ def test_only_exercised_routes_claim_support(inventory):
     expected['Investigate'] = 'partial', ('token_rules.clue',)
     expected['Meld'] = 'partial', ('card-exiled', 'permanent-enters-battlefield')
     expected['Spree'] = 'partial', ('casting.spree',)
+    # test_wc_exchange exercises both transfers, denial, and missing evidence.
+    expected['Exchange'] = 'partial', ('provision.exchange-control',)
     from pipeline.transforms.strategy.corpus_rules import routes
 
     # Family fixtures exercise the new routes through the public reader. Tie each

@@ -9,6 +9,7 @@ from pipeline.transforms.strategy.attachment_roles import binding
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.corpus_properties import enchant_guard
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.typed_guards import TargetingKind
 
@@ -18,7 +19,7 @@ class Targeting:
     """One compatible assignment, relative to the deck. An external action has no deck identity."""
 
     controller: str
-    object_controller: str
+    object_controller: str | None
     kind: TargetingKind | None
     external: bool
     cast: bool | None
@@ -54,7 +55,16 @@ def selections(source: Ability) -> Iterator[Endpoint]:
         yield source.output.model_copy(update={'event': 'became-target'})
     elif source.property_name == 'enchant':
         # CR 115.1b. Enchant limits the recipient of a cast Aura. Apply all clauses together.
-        yield Endpoint(event='became-target', subject='deck', fragment='', actor='you', origin='battlefield')
+        guard = enchant_guard(source)
+        if guard is None:
+            return
+        if guard.requirements.get('origin') == 'graveyard':
+            # A card has no battlefield controller. Keep its type and token checks on the cast.
+            yield Endpoint(
+                event='became-target', subject='deck', fragment='', actor='you', origin='graveyard', guards=[guard]
+            )
+        else:
+            yield Endpoint(event='became-target', subject='deck', fragment='', actor='you', origin='battlefield')
 
 
 def _flag(port: Endpoint, name: str, value: bool) -> bool:
@@ -75,6 +85,14 @@ def assignments(
     # Changing a target keeps the controller of the original spell or ability
     # (CR 115.7). An unspecified actor on a self-redirection also leaves its
     # original action external to the deck.
+    if source.property_name == 'enchant' and port.origin == need.origin == 'graveyard':
+        # A graveyard card has an owner but no controller. The spell still has a controller.
+        caster = relative(port.actor, opposing)
+        if need.actor in ('either', caster):
+            yield Targeting(
+                caster, None, 'spell', external=False, cast=True, counterable=None, opposing_source=opposing
+            )
+        return
     if port.origin not in (None, 'battlefield') or need.origin not in (None, 'battlefield'):
         return
     external = _flag(port, 'redirected', True) or (port.subject == 'self' and port.actor == 'either')
@@ -120,8 +138,15 @@ def legal_target(
     subject: dict,
     key: str,
     token: bool,
+    *,
+    zone: str | None = None,
 ) -> bool | None:
     """Check protection against the actual source, keeping unknown external characteristics unknown."""
+    if zone == 'graveyard' and source.property_name == 'enchant':
+        # Battlefield protection does not apply to the card. All Enchant clauses still apply.
+        return rules.enchants(source.object_id, subject, origin=zone, actor=None, token=token)
+    if assignment.object_controller is None:
+        return None
     allowed = rules.target_legal(
         key,
         source=None if assignment.external else origin,

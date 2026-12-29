@@ -118,7 +118,9 @@ def test_prompt_keeps_exact_attempt_and_all_compiler_findings_separate_from_auth
     prompt = repair_prompt(DATA, previous, record=saved(raw=previous))
     assert prompt.startswith(ability_prompt(DATA) + '\n')
     assert previous in prompt.encode()
-    _, payload = prompt.split('\nBEGIN REPAIR DATA\n')
+    instructions, payload = prompt.split('\nBEGIN REPAIR DATA\n')
+    assert 'supplier before its dependents' in instructions
+    assert 'report that specific gap' in instructions
     assert payload.endswith('\nEND REPAIR DATA')
     body = json.loads(payload.removesuffix('\nEND REPAIR DATA'))
     report = direct_graph.compile_card(Extraction.model_validate_json(previous), DATA['lines'], DATA, 0)
