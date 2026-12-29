@@ -1,12 +1,12 @@
 """Ask reviewed whole-card questions against one compiled graph.
 
-Only Ref travels between snapshots. The returned operations and replayable
+Only reviewed references travel between snapshots. The returned operations and replayable
 receipts belong to this graph, including every local payment and holder key.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from functools import wraps
 from typing import Literal
@@ -14,8 +14,11 @@ from typing import Literal
 from pydantic import PositiveInt, TypeAdapter, ValidationError
 
 from pipeline.transforms.strategy import benchmark_contract as contract
+from pipeline.transforms.strategy import casting_payments, regulations
+from pipeline.transforms.strategy.ability_events import PlayResult
 from pipeline.transforms.strategy.card_rules import Endpoint
-from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.cel_predicates import conjunction
+from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.graph_observation import (
     CompiledGraph,
     Interaction,
@@ -25,6 +28,8 @@ from pipeline.transforms.strategy.graph_observation import (
     observe,
 )
 from pipeline.transforms.strategy.mana_rules import Symbol
+from pipeline.transforms.strategy.provision_regulation import ActivationLimit
+from pipeline.transforms.strategy.regulation_discovery import LandRegulation
 from pipeline.transforms.strategy.token_rules import RuleId
 
 type ReplacementRole = Literal['cause', 'original', 'replacement', 'modifier']
@@ -345,3 +350,267 @@ def interaction(
     if receipt.status == 'absence':
         raise ValueError('An assignment cannot establish absence')
     return Decision(receipt.status, (edge, heard), receipt)
+
+
+@dataclass(frozen=True)
+class RegulationRef:
+    """Identify a rule by its printed source and disposition, independently of Event ports."""
+
+    oracle_id: str
+    face: str
+    line: int
+    operation: Literal['cast', 'activate', 'play-land']
+    role: str
+    _: KW_ONLY
+    clause: str | None = None
+    occurrence: int | None = None
+    holder: Ref | None = None
+    grant: Ref | None = None
+
+
+_REGULATION_ROLES = {
+    'cast': {
+        'allow-origin',
+        'allow-timing',
+        'prohibit',
+        'prohibit-mana',
+        'allow-immediate',
+        'allow-generic-contribution',
+    },
+    'activate': {'prohibit', 'activation-limit'},
+    'play-land': {'additional-plays', 'from-top'},
+}
+
+
+def _governs(route: regulations.Regulation | LandRegulation, ref: RegulationRef) -> bool:
+    """An allowance and access to a zone answer different questions about a play."""
+    if isinstance(route, LandRegulation):
+        play = route.edge.permission
+        return (
+            ref.operation == 'play-land'
+            and isinstance(play, PlayResult)
+            and (play.additional_plays is not None if ref.role == 'additional-plays' else play.from_top is True)
+        )
+    if isinstance(route.rule, ActivationLimit):
+        return ref.role == 'activation-limit'
+    return route.rule.operation == ref.operation and route.rule.consequence.kind == ref.role
+
+
+def _regulation(
+    graph: CompiledGraph, ref: RegulationRef, price: Ref | None, action: regulations.Action | None = None
+) -> tuple[regulations.Regulation | LandRegulation, tuple[Ability, ...]]:
+    """Find the same issuer from both directions. An empty lookup cannot exclude a proposal."""
+    if (
+        ref.role not in _REGULATION_ROLES.get(ref.operation, ())
+        or type(ref.line) is not int
+        or ref.line < 1
+        or (ref.occurrence is not None and (type(ref.occurrence) is not int or ref.occurrence < 1))
+        or any(parent is not None and not isinstance(parent, Ref) for parent in (ref.holder, ref.grant))
+        or (action is not None and action.kind != ref.operation)
+        or (price is not None and ref.role != 'allow-origin')
+    ):
+        raise _Unresolved('invalid')
+    source = _source(graph, ref.oracle_id, ref.face)
+    if ref.line not in source.lines:
+        raise _Unresolved('missing')
+    scope = _Scope(
+        source.position,
+        oracle_id=ref.oracle_id,
+        face=ref.face,
+        source_line=ref.line,
+        clause=ref.clause,
+        occurrence=ref.occurrence,
+        holder=_resolve(graph, ref.holder)[1].key if ref.holder else None,
+        grant=_resolve(graph, ref.grant)[1].key if ref.grant else None,
+    )
+    routes = [
+        r
+        for r in graph.discover_regulations(action)
+        if isinstance(r, (regulations.Regulation, LandRegulation)) and scope.matches(r.edge) and _governs(r, ref)
+    ]
+    if not routes:
+        if any(
+            g.position == source.position
+            and (not g.lines or ref.line in g.lines)
+            and (g.holder is None or g.holder == scope.holder)
+            for g in graph.gaps
+        ):
+            raise _Unresolved('unsupported')
+        raise _Unresolved('missing')
+    if len(routes) != 1:
+        raise _Unresolved('invalid')
+    (route,) = routes
+    edge = route.edge
+    if not any(a is edge for a in graph.abilities) or not any(
+        r.edge is edge and r == route for r in graph.discover_regulations(source=edge)
+    ):
+        raise _Unresolved('missing')
+    if price is None:
+        return route, (edge,)
+    _, component = _resolve(graph, price)
+    if (
+        not isinstance(route, regulations.Regulation)
+        or route.origin_price is None
+        or not any(p is component for p in graph.payment_components)
+    ):
+        raise _Unresolved('missing')
+    if component.source_id != edge.source_id or component.payment_id != route.origin_price:
+        raise _Unresolved('invalid')
+    return route, (edge, component)
+
+
+@_question
+def discover_regulation(graph: CompiledGraph, ref: RegulationRef, *, price: Ref | None = None) -> Decision:
+    """Witness an offer or restriction, optionally with its exact printed price component."""
+    _, evidence = _regulation(graph, ref, price)
+    return Decision('compatible', evidence)
+
+
+def _bind(
+    graph: CompiledGraph,
+    ref: RegulationRef,
+    action: regulations.Action,
+    source: regulations.Source,
+    price: Ref | None,
+    prior: int | None,
+) -> tuple[regulations.Decision, tuple[Ability, ...]]:
+    route, evidence = _regulation(graph, ref, price, action)
+    if not isinstance(route, regulations.Regulation):
+        raise _Unresolved('unsupported')
+    try:
+        decision = route.bind(graph, action, source)
+    except ValueError as exc:
+        raise _Unresolved('invalid') from exc
+    if prior is not None and (decision.limit is None or type(prior) is not int or prior < 0):
+        raise _Unresolved('invalid')
+    return decision, evidence
+
+
+@_question
+def regulation_eligibility(
+    graph: CompiledGraph,
+    ref: RegulationRef,
+    action: regulations.Action,
+    source: regulations.Source,
+    *,
+    prior: int | None = None,
+    mana_spent: int | None = None,
+    price: Ref | None = None,
+) -> Decision:
+    """Check this rule alone. A conditional answer consumes neither a use nor a payment."""
+    decision, evidence = _bind(graph, ref, action, source, price, prior)
+    if mana_spent is not None and (type(mana_spent) is not int or mana_spent < 0):
+        return Decision('invalid', evidence)
+    result = decision.permits(prior=prior, mana_spent=mana_spent)
+    return Decision('unknown' if result is None else 'conditional' if result else 'incompatible', evidence)
+
+
+def _verify_producers(
+    graph: CompiledGraph,
+    native: Ability,
+    spell: Observation,
+    units: Sequence[casting_payments.Unit],
+    extras: Sequence[Observation],
+) -> None:
+    """Only a resolved proposal can contradict the expected mechanic.
+
+    The reviewed face already identifies the native cast. A payment Event
+    must identify its own component, including when used in lieu of mana.
+    Leave competing prices and ordinary or hidden mana to the allocator.
+    """
+
+    def verify(observation: Observation, producer: Ability) -> None:
+        if (
+            observation.producer_key not in (None, producer.key)
+            or observation.action not in (None, producer.source_id)
+            or observation.cause not in (None, producer.source_id)
+            or observation.facts.get('source', producer.object_id) != producer.object_id
+        ):
+            raise _Unresolved('invalid')
+
+    verify(spell, native)
+    components = graph.payment_components
+    for payment in (*units, *extras):
+        if not isinstance(payment, Observation):
+            continue
+        key = payment.producer_key
+        if key is None or not any(a.key == key for a in graph.abilities):
+            raise _Unresolved('missing')
+        matches = [p for p in components if p.key == key]
+        if len(matches) != 1:
+            raise _Unresolved('invalid')
+        verify(payment, matches[0])
+
+
+@_question
+def proposed_cast(
+    graph: CompiledGraph,
+    ref: RegulationRef,
+    action: regulations.Cast,
+    source: regulations.Source,
+    spell: Observation,
+    units: Sequence[casting_payments.Unit],
+    *,
+    price: Ref,
+    extras: Sequence[Observation],
+    timing: bool | None,
+    prior: int | None = None,
+    others: Sequence[tuple[regulations.Decision, int | None]] = (),
+    bans: Sequence[regulations.BanEvidence] = (),
+) -> Decision:
+    """Test an allocation through one paid origin. Even a permitted proposal emits no Event.
+
+    Include the other bound rules for this exact proposal and their prior counts.
+    An empty extras sequence explicitly declines payment. An alternative free
+    route cannot witness use of the reviewed grant. The evidence includes
+    the issuer, price component and native spell being proposed. Supply the
+    reviewed card's Oracle identity and face name in the pending object's
+    characteristics. A local slot may identify another card in a new build.
+    Origin permission still requires priority for an ordinary cast.
+    """
+    if (
+        ref.role != 'allow-origin'
+        or not isinstance(action, regulations.Cast)
+        or not isinstance(price, Ref)
+        or spell.event != 'spell-cast'
+        or spell.completed
+    ):
+        return Decision('invalid')
+    selected, evidence = _bind(graph, ref, action, source, price, prior)
+    decisions = [selected, *(d for d, _ in others)]
+    if any(d.action is not action for d in decisions):
+        return Decision('invalid', evidence)
+    if any(
+        not route.printed_flash and not any(d.regulation.edge is route.edge for d in decisions)
+        for route in graph.regulations_for(action)
+    ):
+        return Decision('missing', evidence)
+    card = spell.objects.get(action.subject, {})
+    oracle_id, face = card.get('oracle_id'), card.get('name')
+    if not oracle_id or not face:
+        return Decision('missing', evidence)
+    _, native = _resolve(graph, Ref(oracle_id, face, 0, 'spell-cast'), ports=True)
+    if native.object_id != action.subject:
+        return Decision('invalid', evidence)
+    evidence = (*evidence, native)
+    _verify_producers(graph, native, spell, units, extras)
+    counts = [(d, n) for d, n in ((selected, prior), *others) if n is not None]
+    try:
+        assessment = casting_payments.assess(
+            graph,
+            action,
+            decisions,
+            spell,
+            units,
+            timing=timing,
+            prior=counts,
+            extras=extras,
+            bans=bans,
+        )
+    except ValueError:
+        return Decision('invalid', evidence)
+    if not any(extra.producer_key == evidence[1].key for extra in extras):
+        return Decision('incompatible', evidence)
+    # A flash grant can supply an alternative window, never priority.
+    result = conjunction((assessment.permitted, action.priority))
+    return Decision('unknown' if result is None else 'compatible' if result else 'incompatible', evidence)

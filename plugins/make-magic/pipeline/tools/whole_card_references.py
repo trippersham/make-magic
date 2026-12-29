@@ -73,6 +73,17 @@ def references(root: Path, panel: Panel, index: dict, pin: dict[str, str]) -> di
     The caller authenticates the pin and reviewer independence. Only a reviewer can
     connect a cited field to the source, shared rules and adverse outcome.
     """
+    report, _ = _review(root, panel, pin, index)
+    return report
+
+
+def promoted_documents(root: Path, panel: Panel, pin: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Use the exact reviewed payloads, never the original incomplete drafts."""
+    report, ledger = _review(root, panel, pin, None)
+    return {key: ledger.documents[key] for key in report['promoted']}
+
+
+def _review(root: Path, panel: Panel, pin: dict[str, str], index: dict | None) -> tuple[dict, _Ledger]:
     campaign = study_object((root / 'campaign.json').read_bytes())
     if (
         campaign.get('version') != 'campaign-v1'
@@ -82,7 +93,7 @@ def references(root: Path, panel: Panel, index: dict, pin: dict[str, str]) -> di
         raise ValueError('campaign or reference inventory changed')
     questions = campaign['questions']
     frozen = question_index(panel, root, questions, tuple(campaign['ids']))
-    if frozen != index:
+    if index is not None and frozen != index:
         raise ValueError('reference questions changed')
 
     ledger = _Ledger.model_validate(sealed(root, pin))
@@ -139,4 +150,4 @@ def references(root: Path, panel: Panel, index: dict, pin: dict[str, str]) -> di
             'certified': len(certified),
             'held': len(held),
         },
-    }
+    }, ledger

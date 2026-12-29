@@ -126,6 +126,11 @@ def current(root: Path, study: Report, panel: Panel, case: str | None) -> Report
         or challenges.keys() != roster
     ):
         raise ValueError('Candidate control roster mismatch')
+    # The reviewed question set can require the exact public answers on each side.
+    # Keep the independently pinned control separate from the generated replay.
+    contrasts = sealed(root, study['contrasts']) if 'contrasts' in study else None
+    if contrasts is not None and contrasts.keys() != roster:
+        raise ValueError('Incomplete contrast roster')
     inventory = study_object((root / 'inventory.json').read_bytes())
     documents = sealed(root, inventory['documents'])
     methods, expected, controls = {}, {}, []
@@ -134,6 +139,14 @@ def current(root: Path, study: Report, panel: Panel, case: str | None) -> Report
         if key not in panel.certified or panel.inputs[key]['oracle_id'] != row.source:
             raise ValueError(f'{row.id} requires its certified source')
         _contrast(row, documents[key], challenges[row.id])
+        if contrasts is not None:
+            observed_answers = {
+                **challenges[row.id],
+                'original': row.original.evidence,
+                'changed': row.changed.evidence,
+            }
+            if _bytes(contrasts[row.id]) != _bytes(observed_answers):
+                raise ValueError(f'{row.id} did not produce the reviewed contrast')
         if case is not None and case != key:
             continue
         methods[row.id] = row.method
@@ -151,4 +164,6 @@ def current(root: Path, study: Report, panel: Panel, case: str | None) -> Report
     if not methods:
         raise ValueError('No controls for requested case')
     result = calibrate(expected, controls)
+    if contrasts is not None:
+        result['verified_contrasts'] = sorted(methods)
     return {**result, 'methods': methods, 'restored': sorted(methods), 'proof': digest}

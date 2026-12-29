@@ -190,13 +190,26 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError('Behavior replay belongs to another study')
         code = production_digest()
         controls = current(root, study, panel, None)
-        frames = replay(root, panel, catalogs=manifest['catalogs'], linked_document=manifest['linked_document'])
+        # Original inventories without an overlay remain reproducible. A reviewed
+        # campaign may never fall back to the smaller initial cohort.
+        review_pin = os.getenv('MAKE_MAGIC_REFERENCES_SHA256')
+        if not review_pin and any((folder / 'references.json').exists() for folder in (root, work)):
+            raise ValueError('Expected independent reference pin for reviewed replay')
+        frames = replay(
+            root,
+            panel,
+            catalogs=manifest['catalogs'],
+            linked_document=manifest['linked_document'],
+            face_supplements=manifest.get('face_supplements'),
+            review={'path': 'references.json', 'sha256': review_pin} if review_pin else None,
+        )
         if code != production_digest():
             raise ValueError('Graph implementation changed during replay')
         result = {
             'production': code,
             'evidence': pin,
             'controls': controls,
+            **({'review': frames.review_digest} if frames.review_digest else {}),
             'certified': len(frames.certified),
             'held': len(frames.held),
             'questions': len(index),

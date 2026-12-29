@@ -1,6 +1,5 @@
-"""Inspect a certified flat card with a separately reviewed name, outside historical replay."""
+"""Bind separately reviewed back-face labels for offline inspection of flat sources."""
 
-from dataclasses import replace
 from pathlib import Path
 
 from pipeline.transforms.strategy.ability_contract import Extraction
@@ -8,7 +7,7 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
 from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.selected_face import ReviewedBack, select_face
-from tools.whole_card_behavior import Frame, Pin, Row, _frame, _inspect
+from tools.whole_card_behavior import Frame, Pin, Row, _frame
 from tools.whole_card_inventory import inventory, question_index, sealed
 
 
@@ -62,6 +61,24 @@ def _bind(card: Row, subject: Row, citations: Row, supplement: Row, meta: Row, l
     return bound
 
 
+def reviewed_back(root: Path, key: str, card: Row, questions: Row, pins: dict[str, Pin]) -> ReviewedBack:
+    """Require all three independent seals for the same source and reviewed question set."""
+    if not isinstance(pins, dict) or pins.keys() != {'supplement', 'characteristics', 'layouts'}:
+        raise ValueError('expected supplement, characteristics and layouts pins')
+    try:
+        bound = _bind(
+            card,
+            questions['subjects'][key],
+            questions['citations'],
+            sealed(root, pins['supplement']),
+            sealed(root, pins['characteristics'])[key],
+            sealed(root, pins['layouts'])[key],
+        )
+    except (KeyError, TypeError) as error:
+        raise ValueError('incomplete reviewed face evidence') from error
+    return bound['_reviewed_back']
+
+
 def reviewed_faces(
     root: Path, key: str, *, campaign: Pin, catalog: Pin, supplement: Pin, characteristics: Pin, layouts: Pin
 ) -> Frame:
@@ -74,23 +91,15 @@ def reviewed_faces(
         raise ValueError('expected a certified source in the reviewed campaign')
     question_index(panel, root, study['questions'], tuple(study['ids']))
     questions = sealed(root, study['questions'])
-    subject = questions['subjects'][key]
     card = sealed(root, catalog)[key]
     if card_input(card) != panel.inputs[key]:
         raise ValueError('changed characteristics source')
-    bound = _bind(
-        card,
-        subject,
-        questions['citations'],
-        sealed(root, supplement),
-        sealed(root, characteristics)[key],
-        sealed(root, layouts)[key],
-    )
+    pins = {'supplement': supplement, 'characteristics': characteristics, 'layouts': layouts}
+    back = reviewed_back(root, key, card, questions, pins)
     files = sealed(root, {'path': 'inventory.json', 'sha256': panel.digest})
     raw = sealed(root, files['documents'])[key]
     events = set(load_assets().events)
-    original = _frame(card, raw, Extraction.model_json_schema(), events)
-    if original.record is None:
+    frame = _frame(card, raw, Extraction.model_json_schema(), events, back=back)
+    if frame.record is None:
         raise ValueError('cannot inspect a rejected document')
-    faces = tuple(_inspect(bound, name, original.record, events) for name in subject['faces'])
-    return replace(original, faces=faces)
+    return frame

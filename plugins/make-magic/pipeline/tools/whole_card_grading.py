@@ -58,7 +58,10 @@ def _ratio(numerator: int, denominator: int) -> float | None:
 
 
 def grade(reference: Report, observations: Report) -> Report:
-    """The grader never infers an exclusion from silence or scores an operational count."""
+    """Preserve semantic-v1 for replay. Its recall excludes blocked cases.
+
+    Use whole_card_judgment.score for reviewed exclusions, audit and all-positive recall.
+    """
     spec = Expectations.model_validate(reference)
     trial = Observations.model_validate(observations)
     subjects, delivered = set(spec.subjects), set(trial.delivered)
@@ -159,7 +162,7 @@ def compare(before: Report, after: Report) -> Report:
 
         return sorted(key for _, key in identities(after) - identities(before))
 
-    return {
+    delta: Report = {
         'paired_sources': sorted(paired),
         'new_deliveries': sorted(new - old),
         'lost': sorted(set(before['passed']) & set(after['missed'])),
@@ -177,6 +180,30 @@ def compare(before: Report, after: Report) -> Report:
         'changed_proofs': sorted(k for k in previous.keys() & current.keys() if previous[k] != current[k]),
         'denominators': {field: len(before[field]) for field in ('passed', 'passed_exclusions', 'complete', 'proofs')},
     }
+    # A legacy report cannot supply both sides of a reviewed comparison. Keep its original fields.
+    if 'scorecard' in before and 'scorecard' in after:
+        first, second = before['scorecard'], after['scorecard']
+        if first['rubric'] != second['rubric']:
+            raise ValueError('comparison requires the same reviewed rubric')
+        delta['changed_locations'] = sorted(
+            k for k in previous.keys() & current.keys() if first['locations'][k] != second['locations'][k]
+        )
+        # A blocked observation loses a witness without proving a contradiction.
+        # Keep every loss visible, even for an unpaired delivery or a card with another gain.
+        delta['scorecard'] = {
+            'lost_witnesses': sorted(previous.keys() - current.keys()),
+            'lost_audit': sorted(set(before['audit']['supported']) - set(after['audit']['supported'])),
+            'changed_proofs': sorted(set(delta['changed_proofs']).union(delta['changed_locations'])),
+            'complete_both': sorted(set(before['complete']) & set(after['complete'])),
+            'paired': {
+                'cards': len(paired),
+                **{
+                    group: sum(len(first['cards'][source][group]) for source in paired)
+                    for group in ('positives', 'exclusions', 'audit')
+                },
+            },
+        }
+    return delta
 
 
 class ExpectedControl(_Record):

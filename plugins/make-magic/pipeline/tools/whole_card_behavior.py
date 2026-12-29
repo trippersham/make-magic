@@ -19,9 +19,12 @@ from pipeline.transforms.strategy.extraction_repair import _omissions
 from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.graph_observation import CompiledGraph, inspect_card
 from pipeline.transforms.strategy.instructions import CardRecord
+from pipeline.transforms.strategy.selected_face import ReviewedBack
 from pipeline.transforms.strategy.structured_author import checked_document
+from tools.verify_mechanics import study_object
 from tools.whole_card_admission import Admission, Finding, Retained, Status
 from tools.whole_card_inventory import Panel, inventory, sealed
+from tools.whole_card_references import promoted_documents
 
 type Pin = dict[str, str]
 type Row = dict[str, Any]
@@ -76,11 +79,15 @@ class Replay:
     inventory_digest: str
     catalog_digests: tuple[str, ...]
     linked_digest: str
+    review_digest: str | None = None
+    face_digests: dict[str, dict[str, str]] | None = None
 
     def report(self) -> Row:
         """Emit deterministic operational evidence separately from reviewed questions and answers."""
         return {
-            'version': 'behavior-operational-v1',
+            'version': 'behavior-operational-v2' if self.review_digest else 'behavior-operational-v1',
+            **({'review': self.review_digest} if self.review_digest else {}),
+            **({'face_supplements': self.face_digests} if self.face_digests else {}),
             'inventory': self.inventory_digest,
             'catalogs': list(self.catalog_digests),
             'linked_document': self.linked_digest,
@@ -112,13 +119,15 @@ def _inspect(card: Row, name: str, record: CardRecord, events: set[str]) -> Face
         return Face(name, graph, failure=_failure('inspect' if graph is None else 'traverse', error))
 
 
-def _frame(card: Row, raw: Row, schema: Row, events: set[str]) -> Frame:
+def _frame(card: Row, raw: Row, schema: Row, events: set[str], *, back: ReviewedBack | None = None) -> Frame:
     data = card_input(card)
     names = [face['name'] for face in card.get('card_faces') or ()]
     if not names:
         names = (
             [part.strip() for part in data['name'].split('//')] if '//' in (data['type_line'] or '') else [card['name']]
         )
+    if back is not None:
+        names = [card['name'], back.name]
     stage = 'migration'
     omissions = ()
     try:
@@ -165,14 +174,25 @@ def _frame(card: Row, raw: Row, schema: Row, events: set[str]) -> Frame:
         gaps=tuple(sorted(compilation.gaps)),
         retained=tuple(Retained(line=a.line, result_index=a.result_index) for a in compilation.abilities),
     )
-    return Frame(card, tuple(_inspect(card, name, record, events) for name in names), record, admission)
+    # Only selection consumes the label. Compilation and the returned source keep their original identity.
+    selection = dict(card, _reviewed_back=back) if back is not None else card
+    return Frame(card, tuple(_inspect(selection, name, record, events) for name in names), record, admission)
 
 
-def replay(root: Path, panel: Panel, *, catalogs: Sequence[Pin], linked_document: Pin) -> Replay:
+def replay(
+    root: Path,
+    panel: Panel,
+    *,
+    catalogs: Sequence[Pin],
+    linked_document: Pin,
+    review: Pin | None = None,
+    face_supplements: dict[str, dict[str, Pin]] | None = None,
+) -> Replay:
     """Read externally reviewed JSON pins. Catalogs use inventory keys plus a separate linked row.
 
     The caller authenticates the pins alongside its question manifest. Ignore unrelated catalog
     rows. Refuse missing or crossed characteristics before using any document as graph evidence.
+    Reviewed campaigns may supply supplement, characteristics and layouts pins per flat source.
     """
     if not direct_enabled():
         raise ValueError('behavior replay requires the direct builder')
@@ -180,6 +200,8 @@ def replay(root: Path, panel: Panel, *, catalogs: Sequence[Pin], linked_document
         raise ValueError('changed inventory')
     files = sealed(root, {'path': 'inventory.json', 'sha256': panel.digest})
     documents = sealed(root, files['documents'])
+    if review is not None:
+        documents.update(promoted_documents(root, panel, review))
     support = sealed(root, files['linked'])
     cards: dict[str, Row] = {}
     for pin in catalogs:
@@ -192,16 +214,30 @@ def replay(root: Path, panel: Panel, *, catalogs: Sequence[Pin], linked_document
             if card_input(card) != expected:
                 raise ValueError(f'changed characteristics source for {key}')
             cards[key] = card
-    if 'linked' in panel.inputs or not {*panel.certified, 'linked'} <= cards.keys():
+    if 'linked' in panel.inputs or not {*documents, 'linked'} <= cards.keys():
         raise ValueError('missing or ambiguous certified or linked characteristics')
+    backs: dict[str, ReviewedBack] = {}
+    if face_supplements is not None:
+        from tools.whole_card_faces import reviewed_back
+
+        if review is None or not isinstance(face_supplements, dict) or not face_supplements.keys() <= documents.keys():
+            raise ValueError('face supplements require reviewed certified sources')
+        # Use the question digest authorized by the same ledger that promoted the documents.
+        campaign = study_object((root / 'campaign.json').read_bytes())
+        questions = sealed(root, {'path': campaign['questions']['path'], 'sha256': sealed(root, review)['questions']})
+        backs = {key: reviewed_back(root, key, cards[key], questions, pins) for key, pins in face_supplements.items()}
     linked = sealed(root, linked_document)
     schema = Extraction.model_json_schema()
     events = set(load_assets().events)
     return Replay(
-        {key: _frame(cards[key], documents[key], schema, events) for key in panel.certified},
-        {key: panel.inputs[key]['oracle_id'] for key in panel.held},
+        {key: _frame(cards[key], documents[key], schema, events, back=backs.get(key)) for key in documents},
+        {key: panel.inputs[key]['oracle_id'] for key in panel.held if key not in documents},
         _frame(cards['linked'], linked, schema, events),
         panel.digest,
         tuple(pin['sha256'] for pin in catalogs),
         linked_document['sha256'],
+        review['sha256'] if review is not None else None,
+        face_digests={
+            key: {role: pin['sha256'] for role, pin in pins.items()} for key, pins in (face_supplements or {}).items()
+        },
     )

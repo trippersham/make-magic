@@ -182,8 +182,85 @@ def _audit(book: Rubric, review: Review, eligible: set[str]) -> Report:
     }
 
 
+def _scorecard(book: Rubric, subjects: list[str], review: Review, result: Report) -> Report:
+    """Partition reviewed probes and audit duties separately. Their source questions can overlap."""
+    delivered = set(result['observations']['delivered'])
+    checked = set(review.extras_checked)
+    complete = set(result['complete'])
+    cards: dict[str, Report] = {
+        source: {
+            'delivered': source in delivered,
+            'extras_checked': source in checked,
+            'complete': source in complete,
+            'positives': {},
+            'exclusions': {},
+            'audit': {},
+            'extras': {},
+        }
+        for source in subjects
+    }
+    for extra in result['observations']['extras']:
+        cards[extra['source']]['extras'][extra['id']] = extra['status']
+
+    statuses = {o['id']: o['status'] for o in result['observations']['observations']}
+    withheld = set(result['withheld_exclusions'])
+    blocked = set(result['blocked'])
+    for check in book.checks:
+        if check.source not in cards:
+            continue
+        key = check.id
+        group = 'positives' if check.expect in ('compatible', 'conditional') else 'exclusions'
+        if key in result['proofs']:
+            outcome = 'proved'
+        elif key in blocked:
+            # A withheld sibling has no eligible control, even when its recorded status is unknown.
+            outcome = 'unresolved' if statuses.get(key) == 'unknown' and key not in withheld else 'blocked'
+        else:
+            outcome = 'missing' if statuses[key] == 'missing' else 'contradicted'
+        cards[check.source][group][key] = outcome
+
+    for state in ('supported', 'contradicted', 'unresolved', 'dependent', 'undelivered'):
+        outcome = {'supported': 'proved', 'dependent': 'blocked', 'undelivered': 'blocked'}.get(state, state)
+        for key in result['audit'][state]:
+            cards[book.audit[key].source]['audit'][key] = outcome
+
+    # Unjudged extras are known emissions. An unresolved probe alone establishes no emission.
+    hits = len(result['passed'])
+    wrong = len(result['false_positives'])
+    unjudged = len(result['unjudged'])
+    emitted = hits + wrong + unjudged
+    counts: Report = {
+        'cards': len(cards),
+        'delivered': len(delivered),
+        'complete': len(complete),
+        'false_positives': wrong,
+        'adjudicated': hits + wrong,
+        'unjudged': unjudged,
+        'emitted': emitted,
+    }
+    for group in ('positives', 'exclusions', 'audit'):
+        totals = dict.fromkeys(('proved', 'contradicted', 'missing', 'unresolved', 'blocked'), 0)
+        for card in cards.values():
+            for outcome in card[group].values():
+                totals[outcome] += 1
+        counts[group] = {'total': sum(totals.values()), **totals}
+    return {
+        # The compatibility grade pins only the probes. Audit rules and control links matter here too.
+        'rubric': sha256(book.model_dump_json().encode()).hexdigest(),
+        'recall': result['coverage'],
+        'precision': result['precision'],
+        'precision_lower_bound': hits / emitted if emitted else None,
+        'counts': counts,
+        'cards': cards,
+        'locations': {key: review.evidence[key].location for key in result['proofs']},
+    }
+
+
 def score(book: Rubric, layer: Layer, subjects: list[str], receipts: dict[str, str], packet: Report) -> Report:
-    """Grade paired cases. A card also needs every separate source obligation and extras review."""
+    """Attach the reviewed scorecard after controls, audit and extras have determined completion.
+
+    Top-level ratios retain semantic-v1 definitions. The scorecard uses every frozen positive.
+    """
     review = Review.model_validate(packet)
     review.verify(book, layer, receipts)
     actual = review.observations
@@ -220,6 +297,7 @@ def score(book: Rubric, layer: Layer, subjects: list[str], receipts: dict[str, s
     result['unchecked_extras'] = sorted(unchecked)
     result['complete'] = sorted(set(result['complete']) - unchecked - set(result['audit']['incomplete_sources']))
     result['reviewer'] = review.reviewer
+    result['scorecard'] = _scorecard(book, subjects, review, result)
     return result
 
 
@@ -320,11 +398,6 @@ def judge_campaign(
                 delta = changes[f'{a}/{b}']
                 current_layer = getattr(packets, layer)
                 first, second = current_layer[a], current_layer[b]
-                delta['changed_locations'] = sorted(
-                    k
-                    for k in arms[a]['proofs'].keys() & arms[b]['proofs'].keys()
-                    if first.evidence[k].location != second.evidence[k].location
-                )
                 earlier = set(arms[a]['audit']['supported'])
                 later = set(arms[b]['audit']['supported'])
                 paired = set(delta['paired_sources'])
