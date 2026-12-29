@@ -1084,14 +1084,22 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
         None if producer.unresolved_actor else True,
     ]
-    if (
-        isinstance(result, ev.TokenResult)
-        and isinstance(result.subject, participants.LinkedToken)
-        and result.subject.controller.via == 'controller-before-move'
-    ):
-        from pipeline.transforms.strategy.participant_assignments import linked_token_target
+    if port.event == 'token-created':
+        if producer.tapped is not None:
+            if facts.get('tapped') is None:
+                facts['tapped'] = producer.tapped
+            else:
+                checks.append(compare_values('eq', facts['tapped'], producer.tapped, strict=True))
+        # A copy reference identifies a template. Its own proof binds the creator.
+        if isinstance(result, ev.TokenResult) and not isinstance(result.subject, participants.Ref):
+            from pipeline.transforms.strategy.participant_assignments import linked_token_target, token_controller
 
-        checks.append(linked_token_target(graph, producer, pending))
+            checks.append(token_controller(producer, pending))
+            if (
+                isinstance(result.subject, participants.LinkedToken)
+                and result.subject.controller.via == 'controller-before-move'
+            ):
+                checks.append(linked_token_target(graph, producer, pending))
     if graph._cards[producer.position].get('aftermath'):
         checks.append(aftermath_rules.target_evidence(graph, producer, pending))
     if port.event == 'spell-cast' and pending.cast_payment is not None:
@@ -1160,6 +1168,10 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
     from pipeline.transforms.strategy import ninjutsu
     from pipeline.transforms.strategy.action_values import bind_selection
 
+    if port.event == 'card-exiled':
+        from pipeline.transforms.strategy.participant_assignments import exile_target
+
+        checks.append(exile_target(graph, producer, occurrence))
     if producer.keyword_rule in ninjutsu.VARIANTS:
         checks.append(ninjutsu.bound_part(graph, producer, occurrence))
     return bind_selection(graph, producer, occurrence, conjunction(checks))
@@ -1465,6 +1477,20 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
             return None
         return False
     eligible = True
+    if seen.event == port.event == 'token-created':
+        # Replacements currently change the number of these tokens, never the
+        # verified creator or entry state. A listener may ask for their side.
+        if any(seen.facts.get(k) != outcome.proposed.facts.get(k) for k in ('actor', 'object_controller', 'tapped')):
+            return False
+        actor = seen.facts.get('actor')
+        if (
+            actor in ('you', 'opponent')
+            and seen.participants
+            and seen.participants.edge is source
+            and isinstance(source.printed_result, ev.TokenResult)
+            and not isinstance(source.printed_result.subject, participants.Ref)
+        ):
+            seen = replace(seen, facts=seen.facts | {'object_controller': actor})
     if seen.event == port.event and port.is_battlefield_entry and need.event in BATTLEFIELD_ENTRY_EVENTS:
         seen, eligible = _entry_view(seen, need)
     elif seen.event != need.event:

@@ -20,6 +20,7 @@ from pipeline.transforms.strategy.fragments import compile_fragment
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability
+    from pipeline.transforms.strategy.token_derivation import Token
 
 
 def _equipped(grant: Ability) -> bool:
@@ -234,44 +235,45 @@ def _defender(attack: Observation) -> tuple[str | None, bool | None]:
     return defender, conjunction(checks)
 
 
-def _destination(attack: Observation, choice: Choice) -> bool | None:
-    """A planeswalker must belong to this opponent at resolution, independent of the original defender."""
-    if choice.planeswalker is None:
-        return True
-    target = (attack.resolution or {}).get(choice.planeswalker, {})
+def _destination(attack: Observation, opponent: str | None, kind: str | None, identity: str | None) -> bool | None:
+    """The copy attacks the chosen opponent or a planeswalker they control at resolution."""
+    if kind == 'player':
+        return compare_values('eq', identity, opponent)
+    if kind != 'planeswalker':
+        return False if kind else None
+    identity = _identity(identity)
+    if identity is None:
+        return None
+    target = (attack.resolution or {}).get(identity, {})
     return conjunction(
         (
             compile_fragment('t:planeswalker')(target),
-            compare_values('eq', target.get('controller'), choice.opponent),
+            compare_values('eq', target.get('controller'), opponent),
         )
     )
 
 
-def evidence(
-    graph: CompiledGraph,
-    maker: Ability,
-    attack: Observation,
-    *,
-    chooser: str | None,
-    opponents: frozenset[str] | None,
-    choices: Sequence[Choice],
-) -> Evidence:
-    """Test an election against the controller's supplied opponents, without inferring any board state.
-
-    Supply attachment and attached_to at declaration for an equipped bearer. The attack
-    retains the combat occurrence. Only destination planeswalkers use the resolution snapshot.
-    """
-    if not (maker.keyword_rule == 'myriad' and maker.output and maker.output.event == 'token-created'):
-        raise ValueError('Expected a Myriad token maker')
+def _declaration(graph: CompiledGraph, maker: Ability, attack: Observation) -> bool | None:
+    """Check the bearer and its grant at declaration, even for a single pending result."""
     matches = graph.combat_triggers(maker, [attack])
     facts = attack.facts
-    controller = _identity(facts.get('object_controller'))
-    defender, valid = _defender(attack)
     triggers: list[bool | None] = [
         None if matches.unresolved else bool(matches.triggers),
+        _same(facts.get('source', maker.object_id), maker.object_id),
         compare_values('eq', facts.get('declared'), True),
         compare_values('eq', facts.get('attacking', True), True),
     ]
+    if attack.cause is not None or attack.producer_key is not None:
+        # The attack has its own producer, distinct from the triggered ability.
+        triggers.append(
+            any(
+                port.event == 'creature-attacks'
+                and source.object_id == maker.object_id
+                and attack.cause in (None, source.source_id)
+                and attack.producer_key in (None, source.key)
+                for source, port in graph.supplies
+            )
+        )
     if maker.granted_by:
         # An observed change to the Equipment can disprove attachment. A
         # change after this attack cannot undo an independent trigger.
@@ -298,10 +300,11 @@ def evidence(
                 for a in graph.abilities
             )
         )
-    triggered = conjunction(triggers)
-    if triggered is not True:
-        return Evidence(triggered, triggered, None, None)
+    return conjunction(triggers)
 
+
+def _copy_token(graph: CompiledGraph, maker: Ability) -> Token | None:
+    """Require one copy and token definition on this trigger, including its grant."""
     copies = [
         e
         for e in graph.abilities
@@ -312,11 +315,69 @@ def evidence(
         and e.trigger == maker.trigger
     ]
     tokens = [t for t in graph.tokens if t.maker == maker.key and t.original == maker.position and t.tapped]
+    return tokens[0] if len(copies) == len(tokens) == 1 else None
+
+
+def bound_attack(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
+    """Bind a copy or its token to the same combat as the attack that supplied it."""
+    attack = pending.trigger
+    if attack is None:
+        return None
+    facts = pending.facts
+    defender, valid = _defender(attack)
+    checks = [
+        _declaration(graph, edge, attack),
+        valid,
+        compare_values('eq', _identity(facts.get('occurrence')), _identity(attack.facts.get('occurrence'))),
+    ]
+    if pending.event == 'token-created':
+        controller = _identity(attack.facts.get('object_controller'))
+        opponent = _identity(facts.get('defending_player'))
+        checks.extend(
+            (
+                _copy_token(graph, edge) is not None,
+                compare_values('eq', _identity(facts.get('object_controller')), controller),
+                compare_values('ne', opponent, defender),
+                compare_values('ne', opponent, controller),
+                compare_values('eq', facts.get('attack_target_actor'), 'opponent'),
+                _destination(attack, opponent, facts.get('attack_target_kind'), _identity(facts.get('attack_target'))),
+                compare_values('eq', facts.get('tapped'), edge.tapped),
+                compare_values('eq', facts.get('attacking'), True),
+                compare_values('eq', facts.get('declared'), False),
+            )
+        )
+    return conjunction(checks)
+
+
+def evidence(
+    graph: CompiledGraph,
+    maker: Ability,
+    attack: Observation,
+    *,
+    chooser: str | None,
+    opponents: frozenset[str] | None,
+    choices: Sequence[Choice],
+) -> Evidence:
+    """Test an election against the controller's supplied opponents, without inferring any board state.
+
+    Supply attachment and attached_to at declaration for an equipped bearer. The attack
+    retains the combat occurrence. Only destination planeswalkers use the resolution snapshot.
+    """
+    if not (maker.keyword_rule == 'myriad' and maker.output and maker.output.event == 'token-created'):
+        raise ValueError('Expected a Myriad token maker')
+    triggered = _declaration(graph, maker, attack)
+    if triggered is not True:
+        return Evidence(triggered, triggered, None, None)
+
+    facts = attack.facts
+    controller = _identity(facts.get('object_controller'))
+    defender, valid = _defender(attack)
+    token = _copy_token(graph, maker)
     tests: list[bool | None] = [
         valid,
         compare_values('eq', _identity(chooser), controller),
         None if opponents is None else controller not in opponents,
-        len(copies) == len(tokens) == 1,
+        token is not None,
     ]
     selected: set[str] = set()
     identities = {str(i) for i in range(len(graph.sources))} | attack.objects.keys() | (attack.resolution or {}).keys()
@@ -327,7 +388,9 @@ def evidence(
                 compare_values('ne', _identity(choice.opponent), defender),
                 choice.opponent not in selected,
                 choice.token not in identities if _identity(choice.token) else None,
-                _destination(attack, choice),
+                _destination(attack, choice.opponent, 'planeswalker', choice.planeswalker)
+                if choice.planeswalker is not None
+                else True,
             )
         )
         selected.add(choice.opponent)
@@ -336,6 +399,7 @@ def evidence(
     if possible is not True or not choices:
         return Evidence(True, possible, controller, defender)
 
+    assert token is not None
     entries = tuple(
         Observation(
             'creature-enters-battlefield',
@@ -354,7 +418,7 @@ def evidence(
                 'attack_target_actor': 'opponent',
                 'defending_player': choice.opponent,
             },
-            {choice.token: tokens[0].subject()},
+            {choice.token: token.subject()},
             cause=maker.source_id,
             trigger=attack,
             producer_key=maker.key,

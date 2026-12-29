@@ -214,6 +214,17 @@ def action_values(
     )
 
 
+def _same_snapshot(left: object, right: object) -> bool:
+    """Compare nested facts without accepting a Boolean as a mana value."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_snapshot(value, right[key]) for key, value in left.items())
+    if isinstance(left, (tuple, list)) and isinstance(right, (tuple, list)):
+        return len(left) == len(right) and all(_same_snapshot(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
 @dataclass(frozen=True, slots=True)
 class SearchWitness:
     """Retain the member checked at selection, before the pending entry can rebind its facts."""
@@ -224,6 +235,22 @@ class SearchWitness:
     identity: str
     evidence: AnnouncedValue | ActionValues
     snapshot: dict | None
+    # The public fields describe a selection. Construction and dataclasses.replace
+    # cannot supply the original proposal needed to verify it.
+    _proposal: Observation | None = field(init=False, default=None, repr=False, compare=False)
+
+    def _verified(self, graph: CompiledGraph) -> bool:
+        """Replay the search on its own facts. A supplied verdict alone cannot authorize entry."""
+        if self._proposal is None:
+            return False
+        valid, found = graph.bind_pending(self.search, self._proposal)
+        return (
+            valid is True
+            and found.selection is not None
+            and found.selection.evidence is self.evidence
+            and found.selection == self
+            and _same_snapshot(found.selection.snapshot, self.snapshot)
+        )
 
 
 def _reads_x(edge: Ability) -> bool:
@@ -257,14 +284,25 @@ def bind_selection(
         if not evidence or not actor or not identity or not member:
             return True, replace(occurrence, selection=None)
         witness = SearchWitness(edge, member, actor, identity, evidence, deepcopy(snapshot))
+        # Keep the action and graph edges by identity. Isolate caller-editable
+        # search facts from both the entry and the receipt's public snapshot.
+        proposal = replace(
+            occurrence,
+            facts=deepcopy(facts),
+            objects=deepcopy(occurrence.objects),
+            resolution=deepcopy(occurrence.resolution),
+            selection=None,
+        )
+        object.__setattr__(witness, '_proposal', proposal)
         return True, replace(occurrence, selection=witness)
     if edge.from_results:
         sources = graph.dependency_roles(edge).get('subject', ())
-        if any(source and _reads_x(source) for source in sources):
+        searches = [source for source in sources if source and _reads_x(source)]
+        if searches:
             receipt = occurrence.selection
             if (
                 not isinstance(receipt, SearchWitness)
-                or not any(source is receipt.search for source in sources)
+                or not any(source is receipt.search for source in searches)
                 or receipt.search.action_id != edge.action_id
                 or receipt.search.source_id != edge.source_id
                 or receipt.evidence is not evidence
@@ -273,8 +311,9 @@ def bind_selection(
                     and evidence.identity_field == 'cast_id'
                     and not evidence.search_actor(actor, facts.get('caster'))
                 )
-                or (identity, actor, member, snapshot)
-                != (receipt.identity, receipt.actor, receipt.member, receipt.snapshot)
+                or (identity, actor, member) != (receipt.identity, receipt.actor, receipt.member)
+                or not _same_snapshot(snapshot, receipt.snapshot)
+                or not receipt._verified(graph)
             ):
                 return None, occurrence
     return True, occurrence

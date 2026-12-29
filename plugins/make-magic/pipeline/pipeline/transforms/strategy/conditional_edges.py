@@ -1530,6 +1530,10 @@ class CompiledGraph:
             from pipeline.transforms.strategy.battle_cry import bound_change
 
             valid = conjunction((valid, bound_change(producer, pending)))
+        if producer.keyword_rule == 'myriad' and producer.output.event in ('token-created', 'creature-copied'):
+            from pipeline.transforms.strategy.myriad_rules import bound_attack
+
+            valid = conjunction((valid, bound_attack(self, producer, pending)))
         if producer.keyword_rule == 'myriad' and producer.output.event == 'card-exiled':
             from pipeline.transforms.strategy.myriad_rules import bound_exile
 

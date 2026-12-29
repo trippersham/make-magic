@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from pipeline.transforms.strategy import ability_contract as ac
@@ -29,6 +30,7 @@ from pipeline.transforms.strategy.player_bindings import attacking, trigger_play
 from pipeline.transforms.strategy.typed_guards import PredicateContext, supply
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.action_values import ActionValues
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
@@ -71,6 +73,8 @@ class ParticipantEvidence:
     assignments: Mapping[str, tuple[Member, ...]]
     pools: Mapping[str, CandidatePool]
     actor: str
+    # Only an accepted assignment can bind an occurrence. Replacing the group loses that binding.
+    _action: ActionValues | None = field(init=False, default=None, repr=False, compare=False)
 
     def amount(self, graph: CompiledGraph, edge: Ability, pending: Observation) -> tuple[bool | None, int | None]:
         if edge is not self.edge or edge.result_index is None:
@@ -115,6 +119,7 @@ class AssignmentResult:
     quantity: int | None = None
     shuffled: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     draw_order: tuple[str, ...] | None = None
+    evidence: ParticipantEvidence | None = field(default=None, repr=False, compare=False)
 
     def individual_draws(self) -> Iterator[str]:
         """CR 121.2. One opportunity per card, independent of any preceding movement count."""
@@ -283,6 +288,71 @@ def _eligible(
     return _all(tests)
 
 
+def exile_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
+    """Replay an X-sized target group before using one member in a pending move."""
+    from pipeline.transforms.strategy.ability_selection import count_references, is_targeting
+    from pipeline.transforms.strategy.action_values import ActionValues
+
+    action, result = edge.declaration, edge.printed_result
+    if not isinstance(action, ac.Selecting) or not isinstance(result, ev.ObjectResult):
+        return True
+    ref = result.subject
+    if not isinstance(ref, p.Ref) or ref.via:
+        return True
+    slot = next((s for s in action.targets if s.id == ref.origin and s.mode in (None, edge.mode)), None)
+    if not slot or not is_targeting(slot) or not any(value.origin == 'action' for value in count_references(slot)):
+        return True
+
+    evidence, use = pending.participants, pending.announcement
+    if (
+        not isinstance(evidence, ParticipantEvidence)
+        or not isinstance(use, ActionValues)
+        or evidence._action is not use
+    ):
+        return None
+    if evidence.edge is not edge:
+        return False
+    identity = _identity(pending.facts.get('object'))
+    if not identity or edge.result_index is None or not _identity(evidence.actor):
+        return None
+    if use.identity_field == 'cast_id' and pending.facts.get('caster') not in (None, use.actor):
+        return False
+    allowed = graph.participants(
+        edge,
+        evidence.assignments,
+        pools=evidence.pools,
+        actor=evidence.actor,
+        context=pending.context(),
+        uses={(edge.result_index, 'subject'): (identity,)},
+    ).possible
+    if allowed is not True:
+        return allowed
+    member = next(m for m in evidence.assignments[slot.id] if m.identity == identity)
+    return _current_target(graph, edge, pending, evidence, named_participant(slot), member)
+
+
+def token_controller(edge: Ability, pending: Observation) -> bool | None:
+    """Check the creator and the new token's controller in the same frame of reference."""
+    controller = pending.facts.get('object_controller')
+    if controller is None:
+        return True
+    actor = pending.facts.get('actor')
+    evidence = pending.participants
+    if evidence and evidence.edge is not edge:
+        return False
+    # A relative side alone cannot identify a particular seat.
+    source = _identity(evidence.actor) if evidence else None
+    if source == 'you':
+        source = None
+    if controller in ('you', 'opponent'):
+        if actor in ('you', 'opponent'):
+            return actor == controller
+        return _side(controller, _identity(actor), source)
+    if actor in ('you', 'opponent'):
+        return _side(actor, _identity(controller), source)
+    return compare_values('eq', _identity(controller), _identity(actor))
+
+
 def linked_token_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
     """CR 608.2b. Recheck the sole target supplying the creator, independent of the move."""
     from pipeline.transforms.strategy.ability_selection import is_targeting, slot_bounds
@@ -321,22 +391,38 @@ def linked_token_target(graph: CompiledGraph, edge: Ability, pending: Observatio
         tests.append(_side(actor, member.controller, evidence.actor))
     else:
         tests.append(compare_values('eq', actor, member.controller))
+    # Multiple opponents can satisfy the same side. Only the selected
+    # permanent's controller can create this token.
+    controller = pending.facts.get('object_controller')
+    if controller is not None and controller not in ('you', 'opponent'):
+        tests.append(compare_values('eq', _identity(controller), _identity(member.controller)))
+    tests.append(_current_target(graph, edge, pending, evidence, slot, member))
+    return _all(tests)
+
+
+def _current_target(
+    graph: CompiledGraph,
+    edge: Ability,
+    pending: Observation,
+    evidence: ParticipantEvidence,
+    slot: p.NamedSlot,
+    member: Member,
+) -> bool | None:
+    """Recheck just the affected target at resolution, independent of its siblings."""
     # Both inputs describe the same occurrence. Reject contradictory fields
     # before either snapshot can mask the other.
     supplied = (pending.resolution or {}).get(member.identity or '')
     if supplied is None and member.resolution is None:
-        return _all((*tests, None))
+        return None
     local = member.resolution or {}
     if supplied and any(local[k] != supplied[k] for k in local.keys() & supplied.keys()):
         return False
     current = replace(member, resolution={**(supplied or {}), **local})
-    tests.append(
-        _any(
-            _eligible(graph, edge, option, current, evidence.assignments, evidence.actor, context, at_resolution=True)
-            for option in slot.options
-        )
+    context = pending.context()
+    return _any(
+        _eligible(graph, edge, option, current, evidence.assignments, evidence.actor, context, at_resolution=True)
+        for option in slot.options
     )
-    return _all(tests)
 
 
 def _scalar(amount: p.CountOperand, scalars: Mapping[tuple[str, str], int]) -> int | None:
@@ -692,6 +778,7 @@ def evaluate_participants(
     # A loose scalar is never proof of an action occurrence or a computed X.
     scalars.pop(('action', 'chosen_x'), None)
     scalars.pop(('action', 'effective_x'), None)
+    use = None
     if context and context.announcement is not None:
         from pipeline.transforms.strategy.action_values import ActionValues
 
@@ -703,6 +790,8 @@ def evaluate_participants(
         ):
             context = replace(context, announcement=None)
         else:
+            if isinstance(evidence, ActionValues) and actor == evidence.actor:
+                use = evidence
             names = frozenset(('announcement.X', 'action.chosen_x', 'action.effective_x'))
             for name, value in supply(names, context).items():
                 if type(value) is int:
@@ -999,7 +1088,15 @@ def evaluate_participants(
         return AssignmentResult(possible, results, tuple(reasons), library_groups)
     if draw_order is not None and isinstance(printed, ev.CountedResult) and isinstance(printed.quantity, int):
         quantity = printed.quantity
-    return AssignmentResult(possible, results, tuple(reasons), library_groups, quantity, shuffled, draw_order)
+    receipt = None
+    if use is not None and not uses and prior is None:
+        # Keep the original group when the caller reuses its assignment mapping.
+        selected_groups = MappingProxyType({name: tuple(group) for name, group in assignments.items()})
+        receipt = ParticipantEvidence(edge, selected_groups, MappingProxyType(dict(pools)), use.actor)
+        object.__setattr__(receipt, '_action', use)
+    return AssignmentResult(
+        possible, results, tuple(reasons), library_groups, quantity, shuffled, draw_order, evidence=receipt
+    )
 
 
 @dataclass(frozen=True)
