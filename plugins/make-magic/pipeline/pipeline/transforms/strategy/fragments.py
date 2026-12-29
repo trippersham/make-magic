@@ -38,7 +38,7 @@ _CARD_TYPES = {
 _SUPERTYPES = {'basic', 'legendary', 'snow', 'world'}
 # Supported land and spell subtypes from CR 205.3i and 205.3k.
 _LAND_TYPES = {'cave', 'desert', 'forest', 'island', 'mountain', 'plains', 'swamp'}
-_SPELL_TYPES = {'lesson'}
+_SPELL_TYPES = {'arcane', 'lesson'}
 _SOURCES = json.loads((Path(__file__).parent / 'data' / 'rule_sources.json').read_bytes())
 _OTHER_SUBTYPES = {s.lower() for kind in ('artifact_types', 'enchantment_types') for s in _SOURCES[kind]}
 _KEYWORDS = {name.lower() for rule, name in _SOURCES['headings'].items() if rule.startswith('702.')}

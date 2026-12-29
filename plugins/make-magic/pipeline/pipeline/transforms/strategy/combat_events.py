@@ -170,6 +170,8 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
         if member.action is not None and member.action != edge.source_id:
             continue
         attack = member.event in ATTACK_EVENTS
+        if not attack and (member.pending_damage or (member.producer_key and not member.completed)):
+            continue
         facts = member.facts
         occurrence = _identity(facts.get('occurrence'))
         source = _identity(facts.get('object' if attack else 'dealer'))
@@ -187,6 +189,10 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
                 continue
             seen[key] = member
         eligible = member.check(port, holder=edge.object_id)
+        if not attack:
+            from pipeline.transforms.strategy.damage_rules import hit_evidence
+
+            eligible = conjunction((eligible, hit_evidence(member)))
         if port.event in COMBAT_PROJECTIONS:
             # Ordinary single-Event checks also support partial observations.
             # Counting one such trigger needs the member's concrete identity.
@@ -337,3 +343,51 @@ def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry:
     )
     combat = _identity(entry.trigger.facts.get('occurrence')) if entry.trigger else None
     return EntryEvidence(enters, attacking, defender if valid else None, entrant.identity, combat)
+
+
+def trample_assignment(
+    graph: CompiledGraph,
+    edge: Ability,
+    attack: Observation,
+    *,
+    available: int | None,
+    lethal: dict[str, int | None],
+    assigned: dict[str, int],
+) -> bool | None:
+    """CR 702.19a-b, f. Check a split before damage prevention or replacement.
+
+    Supply all current blockers and their remaining lethal thresholds, including
+    simultaneous assignments from other creatures. Keep a missing threshold
+    on its blocker. A controller may leave all the damage on blockers.
+    """
+    if not any(edge is member for member in graph.abilities):
+        raise ValueError('A trample assignment needs an admitted property')
+    if edge.property_name != 'trample' or attack.event != 'creature-attacks':
+        return False
+    facts = attack.facts
+    target = _identity(facts.get('attack_target'))
+    kind = facts.get('attack_target_kind')
+    if (
+        any(type(amount) is not int or amount < 0 for amount in assigned.values())
+        or any(n is not None and (type(n) is not int or n < 0) for n in lethal.values())
+        or any(not _identity(key) or key == edge.object_id for key in (*assigned, *lethal))
+        or target in lethal
+        or target == edge.object_id
+    ):
+        return False
+    checks = [
+        attack_evidence(facts, declaration=None),
+        compare_values('eq', _identity(facts.get('object')), edge.object_id),
+        compare_values('eq', facts.get('attacking'), True, strict=True),
+        compare_values('eq', available, sum(assigned.values()), strict=True),
+    ]
+    recipients = assigned.keys() - lethal.keys()
+    if recipients:
+        if len(recipients) != 1:
+            return False
+        (recipient,) = recipients
+        checks.append(compare_values('eq', recipient, target))
+        checks.append(None if kind is None else kind in ('player', 'planeswalker', 'battle'))
+        if assigned[recipient]:
+            checks.extend(compare_values('gte', assigned.get(obj, 0), amount) for obj, amount in lethal.items())
+    return conjunction(checks)

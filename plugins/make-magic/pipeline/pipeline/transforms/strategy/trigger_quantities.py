@@ -8,7 +8,10 @@ from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.ability_resolution import _DAMAGE
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.combat_events import _identity as player_identity
+from pipeline.transforms.strategy.damage_rules import PreventionReceipt, listens
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.participant_assignments import _side
 
@@ -33,18 +36,27 @@ def _identity(value: object) -> bool | None:
     return True if isinstance(value, str) and value.strip() and value != 'player' else None
 
 
-def _supply(edge: Ability, incoming: Observation, actor: str | None) -> tuple[bool | None, int | None]:
+def _supply(
+    graph: CompiledGraph, edge: Ability, incoming: Observation, actor: str | None
+) -> tuple[bool | None, int | None]:
     """An occurrence supplies its own value. A cast also has to own the payment."""
     read = edge.trigger_amount
     assert read and edge.trigger
     facts = incoming.facts
     checks: list[bool | None] = [_identity(facts.get('object'))]
     if read.property == 'amount':
-        from pipeline.transforms.strategy.damage_rules import listens
-
         # A completed receipt names its producer. Only a separately bound
         # observation requires the caller to identify this listening action.
-        checks.append(listens(edge, incoming))
+        # A static amount read can bind a nonnegative literal without
+        # establishing that a hit occurred. This is true of either damage
+        # Event. Explicit combat observations and receipts still need a hit.
+        literal = (
+            incoming.event in ('damage-dealt', 'combat-damage-dealt')
+            and not incoming.completed
+            and 'combat' not in facts
+            and 'occurrence' not in facts
+        )
+        checks.append(listens(graph, edge, incoming, literal=literal))
         if not incoming.completed and incoming.event != 'damage-prevented' and not incoming.action:
             checks.append(None)
         checks.extend((_identity(facts.get('dealer')), incoming.cast_payment is None))
@@ -69,6 +81,30 @@ def _supply(edge: Ability, incoming: Observation, actor: str | None) -> tuple[bo
     return conjunction(checks), amount
 
 
+def _dealer_controller(incoming: Observation | None, result: Observation, actor: str | None) -> bool | None:
+    """An opposing side may contain multiple players. Never pick one from the result."""
+    if incoming is None:
+        return None
+    facts = incoming.controller_facts(result.resolution) if isinstance(incoming, PreventionReceipt) else incoming.facts
+    side = facts.get('dealer_controller')
+    controller = player_identity(facts.get('dealer_controller_id'))
+    recipient = player_identity(result.facts.get('object'))
+    target_side = result.facts.get('actor')
+    checks = [
+        compare_values('eq', result.facts.get('victim_type'), 'player'),
+        compare_values('eq', recipient, controller),
+        None if 'either' in (side, target_side) else compare_values('eq', target_side, side),
+    ]
+    for affiliation, identity in ((side, controller), (target_side, recipient)):
+        if affiliation not in (None, 'either'):
+            checks.append(affiliation in ('you', 'opponent'))
+            if actor is not None:
+                checks.append(_side(affiliation, identity, actor))
+    if controller is not None:
+        checks.append(controller not in incoming.objects and controller != facts.get('dealer'))
+    return conjunction(checks)
+
+
 def evaluate(
     graph: CompiledGraph,
     edge: Ability,
@@ -91,7 +127,7 @@ def evaluate(
         and isinstance(effect, (ev.DamageResult, ev.PlacementResult, ev.CountedResult, ev.TokenResult))
     ):
         raise ValueError('Expected a result with a trigger quantity')
-    valid, amount = _supply(edge, incoming, actor) if incoming else (None, None)
+    valid, amount = _supply(graph, edge, incoming, actor) if incoming else (None, None)
     recipient = result.facts.get('object')
     checks = [
         valid,
@@ -103,6 +139,11 @@ def evaluate(
         result.check(edge.output, holder=edge.object_id, producer=True),
         _identity(recipient),
     ]
+    if isinstance(incoming, PreventionReceipt) and edge.prevention_from is not None and incoming.scope:
+        protected = incoming.scope.protected
+        if actor is not None:
+            checks.append(compare_values('eq', actor, protected))
+        actor = protected
     if any(not any(suppliers) for suppliers in graph.dependency_roles(edge).values()):
         checks.append(None)
     uses: dict[tuple[int, str], tuple[str, ...]] = {}
@@ -124,7 +165,10 @@ def evaluate(
         if actor is not None and isinstance(recipient, str):
             checks.append(_side(subject.player, recipient, actor))
     elif isinstance(subject, p.Ref) and subject.origin == 'trigger':
-        checks.append(compare_values('eq', recipient, incoming.facts.get('object') if incoming else None))
+        if subject.role == 'source' and subject.via == 'controller' and edge.trigger.event in _DAMAGE:
+            checks.append(_dealer_controller(incoming, result, actor))
+        else:
+            checks.append(compare_values('eq', recipient, incoming.facts.get('object') if incoming else None))
     elif isinstance(subject, p.Ref) and subject.origin == 'you':
         checks.append(compare_values('eq', result.facts.get('actor'), 'you'))
         if actor is not None:

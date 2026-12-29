@@ -8,19 +8,127 @@ dealer. Preserve the attempted hit on the receipt for identity and provenance.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import cel_predicates as cel
 from pipeline.transforms.strategy import replacement_rules as rules
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
+from pipeline.transforms.strategy.combat_events import _identity
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Trigger
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+
+@dataclass(frozen=True, slots=True)
+class NextPrevention:
+    """One resolved choice and the number of prior matching hits for that cast this turn.
+
+    The protected player and chosen source belong to resolution. The controller
+    of the dealer belongs to the hit, which may be later in the same turn.
+    """
+
+    rule: Ability
+    cast_id: str | None
+    turn: str | None
+    hit_turn: str | None
+    prior: int | None
+    chosen: Member
+    protected: str | None
+
+    def _eligible_source(self) -> bool | None:
+        """CR 609.7a. A choice without zone data denotes a supplied source.
+
+        Other zones can require a separate reference. Without that evidence
+        neither a matching name nor the fact that damage is possible suffices.
+        """
+        source = self.chosen
+        if source.kind == 'spell':
+            return source.zone in (None, 'stack')
+        if source.kind != 'object':
+            return False
+        if source.zone in (None, 'battlefield', 'stack'):
+            return True
+        if source.zone == 'command' and source.facts.get('face_down') is False:
+            return True
+        return None
+
+    def matches(self, hit: Observation) -> bool | None:
+        """A lookup spends nothing. The caller supplies the count for this exact cast."""
+        from pipeline.transforms.strategy.provision_regulation import under_limit
+
+        if self.prior is not None and (type(self.prior) is not int or self.prior < 0):
+            raise ValueError('Prior applications must be a nonnegative count')
+        return conjunction(
+            (
+                True if _identity(self.cast_id) else None,
+                compare_values('eq', self.turn, self.hit_turn),
+                under_limit(self.prior, 1),
+                self._eligible_source(),
+                compare_values('eq', _identity(self.chosen.identity), hit.facts.get('dealer')),
+                compare_values('eq', _identity(self.protected), hit.facts.get('object')),
+            )
+        )
+
+
+@dataclass(kw_only=True)
+class PreventionReceipt(Observation):
+    """Only a successful replacement supplies a reflexive listener with a receipt."""
+
+    rule: Ability
+    scope: NextPrevention | None
+
+    # Earlier replacements can change the amount on trigger. Keep the
+    # original proposal by identity, including for equal simultaneous hits.
+    proposal: Observation
+
+    def controller_facts(self, resolution: dict[str, dict] | None) -> dict:
+        """CR 608.2h. Keep hit evidence intact when the same permanent changes hands."""
+        if not resolution or not self.scope or self.scope.chosen.zone != 'battlefield':
+            return self.facts
+        dealer = self.scope.chosen.identity
+        current = resolution.get(dealer) if dealer else None
+        if current is None or current.get('zone', 'battlefield') != 'battlefield':
+            return self.facts
+        controller = _identity(current.get('controller'))
+        own = compare_values('eq', controller, self.scope.protected)
+        side = None if own is None else 'you' if own else 'opponent'
+        return dict(self.facts, dealer_controller_id=controller, dealer_controller=side)
+
+    def valid(self, graph: CompiledGraph) -> bool:
+        """Keep the attempted hit distinct from the rule responsible for this portion."""
+        hit = self.trigger
+        if (
+            not self.completed
+            or self.pending_damage
+            or self.event != 'damage-prevented'
+            or not any(self.rule is modifier for modifier in graph.modifiers)
+            or not hit
+            or hit.completed
+            or hit.event not in ('damage-dealt', 'combat-damage-dealt')
+            or self.cause != self.rule.source_id
+            or self.producer_key != self.rule.key
+            or hit.facts.get('preventable') is False
+        ):
+            return False
+        change = rules._disposition(self.rule)
+        if isinstance(change, ev.PreventNext):
+            if not self.scope or self.scope.rule is not self.rule or self.scope.matches(hit) is not True:
+                return False
+        elif not isinstance(change, ev.Prevent):
+            return False
+        amount = hit.facts.get('amount')
+        if type(amount) is not int or amount <= 0:
+            return False
+        if hit is not self.proposal and hit != _amount(self.proposal, amount):
+            return False
+        saved = min(change.amount, amount) if change.amount is not None else amount
+        return self.facts == dict(_amount(hit, saved).facts, source=self.rule.object_id)
 
 
 def prevention_creator(edges: Sequence[Ability], line: int, name: str, entry: Trigger) -> str:
@@ -32,7 +140,7 @@ def prevention_creator(edges: Sequence[Ability], line: int, name: str, entry: Tr
         and edge.declaration
         and edge.declaration.id == name
         and edge.replacement
-        and isinstance(rules._disposition(edge), ev.Prevent)
+        and isinstance(rules._disposition(edge), (ev.Prevent, ev.PreventNext))
     ]
     if len(candidates) != 1 or entry.same_as:
         raise ValueError('A prevention trigger needs its own admitted prevention action')
@@ -80,26 +188,49 @@ def selections(graph: CompiledGraph, producer: Ability, pending: Observation) ->
     )
 
 
+def hit_evidence(hit: Observation, *, literal: bool = False) -> bool | None:
+    """Check supplied damage before projecting combat damage to the general Event."""
+    facts = hit.facts
+    # A static amount can be zero, and a bound holder can supply its
+    # identity without a victim type. Neither establishes an actual hit.
+    checks: list[bool | None] = []
+    if not literal or facts.get('victim_type') is not None:
+        checks.append(recipient(hit))
+    amount = facts.get('amount')
+    if amount is not None:
+        checks.append(type(amount) is int and compare_values('gte' if literal else 'gt', amount, 0))
+    if 'quantity' in facts:
+        n = facts['quantity']
+        checks.append(None if n is None else type(n) is int and compare_values('eq', n, amount, strict=True))
+    if 'combat' in facts:
+        combat = facts['combat']
+        checks.append(None if combat is None else type(combat) is bool and (hit.event == 'damage-dealt' or combat))
+    dealer = facts.get('dealer')
+    if not isinstance(dealer, str) or not dealer.strip() or dealer == 'player':
+        checks.append(None)
+    controller = _identity(facts.get('dealer_controller_id'))
+    if controller:
+        checks.append(controller not in hit.objects and controller != dealer)
+        if facts.get('victim_type') == 'player' and controller == facts.get('object'):
+            checks.append(compare_values('eq', facts.get('actor'), facts.get('dealer_controller')))
+    return conjunction(checks)
+
+
 def qualify(pending: Observation) -> bool | None:
     """Require actual participants, without using the causing action as the dealer."""
     if pending.completed or pending.event not in ('damage-dealt', 'combat-damage-dealt'):
         return False
     facts = pending.facts
-    amount = facts.get('amount')
     victim = facts.get('victim_type')
-    combat = facts.get('combat')
     checks: list[bool | None] = [
-        None if amount is None else type(amount) is int and compare_values('gt', amount, 0),
-        recipient(pending),
-        None if combat is None else type(combat) is bool and (pending.event == 'damage-dealt' or combat),
+        hit_evidence(pending),
+        True if facts.get('amount') is not None and facts.get('combat') is not None else None,
     ]
-    dealer = facts.get('dealer')
-    if not isinstance(dealer, str) or not dealer.strip() or dealer == 'player':
-        checks.append(None)
-    if 'quantity' in facts:
-        n = facts['quantity']
-        checks.append(None if n is None else type(n) is int and compare_values('eq', n, amount, strict=True))
-    for role in ('actor', 'dealer_controller'):
+    # CR 120.3f. Unknown control never authorizes an owner fallback.
+    uncontrolled = facts.get('dealer_uncontrolled') is True
+    if uncontrolled:
+        checks.append(facts.get('dealer_controller') is None and facts.get('lifelink') is True)
+    for role in ('actor', 'dealer_owner' if uncontrolled else 'dealer_controller'):
         side = facts.get(role)
         checks.append(None if side in (None, 'either') else side in ('you', 'opponent'))
     if victim in ('creature', 'planeswalker', 'battle'):
@@ -142,7 +273,7 @@ def _child(hit: Observation, event: str, cause: Ability | None, **facts: object)
     )
 
 
-def _placement(hit: Observation, cause: Ability | None, kind: str, placer: str) -> Observation:
+def _placement(hit: Observation, cause: Ability | None, kind: str, placer: str | None) -> Observation:
     facts = hit.facts
     return _child(
         hit,
@@ -164,7 +295,7 @@ def _surviving(hit: Observation, producer: Ability | None, as_wither: bool) -> t
     facts = hit.facts
     victim = facts['victim_type']
     amount = facts['amount']
-    dealer_side = facts['dealer_controller']
+    dealer_side = facts.get('dealer_controller')
     conversion = as_wither or facts.get('wither') or facts.get('infect')
     if victim == 'creature':
         facts = dict(facts, marked=0 if conversion else amount)
@@ -191,12 +322,18 @@ def _surviving(hit: Observation, producer: Ability | None, as_wither: bool) -> t
                 _child(dealt, 'life-loss-drain', producer, object=facts['object'], actor=facts['actor'], amount=amount)
             )
     if facts.get('lifelink'):
-        outputs.append(_child(dealt, 'lifegain', producer, object=dealer_side, actor=dealer_side, amount=amount))
+        beneficiary = facts['dealer_owner'] if facts.get('dealer_uncontrolled') is True else dealer_side
+        outputs.append(_child(dealt, 'lifegain', producer, object=beneficiary, actor=beneficiary, amount=amount))
     return dealt, outputs
 
 
 def resolve_damage(
-    graph: CompiledGraph, producer: Ability | None, pending: Observation, modifiers: Sequence[Ability]
+    graph: CompiledGraph,
+    producer: Ability | None,
+    pending: Observation,
+    modifiers: Sequence[Ability],
+    *,
+    preventions: Sequence[NextPrevention] = (),
 ) -> rules.ReplacementOutcome:
     """Use explicit candidate rules, never deck presence or a guessed order."""
     if producer is None:
@@ -208,6 +345,15 @@ def resolve_damage(
             return rules.ReplacementOutcome(None, pending, None, False, (), 'rejected')
         if valid is None:
             return rules.ReplacementOutcome(None, pending, None, None, (), 'unknown')
+    scopes: dict[AbilityKey, NextPrevention] = {}
+    for scope in preventions:
+        if (
+            scope.rule.key in scopes
+            or not any(scope.rule is m for m in modifiers)
+            or not isinstance(rules._disposition(scope.rule), ev.PreventNext)
+        ):
+            raise ValueError('Supply at most one scope for each chosen-source prevention in this proposal')
+        scopes[scope.rule.key] = scope
     player = pending.facts['victim_type'] == 'player'
     permitted, blocked = rules._prohibition(modifiers, pending, producer)
     if permitted is not True:
@@ -247,22 +393,46 @@ def resolve_damage(
         if not evidence or not evidence.pending:
             continue
         match = rules.match_modifier(modifier, _view(hit, evidence.pending.event), player=player)
+        scope = scopes.get(modifier.key)
+        if isinstance(change, ev.PreventNext) and match is not False:
+            if scope:
+                # A spell on the stack is an object for this unrestricted
+                # non-targeting slot. Keep its typed identity on the receipt.
+                chosen = scope.chosen
+                if chosen.kind == 'spell':
+                    chosen = replace(chosen, kind='object')
+                choice = graph.participants(
+                    modifier,
+                    {change.chosen.origin: (chosen,)},
+                    actor=scope.protected,
+                    stack_identity=scope.cast_id,
+                )
+                match = conjunction((match, scope.matches(hit), choice.possible))
+            else:
+                match = None
         if match is False:
             continue
-        if match is None or (isinstance(change, ev.Prevent) and preventable is None):
+        if match is None or (isinstance(change, (ev.Prevent, ev.PreventNext)) and preventable is None):
             return rules.ReplacementOutcome(
-                producer, pending, None, True, tuple(applied), 'unknown', consequences=tuple(results)
+                producer, pending, None, True, tuple(applied), 'unknown', prevented, tuple(results)
             )
         n = hit.facts['amount']
         applied.append(modifier.key)
-        if isinstance(change, ev.Prevent):
+        if isinstance(change, (ev.Prevent, ev.PreventNext)):
             if not preventable:
                 continue
             saved = min(n, change.amount) if change.amount is not None else n
             prevented += saved
             portion = _amount(hit, saved)
-            receipt = replace(
-                portion,
+            receipt = PreventionReceipt(
+                rule=modifier,
+                proposal=pending,
+                scope=scope,
+                objects=portion.objects,
+                resolution=portion.resolution,
+                announcement=portion.announcement,
+                cast_payment=portion.cast_payment,
+                selection=portion.selection,
                 facts=dict(portion.facts, source=modifier.object_id),
                 event='damage-prevented',
                 cause=modifier.source_id,
@@ -315,7 +485,7 @@ def resolve_damage(
     )
 
 
-def listens(listener: Ability, occurrence: Observation) -> bool | None:
+def listens(graph: CompiledGraph, listener: Ability, occurrence: Observation, *, literal: bool = False) -> bool | None:
     """Bind a completed hit or prevention to the listening action once."""
     port = listener.trigger
     if not port or occurrence.pending_damage or (occurrence.producer_key and not occurrence.completed):
@@ -327,24 +497,56 @@ def listens(listener: Ability, occurrence: Observation) -> bool | None:
     seen = _view(occurrence, port.event)
     if seen.event != port.event:
         return False
-    if seen.event != 'damage-prevented':
-        player = seen.facts.get('victim_type') == 'player'
-        if player != (port.subject == 'player') and port.subject != 'any':
-            return False
+    checks: list[bool | None] = []
+    if isinstance(seen, PreventionReceipt) and not seen.valid(graph):
+        return False
+    if seen.event == 'damage-prevented':
+        if listener.prevention_from is not None:
+            checks.append(isinstance(seen, PreventionReceipt) and seen.cause == listener.trigger_source_id)
+    else:
+        checks.append(hit_evidence(occurrence, literal=literal))
+        if port.subject != 'any' and (not literal or seen.facts.get('victim_type') is not None):
+            checks.append(
+                compare_values('eq' if port.subject == 'player' else 'ne', seen.facts.get('victim_type'), 'player')
+            )
+        if port.amount is not None:
+            checks.append(compare_values('eq', seen.facts.get('amount'), port.amount, strict=True))
+    checks.append(replace(seen, action=listener.trigger_source_id).check(port, holder=listener.object_id))
+    return conjunction(checks)
+
+
+def _portions(graph: CompiledGraph, outcome: rules.ReplacementOutcome) -> bool:
+    """Each applied shield can supply one portion of this particular proposal."""
+    used: set[AbilityKey] = set()
+    total = 0
+    for receipt in outcome.consequences:
+        if receipt.event != 'damage-prevented':
+            continue
         if (
-            port.amount is not None
-            and compare_values('eq', seen.facts.get('amount'), port.amount, strict=True) is not True
+            not isinstance(receipt, PreventionReceipt)
+            or receipt.proposal is not outcome.proposed
+            or receipt.rule.key not in outcome.applied
+            or receipt.rule.key in used
+            or not receipt.valid(graph)
         ):
             return False
-    return replace(seen, action=listener.trigger_source_id).check(port, holder=listener.object_id)
+        used.add(receipt.rule.key)
+        total += receipt.facts['amount']
+    return not used or (
+        outcome.permitted is True
+        and outcome.status in ('prevented', 'modified', 'substituted', 'unknown')
+        and compare_values('eq', total, outcome.prevented, strict=True) is True
+    )
 
 
-def matches(listener: Ability, outcome: rules.ReplacementOutcome) -> bool | None:
+def matches(graph: CompiledGraph, listener: Ability, outcome: rules.ReplacementOutcome) -> bool | None:
     """Check the listener on the surviving damage and each separate receipt."""
     from pipeline.transforms.strategy.trigger_links import matches_trigger
 
     source = outcome.producer
     if outcome.proposed.producer_key != (source.key if source else None):
+        return False
+    if outcome.observed and outcome.observed.event != outcome.proposed.event:
         return False
     if source and outcome.proposed.cause != source.source_id:
         return False
@@ -355,12 +557,14 @@ def matches(listener: Ability, outcome: rules.ReplacementOutcome) -> bool | None
         return False
     if not port or (source and not rules.compatible(source, listener)):
         return False
+    if port.event == 'damage-prevented' and not _portions(graph, outcome):
+        return False
     checks: list[bool | None] = [None] if outcome.status == 'unknown' else []
     for receipt in (outcome.observed, *outcome.consequences):
         if receipt is None or not receipt.completed:
             continue
         if receipt is outcome.observed or receipt.event == 'damage-prevented':
-            checks.append(listens(listener, receipt))
+            checks.append(listens(graph, listener, receipt))
             continue
         seen = receipt
         if seen.event != port.event:

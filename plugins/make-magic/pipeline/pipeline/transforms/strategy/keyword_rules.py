@@ -183,19 +183,29 @@ class KeywordUse(BaseModel):
 
 
 def property_regulation(citation: Keyword, name: str, occurrence: int) -> StaticAbility | None:
-    """CR 702.61a gives one verified Split second occurrence two prohibitions on the stack."""
-    if name != 'split-second':
+    """Resolve a cited property into a rule on the same source occurrence."""
+    if name == 'flash' and not citation.conditions:
+        # CR 702.8a changes only the timing of the card with this ability.
+        operations = [('cast', 'subject == holder')]
+        consequence = 'allow-timing'
+    elif name == 'assist':
+        operations = [('cast', 'actor == controller && subject == holder')]
+        consequence = 'allow-generic-contribution'
+    elif name == 'split-second':
+        operations = [('cast', None), ('activate', '!mana_ability')]
+        consequence = 'prohibit'
+    else:
         return None
     from pipeline.transforms.strategy.ability_contract import StaticAbility
 
     clause = citation.keyword.clause
-    ban = {
+    terms = {
         'kind': 'regulate',
         'clause': clause,
-        'duration': 'while-on-stack',
+        'duration': 'while-source-applies' if name == 'flash' else 'while-on-stack',
         'timing': None,
         'limit': None,
-        'consequence': {'kind': 'prohibit'},
+        'consequence': {'kind': consequence},
     }
     return StaticAbility.model_validate(
         {
@@ -219,9 +229,9 @@ def property_regulation(citation: Keyword, name: str, occurrence: int) -> Static
                     'after': [],
                     'check': [],
                     'optional': None,
-                    'provision': dict(ban, operation=operation, eligibility=guard),
+                    'provision': dict(terms, operation=operation, eligibility=guard),
                 }
-                for operation, guard in [('cast', None), ('activate', '!mana_ability')]
+                for operation, guard in operations
             ],
         }
     )

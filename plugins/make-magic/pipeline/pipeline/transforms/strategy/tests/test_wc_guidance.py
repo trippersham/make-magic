@@ -116,3 +116,20 @@ def test_specialized_examples_round_trip_through_the_real_prompt():
             canonical = model.model_validate(raw).model_dump_json(by_alias=True)
             assert canonical in prompt
             assert json.loads(canonical) == raw
+
+
+def test_printed_keyword_and_resolution_terms_are_taught_from_provider_types():
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import provision_regulation as rules
+
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    schema = ac.Extraction.model_json_schema()
+    for model in (ac.CompanionKeyword, rules.AllowImmediate):
+        examples = schema['$defs'][model.__name__].get('examples')
+        assert examples, model
+        for raw in examples:
+            canonical = model.model_validate(raw).model_dump_json(by_alias=True)
+            assert canonical in prompt and json.loads(canonical) == raw
+    description = ac.PrintedKeyword.model_fields['clause'].description
+    assert description and description in prompt
+    assert 'For every other standalone shared rule' not in prompt

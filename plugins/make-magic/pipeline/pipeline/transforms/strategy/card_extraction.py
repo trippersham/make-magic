@@ -180,6 +180,8 @@ def _action_examples() -> str:
         rules.ActivationLimit,
         rules.CastRule,
         rules.ActivationRule,
+        rules.AllowImmediate,
+        ability_contract.CompanionKeyword,
         provision_x.Rule,
         provision_exchange.ExchangeControl,
         provision_copies.CopyTargets,
@@ -207,6 +209,9 @@ def ability_prompt(data: dict[str, Any]) -> str:
 
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
     rules = rules.replace('{{action_examples}}', _action_examples())
+    keyword = ability_contract.PrintedKeyword.model_fields['clause'].description
+    assert keyword
+    rules = rules.replace('{{printed_keyword}}', keyword)
     for marker, model in (
         ('pending_rule', ability_events.PendingReplacement),
         ('linked_placement', ability_events.ReplacementPlacement),

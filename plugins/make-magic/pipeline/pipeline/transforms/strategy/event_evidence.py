@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.transforms.strategy.bindings import Guard, conjunction
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_resolution import PlayerLink
     from pipeline.transforms.strategy.ability_restrictions import OnceOwnTurn
     from pipeline.transforms.strategy.action_values import ActionValues, SearchWitness
+    from pipeline.transforms.strategy.participant_assignments import ParticipantEvidence
     from pipeline.transforms.strategy.typed_guards import AnnouncedValue
 from pipeline.transforms.strategy.replacement_rules import ReplacementEvidence
 
@@ -143,6 +144,7 @@ class Ability:
     replacement: ReplacementEvidence | None = None
     restrictions: tuple[ability_events.Restriction | OnceOwnTurn, ...] = ()
     linked_face: bool = False
+    starting_deck: ability_contract.StartingDeckCondition | None = None
 
     @property
     def exile_port(self) -> Endpoint | None:
@@ -341,6 +343,7 @@ class Observation:
     pending_damage: bool = False
     announcement: AnnouncedValue | ActionValues | None = None
     selection: SearchWitness | None = None
+    participants: ParticipantEvidence | None = None
 
     def context(self):
         """Keep the incoming occurrence and both snapshots together."""
@@ -450,13 +453,20 @@ class Observation:
             if facts.get('origin') not in (None, origin):
                 return False
             facts['origin'] = origin
-        # A stated destination can never match a different observed move.
-        # Keep an unspecified destination open to a replacement effect.
+        # Check the observed move even on a port with an implicit destination.
+        # A replaced discard or sacrifice can still occur with a different destination.
+        implied = RESULT_ZONE.get(self.event)
+        if (
+            implied
+            and self.event not in ('discard', 'permanent-sacrificed')
+            and facts.get('destination') not in (None, implied)
+        ):
+            return False
         destination = port.destination
         if destination and facts.get('destination') is None:
             # A producer declares its own move. A listener needs independent
             # evidence for any destination the Event itself does not imply.
-            facts['destination'] = destination if producer else RESULT_ZONE.get(self.event)
+            facts['destination'] = destination if producer else implied
         # Even a token with its own return ability cannot move out of exile (CR 111.8).
         if self.event == 'card-moved-from-exile' and facts.get('token') is True:
             return False
@@ -507,13 +517,19 @@ class Observation:
         results.append(compile_fragment(port.fragment)(subject))
         # Typed source references name the holder of the checked ability.
         # The Event's immediate producing ability has a separate cause operand.
+        incoming = self.trigger.context() if self.trigger else None
+        if producer and self.event == 'damage-dealt' and self.resolution and incoming:
+            from pipeline.transforms.strategy.damage_rules import PreventionReceipt
+
+            if isinstance(self.trigger, PreventionReceipt):
+                incoming = replace(incoming, facts=self.trigger.controller_facts(self.resolution))
         context = PredicateContext(
             {**facts, 'source': facts.get('source') if producer else holder},
             self.objects,
             self.resolution,
             self.cause,
             self.action,
-            self.trigger.context() if self.trigger else None,
+            incoming,
             event=self.event,
             announcement=self.announcement,
         )

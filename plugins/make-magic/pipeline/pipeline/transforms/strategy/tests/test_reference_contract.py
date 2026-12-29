@@ -80,6 +80,7 @@ def test_every_result_role_requires_an_available_compatible_supplier():
     scope.put('skill', [Supply('ability', {'actor': 'you', 'subject': 'deck', 'fragment': ''})])
     obj = {'actor': 'either', 'subject': 'deck', 'fragment': ''}
     scope.put('pick', [Supply('object', obj)])
+    scope.put('top', [Supply('object', dict(obj, origin='library', destination='hand'), selection=True)])
     scope.put('exiled', [Supply('object', dict(obj, origin='exile', destination='hand'))])
 
     # These declarations require independent joint assignments or a
@@ -111,6 +112,8 @@ def test_every_result_role_requires_an_available_compatible_supplier():
             subject = 'skill'
         elif isinstance(value, (ev.SpellResult, ev.CounterSpell, ev.CounterEither)):
             subject = 'action'
+        elif event == 'card-put-into-hand':
+            subject = 'top'
         elif event == 'card-moved-from-exile':
             subject = 'exiled'
         elif event == 'mana-produced':
@@ -174,6 +177,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         ('trigger', 'amount', False),
         ('trigger', ('amount', 'mana-spent'), False),
         ('SelectionName', 'count', False),
+        ('SelectionName', 'mana_value', False),
         power,
         # Price consumes the chosen X. A result may consume a different value after modifiers.
         ('action', 'chosen_x', False),
@@ -205,6 +209,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
     # ability to supply it. For example, a player can be enchanted.
     by_field = {
         'attacking': direct,
+        'chosen': direct,
         'source_exile': direct,
         'partner_exile': direct,
         'after': direct,
@@ -263,6 +268,7 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
                 ('TapSymbol', 'RemoveCounter', 'PlaceCounter', 'SacrificeSelf', 'ExileSelf', 'PayLife'), direct
             ),
             'ReplacementPlacement': direct,
+            'ShuffleInto': player,
             'BlockingProhibition': direct,
             'ParticipantChange': direct,
             **dict.fromkeys(

@@ -191,3 +191,32 @@ def test_kicked_condition_refers_back_to_the_actual_additional_payment():
 def test_counter_with_a_relative_clause_is_a_marker():
     rows = references('It gets +1/+1 for each charge counter it has.', 'Counter that ability.')
     assert rows['Counter']['lines'] == [2]
+
+
+@pytest.mark.parametrize(
+    'term,text,rule,port',
+    [
+        ('Flash', 'Flash', '702.8a', 'property:flash'),
+        ('Splice', 'Splice onto Arcane {1}{R}', '702.47a', 'card-revealed'),
+        ('Ninjutsu', 'Ninjutsu {3}', '702.49a', 'ability-activated'),
+        ('Commander ninjutsu', 'Commander ninjutsu {1}{B}', '702.49d', 'permanent-returned'),
+        ('Fuse', 'Fuse', '702.102a', 'property:fuse'),
+        ('Assist', 'Assist', '702.132a', 'property:assist'),
+        (
+            'Companion',
+            'Companion — Each creature card in your starting deck has mana value 3 or greater.',
+            '702.139a',
+            'property:companion',
+        ),
+        ('Cleave', 'Cleave {2}{B}', '702.148a', 'property:cleave'),
+        ('Bargain', 'Bargain', '702.166a', 'permanent-sacrificed'),
+    ],
+)
+def test_partial_keyword_support_cites_its_own_rule_and_port(term, text, rule, port):
+    entries = references('Flying', text)
+    assert entries[term]['cr'].split()[0] == rule
+    assert entries[term]['lines'] == [2]
+    assert entries[term]['disposition'] == 'partial' and entries[term]['limit']
+    assert port in entries[term]['ports']
+    if term == 'Commander ninjutsu':
+        assert 'Ninjutsu' not in entries

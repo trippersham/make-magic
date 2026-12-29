@@ -7,7 +7,7 @@ or turns the size of a deck search into an exhaustive set of game objects.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Literal
@@ -59,6 +59,49 @@ class CandidatePool:
     members: tuple[Member, ...]
     complete: bool = False
     groups: tuple[str, ...] = ()
+    # When known, supply the affected players in APNAP or chosen team order (CR 121.2c-d).
+    turn_order: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class ParticipantEvidence:
+    """Inputs for replaying one selection against the occurrence that uses it."""
+
+    edge: Ability
+    assignments: Mapping[str, tuple[Member, ...]]
+    pools: Mapping[str, CandidatePool]
+    actor: str
+
+    def amount(self, graph: CompiledGraph, edge: Ability, pending: Observation) -> tuple[bool | None, int | None]:
+        if edge is not self.edge or edge.result_index is None:
+            return False, None
+        # A selection can supply the magnitude without proving the occurrence
+        # that makes a triggered result possible. Require both on this edge.
+        if edge.trigger:
+            from pipeline.transforms.strategy.ability_resolution import _DAMAGE
+
+            incoming = pending.trigger
+            if incoming is None:
+                return None, None
+            if edge.trigger.event in _DAMAGE:
+                eligible = graph.damage_listener(edge, incoming)
+            else:
+                eligible = incoming.check(edge.trigger, holder=edge.object_id)
+            if eligible is not True:
+                return eligible, None
+        recipient = _identity(pending.facts.get('object'))
+        if not recipient:
+            return None, None
+        subject = getattr(edge.printed_result, 'subject', None)
+        uses = None
+        if isinstance(subject, p.Ref) and subject.origin in self.assignments:
+            uses = {(edge.result_index, 'subject'): (recipient,)}
+        proof = graph.participants(
+            edge, self.assignments, pools=self.pools, actor=self.actor, context=pending.context(), uses=uses
+        )
+        if proof.possible is not True or proof.quantity is None:
+            return (False if proof.possible is False else None), None
+        return True, proof.quantity
 
 
 @dataclass(frozen=True)
@@ -69,6 +112,17 @@ class AssignmentResult:
     participants: Mapping[str, bool | None]
     reasons: tuple[str, ...] = ()
     library_groups: Mapping[str, Mapping[str, bool | None]] = field(default_factory=dict)
+    quantity: int | None = None
+    shuffled: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    draw_order: tuple[str, ...] | None = None
+
+    def individual_draws(self) -> Iterator[str]:
+        """CR 121.2. One opportunity per card, independent of any preceding movement count."""
+        if self.possible is not True or self.draw_order is None or self.quantity is None:
+            raise ValueError('Need the players, order and draw count')
+        for player in self.draw_order:
+            for _ in range(self.quantity):
+                yield player
 
 
 def _side(wanted: p.Side | None, actual: str | None, actor: str | None) -> bool | None:
@@ -77,6 +131,27 @@ def _side(wanted: p.Side | None, actual: str | None, actor: str | None) -> bool 
     if not actual or not actor or actual == 'either' or actor == 'either':
         return None
     return compare_values('eq' if wanted == 'you' else 'ne', actual, actor)
+
+
+def _compatible_sides(context: PredicateContext | None, actor: str | None) -> bool:
+    """Check each supplied hit against the participant actor, without requiring a seat for a side."""
+    from pipeline.transforms.strategy.ability_resolution import _DAMAGE
+
+    if not _identity(actor):
+        return True
+    while context:
+        if context.event in _DAMAGE:
+            facts = context.facts
+            controller = _identity(facts.get('dealer_controller_id'))
+            if controller and _side(facts.get('dealer_controller'), controller, actor) is False:
+                return False
+            if facts.get('victim_type') == 'player':
+                victim = _identity(facts.get('object'))
+                # Like 'opponent', a 'you' recipient names a side, not a seat.
+                if victim and victim != 'you' and _side(facts.get('actor'), victim, actor) is False:
+                    return False
+        context = context.trigger
+    return True
 
 
 def _member_card(graph: CompiledGraph, member: Member) -> dict:
@@ -90,6 +165,8 @@ def _member_card(graph: CompiledGraph, member: Member) -> dict:
         return {}
     if not 0 <= member.position < len(graph._cards):
         raise IndexError('Participant position outside this graph')
+    if member.zone in ('library', 'hand', 'graveyard', 'command', 'sideboard'):
+        return graph.card_at_rest(member.position)
     return graph._cards[member.position]
 
 
@@ -103,10 +180,11 @@ def _eligible(
     context: PredicateContext | None,
     *,
     retargeting: bool = False,
+    stack_identity: str | None = None,
 ) -> bool | None:
     if option.kind != member.kind:
         return False
-    if not member.identity:
+    if not member.identity or (member.kind in ('ability', 'spell') and _identity(member.identity) is None):
         return None
     if isinstance(option, (p.Player, p.PlayerSelection)):
         return _side(option.player, member.identity, actor)
@@ -133,8 +211,21 @@ def _eligible(
         source = edge.subject(list(graph._cards), graph._subjects)
     except KeyError:
         source = {}
-    objects[edge.object_id] = source
-    facts['source'] = edge.object_id
+    source_id = edge.object_id
+    if member.kind in ('spell', 'ability'):
+        facts['kind'] = member.kind
+        if isinstance(edge.declaration, ac.SpellAbility):
+            # On the stack the resolving spell is an occurrence, not a deck position.
+            source_id = _identity(stack_identity)
+        elif source_id == member.identity:
+            # A holder key can coincide with an unrelated stack ID. Keep the
+            # candidate snapshot and leave an ambiguous source read unresolved.
+            if context and context.facts.get('source') == source_id and not candidate:
+                objects.pop(source_id, None)
+            source_id = None
+    if source_id is not None:
+        objects[source_id] = source
+    facts['source'] = source_id
     if actor is not None:
         facts['actor'] = actor
     resolution = dict(context.resolution or {}) if context else {}
@@ -175,6 +266,10 @@ def _eligible(
     snapshot = resolution if getattr(option, 'snapshot', 'objects') == 'resolution' else objects
     tests.append(compile_fragment(fragment)(snapshot.get(member.identity, {})))
     zone = getattr(option, 'zone', None)
+    if member.kind in ('ability', 'spell') and edge.output and edge.output.origin == 'stack':
+        zone = zone or 'stack'
+        if member.kind == 'ability':
+            tests.append(stack_ability(member.facts))
     if zone is not None:
         tests.append(None if member.zone is None else member.zone == zone)
     token = getattr(option, 'token', None)
@@ -431,6 +526,56 @@ def stack_target(stack_identity: str | None, member: Member) -> bool | None:
     return compare_values('ne', _identity(stack_identity), _identity(member.identity))
 
 
+def _independent_stack_group(edge: Ability, slots: Mapping[str, p.NamedSlot]) -> str | None:
+    """An exhaustive group resolves alone only in the absence of shared choices and dependencies."""
+    result = edge.printed_result
+    if not (
+        edge.output
+        and edge.output.origin == 'stack'
+        and isinstance(result, (ev.CounterResult, ev.ObjectResult))
+        and isinstance(result.subject, p.Ref)
+        and isinstance(result.subject.origin, str)
+        and result.subject.origin in slots
+        and not (result.after or result.check or result.requires or result.subject.via)
+    ):
+        return None
+    for slot in slots.values():
+        if not (
+            isinstance(slot, p.NamedParticipant)
+            and slot.count.kind == 'each'
+            and not (slot.targeting or slot.group_by or slot.distinct_from)
+            and isinstance(slot.eligible, (p.Spell, p.AbilityParticipant))
+            and not isinstance(slot.eligible.controller, p.Ref)
+        ):
+            return None
+    return result.subject.origin
+
+
+def _consistent_stack(
+    edge: Ability,
+    stack_identity: str | None,
+    assignments: Mapping[str, tuple[Member, ...]],
+    pools: Mapping[str, CandidatePool],
+) -> bool | None:
+    """Keep one kind per occurrence and one known printing per spell across all stack evidence."""
+    from pipeline.transforms.strategy.provision_copies import stack_member
+
+    kinds: dict[str, set[str]] = {'spell': set(), 'ability': set()}
+    printings: dict[str, int] = {}
+    acting = stack_member(edge, stack_identity)
+    for group in ((acting,), *assignments.values(), *(pool.members for pool in pools.values())):
+        for member in group:
+            if member.kind in kinds and (identity := _identity(member.identity)):
+                kinds[member.kind].add(identity)
+                if (
+                    member.kind == 'spell'
+                    and member.position is not None
+                    and printings.setdefault(identity, member.position) != member.position
+                ):
+                    return False
+    return disjoint(kinds['spell'], kinds['ability'])
+
+
 @dataclass(frozen=True)
 class PriorTargets:
     """Selection-time evidence. Recheck it on the same admitted action and mode."""
@@ -507,7 +652,17 @@ def evaluate_participants(
     def eligible(member: Member, slot: p.NamedSlot, player: str | None) -> bool | None:
         """Use the same trigger binding for proposals and for the pool counted by each."""
         allowed = _any(
-            _eligible(graph, edge, o, member, assignments, actor, context, retargeting=prior is not None)
+            _eligible(
+                graph,
+                edge,
+                o,
+                member,
+                assignments,
+                actor,
+                context,
+                retargeting=prior is not None,
+                stack_identity=stack_identity,
+            )
             for o in slot.options
         )
         if slot.targeting and (distinct := stack_target(stack_identity, member)) is not True:
@@ -538,7 +693,13 @@ def evaluate_participants(
             or {}
         )
 
+    printed = edge.printed_result
+    group = None
+    if prior is None and all(index == edge.result_index for index, _ in uses or {}):
+        group = _independent_stack_group(edge, slots)
     for name, decl in slots.items():
+        if group is not None and name != group:
+            continue
         selected = assignments.get(name)
         if selected is None:
             results[name] = None
@@ -607,7 +768,6 @@ def evaluate_participants(
             tests.append(status)
         elif prior is None:
             tests.append(_group_count(decl, selected, pool, scalars, graph, context, assignments))
-        printed = edge.printed_result
         role = 'recipient' if isinstance(printed, (ev.DamageResult, ev.AttachmentResult)) else 'subject'
         reference = getattr(printed, role, None)
         if edge.output and (
@@ -619,6 +779,7 @@ def evaluate_participants(
                 if edge.output.subject == 'player'
                 else 'spell'
                 if isinstance(printed, (ev.SpellResult, ev.CounterSpell))
+                or (isinstance(printed, ev.ObjectResult) and all(o.kind == 'spell' for o in decl.options))
                 else 'ability'
                 if isinstance(printed, ev.CounterAbility)
                 else 'object'
@@ -661,7 +822,11 @@ def evaluate_participants(
         results[name] = _all(tests)
         if results[name] is not True:
             reasons.append(f'Participant {name} is {"incompatible" if results[name] is False else "unresolved"}')
-    role_tests: list[bool | None] = [approved.possible] if approved is not None else []
+    role_tests: list[bool | None] = [_compatible_sides(context, actor)]
+    if approved is not None:
+        role_tests.append(approved.possible)
+    if edge.output and edge.output.origin == 'stack':
+        role_tests.append(_consistent_stack(edge, stack_identity, assignments, pools))
     for (ordinal, role), proposed in (uses or {}).items():
         if not 0 <= ordinal < len(action.effects):
             raise ValueError('Unknown result for participant use')
@@ -703,12 +868,70 @@ def evaluate_participants(
             role_tests.append(None)
         else:
             role_tests.append(covers((m.identity for m in selected), proposed))
+            if isinstance(result, ev.CounterResult):
+                # Protection does not remove a member from an exhaustive selection.
+                pool = pools.get(name)
+                members = (*selected, *pool.members) if pool else selected
+                blocked = (m.identity for m in members if m.facts.get('counterable') is False)
+                role_tests.append(disjoint(blocked, proposed))
+    shuffled: dict[str, tuple[str, ...]] = {}
+    draw_order = None
+    if isinstance(printed, ev.ShuffleInto):
+        # The subject, not the nonempty object partitions, supplies all libraries (CR 701.24d).
+        assert isinstance(printed.subject, p.Ref) and isinstance(printed.subject.origin, str)
+        players = assignments.get(printed.subject.origin)
+        if players is not None:
+            owners = {_identity(m.identity) for m in players}
+            cards = [m for name in printed.groups for m in assignments.get(name, ())]
+            ids = [_identity(m.identity) for m in cards]
+            role_tests.append(None if None in ids or None in owners else len(set(ids)) == len(ids))
+            role_tests.extend(None if _identity(m.owner) is None else m.owner in owners for m in cards)
+            shuffled = {
+                owner: tuple(m.identity for m in cards if m.owner == owner and m.identity is not None)
+                for owner in owners
+                if owner is not None
+            }
+    if (
+        isinstance(printed, ev.CountedResult)
+        and printed.event == 'draw-a-card'
+        and isinstance(printed.subject, p.Ref)
+        and isinstance(name := printed.subject.origin, str)
+        and not printed.subject.via
+        and name in assignments
+        and (pool := pools.get(name)) is not None
+        and pool.turn_order is not None
+    ):
+        draw_order = pool.turn_order
+        role_tests.append(
+            len(set(draw_order)) == len(draw_order) and set(draw_order) == {m.identity for m in assignments[name]}
+        )
     role_tests.extend(_attachment_uses(graph, action, slots, assignments, uses or {}, context))
     if _all(role_tests) is not True:
         reasons.append(
             'Result role assignment is incompatible' if False in role_tests else 'Result role assignment is unresolved'
         )
-    return AssignmentResult(_all([*results.values(), *role_tests]), results, tuple(reasons), library_groups)
+    possible = _all([*results.values(), *role_tests])
+    quantity = None
+    if possible is True and isinstance(printed, ev.CountedResult) and ev.is_selected_value(printed.quantity):
+        # The card's characteristics belong to the selected occurrence, not
+        # to the player receiving this result or a later zone-change alias.
+        chosen = assignments.get(printed.quantity.origin, ())
+        if len(chosen) == 1 and (key := _identity(chosen[0].identity)):
+            member = chosen[0]
+            pool = pools.get(printed.quantity.origin)
+            if member.position is None and pool:
+                # The library prefix check has verified matching identity and rank.
+                member = next((m for m in pool.members if m.identity == key and m.position is not None), member)
+            facts = PredicateContext({'object': key}, {key: library_card(member)})
+            name = 'candidate.objects.mana_value'
+            value = supply(frozenset({name}), facts).get(name)
+            if type(value) is int:
+                quantity = value
+    if possible is not True:
+        return AssignmentResult(possible, results, tuple(reasons), library_groups)
+    if draw_order is not None and isinstance(printed, ev.CountedResult) and isinstance(printed.quantity, int):
+        quantity = printed.quantity
+    return AssignmentResult(possible, results, tuple(reasons), library_groups, quantity, shuffled, draw_order)
 
 
 @dataclass(frozen=True)
@@ -774,7 +997,15 @@ def population_value(
     if edge.trigger:
         if trigger is None:
             return PopulationValue(edge, population, (), None)
-        matches = trigger.check(edge.trigger, holder=edge.object_id)
+        from pipeline.transforms.strategy.ability_resolution import _DAMAGE
+
+        matches = (
+            graph.damage_listener(edge, trigger)
+            if edge.trigger.event in _DAMAGE
+            else trigger.check(edge.trigger, holder=edge.object_id)
+        )
+        if not _compatible_sides(trigger.context(), actor):
+            raise ValueError('Trigger contradicts the participant actor')
         if matches is False or (trigger.action is not None and trigger.action != edge.source_id):
             raise ValueError('Wrong triggering occurrence')
         if trigger.action is None or matches is None:

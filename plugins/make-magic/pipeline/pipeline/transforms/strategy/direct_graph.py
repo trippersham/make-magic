@@ -290,8 +290,22 @@ def rule_edges(
     if base.get('trigger'):
         base['trigger'] = Endpoint.model_validate(base['trigger'])
     edges = _emit(base, effects, lines, card, position, number, keyword=keyword, occurrence=occurrence)
+    if keyword == 'bargain':
+        from pipeline.transforms.strategy import bargain_rules
+
+        edges = bargain_rules.qualify(edges, card.get('mana_cost'))
+    elif keyword in ('ninjutsu', 'commander-ninjutsu'):
+        from pipeline.transforms.strategy import ninjutsu
+
+        edges = ninjutsu.qualify(edges)
     for edge in edges:
         card_rules.validate_edge(edge, lines)
+    from pipeline.transforms.strategy.casting_payments import CONTRIBUTIONS
+
+    if keyword in CONTRIBUTIONS:
+        # CR 702.51b, 702.66b. Each contributes to the existing spell's
+        # locked price. Neither method supplies a separate cast.
+        return [edge for edge in edges if edge.payment_component is not None]
     return edges
 
 
@@ -553,6 +567,15 @@ class _Graph(Routes):
         clause = use.receipt
         if clause in cited or any(e.line == line and not e.keyword_rule for e in self.edges):
             raise ValueError('Duplicate or conflicting keyword citation')
+        if use.name == 'companion':
+            from pipeline.transforms.strategy.companion_rules import property_edge
+
+            edge = property_edge(citation, self.lines, self.card, self.position, self.number + 1)
+            self.edges.append(edge)
+            cited.add(clause)
+            if edge.starting_deck is None:
+                self.gap(line, 'Companion needs a starting-deck condition', code='keyword')
+            return
         if use.clause:
             rows = corpus_rules.resolve(use.name, use.clause, line, self.lines[line - 1])
         else:
@@ -591,6 +614,12 @@ class _Graph(Routes):
                         result_index=index,
                     )
                 )
+        if use.name == 'cleave':
+            from pipeline.transforms.strategy import cleave_rules
+
+            if len(edges) != 1 or not cleave_rules.qualify(edges[0], self.edges, self.lines):
+                edges = [replace(edges[0], cost=None, payment_id=None)]
+                self.gap(line, 'Cleave needs every bracket linked to its result', code='keyword')
         if citation.conditions:
             if len(edges) != 1 or edges[0].property_name != use.name:
                 raise ValueError('A face property needs one standalone keyword')
@@ -1060,9 +1089,20 @@ class _Graph(Routes):
             else:
                 valid.add(edge.branch)
             result.append(edge)
+        from pipeline.transforms.strategy import ninjutsu
         from pipeline.transforms.strategy.ability_inheritance import resolve_grants
 
         resolved = resolve_grants(result, gaps)
+        for edge in resolved:
+            if ninjutsu.unsupported_grant(edge):
+                self._reject(
+                    gaps,
+                    edge,
+                    'unsupported-keyword-grant',
+                    'The declared ninjutsu grant has no supported activation',
+                    expected='A continuous hand grant with a verified mana price.',
+                    observed=edge.evidence,
+                )
         if len(result) != len(resolved):
             retained = {id(edge) for edge in resolved}
             for edge in result:

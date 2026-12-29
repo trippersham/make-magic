@@ -38,6 +38,8 @@ class Supply:
     selected_by: tuple[str, ...] = ()
     single_target: bool = False
     single_selection: bool = False
+    at_most_one: bool = False
+    ordered_library: bool = False
 
     def transferred(self, event: str) -> dict[str, Any]:
         """Check the previous object through its receipt before assigning a new controller."""
@@ -50,7 +52,11 @@ class Supply:
             if implied and fields.get('destination') not in (None, implied):
                 raise ValueError('The selected destination contradicts the operation')
             # Keep explicit destinations on ports which can express them.
-            if implied and event not in ('discard', 'permanent-returned'):
+            if event == 'card-put-into-hand':
+                if fields.get('origin') != 'library' or not self.selection:
+                    raise ValueError('A hand transfer must identify the selected library card')
+                fields['destination'] = implied
+            elif event == 'card-revealed' or (implied and event not in ('discard', 'permanent-returned')):
                 fields.pop('destination', None)
             return fields
         if self.kind == 'player':
@@ -64,9 +70,22 @@ class Supply:
                 'card-revealed',
             ):
                 raise ValueError('Use the found card on its declared battlefield route')
+            if self.fields.get('destination') == 'exile' and event != 'card-exiled':
+                raise ValueError('Only the exile can move this found card')
             if self.fields.get('destination') == 'hand' and event in BATTLEFIELD_ENTRY_EVENTS:
                 raise ValueError('A transfer to hand does not place the found card')
             origin = 'library'
+        if event == 'card-put-into-hand':
+            if origin != 'library' or self.fields.get('destination') not in (None, 'hand'):
+                raise ValueError('A hand transfer needs the same card still in its library')
+            return {
+                'subject': 'deck',
+                'actor': self.fields['actor'],
+                'fragment': '',
+                'origin': origin,
+                'destination': 'hand',
+                'token': False,
+            }
         if event == 'recursion-from-graveyard' and origin != 'graveyard':
             raise ValueError('Return requires a graveyard supplier')
         # CR 110.2. For a direct placement the searcher puts the found
@@ -598,6 +617,10 @@ class Scope:
         options = self.names.get('trigger', [])
         return len(options) == 1 and options[0].event in _DAMAGE and options[0].role == 'recipient'
 
+    def damage_controller(self, ref: p.Ref) -> bool:
+        """A hit supplies its own dealer. A selected object is a different witness."""
+        return ref.via == 'controller' and self.damage_source(ref.model_copy(update={'via': None}))
+
     def selectors(self, ref: p.Ref, *, player_link: bool = False) -> tuple[str, ...]:
         """Return the original selecting ports for each alternative, with mode and row checks."""
         origins = self.resolve(ref.model_copy(update={'via': None}) if player_link else ref, {'object'})
@@ -661,6 +684,8 @@ class Scope:
         ):
             # The trigger checks ownership on the incoming permanent. There
             # is no target receipt and the player is not that permanent.
+            return None
+        if isinstance(effect, ev.DamageResult) and self.damage_controller(ref):
             return None
         selectors = self.selectors(ref, player_link=True)
         removed = [key in moved for key in selectors]

@@ -17,7 +17,7 @@ from pydantic import BaseModel, ValidationError
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy import keyword_rules
+from pipeline.transforms.strategy import keyword_rules, linked_exile
 from pipeline.transforms.strategy.ability_lowering import (
     DealerEndpoint,
     _commands,
@@ -1249,6 +1249,8 @@ class Routes(ABC):
                             mode=slot.mode,
                             selected_by=(key,) if key else (),
                             single_target=single_target([slot]) is True,
+                            ordered_library=isinstance(slot, p.LibraryParticipant),
+                            at_most_one=maximum == 1 and not (isinstance(slot, p.NamedParticipant) and slot.group_by),
                             single_selection=minimum == maximum == 1
                             and not (isinstance(slot, p.NamedParticipant) and slot.group_by),
                         )
@@ -1288,6 +1290,10 @@ class Routes(ABC):
                     value = value.model_copy(update={'result_id': None})
                 assignment.mode = value.mode
                 assignment.row = n if n in rolls else None
+                if isinstance(value, ev.ShuffleInto):
+                    from pipeline.transforms.strategy.ability_selection import shuffle_groups
+
+                    shuffle_groups(a, value)
                 if size := collection(value):
                     slot = population_slot(a, size)
                     if isinstance(slot.eligible, p.Object) and slot.eligible.snapshot == 'objects':
@@ -1301,6 +1307,12 @@ class Routes(ABC):
                 extras = {**citation(n, value.mode), **requirements(value)}
                 source = a.source_clause if n == a.line and a.source_clause else self.lines[n - 1]
                 choice = choice_source(a, value, source, offers)
+                if link := linked_exile.binding_of(value):
+                    # Starting this mandatory price suffices even when its Event changes.
+                    suppliers = assignment.names.get(link.payment, ())
+                    if len(suppliers) != 1 or not suppliers[0].receipt:
+                        raise ValueError('Missing local exile price')
+                    choice = suppliers[0].receipt
                 lookup = assignment
                 if value.after and not assignment.names.get(value.after[0].origin):
                     eligible = frozenset(key for key, r in receipts.items() if self._same_payment(r, value))
@@ -1369,6 +1381,8 @@ class Routes(ABC):
                         selector_object = entry_original(a, projected.original)
                         assignment.single(projected.original, {'object'})
                         projected = projected.model_copy(update={'original': selector_object})
+                    from pipeline.transforms.strategy import immediate_exile
+
                     effect, links = lower(
                         projected,
                         assignment,
@@ -1378,6 +1392,7 @@ class Routes(ABC):
                         text=self.lines[n - 1],
                         kind=a.kind,
                         player_link=player_link,
+                        exile_route=immediate_exile.movement(a, ordinal),
                     )
                 output = effect.output
                 if after and not output and not isinstance(value, ev.ProvisionResult):
@@ -1686,7 +1701,31 @@ class Routes(ABC):
                         )
                         continue
                 label = e.payment
-                if label in offers:
+                linkage = linked_exile.binding_of(e)
+                if linkage:
+                    ref = linkage.library
+                    named = [item for item in self.doc.abilities if item.id == ref.ability]
+                    if (
+                        len(named) != 1
+                        or sum(
+                            isinstance(out, ev.ObjectResult)
+                            and out.event == 'card-exiled'
+                            and out.result_id == ref.result
+                            for out in named[0].effects
+                        )
+                        != 1
+                    ):
+                        # Only the library route needs this supplier. A previous
+                        # payment on this holder remains an independent deposit.
+                        self.gap(
+                            n,
+                            'Missing or ambiguous linked exile supplier',
+                            pointer=self.effect_pointer(index, i) + '/provision/consequence/binding/library',
+                            code='linked-exile-source',
+                            expected='Name one library exile on a different ability of this source.',
+                            observed=f'{ref.ability}.{ref.result}',
+                        )
+                if label in offers or linkage is not None:
                     if (cast and label == cast.id) or any(pmt.id == label for pmt in a.payments):
                         self.gap(
                             n,

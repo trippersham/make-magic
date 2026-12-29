@@ -14,6 +14,7 @@ from pipeline.transforms.strategy.ability_participants import (
     BoundedCount,
     Closed,
     DirectRef,
+    DirectRole,
     DiscardDestination,
     DiscardOrigin,
     FalseFlag,
@@ -58,6 +59,7 @@ ObjectEvent = Literal[
     'card-exiled',
     'card-manifested',
     'card-milled',
+    'card-put-into-hand',
     'case-solved',
     'connive',
     'creature-attacks',
@@ -475,6 +477,11 @@ Incoming = ValueRef[Literal['trigger'], Literal['amount', 'mana-spent']]
 Power = ValueRef[ObjectRef, Literal['power']]
 type SelectionName = ResultName
 Population = ValueRef[SelectionName, Literal['count']]
+SelectedValue = ValueRef[SelectionName, Literal['mana_value']]
+
+
+def is_selected_value(value: object) -> TypeGuard[SelectedValue]:
+    return isinstance(value, ValueRef) and value.property == 'mana_value' and isinstance(value.origin, str)
 
 
 def is_power(value: object) -> TypeGuard[Power]:
@@ -492,7 +499,10 @@ class InheritedGrant(Closed):
 
 
 class ObjectResult(Outcome, _Event[Literal[ObjectEvent, Return]]):
-    """Identify the object affected by the operation, reusing any earlier selection."""
+    """Reuse the affected object. For a non-draw transfer from a library use
+    card-put-into-hand on the same library slot as any reveal. Revealing
+    does not move the card or make its movement contingent on a reveal.
+    """
 
     subject: Object | ObjectRef = Field(description='Affected object or reference to the same object.')
 
@@ -512,10 +522,21 @@ class StatChangeResult(Outcome, _Event[Literal['power-toughness-changed']]):
     delta: StatDelta = Field(description='Printed adjustments, including any count reference.')
 
 
-class PlayerResult(Outcome, _Event[PlayerEvent]):
+class PlayerResult[E: PlayerEvent](Outcome, _Event[E]):
     """Identify the affected player independently of the source controller."""
 
     subject: Player | PlayerRef = Field(description='Player experiencing this Event.')
+
+
+class ShuffleInto(PlayerResult[Literal['library-shuffled']]):
+    """Shuffle one or more complete sets together per library owner, including empty sets."""
+
+    groups: list[ResultName] = Field(
+        min_length=1,
+        description='Name each non-target each object selection grouped by owner with destination library. '
+        'Reference the affected players in subject. Keep graveyard returns as separate results.',
+        examples=[['hands', 'yards']],
+    )
 
 
 class LifeTotalResult(Outcome, _Event[Literal['life-total-set']]):
@@ -532,9 +553,17 @@ class CountedResult(Outcome, _Event[CountedEvent]):
     """Preserve the operation when its magnitude is unknown."""
 
     subject: Player | PlayerRef = Field(description='Player drawing, gaining, losing or handling cards.')
-    quantity: Line | Power | Incoming | BoundedCount | None = Field(
-        description='Use the trigger amount for “that many” or “that much”. Use null when unknown.',
-        examples=[2, {'from': 'trigger', 'property': 'amount'}, {'from': 'trigger', 'property': 'mana-spent'}],
+    quantity: Line | Power | Incoming | BoundedCount | SelectedValue | None = Field(
+        description=(
+            'Read a trigger amount for “that much”. For the mana value of one selected card name its '
+            'object slot directly, even when a reveal and a move also use that slot. Null means unknown.'
+        ),
+        examples=[
+            2,
+            {'from': 'trigger', 'property': 'amount'},
+            {'from': 'trigger', 'property': 'mana-spent'},
+            {'from': 'top_card', 'property': 'mana_value'},
+        ],
     )
 
 
@@ -784,6 +813,7 @@ type EventResult = (
     ObjectResult
     | StatChangeResult
     | PlayerResult
+    | ShuffleInto
     | CountedResult
     | LifeTotalResult
     | DiscardResult
@@ -979,12 +1009,36 @@ class Prevent(Closed):
     )
 
 
+class PreventNext(Closed):
+    """Prevent the next matching hit from a chosen source this turn.
+
+    A resolving spell chooses one source without targeting it. Declare one
+    unrestricted object slot, exact count 1, targeting false. Keep conditions
+    empty. A linked trigger can observe the prevention amount and dealer.
+    """
+
+    kind: Literal['prevent-next'] = Field(description='Use this shield only for the next matching hit.')
+    chosen: DirectRole[None] = Field(
+        description='Reference the single non-targeted source chosen as this spell resolves.',
+        examples=[{'from': 'chosen', 'role': None, 'via': None}],
+    )
+    duration: Literal['this-turn'] = Field(description='Only a matching hit in the turn of the choice can qualify.')
+
+    @property
+    def amount(self) -> None:
+        return None
+
+    @property
+    def result(self) -> None:
+        return None
+
+
 class Substitute(Closed):
     """Displace the matched operation even if the replacement cannot succeed."""
 
     kind: Literal['substitute'] = Field(description='Perform the cited result instead of the matched Event.')
     result: ReplacementPlacement | ObjectResult = Field(
-        description='Use the matched recipient for damage or the same subject for a displaced graveyard move.'
+        description='Use the matched recipient for damage or the same subject for a displaced entry or graveyard move.'
     )
 
 
@@ -1002,7 +1056,7 @@ class PendingReplacement(Closed):
     kind: Literal['pending'] = Field(description='Modify one eligible occurrence supplied by another operation.')
     match: Endpoint = Field(description='Pending Event and affected participant, including any counter kind guard.')
     clause: Text = Field(description='Exact printed text covering the restriction and disposition.')
-    disposition: AdjustQuantity | MultiplyQuantity | Prohibit | Prevent | Substitute | AsWither = Field(
+    disposition: AdjustQuantity | MultiplyQuantity | Prohibit | Prevent | PreventNext | Substitute | AsWither = Field(
         description='Apply the printed change once. A legal quantity change to zero still allows payment.',
         examples=[
             {'kind': 'adjust', 'delta': -1},
@@ -1022,7 +1076,7 @@ class PendingReplacement(Closed):
             raise ValueError('A quantity change requires a counted Event')
         if isinstance(change, AsWither) and not damage:
             raise ValueError('Wither needs a damage occurrence')
-        if isinstance(change, Prevent) and not damage:
+        if isinstance(change, (Prevent, PreventNext)) and not damage:
             raise ValueError('Only damage can be prevented')
         if isinstance(change, (Prevent, Substitute)) and (result := change.result):
             if (
@@ -1050,8 +1104,12 @@ class PendingReplacement(Closed):
                     and not result.placer.guards
                 ):
                     raise ValueError('Place counters on the recipient for the matched or prevented damage amount')
-            elif event != 'card-enters-graveyard' or result.event != 'card-exiled' or ref.role not in ('subject', None):
-                raise ValueError('Only the same card moving to a graveyard can be exiled instead')
+            elif (
+                (event not in card_rules.BATTLEFIELD_ENTRY_EVENTS and event != 'card-enters-graveyard')
+                or result.event != 'card-exiled'
+                or ref.role not in ('subject', None)
+            ):
+                raise ValueError('Exile must displace entry or a graveyard move of the same object')
         return self
 
 

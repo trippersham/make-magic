@@ -7,14 +7,34 @@ A word match in a reminder, grant, tag or listening ability grants no operation.
 import re
 from functools import cache
 
-from pipeline.transforms.strategy import corpus_actions, corpus_properties, corpus_spells, corpus_triggers
+from pipeline.transforms.strategy import (
+    bargain_rules,
+    cleave_rules,
+    corpus_actions,
+    corpus_properties,
+    corpus_spells,
+    corpus_triggers,
+    ninjutsu,
+    splice_rules,
+)
 
-FAMILIES = (corpus_actions, corpus_properties, corpus_spells, corpus_triggers)
+FAMILIES = (
+    corpus_actions,
+    corpus_properties,
+    corpus_spells,
+    corpus_triggers,
+    bargain_rules,
+    cleave_rules,
+    ninjutsu,
+    splice_rules,
+)
 PORTS = {
     'Cycle': ('card-cycled',),
     'Cycling': ('card-cycled', 'discard', 'draw-a-card'),
     'Typecycling': ('card-cycled', 'discard', 'search-library', 'library-shuffled', 'card-revealed'),
     'Investigate': ('investigate', 'token-created'),
+    'Companion': ('property:companion',),
+    'Flash': ('property:flash',),
 }
 
 
@@ -24,6 +44,7 @@ def event_kinds() -> dict[str, str]:
     events = {
         'card-cycled': 'object',
         'card-moved-from-exile': 'object',
+        'card-put-into-hand': 'object',
         'investigate': 'player',
         'equipment-unattached': 'object',
         'creature-unblocked': 'object',

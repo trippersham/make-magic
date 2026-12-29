@@ -37,6 +37,41 @@ def collection(effect: ev.Effect) -> ev.Population | None:
     return None
 
 
+def shuffle_groups(action: ac.Ability, effect: ev.ShuffleInto) -> None:
+    """CR 400.3 and 701.24d. Each player shuffles their own sets, even when all are empty."""
+    if not isinstance(action, ac.Selecting) or not isinstance(effect.subject, p.Ref):
+        raise ValueError('Name the players shuffling their libraries')
+    slots = {slot.id: slot for slot in action.targets}
+    ref = effect.subject
+    player = slots.get(ref.origin) if isinstance(ref.origin, str) else None
+    if (
+        ref.via
+        or ref.role not in (None, 'subject')
+        or not isinstance(player, p.NamedParticipant)
+        or not isinstance(player.eligible, p.Player)
+        or player.count.kind != 'each'
+        or player.targeting
+        or player.group_by
+        or player.mode not in (None, effect.mode)
+        or len(set(effect.groups)) != len(effect.groups)
+    ):
+        raise ValueError('A shuffle needs one player group and distinct sets')
+    for name in effect.groups:
+        slot = slots.get(name)
+        if not (
+            isinstance(slot, p.NamedParticipant)
+            and slot.group_by == 'owner'
+            and slot.count.kind == 'each'
+            and not slot.targeting
+            and slot.mode in (None, effect.mode)
+            and isinstance(slot.eligible, p.Object)
+            and slot.eligible.destination == 'library'
+            and slot.eligible.zone in ('hand', 'graveyard')
+            and slot.eligible.snapshot == 'resolution'
+        ):
+            raise ValueError('Name each set of cards shuffled by owner')
+
+
 def population_slot(action: ac.Ability, size: ev.Population) -> p.NamedParticipant:
     """Reject subsets, alternative suppliers and controller bindings outside this action."""
     name = size.origin

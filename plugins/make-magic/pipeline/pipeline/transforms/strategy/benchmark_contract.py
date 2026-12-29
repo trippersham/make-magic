@@ -139,7 +139,12 @@ def project(snapshot: CompiledGraph, *, position: int = 0, mode_prices: frozense
         raise ValueError('Position outside the compiled fixture')
     basic: set[Claim] = set()
     linked: set[Claim] = set()
+    from pipeline.transforms.strategy.casting_payments import CONTRIBUTIONS
+
     payments = {a.key for a in snapshot.payments}
+    native_casts = {
+        a.object_id: port for a, port in snapshot.native if a.position == position and port.event == 'spell-cast'
+    }
     # The archived single-card instrument only saw derived targeting and
     # attachment when the card itself listened for or required the event.
     # Report newly visible evidence separately for a fair paired comparison.
@@ -176,6 +181,15 @@ def project(snapshot: CompiledGraph, *, position: int = 0, mode_prices: frozense
                 additional_linked.add((a.line, 'out', f'{_port(port)}|{trigger}|{price}'))
             else:
                 group.add(_port(port))
+        # The archive paired each printed contribution with the cast it
+        # can pay for. Preserve that view only when both ports still exist.
+        if (
+            a.key in payments
+            and a.payment_component is not None
+            and a.keyword_rule in CONTRIBUTIONS
+            and (cast := native_casts.get(a.object_id)) is not None
+        ):
+            group.add(_port(cast))
         # An automatic consequence of paying a price is not a printed effect.
         if (snapshot.derived_from(a) or a).key in payments:
             continue

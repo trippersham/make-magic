@@ -38,6 +38,18 @@ def _structured(card: dict, faces: list[dict], lines: list[str]) -> tuple[dict, 
     return effective, indices
 
 
+def card_at_rest(card: dict) -> dict:
+    """Use the whole split card and the front of a double-faced card (CR 709.4, 712.8)."""
+    faces = card.get('card_faces')
+    if card.get('layout') == 'split' or not faces:
+        return card
+    if card.get('layout') in ('modal_dfc', 'transform', 'adventure'):
+        front = {**card, **faces[0]}
+        front.pop('card_faces', None)
+        return front
+    return card
+
+
 def select_face(card: dict, lines: list[str]) -> tuple[dict, set[int]] | None:
     """Return one effective face and its one-based record positions, or leave the choice unresolved."""
     choice = card.get('selected_face')

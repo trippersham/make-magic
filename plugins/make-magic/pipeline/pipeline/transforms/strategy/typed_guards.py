@@ -111,6 +111,9 @@ class _Event(Closed):
     listener: _Object
     dealer: _Object
     trigger_dealer: _Object = Field(description='Damage dealer on the bound incoming Event.')
+    trigger_dealer_controller: _Player = Field(
+        description='Specific player controlling the dealer on the incoming damage or prevention, never a side.'
+    )
     attachment: _Object
     attacker: _Object
     counter_source: _Object
@@ -486,6 +489,13 @@ def _event_value(key: str, context: PredicateContext) -> object:
             return trigger.event
         if key == 'trigger_dealer':
             return trigger.facts.get('dealer')
+        if key == 'trigger_dealer_controller':
+            if trigger.event not in ('damage-dealt', 'combat-damage-dealt', 'damage-prevented'):
+                return None
+            if not _identity(trigger.facts.get('dealer')):
+                return None
+            player = _identity(trigger.facts.get('dealer_controller_id'))
+            return None if player in ('player', 'opponent') else player
         if trigger.facts.get('attack_target_kind') == 'player':
             target = trigger.facts.get('attack_target')
             if target not in ('player', 'opponent'):

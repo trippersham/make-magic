@@ -25,12 +25,14 @@ if TYPE_CHECKING:
 # The clause of a fixed keyword is its name. Costs, qualities and names below
 # must be cited in full. Text about another object's abilities is never a receipt.
 _FIXED = (
+    'Assist',
     'Banding',
     'Changeling',
     'Choose a Background',
     'Daybound',
     'Devoid',
     'Fear',
+    'Fuse',
     'Hexproof',
     'Infect',
     'Intimidate',
@@ -45,6 +47,8 @@ _FIXED = (
 KEYWORDS: dict[str, str] = {
     **dict.fromkeys(_FIXED, 'Standalone holder only. Use ability-granted for grants.'),
     'Enchant': 'Include the entire object or player restriction. This alone never attaches an Aura.',
+    'Assist': 'Name only. Another player can pay generic mana on this cast. Omit the reminder amount.',
+    'Fuse': 'Cite Fuse on each printed half. Declare each spell separately with its own targets.',
     'Hexproof': (
         'Cite the exact standalone Hexproof keyword only. Hexproof from a quality is unsupported. '
         'Use ability-granted for grants.'

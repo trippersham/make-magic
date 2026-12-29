@@ -48,6 +48,20 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     if isinstance(rule, provision_x.Rule):
         return provision_x.validate(rule, ability, index, lines)
     if isinstance(rule, (provision_regulation.CastRule, provision_regulation.ActivationRule)):
+        from pipeline.transforms.strategy import linked_exile
+
+        if (
+            isinstance(rule, provision_regulation.CastRule)
+            and isinstance(rule.consequence, provision_regulation.AllowImmediate)
+            and ability.kind == 'static'
+        ):
+            raise ValueError('An immediate offer needs a resolving spell, activation or trigger')
+        if binding := linked_exile.binding_of(ability.effects[index]):
+            linked_exile.validate(binding, ability, index)
+        from pipeline.transforms.strategy import immediate_exile
+
+        if card := immediate_exile.binding_of(ability.effects[index]):
+            immediate_exile.validate(card, ability, index)
         return
     if isinstance(
         rule,

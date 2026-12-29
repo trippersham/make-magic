@@ -10,6 +10,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from pipeline.transforms.strategy import cleave_rules, companion_rules, fuse_rules, splice_rules
 from pipeline.transforms.strategy import provision_permissions as permissions
 from pipeline.transforms.strategy import provision_prices as prices
 from pipeline.transforms.strategy.ability_events import PlayResult
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.event_evidence import Ability
     from pipeline.transforms.strategy.provision_schema import Rule
 
-type Proposal = Action | permissions.ProposedAction
+type Proposal = Action | permissions.ProposedAction | companion_rules.SpecialAction
 type Operation = Literal['cast', 'activate', 'attack', 'block', 'assign-combat-damage']
 
 
@@ -51,7 +52,15 @@ class LandRegulation:
     verb: Literal['regulate'] = 'regulate'
 
 
-type Route = Regulation | ProvisionRegulation | LandRegulation
+type Route = (
+    Regulation
+    | ProvisionRegulation
+    | LandRegulation
+    | cleave_rules.Cleave
+    | companion_rules.Companion
+    | fuse_rules.SplitSpell
+    | splice_rules.Splice
+)
 
 
 def _operation(rule: Rule) -> Operation | None:
@@ -82,6 +91,14 @@ def _operation(rule: Rule) -> Operation | None:
 
 
 def _candidates(graph: CompiledGraph, action: Proposal | None) -> Iterator[Route]:
+    if action is None or isinstance(action, companion_rules.SpecialAction):
+        yield from companion_rules.bound(graph, action)
+        if action is not None:
+            return
+    if action is None or isinstance(action, Cast):
+        yield from cleave_rules.bound(graph, action)
+        yield from fuse_rules.bound(graph, action)
+        yield from splice_rules.bound(graph, action)
     if isinstance(action, (Cast, Activate)):
         yield from graph.regulations_for(action)
     else:
@@ -118,7 +135,11 @@ def discover(graph: CompiledGraph, action: Proposal | None, source: Ability | No
     if source is not None and not any(edge is source for edge in graph.abilities):
         raise ValueError('Unbound regulation source')
     return tuple(
-        route for route in _candidates(graph, action) if source is None or route.edge.source_id == source.source_id
+        route
+        for route in _candidates(graph, action)
+        if source is None
+        or route.edge.source_id == source.source_id
+        or (isinstance(route, fuse_rules.SplitSpell) and source is route.citations[1])
     )
 
 

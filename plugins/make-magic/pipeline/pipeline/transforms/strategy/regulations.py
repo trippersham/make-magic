@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field
@@ -17,6 +17,7 @@ from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.immediate_cast import Result
 
 
 class Proposal(Closed):
@@ -34,6 +35,32 @@ class Cast(Proposal):
     origin_player: Text | None
     mana_value: int | None = Field(ge=0)
     permanent_spell: bool | None
+    priority: bool | None = Field(
+        default=True, description='A priority window is assumed for normal timing comparisons. Pass null if unknown.'
+    )
+
+    def matches_face(self, face: dict) -> bool | None:
+        """Check supplied CEL operands against the proposed spell, before changing its price.
+
+        An unspecified operand remains absent from CEL. An alternative price or a
+        reduction never changes the chosen face's mana value (CR 202.3).
+        """
+        from pipeline.transforms.strategy.fragments import PERMANENT, compile_fragment
+        from pipeline.transforms.strategy.typed_guards import _characteristic
+
+        if face.get('card_faces') or '//' in (face.get('type_line') or ''):
+            return None
+        checks = [compile_fragment('-t:land')(face)]
+        if self.permanent_spell is not None:
+            checks.append(compare_values('eq', compile_fragment(PERMANENT)(face), self.permanent_spell))
+        if self.mana_value is not None:
+            checks.append(compare_values('eq', _characteristic('mana_value', face.get('cmc')), self.mana_value))
+        if len(face.get('split_costs', ())) > 1:
+            # Both the ordinary and alternative routes require Fuse from hand.
+            from pipeline.transforms.strategy.fuse_rules import _hand
+
+            checks.append(_hand(self))
+        return conjunction(checks)
 
 
 class Activate(Proposal):
@@ -57,6 +84,9 @@ class Source(Closed):
     controller: Text | None
     active: bool | None
     turn_player: Text | None = None
+    resolution: Text | None = Field(
+        default=None, description='One resolving offer. Reuse its identity across alternative choices.'
+    )
     opponents: tuple[Text, ...] | None = Field(
         default=None, description='Complete opponents of this controller. Omit when team membership is unknown.'
     )
@@ -90,6 +120,16 @@ class Regulation:
     rule: terms.CastRule | terms.ActivationRule | terms.ActivationLimit
     verb: Literal['regulate'] = 'regulate'
 
+    @property
+    def printed_flash(self) -> bool:
+        """Only the intrinsic keyword can supply its own source evidence."""
+        return (
+            self.edge.keyword_rule == 'flash'
+            and not (self.edge.holder or self.edge.granted_by or self.edge.conditions or self.edge.requires)
+            and isinstance(self.rule, terms.CastRule)
+            and isinstance(self.rule.consequence, terms.AllowTiming)
+        )
+
     def bind(self, graph: CompiledGraph, action: Action, source: Source) -> Decision:
         if isinstance(self.rule, terms.ActivationLimit) and action.subject != self.edge.object_id:
             raise ValueError('An activation limit applies only to its actual holder')
@@ -97,6 +137,9 @@ class Regulation:
             r.edge is self.edge and r.rule is self.rule for r in graph.regulations_for(action)
         ):
             raise ValueError('The proposal needs an admitted regulation on this exact holder')
+        if self.printed_flash and isinstance(action, Cast):
+            face = action.matches_face(graph._cards[self.edge.position])
+            return Decision(self, action, source, conjunction((face, action.priority)))
         return Decision(self, action, source)
 
 
@@ -122,6 +165,8 @@ class Decision:
     regulation: Regulation
     action: Action
     source: Source
+    qualified: bool | None = True
+    subject_position: int | None = None
 
     @property
     def applicable(self) -> bool | None:
@@ -129,24 +174,35 @@ class Decision:
         if isinstance(rule, terms.ActivationLimit):
             return self.source.active
         facts = self.action.model_dump() | self.source.model_dump()
+        # A linked card may have a fresh occurrence identity in exile. Its
+        # own rules must still see that occurrence as their holder.
+        if self.subject_position is not None and self.source.holder == str(self.subject_position):
+            facts['holder'] = self.action.subject
         facts['opponent'] = self.source.opponent(self.action.actor)
         scope = terms.Casting if isinstance(rule, terms.CastRule) else terms.Activating
         match = _test(rule.eligibility, scope, facts)
         timing = _test(rule.timing, terms.Timing, facts)
         origin = True
-        if isinstance(rule.consequence, terms.AllowOrigin):
+        if isinstance(rule.consequence, (terms.AllowOrigin, terms.AllowImmediate)):
             origin = compare_values('eq', facts.get('origin'), rule.consequence.origin)
-        return conjunction((self.source.active, match, timing, origin))
+        return conjunction((self.source.active, self.qualified, match, timing, origin))
 
     @property
     def limit(self) -> terms.Allowance | terms.ActivationLimit | None:
         rule = self.regulation.rule
         return rule if isinstance(rule, terms.ActivationLimit) else rule.limit
 
-    def permits(self, *, prior: int | None = None) -> bool | None:
+    def permits(self, *, prior: int | None = None, mana_spent: int | None = None) -> bool | None:
         """A limited prohibition forbids only excess uses. It cannot authorize an action."""
         rule = self.regulation.rule
         check = self.applicable
+        if isinstance(rule, terms.CastRule) and isinstance(rule.consequence, terms.AllowImmediate):
+            # A duration and origin cannot establish which card this resolution offered.
+            return conjunction((check, None))
+        if isinstance(rule, terms.CastRule) and isinstance(rule.consequence, terms.ProhibitMana):
+            if mana_spent is not None and (type(mana_spent) is not int or mana_spent < 0):
+                raise ValueError('Expected a nonnegative total mana expenditure on this cast')
+            return _unless_matched(check, compare_values('eq', mana_spent, 0, strict=True))
         limit = self.limit
         room = True if limit is None else terms.under_limit(prior, limit.maximum)
         if not isinstance(rule, terms.ActivationLimit) and isinstance(rule.consequence, terms.Prohibit):
@@ -179,6 +235,8 @@ def resolve(
     *,
     ordinary: bool | None,
     timing: bool | None = True,
+    mana_spent: int | None = None,
+    subject_position: int | None = None,
     prior: Sequence[tuple[Decision, int | None]] = (),
     bans: Sequence[BanEvidence] = (),
 ) -> bool | None:
@@ -187,8 +245,28 @@ def resolve(
     Omit a count to leave it unknown. A grant changes only origin or timing, but
     a player limit applies to matching actions through every route. Supply
     existing bans as (action, admitted edge, PermissionFacts) triples.
+    For printed flash, timing=False tests an instant window outside normal
+    timing. Pass timing=None for an unknown window. The proposed caster
+    still needs priority. An explicit source can suppress the printed ability.
     """
+    if subject_position is not None:
+        if (
+            not isinstance(action, Cast)
+            or type(subject_position) is not int
+            or not 0 <= subject_position < len(graph._cards)
+        ):
+            raise ValueError('Expected the card position of this spell')
+        if action.subject.isdecimal() and str(subject_position) != action.subject:
+            return False
     expected = graph.regulations_for(action)
+    # A printed timing permission is intrinsic to the proposed spell. Retain
+    # explicit source evidence, including an inactive or unknown ability.
+    supplied = {id(d.regulation.edge) for d in decisions}
+    decisions = list(decisions)
+    for route in expected:
+        if route.printed_flash and id(route.edge) not in supplied:
+            source = Source(holder=route.edge.object_id, controller=None, active=True)
+            decisions.append(Decision(route, action, source))
     if len(decisions) != len(expected) or {id(r.edge) for r in expected} != {id(d.regulation.edge) for d in decisions}:
         raise ValueError('Supply every relevant rule exactly once, including prohibitions')
     counts = {}
@@ -203,39 +281,60 @@ def resolve(
         if d.action is not action:
             raise ValueError('Regulation addresses a different proposed action')
         result = d.regulation.bind(graph, action, d.source)
+        if subject_position is not None:
+            result = replace(result, subject_position=subject_position)
         rule = d.regulation.rule
         count = counts.get(id(d))
-        allowed = result.permits(prior=count)
-        if isinstance(rule, terms.ActivationLimit) or isinstance(rule.consequence, terms.Prohibit):
+        allowed = result.permits(prior=count, mana_spent=mana_spent)
+        if isinstance(rule, terms.ActivationLimit) or isinstance(
+            rule.consequence, (terms.Prohibit, terms.ProhibitMana)
+        ):
             required.append(allowed)
             continue
         if rule.limit and rule.limit.scope == 'player':
             required.append(_unless_matched(result.applicable, terms.under_limit(count, rule.limit.maximum)))
         if isinstance(rule.consequence, terms.AllowOrigin):
             origins.append(allowed)
-        else:
+        elif isinstance(rule.consequence, terms.AllowTiming):
+            if d.regulation.printed_flash and timing is None:
+                continue
             windows.append(allowed)
     return conjunction((*required, disjunction(origins), disjunction(windows)))
 
 
+type Grant = tuple[int, str | None]
+
+
+def _resolution(d: Decision) -> str | None:
+    """Only a named immediate resolution can supply independent capacity."""
+    name = d.source.resolution
+    return name if name and name.strip() else None
+
+
 def _assignable(options: list[list[Decision]], *, include_unknown: bool) -> bool:
     """Find one proof per required permission. A later use can displace an earlier alternative."""
-    assigned: dict[int, list[int]] = {}
+    assigned: dict[Grant, list[int]] = {}
 
-    def assign(index: int, visited: set[int]) -> bool:
+    def assign(index: int, visited: set[Grant]) -> bool:
         for d in options[index]:
-            edge = id(d.regulation.edge)
+            rule = d.regulation.rule
+            immediate = isinstance(rule, terms.CastRule) and isinstance(rule.consequence, terms.AllowImmediate)
+            edge = (id(d.regulation.edge), _resolution(d) if immediate else None)
             if edge in visited:
                 continue
             match = d.applicable
             if match is False or (match is None and not include_unknown):
                 continue
             limit = d.limit
-            if limit is None or (isinstance(limit, terms.Allowance) and limit.scope == 'player'):
+            if immediate:
+                maximum = 1
+            elif limit is None or (isinstance(limit, terms.Allowance) and limit.scope == 'player'):
                 return True
+            else:
+                maximum = limit.maximum
             visited.add(edge)
             uses = assigned.setdefault(edge, [])
-            if terms.under_limit(len(uses), limit.maximum):
+            if terms.under_limit(len(uses), maximum):
                 uses.append(index)
                 return True
             for slot, other in enumerate(uses):
@@ -244,18 +343,58 @@ def _assignable(options: list[list[Decision]], *, include_unknown: bool) -> bool
                     return True
         return False
 
-    return all(assign(index, set()) for index in range(len(options)))
+    if not all(assign(index, set()) for index in range(len(options))):
+        return False
+    # An unnamed resolution can stand alone, but it cannot establish a second
+    # use alongside any named one. Retry only a conflicting grant, preserving
+    # alternatives on other edges and distinct named resolutions on this one.
+    for edge, resolution in assigned:
+        if resolution is not None and (edge, None) in assigned:
+            for named in (True, False):
+                remaining = [
+                    [d for d in group if id(d.regulation.edge) != edge or (_resolution(d) is not None) == named]
+                    for group in options
+                ]
+                if all(remaining) and _assignable(remaining, include_unknown=include_unknown):
+                    return True
+            return False
+    return True
 
 
 def compatible_uses(
-    graph: CompiledGraph, decisions: Sequence[Decision], *, bans: Sequence[BanEvidence] = ()
+    graph: CompiledGraph, decisions: Sequence[Decision | Result], *, bans: Sequence[BanEvidence] = ()
 ) -> bool | None:
     """Check proposed routes in one turn, without assuming any earlier plays.
 
     Reuse the action object for alternative proofs of one operation. Supply the
     source for each proposal where its facts differ within the window.
+    Immediate offers share a single resolution unless distinct identities
+    are supplied. Bare decisions test capacity only. Pass the evaluated
+    immediate cast results together to check their actual payments as well.
     Each ban needs its own (action, admitted edge, PermissionFacts) evidence.
     """
+    from pipeline.transforms.strategy import immediate_cast
+
+    proposals = [item for item in decisions if isinstance(item, Decision)]
+    if len(proposals) == len(decisions):
+        return _compatible_decisions(graph, proposals, bans)
+    results = [item for item in decisions if isinstance(item, immediate_cast.Result)]
+    if len(results) != len(decisions):
+        raise ValueError('Supply either proposals or evaluated casts for the entire joint check')
+    # Project the checked windows for capacity only. Consumers of the waiver
+    # still need the original decision and receipt identities.
+    for result in results:
+        offer = result.opportunity
+        d = offer.decision
+        if d.source.resolution not in (None, offer.window):
+            return False
+        proposals.append(replace(d, source=d.source.model_copy(update={'resolution': offer.window})))
+    return conjunction((immediate_cast.compatible_payments(results), _compatible_decisions(graph, proposals, bans)))
+
+
+def _compatible_decisions(
+    graph: CompiledGraph, decisions: Sequence[Decision], bans: Sequence[BanEvidence]
+) -> bool | None:
     actions: dict[int, Action] = {}
     sources: dict[int, dict[int, Source]] = {}
     choices: dict[tuple[int, str], list[Decision]] = {}
@@ -269,7 +408,7 @@ def compatible_uses(
         rule = d.regulation.rule
         if isinstance(rule, terms.ActivationLimit):
             checks.append(d.applicable)
-        elif not isinstance(rule.consequence, terms.Prohibit):
+        elif isinstance(rule.consequence, (terms.AllowTiming, terms.AllowOrigin, terms.AllowImmediate)):
             choices.setdefault((action, rule.consequence.kind), []).append(d)
 
     checks.append(_requirements(graph, tuple(actions.values()), decisions, bans))
@@ -288,7 +427,9 @@ def compatible_uses(
             ]
             checks.append(terms.within_limit(uses, rule.maximum))
             continue
-        if not (rule.limit and rule.limit.scope == 'player') and not isinstance(rule.consequence, terms.Prohibit):
+        if not (rule.limit and rule.limit.scope == 'player') and not isinstance(
+            rule.consequence, (terms.Prohibit, terms.ProhibitMana)
+        ):
             continue
         evidence = sources.get(id(regulation.edge), {})
         snapshots = set(evidence.values())

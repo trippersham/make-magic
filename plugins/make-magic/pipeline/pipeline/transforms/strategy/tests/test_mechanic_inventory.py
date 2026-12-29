@@ -230,7 +230,6 @@ CHARACTERISTICS = (
     'Defender',
     'Double Strike',
     'First Strike',
-    'Flash',
     'Flying',
     'Haste',
     'Indestructible',
@@ -290,7 +289,7 @@ def test_only_exercised_routes_claim_support(inventory):
     facts = json.loads((DATA / 'mechanic_grounding.json').read_bytes())['rules']
     source = json.loads((DATA / 'rule_sources.json').read_bytes())
     additions = {}
-    assert len(routes()) == 122
+    assert len(routes()) == 131
     for term, ports in routes().items():
         clauses = facts[term]['cr'].split()
         assert set(clauses) <= source['clauses'].keys()
@@ -330,9 +329,10 @@ def test_event_has_a_compatible_listener_and_needs_a_source(tmp_path, name, even
     assert not read(tmp_path, cards[1:], author).paths
 
 
-@pytest.mark.parametrize('name', CHARACTERISTICS)
+@pytest.mark.parametrize('name', (*CHARACTERISTICS, 'Flash'))
 def test_printed_keyword_membership_is_not_an_effect(name, inventory):
-    [query] = inventory[name].via
+    # Flash remains searchable by tag independently of the timing rule on its property.
+    [query] = ("keyword:'flash'",) if name == 'Flash' else inventory[name].via
     match = compile_query(query)
     assert match(CardView.from_card({'keywords': [name.upper()]}))
     assert not match(CardView.from_card({'keywords': [], 'oracle_text': f'Creatures have {name}.'}))
@@ -343,6 +343,24 @@ def test_printed_keyword_membership_is_not_an_effect(name, inventory):
     assert branch.keyword_rule == 'firebending'
     ignored = Instructions(instructions=[], ignored=[1], unsupported=[]).compile([name])
     assert not ignored.branches and not ignored.unsupported
+
+
+def test_flash_inventory_identifies_the_timing_permission_on_the_spell(inventory, monkeypatch):
+    from pipeline.transforms.strategy.regulations import resolve
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+    from pipeline.transforms.strategy.tests.test_wc_flash import printed
+    from pipeline.transforms.strategy.tests.test_wc_regulate_routes import cast
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    row = inventory['Flash']
+    assert (row.disposition, row.via) == ('partial', ('property:flash',))
+    graph = deck(printed())
+    (prop,) = graph.traverse().with_property(row.via[0].removeprefix('property:'))
+    action = cast(origin='hand', subject=prop.object_id)
+    (rule,) = graph.discover_regulations(action, source=prop)
+    assert rule.edge.source_id == prop.source_id
+    assert resolve(graph, action, [], ordinary=True, timing=False) is True
+    assert resolve(graph, action, [], ordinary=False, timing=False) is False
 
 
 @pytest.mark.parametrize('name', TOKENS)

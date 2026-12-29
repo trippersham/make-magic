@@ -26,15 +26,17 @@ _DISCARD_ROUTE = TypeAdapter(tuple[DiscardOrigin, DiscardDestination])
 
 TYPED_ENTRY_EVENTS = ('creature-enters-battlefield', 'artifact-enters', 'land-enters-battlefield')
 BATTLEFIELD_ENTRY_EVENTS = ('permanent-enters-battlefield', *TYPED_ENTRY_EVENTS)
+FACE_DOWN_ENTRIES = ('card-cloaked', 'card-manifested')
 
 # Zone after the ordinary operation, for a subsequent use of the same card.
 # A replacement is a separate route. Destruction alone proves no destination.
 RESULT_ZONE: dict[str, Zone] = {
-    **dict.fromkeys((*BATTLEFIELD_ENTRY_EVENTS, 'token-created', 'card-manifested', 'card-cloaked'), 'battlefield'),
+    **dict.fromkeys((*BATTLEFIELD_ENTRY_EVENTS, 'token-created', *FACE_DOWN_ENTRIES), 'battlefield'),
     **dict.fromkeys(
         ('discard', 'permanent-dies', 'card-enters-graveyard', 'permanent-sacrificed', 'card-milled'), 'graveyard'
     ),
     'permanent-returned': 'hand',
+    'card-put-into-hand': 'hand',
     'card-exiled': 'exile',
 }
 
@@ -95,7 +97,7 @@ class Endpoint(_Record):
     @property
     def is_battlefield_entry(self) -> bool:
         """Recognize an entry Event or a return to the battlefield."""
-        return self.event in BATTLEFIELD_ENTRY_EVENTS or self.destination == 'battlefield'
+        return self.event in (*BATTLEFIELD_ENTRY_EVENTS, *FACE_DOWN_ENTRIES) or self.destination == 'battlefield'
 
     def for_trigger_holder(self, *, dealer: bool = False) -> Self:
         """Bind an ordinary self trigger relative to the permanent that has it.
@@ -148,6 +150,9 @@ class Endpoint(_Record):
                 raise ValueError('Returning a permanent moves it from the battlefield to hand')
             if self.destination and self.origin != 'battlefield':
                 raise ValueError('An explicit return to hand needs a battlefield origin')
+        elif self.event == 'card-put-into-hand':
+            if self.origin not in (None, 'library') or self.destination not in (None, 'hand') or self.token:
+                raise ValueError('A non-draw library transfer puts the same card into hand')
         elif self.event == 'card-moved-from-exile':
             if self.origin != 'exile' or self.destination not in ('hand', 'library'):
                 raise ValueError('An exiled card must move from exile to hand or library')

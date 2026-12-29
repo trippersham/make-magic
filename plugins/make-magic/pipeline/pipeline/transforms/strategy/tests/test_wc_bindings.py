@@ -58,6 +58,7 @@ def examples():
         'token-created': CLUE,
         'mana-produced': {'subject': ref('self')},
         'card-moved-from-exile': {'subject': ref('exiled')},
+        'card-put-into-hand': {'subject': ref('found')},
         'card-played': {'attribute': None, 'additional_plays': None},
         'card-revealed': {'from_top': None},
         'vote': {'choice': None},
@@ -81,6 +82,7 @@ def examples():
         if isinstance(value, ev.ReturnToPlay):
             yield dict(result, entry_controller='you')
             yield dict(result, destination='hand', tapped=None)
+    yield dict(RESULT, event='library-shuffled', subject=ref('players'), groups=['hands'])
     yield BONUS
 
 
@@ -94,6 +96,9 @@ def bind(value):
     scope.put('target_1', [Supply('object', obj, selection=attack)])
     scope.put('exiled', [Supply('object', dict(obj, origin='exile', destination='hand'))])
     scope.put('skill', [Supply('ability', obj)])
+    scope.put('found', [Supply('object', dict(obj, origin='library', destination='hand'), selection=True)])
+    scope.put('players', [Supply('player', dict(obj, subject='player'), selection=True)])
+    scope.put('hands', [Supply('object', dict(obj, origin='hand', destination='library'), selection=True)])
     return lower(value, scope, {}, {}, {}, text='', kind=kind)[0]
 
 

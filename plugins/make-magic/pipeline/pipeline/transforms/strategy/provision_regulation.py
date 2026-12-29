@@ -6,6 +6,8 @@ from pydantic import ConfigDict, Field, PositiveInt, model_validator
 
 from pipeline.transforms.strategy import cel_program
 from pipeline.transforms.strategy.ability_participants import Closed, Text
+from pipeline.transforms.strategy.linked_exile import LinkedExile
+from pipeline.transforms.strategy.result_references import ResultName
 
 type Origin = Literal['graveyard', 'hand', 'exile', 'command', 'library']
 Player = Annotated[str, Field(min_length=1, json_schema_extra={'domain': 'player'})]
@@ -22,7 +24,12 @@ class Eligibility(Actors):
     opponent: bool
 
 
+ObjectIdentity = Annotated[str, Field(min_length=1, json_schema_extra={'domain': 'object'})]
+
+
 class Casting(Eligibility):
+    subject: ObjectIdentity
+    holder: ObjectIdentity
     origin_player: Player
     origin: Origin
     mana_value: int = Field(ge=0)
@@ -108,6 +115,16 @@ class Prohibit(Closed):
     kind: Literal['prohibit']
 
 
+class ProhibitMana(Closed):
+    """Forbid spending mana on this cast, including increases and additional costs.
+
+    For the printed restriction on this spell use subject == holder. This
+    does not waive a price and is independent of any permission to cast.
+    """
+
+    kind: Literal['prohibit-mana']
+
+
 class AllowOrigin(Closed):
     """Permit a spell from this zone, leaving timing and payment unchanged."""
 
@@ -123,12 +140,72 @@ class AllowTiming(Closed):
     kind: Literal['allow-timing']
 
 
+class AllowContribution(Closed):
+    """One other player may pay part or all of the final generic component before the caster."""
+
+    kind: Literal['allow-generic-contribution']
+
+
+class Commander(Closed):
+    """The triggered ability's controller may choose one commander they own in command."""
+
+    kind: Literal['commander']
+
+
+class ExiledCard(Closed):
+    """Reuse one named card exiled by this action. A fallback is a separate movement."""
+
+    kind: Literal['exiled-card']
+    exiled: ResultName = Field(description='Earlier card-exiled result on this same action. Cite it in after.')
+    payment: Literal['bargain'] | None = Field(description='Printed keyword price enabling only this offer, if any.')
+    face_down: bool = Field(description='Keep the card private when the exile is face down.')
+    fallback: ResultName | None = Field(
+        description='Name the later card-moved-from-exile result if the card is not cast this way.'
+    )
+
+
+class AllowImmediate(Closed):
+    """Offer one cast as this Ability resolves, without creating a spell-cast Event.
+
+    Use this consequence with duration during-resolution and limit null.
+    The permission itself represents the option. Leave optional null on
+    the provision. Cite the granting clause on the resolving Ability.
+    A waiver preserves taxes, additional payments and spending prohibitions.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'kind': 'allow-immediate',
+                    'origin': 'command',
+                    'mana_cost': 'waived',
+                    'binding': {'kind': 'commander'},
+                }
+            ]
+        }
+    )
+    kind: Literal['allow-immediate']
+    origin: Literal['command', 'exile']
+    mana_cost: Literal['waived']
+    binding: Commander | ExiledCard | LinkedExile = Field(
+        description='Bind the exact offered card or the eligible group linked to this source.',
+        examples=[{'kind': 'commander'}],
+    )
+
+    @model_validator(mode='after')
+    def matching_origin(self) -> Self:
+        if isinstance(self.binding, Commander) != (self.origin == 'command'):
+            raise ValueError('The proposed origin must match the offered card')
+        return self
+
+
 class Rule(Closed):
     """Supply one regulation as a provision. Neither the rule nor a query is a cast or activation."""
 
     kind: Literal['regulate']
     clause: Text = Field(description='Exact printed clause granting or restricting this action on the owning Ability.')
-    duration: Literal['while-source-applies', 'while-on-stack', 'end-of-turn'] = Field(
+    duration: Literal['while-source-applies', 'while-on-stack', 'end-of-turn', 'during-resolution'] = Field(
         description='Lifetime of the rule at its source. A separate timing condition restricts when it may be used.'
     )
     timing: Text | None = Field(
@@ -140,6 +217,11 @@ class Rule(Closed):
 
     @model_validator(mode='after')
     def check_scope(self) -> Self:
+        immediate = isinstance(self, CastRule) and isinstance(self.consequence, AllowImmediate)
+        if immediate != (self.duration == 'during-resolution'):
+            raise ValueError('Only an immediate cast can bind a single resolution window')
+        if immediate and self.limit:
+            raise ValueError('A one-time offer cannot create a turn allowance')
         if self.timing is not None:
             cel_program.compile_scoped(self.timing, Timing)
         if (
@@ -180,12 +262,16 @@ class CastRule(Rule):
         description=f'Boolean CEL over {names(Casting)}. Null matches every cast. '
         'Use opponent for an opponent of the source controller.'
     )
-    consequence: Prohibit | AllowOrigin | AllowTiming = Field(
-        description='Ban, relax origin, or relax timing. Never infer a free payment.'
+    consequence: Prohibit | ProhibitMana | AllowOrigin | AllowTiming | AllowContribution | AllowImmediate = Field(
+        description='Ban spending or casting, allow origin, timing, one immediate cast, or generic contributions. '
+        'For printed Assist use the keyword instead.',
+        examples=[{'kind': 'allow-generic-contribution'}],
     )
 
     @model_validator(mode='after')
     def checked(self) -> Self:
+        if isinstance(self.consequence, ProhibitMana) and self.limit:
+            raise ValueError('A mana spending ban has no usage allowance')
         if self.eligibility is not None:
             cel_program.compile_scoped(self.eligibility, Casting)
         return self

@@ -42,8 +42,19 @@ class _Keyword(Closed):
 
 
 class PrintedKeyword(_Keyword):
-    name: RuleId
-    clause: Text
+    """Cite a standalone rule once for each printed occurrence, even on a second face."""
+
+    name: RuleId = Field(
+        description='Lowercase keyword slug with hyphens. Keep commander-ninjutsu distinct from ninjutsu.'
+    )
+    clause: Text = Field(
+        description=(
+            'For a plain printed keyword copy the full clause including its fee, excluding reminder text. '
+            'Leave mana, land_type and value null. Keep Assist, Bargain, Cleave, Fuse, Ninjutsu and Splice '
+            'on the source. Shared rules supply their prices and consequences. Author the independent spell '
+            'instructions separately, keeping bracketed Cleave text on its affected results.'
+        )
+    )
     mana: None
     land_type: None
     value: None
@@ -73,7 +84,47 @@ class Populate(_Keyword):
     land_type: None
 
 
-type KeywordUse = NumberedKeyword | Cycling | Populate | PrintedKeyword
+class StartingDeckCondition(Closed):
+    """Each starting-deck card matching the Scryfall selector must satisfy the CEL condition."""
+
+    kind: Literal['each']
+    fragment: str = Field(description='Select cards with Scryfall, including commanders. Empty selects every card.')
+    condition: Text = Field(description='Boolean CEL over mana_value for each selected starting-deck card.')
+
+
+class CompanionKeyword(_Keyword):
+    """Cite Companion in full and supply its starting-deck condition.
+
+    The special action and price come from the shared rule. The starting
+    deck includes the commander and excludes cards in the sideboard.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'name': 'companion',
+                    'clause': 'Companion — Each creature card in your starting deck has mana value 3 or greater.',
+                    'mana': None,
+                    'land_type': None,
+                    'value': None,
+                    'starting_deck': {'kind': 'each', 'fragment': 't:creature', 'condition': 'mana_value >= 3'},
+                }
+            ]
+        }
+    )
+    name: Literal['companion']
+    clause: Text
+    mana: None
+    land_type: None
+    value: None
+    starting_deck: StartingDeckCondition
+
+    def as_keyword(self) -> keyword_rules.KeywordUse:
+        return keyword_rules.KeywordUse(name=self.name, clause=self.clause)
+
+
+type KeywordUse = NumberedKeyword | Cycling | Populate | CompanionKeyword | PrintedKeyword
 
 
 class SubjectTrigger(Closed):

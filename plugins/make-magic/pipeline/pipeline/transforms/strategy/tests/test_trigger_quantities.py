@@ -254,3 +254,32 @@ def test_selected_dealer_is_bound_independently_of_recipient():
     assert check(graph, 'chosen').amount == 3
     assert check(graph, 'unselected').possible is False
     assert check(replace(graph, abilities=(edge,)), 'chosen').possible is None
+
+
+@pytest.mark.parametrize('event', ['damage-dealt', 'combat-damage-dealt'])
+def test_static_quantity_can_be_zero_without_emitting_a_zero_hit(event):
+    line = (
+        'Whenever this artifact deals '
+        + ('combat ' if event == 'combat-damage-dealt' else '')
+        + 'damage to a player, that player gets that many energy counters.'
+    )
+    entry = dict(
+        trigger(event, subject='self', guards=[RECIPIENT], **({'amount': None} if event == 'damage-dealt' else {})),
+        role='source',
+    )
+    effect = dict(
+        RESULT,
+        event='counter-placed',
+        subject=ref('trigger', 'recipient'),
+        quantity=HIT,
+        counter_kind='energy',
+        placer=None,
+    )
+    graph = deck((card('Receiver', 'Artifact', line), packet(dict(TRIGGER, triggers=[entry], effects=[effect]))))
+    (edge,) = graph.select(Selector(0, 'counter-placed'))
+    for value in [2, 0, 3]:
+        hit = bound(edge, amount=value)
+        counter = outcome(edge, hit, object='first', counter_kind='energy')
+        assert graph.trigger_quantity(edge, hit, counter).amount == value
+        assert graph.damage_listener(edge, hit) is (value > 0)
+        assert (graph.replace_pending(edge, counter, ()).observed is not None) is (value > 0)

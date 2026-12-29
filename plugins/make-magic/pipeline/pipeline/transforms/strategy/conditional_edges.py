@@ -32,6 +32,7 @@ from pipeline.transforms.strategy.branch_coverage import counter_kind, entry_sta
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS, card_input, fresh
 from pipeline.transforms.strategy.card_rules import (
     BATTLEFIELD_ENTRY_EVENTS,
+    FACE_DOWN_ENTRIES,
     Branch,
     Endpoint,
     RequiredEvent,
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_restrictions import RestrictionCheck, RestrictionFacts
     from pipeline.transforms.strategy.combat_events import CombatMatches, EntryEvidence
     from pipeline.transforms.strategy.counted_choices import CountProposal
+    from pipeline.transforms.strategy.damage_rules import NextPrevention
     from pipeline.transforms.strategy.delayed_draws import DelayedDraw, Upkeep
     from pipeline.transforms.strategy.graph_observation import Selector
     from pipeline.transforms.strategy.participant_assignments import (
@@ -91,7 +93,7 @@ _NATIVE_EVENTS = {
     'creature-attacks': 't:creature',
     'spell-cast': '-t:land',
 }
-_FACE_DOWN = ('card-cloaked', 'card-manifested')
+_FACE_DOWN = FACE_DOWN_ENTRIES
 _EVENT_TYPES = {
     **_NATIVE_EVENTS,
     'spell-copied': '-t:land',
@@ -626,8 +628,11 @@ def _qualifies(
             # a different route, even when the result is the same permanent.
             if path.source.line == 0 and out.event in BATTLEFIELD_ENTRY_EVENTS:
                 facts['cast'] = compile_fragment('-t:land')(subject)
-            elif out.subject == 'created' or out.is_battlefield_entry or out.event in _FACE_DOWN:
+            elif out.subject == 'created' or out.is_battlefield_entry:
                 facts['cast'] = False
+        # A sacrifice selects a permanent the payer controls (CR 701.21a).
+        if path.source.payment_component and out.event == 'permanent-sacrificed':
+            facts.setdefault('object_controller', actor)
         # A typed placement constrains the producer as well as the listener.
         if path.source.payment_component and out.event == 'counter-placed':
             facts.update(counter_kind=path.source.counter_kind, amount=path.source.quantity, object_controller=actor)
@@ -1199,7 +1204,14 @@ class CompiledGraph:
     _missing_enchant: frozenset[str] = field(repr=False)
     _observed: Observation | None = field(repr=False)
     _opposing: frozenset[int] = field(repr=False)
+    _outside_stack: Mapping[int, dict] = field(default_factory=dict, repr=False)
     _movements: Mapping[AbilityKey, tuple[bool | None, Member | None]] = field(default_factory=dict, repr=False)
+
+    def card_at_rest(self, position: int) -> dict:
+        """The casting choice must not change the same card in a library or hand."""
+        if type(position) is not int or not 0 <= position < len(self._cards):
+            raise IndexError('Card position outside this graph')
+        return self._outside_stack.get(position, self._cards[position])
 
     @property
     def payment_components(self) -> tuple[Ability, ...]:
@@ -1306,7 +1318,7 @@ class CompiledGraph:
             raise ValueError('Expected a damage listener in this graph')
         from pipeline.transforms.strategy.damage_rules import listens
 
-        return listens(edge, occurrence)
+        return listens(self, edge, occurrence)
 
     def combat_triggers(self, edge: Ability, observations: Sequence[Observation]) -> CombatMatches:
         """Resolve an admitted listener against declarations, unblocked attackers or simultaneous hits."""
@@ -1473,6 +1485,12 @@ class CompiledGraph:
 
             if not stack_ability(pending.facts):
                 return False, pending
+        from pipeline.transforms.strategy import immediate_exile
+
+        if immediate_exile.gated(producer):
+            allowed = immediate_exile.bound_move(self, producer, pending)
+            if allowed is not True:
+                return allowed, pending
         valid, occurrence = replacement_rules.bind_pending(self, producer, pending)
         if occurrence.event in ('damage-dealt', 'combat-damage-dealt'):
             from pipeline.transforms.strategy.damage_rules import qualify, selections
@@ -1496,6 +1514,7 @@ class CompiledGraph:
         modifiers: Sequence[Ability],
         *,
         payments: Sequence[Observation] = (),
+        preventions: Sequence[NextPrevention] = (),
     ) -> replacement_rules.ReplacementOutcome:
         """Check one proposed result under the supplied rules in the supplied order.
 
@@ -1513,15 +1532,18 @@ class CompiledGraph:
                 producer, occurrence, None, False, blocked, 'prohibited' if blocked else 'rejected'
             )
         if allowed is None or valid is None:
-            return replacement_rules.ReplacementOutcome(producer, occurrence, None, None, (), 'unknown')
+            possible = replacement_rules.unresolved_result(producer, occurrence, modifiers)
+            return replacement_rules.ReplacementOutcome(
+                producer, occurrence, None, None, (), 'unknown', unresolved_result=possible
+            )
         if occurrence.event in ('damage-dealt', 'combat-damage-dealt'):
             from pipeline.transforms.strategy.damage_rules import resolve_damage
 
-            return resolve_damage(self, producer, occurrence, modifiers)
+            return resolve_damage(self, producer, occurrence, modifiers, preventions=preventions)
         return replacement_rules.apply_pending(producer, occurrence, modifiers)
 
     def external_damage(
-        self, pending: Observation, modifiers: Sequence[Ability]
+        self, pending: Observation, modifiers: Sequence[Ability], *, preventions: Sequence[NextPrevention] = ()
     ) -> replacement_rules.ReplacementOutcome:
         """Check supplied damage, including combat, without inventing a printed ability.
 
@@ -1530,7 +1552,7 @@ class CompiledGraph:
         """
         from pipeline.transforms.strategy.damage_rules import resolve_damage
 
-        return resolve_damage(self, None, pending, modifiers)
+        return resolve_damage(self, None, pending, modifiers, preventions=preventions)
 
     def matches_outcome(self, listener: Ability, outcome: replacement_rules.ReplacementOutcome) -> bool | None:
         """Check a listener against the surviving occurrence on this particular route."""
@@ -1538,7 +1560,7 @@ class CompiledGraph:
             outcome.producer is not None and not any(outcome.producer is a for a in self.abilities)
         ):
             raise ValueError('Listener and producer must belong to this graph')
-        return replacement_rules.matches_outcome(listener, outcome)
+        return replacement_rules.matches_outcome(self, listener, outcome)
 
     def modified_creation(
         self, producer: Ability, pending: Observation, modifiers: Sequence[Ability]
@@ -1584,6 +1606,7 @@ def compile_graph(
 
     direct = direct_enabled()
     cards = deepcopy(cards)
+    outside_stack: dict[int, dict] = {}
     supplies: list[tuple[Ability, Endpoint]] = []
     abilities = []
     citations = []
@@ -1602,10 +1625,18 @@ def compile_graph(
             continue
         lines = set(range(1, len(record.lines) + 1))
         if card.get('card_faces') or '//' in (card.get('type_line') or ''):
-            selection = select_face(card, record.lines)
+            if direct and card.get('layout') == 'split' and card.get('card_faces'):
+                from pipeline.transforms.strategy.fuse_rules import select_split
+
+                selection = select_split(card, record)
+            else:
+                selection = select_face(card, record.lines)
             if not selection:
                 missing.append(Gap(pos, 'face'))
                 continue
+            from pipeline.transforms.strategy.selected_face import card_at_rest
+
+            outside_stack[pos] = card_at_rest(card)
             card, lines = selection
             cards[pos] = card
             supplies.extend(_native(card, pos))
@@ -1614,6 +1645,10 @@ def compile_graph(
             primary_edges, unsupported = record.direct_evidence(
                 card=card, position=pos, opposing=pos in opposing_targeters
             )
+            if card.get('layout') == 'split' and isinstance(card.get('selected_face'), tuple):
+                from pipeline.transforms.strategy.fuse_rules import group_spell
+
+                primary_edges = group_spell(primary_edges)
             _extend_direct(primary_edges, lines, events | EXTRA_EVENTS, card, abilities, causes)
         else:
             extraction = record.extraction
@@ -1691,6 +1726,13 @@ def compile_graph(
             properties[ability.position].append(ability)
     for pos, group in properties.items():
         cards[pos] = effective_characteristics(cards[pos], group)
+
+    from pipeline.transforms.strategy import ninjutsu
+    from pipeline.transforms.strategy.direct_graph import rule_edges
+
+    if direct:
+        hand = [outside_stack.get(i, c) for i, c in enumerate(cards)]
+        abilities.extend(ninjutsu.granted(abilities, hand, rule_edges))
 
     from pipeline.transforms.strategy.death_copy import DeathCopy, copy_event
 
@@ -1788,7 +1830,7 @@ def compile_graph(
             continue
         activations.add(ref.payment_id)
         actor = holders[ref.holder].actor if ref.holder else 'you'
-        zone = 'hand' if ref.keyword_rule == 'cycling' else None
+        zone = 'hand' if ref.keyword_rule in ('cycling', 'ninjutsu') else None
         activation = Endpoint(event='ability-activated', subject='self', actor=actor, fragment='', origin=zone)
         supplies.append((ref, activation))
 
@@ -1841,7 +1883,7 @@ def compile_graph(
         replace(card_def, attributes=tuple(sorted(derive_full_card_attributes(card_def.subject(), catalog))))
         for card_def in token_cards.values()
     )
-    from pipeline.transforms.strategy import provision_meld
+    from pipeline.transforms.strategy import immediate_exile, provision_meld
 
     movements = {
         a.key: (None, None)
@@ -1850,8 +1892,10 @@ def compile_graph(
         for a in group
         if a
     }
+    movements.update((a.key, (None, None)) for a in abilities if immediate_exile.gated(a))
     return CompiledGraph(
         _movements=movements,
+        _outside_stack=outside_stack,
         sources=tuple(citations),
         gaps=tuple(missing),
         abilities=tuple(abilities),

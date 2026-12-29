@@ -419,9 +419,10 @@ The guard qualifies the incoming activation. The draw is mandatory.
 
 - Use numbered keyword values only for crew, fabricate and firebending.
   Cycling takes its mana and optional land type. Populate takes no argument.
-  For every other standalone shared rule, give the exact printed clause
-  including any fee and no other parameter. Preserve named keyword members
-  of comma-separated lists. Keep source_clause null on those declarations.
+  For Companion give the printed restriction and its starting_deck condition.
+  {{printed_keyword}}
+  Preserve named keyword members of comma-separated lists. Keep source_clause
+  null on those declarations.
 - On custom tokens put the granted text into token lines. The token's own
   abilities cite those lines directly, with source_clause null. Use self for
   the token inside its own text. Keep its creation Event on the maker.

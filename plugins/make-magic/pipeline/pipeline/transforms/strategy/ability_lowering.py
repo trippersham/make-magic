@@ -441,6 +441,9 @@ def _kinds(value: ev.EventResult) -> set[str]:
         return {'object', 'player'}
     if isinstance(value, ev.GrantResult):
         return {'object', 'player', 'spell'}
+    if isinstance(value, ev.ObjectResult) and value.event in ('card-exiled', 'card-enters-graveyard'):
+        # A spell can leave the stack without being countered, even if it is a copy.
+        return {'spell', 'object'}
     if isinstance(value, (ev.ManaResult, ev.TypeGrantResult)):
         return {'spell', 'object'}
     return {'object'}
@@ -681,6 +684,7 @@ def lower(
     text: str,
     kind: str,
     player_link: PlayerLink | None = None,
+    exile_route: bool = False,
 ) -> tuple[Effect, tuple[str, ...]]:
     """Only alternatives of the primary role can enter the shared OR receipt list."""
     if isinstance(value, (ev.CreatureCopy, ev.SpellCopy)):
@@ -759,6 +763,9 @@ def lower(
         guards.append(Guard(condition='event.subject_player == event.trigger_destination'))
     elif isinstance(value, ev.SearchResult):
         fields = _search(value, scope, player_link, text)
+        if exile_route:
+            # The search selects in the library. Only the linked move proves exile.
+            fields.pop('destination')
     elif isinstance(value, (ev.Fight, ev.DetachmentResult)):
         raise RuleViolation(
             f'No joint assignment for {event}',
@@ -784,10 +791,37 @@ def lower(
             dealer = _second_role(scope, value, guards)
         else:
             subject = value.subject
-        if player_link:
+        if isinstance(value, ev.DamageResult) and isinstance(subject, p.Ref) and scope.damage_controller(subject):
+            trigger_event = scope.names['trigger'][0].event
+            guards.append(
+                Guard(
+                    condition=(
+                        'event.subject_player == event.trigger_dealer_controller && '
+                        f'event.trigger_event == {json.dumps(trigger_event)}'
+                    )
+                )
+            )
+            subject = p.Player(kind='player', player='either', guards=[])
+        elif player_link:
             subject = scope.linked_player(player_link)
         suppliers = scope.resolve(subject, _kinds(value))
         fields = suppliers[0].transferred(event)
+        if exile_route:
+            fields.update(actor='you', token=False)
+            if event == 'card-moved-from-exile':
+                fields['destination'] = 'hand'
+        if isinstance(value, ev.ObjectResult) and any(s.kind == 'spell' for s in suppliers):
+            # A prior cast or a generic object receipt is not a selected stack occurrence.
+            if (
+                isinstance(subject, p.Ref)
+                and subject.origin == 'trigger'
+                and suppliers[0].event == 'spell-cast'
+                and not suppliers[0].receipt
+            ):
+                fields['origin'] = 'stack'
+            elif not all(s.kind == 'spell' and s.selection and s.fields.get('origin') == 'stack' for s in suppliers):
+                raise ValueError('Spell movement requires a selection on the stack')
+            guards.append(Guard.equals('kind', 'spell'))
         if isinstance(value, ev.StatChangeResult) and isinstance(subject, p.Ref) and subject.via:
             # An attachment cannot modify itself through its recipient (CR 301.5c, 303.4d).
             guards.append(
@@ -956,7 +990,12 @@ def lower(
         if isinstance(value, (ev.CountedResult, ev.DiscardResult)) and not incoming:
             from pipeline.transforms.strategy.contingent_payments import cites_quantity
 
-            if isinstance(value.quantity, p.BoundedCount):
+            if ev.is_selected_value(value.quantity):
+                source = p.DirectRef.model_validate({'from': value.quantity.origin, 'role': None, 'via': None})
+                selected = scope.single(source, {'object'})
+                if not selected.selection or not selected.at_most_one:
+                    raise ValueError('A quantity needs one selected object on this route')
+            elif isinstance(value.quantity, p.BoundedCount):
                 # The bound remains on the declaration. Its upper limit is never a fixed output.
                 if not isinstance(value, ev.CountedResult) or not cites_quantity(value, _printed(text).casefold()):
                     raise ValueError('Unverified draw bound')
@@ -977,7 +1016,12 @@ def lower(
         if isinstance(value, (ev.PlayResult, ev.RevealResult)):
             citation = _reveal_citation(value, kind, text) if isinstance(value, ev.RevealResult) else value
             library = all(s.receipt and s.fields.get('origin') == 'library' for s in suppliers)
-            if permission := printed_permission(citation, text, kind, from_library=library):
+            # A named ordered library selection carries its own position and
+            # owner. An imperative revealing that selection grants no permission.
+            if isinstance(value, ev.RevealResult) and len(suppliers) == 1 and suppliers[0].ordered_library:
+                if not value.from_top or kind == 'static':
+                    raise ValueError('An ordered library reveal requires a top position and a resolving action')
+            elif permission := printed_permission(citation, text, kind, from_library=library):
                 return PermissionEffect(output=None, permission=permission, **extra), ()
             if (
                 isinstance(value, ev.RevealResult)
