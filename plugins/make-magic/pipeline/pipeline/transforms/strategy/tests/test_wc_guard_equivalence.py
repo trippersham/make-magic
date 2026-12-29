@@ -67,9 +67,20 @@ def test_a_different_scope_cannot_replace_the_printed_combat_filter(condition):
     assert graph.gaps and not graph.modifiers
 
 
-@pytest.mark.parametrize(
-    'condition', ['event.kind == "player"', '"player" == event.kind'], ids=['original', 'equivalent']
+player_recipient = pytest.mark.parametrize(
+    'condition',
+    [
+        'event.kind == "player"',
+        '"player" == event.kind',
+        '"player" == event . kind',
+        '!(event.kind != "player")',
+        'event.kind in ["player"]',
+    ],
+    ids=['original', 'reversed', 'whitespace', 'negation', 'singleton'],
 )
+
+
+@player_recipient
 def test_entry_protection_stays_with_the_printed_player(condition):
     match = damage('you', 'player', guards=[guard(condition, slot='recipient')])
     action = dict(entry(), effects=[prevention(ENTRY, match)])
@@ -81,9 +92,7 @@ def test_entry_protection_stays_with_the_printed_player(condition):
     assert graph.external_damage(proposed(), [rule]).observed
 
 
-@pytest.mark.parametrize(
-    'condition', ['event.kind == "player"', '"player" == event.kind'], ids=['original', 'equivalent']
-)
+@player_recipient
 def test_dealer_listener_checks_the_actual_player_recipient(condition):
     victim = guard(condition, slot='recipient')
     hit = trigger('combat-damage-dealt', subject='self', actor='either', guards=[victim])
@@ -147,9 +156,7 @@ def test_chapter_activation_requires_the_actual_lore_grant(condition):
     assert mana.granted_by == grant.key and mana.cost and mana.cost.tap
 
 
-@pytest.mark.parametrize(
-    'condition', ['event.kind == "player"', '"player" == event.kind'], ids=['original', 'equivalent']
-)
+@player_recipient
 def test_recipient_listener_binds_victim_type_even_when_both_forms_compile(condition):
     data = combat_response().model_dump(by_alias=True)
     data['abilities'][0]['triggers'][0]['match']['guards'][1]['condition'] = condition
@@ -253,3 +260,41 @@ def test_checked_guard_comparison_never_erases_an_additional_filter_or_alternati
     other = Guard(condition='event.source != event.object')
     assert other.same_constraints(Guard(condition='event.object != event.source'))
     assert not other.same_constraints(Guard(condition='event.object == event.source'))
+
+
+def test_recipient_proof_does_not_collapse_a_choice_or_an_extra_condition():
+    from pipeline.transforms.strategy.bindings import Guard
+
+    player = Guard(condition='event.kind == "player"')
+    for condition in (
+        'event.kind in ["player", "creature"]',
+        '!(event.kind == "player")',
+        '!(event.kind != "player" && event.combat)',
+        '!(event.kind != "player") && event.combat',
+        'event.kind in ["player"] || event.combat',
+    ):
+        assert not player.same_constraints(Guard(condition=condition))
+
+
+def test_opponent_only_prohibition_cannot_use_a_controller_citation():
+    for actor in ('You', 'Target player', 'Players', 'You and your opponents'):
+        line = LIMIT.replace('Your opponents', actor)
+        graph = deck((card('Limiter', 'Enchantment', line), face_document(clause=line)))
+        assert graph.gaps and not graph.provisions
+
+    # Scope is independent of the spelling of the verb and the claimed upper limit.
+    line = LIMIT.replace("can't", 'cannot')
+    graph = deck((card('Limiter', 'Enchantment', line), face_document(clause=line, maximum=4)))
+    assert not graph.gaps
+    (rule,) = graph.provisions
+    facts = pp.PermissionFacts(0, 'issuer', 'a', applies=True, result_eligible=True, opponents=('b',))
+    for actor, banned in [('a', False), ('b', True), ('a', False)]:
+        assert pp.evaluate(rule, pp.ProposedAction('cast', actor, 'spell', mana_value=4), facts).applies is banned
+
+
+def test_checked_rebinding_preserves_quoted_fields_and_unicode_offsets():
+    from pipeline.transforms.strategy.bindings import Guard
+
+    original = Guard(condition='"évent.kind" == event . kind || event.kind == "event.kind"')
+    rebound = original.renamed({'kind': 'victim_type'})
+    assert rebound.condition == '"évent.kind" == event.victim_type || event.victim_type == "event.kind"'

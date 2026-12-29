@@ -119,5 +119,6 @@ def delayed_draws(graph: CompiledGraph, upkeep: Upkeep) -> tuple[DelayedDraw, ..
         player = 'you'
         if edge.unresolved_actor:
             player = target.controller if target and target.controller not in ('either', '') else None
-        receipts.append(DelayedDraw(edge, upkeep, possible, player))
+        eligible = conjunction((possible, None)) if edge.key in graph._withheld else possible
+        receipts.append(DelayedDraw(edge, upkeep, eligible, player))
     return tuple(receipts)

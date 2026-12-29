@@ -432,6 +432,38 @@ def test_source_presence_uses_its_own_cited_zone_program_at_both_checks(conditio
     assert not deck((source, packet(*rows))).select(Selector(0, 'token-created'))
 
 
+@pytest.mark.parametrize(
+    ('citation', 'condition'),
+    [
+        ('If you do', 'source_zone in ["battlefield", "command"]'),
+        ('If you do', 'source_zone == "hand"'),
+        ('if', 'source_zone == "hand"'),
+        ('if Mirror is in the command zone', 'source_zone == "command"'),
+        ('Mirror is in the command zone or on the battlefield', 'source_zone == "battlefield"'),
+    ],
+)
+def test_source_presence_needs_the_whole_intervening_clause(citation, condition):
+    source, doc = copyist()
+    rows = doc.model_dump(mode='json', by_alias=True)['abilities']
+    rule = rows[0]['requires'][0]
+    rule.update(clause=citation, condition=condition)
+    graph = deck((source, packet(*rows)))
+    assert graph.gaps
+    for event in ('token-created', 'ability-granted', 'card-exiled'):
+        assert not graph.select(Selector(0, event))
+    edges(deck((source, doc)))
+
+
+def test_source_presence_cannot_borrow_a_later_condition_on_the_same_line():
+    source, doc = copyist()
+    source['oracle_text'] = 'Eminence — ' + source['oracle_text']
+    edges(deck((source, doc)))
+    moved = source['oracle_text'].replace('enters, if', 'enters, draw a card, then, if')
+    graph = deck((dict(source, oracle_text=moved), doc))
+    assert graph.gaps and not graph.select(Selector(0, 'token-created'))
+    edges(deck((source, doc)))
+
+
 @pytest.mark.parametrize('invalid', ['source_zone == "dream"', 'event.zone == "battlefield"', 'true'])
 def test_source_presence_uses_a_closed_domain(invalid):
     from pydantic import ValidationError
@@ -547,9 +579,10 @@ def test_each_tap_belongs_to_one_activation_even_with_distinct_event_ids(conflic
     assert pay(last).paid is True and pay(last).recipient == 'b'
 
 
-def test_copy_results_keep_the_paid_trigger_separate_from_each_child_occurrence():
+@pytest.fixture
+def paid_copy():
     graph = deck(copyist())
-    maker, grant, exile = edges(graph)
+    maker, _, _ = edges(graph)
     source = Member('leader', 'object', position=0, zone='command', owner='a')
     body = {'type_line': 'Creature — Scout'}
     entry = Observation(ENTRY, {'object': 'w', 'actor': 'you', 'token': False}, {'w': body})
@@ -565,10 +598,16 @@ def test_copy_results_keep_the_paid_trigger_separate_from_each_child_occurrence(
         template=Member('w', 'object', zone='battlefield', resolution=body),
         token='new',
     )
-    created = result.created
-    assert created
     survivor = Member('new', 'object', zone='battlefield', token=True)
-    other = replace(created.use, occurrence='other', payment=replace(paid, occurrence='other'))
+    return graph, result, survivor
+
+
+def test_copy_results_keep_the_paid_trigger_separate_from_each_child_occurrence(paid_copy):
+    graph, result, survivor = paid_copy
+    maker, grant, exile = edges(graph)
+    created = result.created
+    assert created and created.use.payment
+    other = replace(created.use, occurrence='other', payment=replace(created.use.payment, occurrence='other'))
     for edge in (maker, grant, exile):
         assert edge.output
         child = replace(
@@ -595,3 +634,67 @@ def test_copy_results_keep_the_paid_trigger_separate_from_each_child_occurrence(
     assert cleanup(replace(result, created=crossed)) is False
     assert cleanup(replace(result, created=replace(created, use=replace(created.use, token='other')))) is False
     assert cleanup(result) is True
+
+
+@pytest.mark.parametrize(
+    ('change', 'expected'),
+    [
+        ('crossed payment', False),
+        ('declined', False),
+        ('missing payment', None),
+        ('other trigger', False),
+        ('other source', False),
+        ('missing source', None),
+        ('other template', False),
+        ('foreign maker', False),
+    ],
+)
+def test_direct_exile_rechecks_the_paid_creation(paid_copy, change, expected):
+    graph, result, survivor = paid_copy
+    maker, _, _ = edges(graph)
+    created = result.created
+    assert created and created.use.payment and created.use.template
+    use = created.use
+
+    def check(observation, want):
+        receipt = replace(result, created=observation)
+        assert graph.bind_pending(maker, observation)[0] is want
+        assert receipt.exile(survivor, beginning=1, producer=maker.key, occurrence='offer') is want
+
+    check(created, True)
+    changed = {
+        'crossed payment': replace(use, payment=replace(use.payment, occurrence='other')),
+        'declined': replace(use, payment=replace(use.payment, paid=False)),
+        'missing payment': replace(use, payment=None),
+        'other trigger': replace(use, entry=replace(use.entry, facts=use.entry.facts | {'occurrence': 'other'})),
+        'other source': replace(use, current=replace(use.source, identity='other')),
+        'missing source': replace(use, current=None),
+        'other template': replace(use, template=replace(use.template, identity='other')),
+        'foreign maker': replace(use, maker=edges(deck(copyist()))[0]),
+    }[change]
+    check(replace(created, use=changed), expected)
+    check(created, True)
+
+
+def test_direct_exile_rechecks_the_original_entry_after_a_change(paid_copy):
+    graph, result, survivor = paid_copy
+    maker, _, _ = edges(graph)
+    created = result.created
+    assert created and created.trigger
+    created.facts['occurrence'] = 'creation'
+    for occurrence, expected in [('offer', True), ('other', False), (None, None), ('offer', True)]:
+        created.trigger.facts['occurrence'] = occurrence
+        assert graph.bind_pending(maker, created)[0] is expected
+        assert result.exile(survivor, beginning=1, producer=maker.key, occurrence='offer') is expected
+
+
+def test_unknown_payment_cannot_hide_a_different_survivor(paid_copy):
+    graph, result, survivor = paid_copy
+    maker, _, _ = edges(graph)
+    created = result.created
+    assert created
+    missing = replace(created, use=replace(created.use, payment=None))
+    for token, expected in [('new', None), ('other', False), ('new', None)]:
+        changed = replace(missing, facts=missing.facts | {'object': token})
+        receipt = replace(result, created=changed)
+        assert receipt.exile(survivor, beginning=1, producer=maker.key, occurrence='offer') is expected

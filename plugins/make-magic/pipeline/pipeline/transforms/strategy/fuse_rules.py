@@ -167,6 +167,58 @@ class SplitSpell:
             and card.position == self.cast.position
         )
 
+    @property
+    def _mana_only(self) -> bool:
+        return not any(cost.model_dump(exclude={'mana'}, exclude_defaults=True) for cost in self.price.additional)
+
+    def fixed_payment(self, receipt: CastPaymentTotal) -> bool | None:
+        """A total can prove the fixed mana price, never an additional nonmana payment."""
+        total = compare_values('eq', receipt.mana_spent, self.price.total_mana)
+        return conjunction((total, True if self._mana_only else None))
+
+    def announcement(self) -> tuple[dict[tuple[int, str], list[Ability]], list[Ability], bool]:
+        """Match every selected instruction to its own target port before accepting a cast or result."""
+        # The same local name can occur in both declarations. Never let it
+        # alias the other half's selection, even when their filters coincide.
+        slots: dict[tuple[int, str], list[Ability]] = {}
+        complete = True
+        for edge in self.effects:
+            declaration = edge.declaration
+            if (
+                not isinstance(declaration, SpellAbility)
+                or len(declaration.targets) != 1
+                or not single_target(declaration.targets)
+            ):
+                raise ValueError('Expected one required target per instruction')
+            key = declaration.line, declaration.targets[0].id
+            if edge.mode or edge.optional or edge.requires or edge.after or edge.conditions:
+                raise ValueError('Expected independent results on each target declaration')
+            siblings = slots.setdefault(key, [])
+            if siblings and edge.source_id != siblings[0].source_id:
+                raise ValueError('Ambiguous target declaration')
+            siblings.append(edge)
+        for siblings in slots.values():
+            declaration = siblings[0].declaration
+            assert isinstance(declaration, SpellAbility)
+            if [e.result_index for e in siblings] != list(range(len(declaration.effects))):
+                complete = False
+        # A missing result must not shrink the announcement. Match each selector to
+        # the same declaration and action, including repeated local slot names.
+        announced = [
+            edge
+            for edge in self.graph.abilities
+            if edge.object_id == self.cast.object_id
+            and not edge.granted_by
+            and isinstance(edge.declaration, SpellAbility)
+            and edge.output
+            and edge.output.event == 'became-target'
+        ]
+        expected = Counter((group[0].source_id, group[0].action_id, slot) for (_, slot), group in slots.items())
+        observed = Counter((e.source_id, e.action_id, e.selection_id) for e in announced)
+        if not slots or expected != observed:
+            complete = False
+        return slots, announced, complete
+
     def bind(
         self,
         action: regulations.Cast,
@@ -210,9 +262,6 @@ class SplitSpell:
             compare_values('eq', action.permanent_spell, False),
             compare_values('eq', action.mana_value, _base(''.join(self.costs)).total_mana),
         ]
-        if any(cost.model_dump(exclude={'mana'}, exclude_defaults=True) for cost in self.price.additional):
-            # A mana total cannot establish a nonmana payment.
-            checks.append(None)
         if len(self.costs) == 2 or action.origin == 'hand':
             checks.append(_hand(action))
         spent = None
@@ -225,10 +274,12 @@ class SplitSpell:
                 spent = receipt.mana_spent
             checks.extend((paid == self.price, matches))
             if offer is None:
-                checks.append(compare_values('eq', receipt.mana_spent, self.price.total_mana))
+                checks.append(self.fixed_payment(receipt))
             elif not self._offered(offer, action, decisions, receipt):
                 return SplitOutcome(False, False)
             else:
+                if not self._mana_only:
+                    checks.append(None)
                 ordinary = timing = True
 
         checks.append(
@@ -244,42 +295,8 @@ class SplitSpell:
             )
         )
 
-        # The same local name can occur in both declarations. Never let it
-        # alias the other half's selection, even when their filters coincide.
-        slots = {}
-        for edge in self.effects:
-            declaration = edge.declaration
-            if (
-                not isinstance(declaration, SpellAbility)
-                or len(declaration.targets) != 1
-                or not single_target(declaration.targets)
-            ):
-                raise ValueError('Expected one required target per instruction')
-            key = declaration.line, declaration.targets[0].id
-            if edge.mode or edge.optional or edge.requires or edge.after or edge.conditions:
-                raise ValueError('Expected independent results on each target declaration')
-            siblings = slots.setdefault(key, [])
-            if siblings and edge.source_id != siblings[0].source_id:
-                raise ValueError('Ambiguous target declaration')
-            siblings.append(edge)
-        for siblings in slots.values():
-            declaration = siblings[0].declaration
-            if [e.result_index for e in siblings] != list(range(len(declaration.effects))):
-                checks.append(None)
-        # A missing result must not shrink the announcement. Match each selector to
-        # the same declaration and action, including repeated local slot names.
-        announced = [
-            edge
-            for edge in self.graph.abilities
-            if edge.object_id == self.cast.object_id
-            and not edge.granted_by
-            and isinstance(edge.declaration, SpellAbility)
-            and edge.output
-            and edge.output.event == 'became-target'
-        ]
-        expected = Counter((group[0].source_id, group[0].action_id, slot) for (_, slot), group in slots.items())
-        observed = Counter((e.source_id, e.action_id, e.selection_id) for e in announced)
-        if not slots or expected != observed:
+        slots, announced, complete = self.announcement()
+        if not complete:
             checks.append(None)
         checks.append(not (targets.keys() - slots.keys() - {(e.line, e.selection_id) for e in announced}))
         chosen = {}
@@ -379,9 +396,16 @@ class SplitSpell:
 
 def split_spell(graph: CompiledGraph, position: int) -> SplitSpell:
     """Use the selected cast producer. A keyword property never creates a second cast."""
+    if position in graph.incomplete:
+        raise ValueError('Select a supported split spell')
+    return selected_spell(graph, position)
+
+
+def selected_spell(graph: CompiledGraph, position: int) -> SplitSpell:
+    """Read the printed action without requiring support for later triggers it creates."""
     card = graph._cards[position]
     costs = card.get('split_costs')
-    if not costs or position in graph.incomplete:
+    if not costs:
         raise ValueError('Select a supported split spell')
     edges = [e for e in graph.abilities if e.object_id == str(position) and not e.granted_by]
     if card.get('aftermath'):

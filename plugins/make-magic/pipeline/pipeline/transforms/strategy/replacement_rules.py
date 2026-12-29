@@ -1084,6 +1084,14 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
         None if producer.unresolved_actor else True,
     ]
+    if (
+        isinstance(result, ev.TokenResult)
+        and isinstance(result.subject, participants.LinkedToken)
+        and result.subject.controller.via == 'controller-before-move'
+    ):
+        from pipeline.transforms.strategy.participant_assignments import linked_token_target
+
+        checks.append(linked_token_target(graph, producer, pending))
     if graph._cards[producer.position].get('aftermath'):
         checks.append(aftermath_rules.target_evidence(graph, producer, pending))
     if port.event == 'spell-cast' and pending.cast_payment is not None:

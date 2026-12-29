@@ -180,6 +180,7 @@ def _eligible(
     context: PredicateContext | None,
     *,
     retargeting: bool = False,
+    at_resolution: bool = False,
     stack_identity: str | None = None,
 ) -> bool | None:
     if option.kind != member.kind:
@@ -231,6 +232,9 @@ def _eligible(
     resolution = dict(context.resolution or {}) if context else {}
     if member.resolution is not None:
         resolution[member.identity] = member.resolution
+    if at_resolution:
+        # The holder may itself be the target. Its printing cannot replace current evidence.
+        objects[member.identity] = resolution.get(member.identity, {})
     bound = PredicateContext(
         facts,
         objects,
@@ -276,6 +280,62 @@ def _eligible(
     if token is not None:
         tests.append(None if member.token is None else member.token is token)
     tests.extend(g.as_guard().check(facts, objects, resolution, context=bound) for g in option.guards)
+    return _all(tests)
+
+
+def linked_token_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
+    """CR 608.2b. Recheck the sole target supplying the creator, independent of the move."""
+    from pipeline.transforms.strategy.ability_selection import is_targeting, slot_bounds
+
+    action = edge.declaration
+    if not isinstance(action, ac.Selecting):
+        return None
+    slots = [s for s in action.targets if s.mode in (None, edge.mode) and is_targeting(s)]
+    # Only a single ungrouped target can discharge this check on its own.
+    if len(slots) != 1 or slot_bounds(slots[0])[1] != 1:
+        return True
+    slot = named_participant(slots[0])
+    suppliers = graph.dependency_roles(edge).get('controller-before-move', ())
+    if slot.group_by or not any(s and s.selection_id == slot.id for s in suppliers):
+        return True
+    evidence = pending.participants
+    if not evidence:
+        return None
+    if evidence.edge is not edge:
+        return False
+    selected = evidence.assignments.get(slot.id)
+    if selected is None:
+        return None
+    if len(selected) != 1:
+        return False  # Declining an optional target leaves no creator.
+    member = selected[0]
+    context = pending.context()
+    original = graph.participants(
+        edge, evidence.assignments, pools=evidence.pools, actor=evidence.actor, context=context
+    )
+    tests = [original.possible, compare_values('ne', member.identity, pending.facts.get('object'))]
+    if edge.trigger and pending.trigger:
+        tests.append(pending.trigger.check(edge.trigger, holder=edge.object_id))
+    actor = pending.facts.get('actor')
+    if actor in ('you', 'opponent'):
+        tests.append(_side(actor, member.controller, evidence.actor))
+    else:
+        tests.append(compare_values('eq', actor, member.controller))
+    # Both inputs describe the same occurrence. Reject contradictory fields
+    # before either snapshot can mask the other.
+    supplied = (pending.resolution or {}).get(member.identity or '')
+    if supplied is None and member.resolution is None:
+        return _all((*tests, None))
+    local = member.resolution or {}
+    if supplied and any(local[k] != supplied[k] for k in local.keys() & supplied.keys()):
+        return False
+    current = replace(member, resolution={**(supplied or {}), **local})
+    tests.append(
+        _any(
+            _eligible(graph, edge, option, current, evidence.assignments, evidence.actor, context, at_resolution=True)
+            for option in slot.options
+        )
+    )
     return _all(tests)
 
 

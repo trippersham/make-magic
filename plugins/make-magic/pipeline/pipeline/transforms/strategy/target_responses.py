@@ -5,11 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from pipeline.transforms.strategy.ability_contract import Selecting
+from pipeline.transforms.strategy.ability_participants import Player
+from pipeline.transforms.strategy.ability_selection import is_targeting
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.card_rules import Endpoint, RedirectToSource
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path, _qualifies
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.participant_assignments import named_participant
 from pipeline.transforms.strategy.targeting import Targeting, assignments, relative
 
 
@@ -86,6 +90,15 @@ def _listeners(
     return tuple(triggered)
 
 
+def _player_only(action: Ability) -> bool:
+    """A mixed target also sets target_player. Require the sole target to bind only a player."""
+    declaration = action.declaration
+    if action.single_target is not True or not isinstance(declaration, Selecting):
+        return False
+    slots = [s for s in declaration.targets if s.mode in (None, action.mode) and is_targeting(s)]
+    return len(slots) == 1 and isinstance(named_participant(slots[0]).eligible, Player)
+
+
 def evaluate(
     graph: ConditionalGraph,
     response: Ability,
@@ -121,9 +134,13 @@ def evaluate(
         return ResponseResult(selected, None, 'missing-target')
     controller = relative('you', response.position in graph._opposing)
     if isinstance(target, str):
-        if change or action.target_player is None:
+        if action.target_player is None:
             return ResponseResult(selected, None, 'missing-selector')
         player = relative(action.target_player, action.position in graph._opposing)
+        if change:
+            if type(replacement) is int and player in ('either', target) and _player_only(action):
+                return ResponseResult(True, False, 'replacement')
+            return ResponseResult(selected, None, 'missing-selector')
         matches = rule.protects_you and target == controller and player in ('either', target)
         return ResponseResult(matches, matches, 'player')
     rules = AttachmentRules(graph.abilities)

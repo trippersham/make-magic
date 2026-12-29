@@ -49,6 +49,14 @@ def _body(text: str, clause: str | None) -> str:
     return '"'.join(printed[::2])
 
 
+def _intervening_clause(body: str) -> str | None:
+    """CR 603.4 puts the condition immediately after the trigger, before any offer."""
+    match = re.match(r'^(?:[^,.]+ — )?(?:when|whenever|at) [^,.]+, (if [^,.]+), ', body, re.I)
+    if match and match[1].casefold() != 'if you do':
+        return match[1]
+    return None
+
+
 _CountKind = Literal['players-lost', 'unspent-mana', 'charge-counters']
 
 
@@ -194,12 +202,14 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
         )
     presence = tuple(r for r in declared if isinstance(r, ev.SourcePresence))
     if presence and (
-        not isinstance(action, ac.TriggeredAbility) or len(presence) != 1 or presence[0].clause not in body
+        not isinstance(action, ac.TriggeredAbility)
+        or len(presence) != 1
+        or presence[0].clause != _intervening_clause(body)
     ):
         raise RuleViolation(
             'A source recheck must cite its owning trigger',
             code='action-restriction',
-            expected='One source condition on the triggered Ability',
+            expected='Quote the complete intervening if clause immediately after the trigger',
             observed=str(presence),
         )
     declared = tuple(r for r in declared if not isinstance(r, (ev.ActivationLimit, ev.SourcePresence)))

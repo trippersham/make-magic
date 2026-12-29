@@ -1517,6 +1517,14 @@ class CompiledGraph:
             allowed = bound_copy(self, producer, pending)
             if allowed is not True:
                 return allowed, pending
+        # A missing keyword must not turn an incomplete face into an ordinary spell.
+        card = self._cards[producer.position]
+        if card.get('split_costs') and not card.get('aftermath'):
+            from pipeline.transforms.strategy import aftermath_rules
+
+            eligible = aftermath_rules.target_evidence(self, producer, pending)
+            if eligible is not True:
+                return eligible, pending
         valid, occurrence = replacement_rules.bind_pending(self, producer, pending)
         if producer.keyword_rule == 'battle-cry' and producer.output.event == 'power-toughness-changed':
             from pipeline.transforms.strategy.battle_cry import bound_change
@@ -1951,7 +1959,7 @@ def compile_graph(
         if a
     }
     movements.update((a.key, (None, None)) for a in abilities if immediate_exile.gated(a))
-    return CompiledGraph(
+    graph = CompiledGraph(
         _movements=movements,
         _withheld=frozenset(e.key for e in withheld),
         _outside_stack=outside_stack,
@@ -1970,6 +1978,35 @@ def compile_graph(
         _missing_enchant=frozenset(missing_enchant),
         _observed=observed,
         _opposing=opposing_targeters,
+    )
+    return _withhold_dependents(graph) if withheld else graph
+
+
+def _withhold_dependents(graph: CompiledGraph) -> CompiledGraph:
+    """Keep declarations inspectable. Lose a role only when no supported supplier remains."""
+    blocked = set(graph._withheld)
+    positions = {key[0] for key in blocked}
+    roles = {
+        edge.key: [{a.key for a in group if a} for group in graph.dependency_roles(edge).values()]
+        for edge in graph.abilities
+        if edge.position in positions and edge.key not in blocked
+    }
+    # Propagate only from a known withheld supplier. Unresolved references
+    # with no identified supplier keep their existing evidence policy.
+    while True:
+        lost = {
+            key
+            for key, groups in roles.items()
+            if key not in blocked and any(group and group <= blocked for group in groups)
+        }
+        if not lost:
+            break
+        blocked.update(lost)
+    return replace(
+        graph,
+        _withheld=frozenset(blocked),
+        _ordinary=tuple(port for port in graph._ordinary if port[0].key not in blocked),
+        _crew=tuple(port for port in graph._crew if port[0].key not in blocked),
     )
 
 
@@ -2049,7 +2086,7 @@ def _traverse(
     cards = list(deck._cards)
     subjects, makers = deck._subjects, deck._makers
     observed, opposing_targeters = deck._observed, deck._opposing
-    abilities = deck.abilities
+    abilities = tuple(a for a in deck.abilities if a.key not in deck._withheld) if deck._withheld else deck.abilities
     # Crew requires the granted type on the attacker, never an ordinary attack by the printed Vehicle.
     supplies = deck._ordinary
     consumers: dict[str, list[Port]] = defaultdict(list)

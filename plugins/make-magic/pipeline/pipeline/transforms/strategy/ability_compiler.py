@@ -1368,10 +1368,16 @@ class Routes(ABC):
                 ):
                     from pipeline.transforms.strategy.entrant_copy import lower_entrant
 
-                    # Prove the reference in this mode before attributing an unsupported
-                    # template to the graph. A broken reference still needs author repair.
-                    assignment.resolve(value.subject, {'object'})
-                    if value.subject.origin != 'trigger' or not isinstance(a, ac.TriggeredAbility) or not a.payments:
+                    # Resolve first so broken references still reach repair. A payment
+                    # alone says nothing about which event supplied the template.
+                    templates = assignment.resolve(value.subject, {'object'})
+                    if (
+                        value.subject.origin != 'trigger'
+                        or not isinstance(a, ac.TriggeredAbility)
+                        or not a.payments
+                        or len(templates) != 1
+                        or templates[0].event not in BATTLEFIELD_ENTRY_EVENTS
+                    ):
                         raise RuleViolation(
                             'The graph cannot bind this token copy template on this action',
                             code='copy-template-unsupported',

@@ -162,8 +162,18 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
                 raise ValueError('Block restriction must recheck the selected object at resolution')
     elif ability.kind != 'static':
         raise ValueError('This permission or prohibition is continuous and static')
-    elif isinstance(rule, CastManaValueProhibition) and lines[ability.line - 1] != rule.clause:
-        raise ValueError('The restriction must cite its complete static ability')
+    elif isinstance(rule, CastManaValueProhibition):
+        if lines[ability.line - 1] != rule.clause:
+            raise ValueError('The restriction must cite its complete static ability')
+        # This legacy provision has a fixed affected party. Require its own
+        # subject citation, without rebuilding a comparison from the sentence.
+        if not rule.clause.casefold().startswith(('your opponents ', 'opponents ', 'each opponent ')):
+            raise RuleViolation(
+                'An opponent-only prohibition requires an opponent subject',
+                code='prohibition-subject',
+                expected='Cite the complete static restriction addressed to your opponents.',
+                observed=rule.clause,
+            )
 
 
 @dataclass(frozen=True)

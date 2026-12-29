@@ -254,10 +254,21 @@ def _mandatory(node: Any) -> tuple[frozenset[tuple[str, str, object]], bool]:
         if op == '_&&_':
             return a[0] | b[0], a[1] and b[1]
         return a[0] & b[0], False
-    if op == '!_' and (name := call.args[0].ident_expr.name):
-        return frozenset({(name, '==', False)}), True
-    if op in _RELATIONS:
+    if op == '!_':
+        operand = call.args[0]
+        if name := operand.ident_expr.name:
+            return frozenset({(name, '==', False)}), True
+        call = operand.call_expr
+        op = {'_==_': '_!=_', '_!=_': '_==_'}.get(call.function)
+    if op in _RELATIONS or op == '@in':
         left, right = call.args
+        if op == '@in':
+            # A one-literal list has exactly one successful value. A choice
+            # among several values cannot be used as proof of any one of them.
+            items = right.list_expr.elements
+            if len(items) != 1 or not items[0].HasField('const_expr'):
+                return frozenset(), False
+            op, right = '_==_', items[0]
         if not left.ident_expr.name and op in ('_==_', '_!=_'):
             left, right = right, left
         name = left.ident_expr.name
@@ -327,10 +338,20 @@ class Program:
         for key, ref in checked.reference_map.items():
             if ref.name not in mapping:
                 continue
-            at = checked.source_info.positions[key] - ref.name.rindex('.')
-            if at < 0 or not source.startswith(ref.name, at):
+            # CEL locates a qualified identifier at its final dot. Its source
+            # span can contain whitespace, unlike the resolved reference name.
+            dot = checked.source_info.positions[key]
+            head, _, tail = ref.name.rpartition('.')
+            at = len(source[:dot].rstrip()) - len(head)
+            end = len(source) - len(source[dot + 1 :].lstrip()) + len(tail)
+            if (
+                at < 0
+                or source[dot : dot + 1] != '.'
+                or source[at:dot].rstrip() != head
+                or source[dot + 1 : end].lstrip() != tail
+            ):
                 raise ValueError(f'Use canonical qualified name {ref.name} for this participant')
-            changes.append((at, ref.name, mapping[ref.name]))
+            changes.append((at, source[at:end], mapping[ref.name]))
         if not changes:
             raise ValueError('Cannot rebind an unresolved CEL field')
         for at, old, new in sorted(changes, reverse=True):

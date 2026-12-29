@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import ability_contract as ac
@@ -175,6 +175,19 @@ class CopyObservation(Observation):
     beginning: int | None = None
 
 
+def _due(survivor: Member, token: str | None, beginning: int | None) -> bool | None:
+    """The same token must survive to the first end step beginning after creation."""
+    return conjunction(
+        (
+            compare_values('eq', beginning, 1, strict=True),
+            survivor.kind == 'object',
+            compare_values('eq', survivor.token, True, strict=True),
+            compare_values('eq', survivor.zone, 'battlefield'),
+            compare_values('eq', survivor.identity, token),
+        )
+    )
+
+
 @dataclass(frozen=True)
 class CopyEvidence:
     """Each stage retains its own proof even when a later condition fails."""
@@ -187,6 +200,7 @@ class CopyEvidence:
     grant: Ability | None = None
     delayed: Ability | None = None
     last_known: bool | None = None
+    _graph: CompiledGraph | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def exile(
         self, survivor: Member, *, beginning: int | None, producer: AbilityKey | None, occurrence: str | None
@@ -194,18 +208,29 @@ class CopyEvidence:
         """Count end-step beginnings after creation from one. Zero is an already begun step."""
         if not self.delayed or not self.created:
             return False if self.possible is not None else None
+        if self._graph is None:
+            return None
+        # The observation and its trigger contain mutable facts. Replay the creation
+        # against the issuing graph before accepting the delayed result.
+        created = self.created
+        maker = created.use.maker
+        if (
+            not isinstance(maker.output, EntrantCopy)
+            or maker.key != self.delayed.created_by
+            or not any(edge is maker for edge in self._graph.abilities)
+            or not any(edge is self.delayed for edge in self._graph.abilities)
+        ):
+            return False
         return conjunction(
             (
-                compare_values('eq', beginning, 1, strict=True),
+                self._graph.bind_pending(maker, created)[0],
+                self.possible,
+                _due(survivor, created.use.token, beginning),
+                compare_values('eq', survivor.identity, created.facts.get('object')),
                 compare_values('eq', occurrence, self.occurrence),
-                compare_values('eq', self.created.use.occurrence, self.occurrence),
-                compare_values('eq', self.created.facts.get('trigger_occurrence'), self.occurrence),
-                None if producer is None else producer == self.created.producer_key == self.delayed.created_by,
-                survivor.kind == 'object',
-                compare_values('eq', survivor.token, True, strict=True),
-                compare_values('eq', survivor.zone, 'battlefield'),
-                compare_values('eq', survivor.identity, self.created.facts.get('object')),
-                compare_values('eq', survivor.identity, self.created.use.token),
+                compare_values('eq', created.use.occurrence, self.occurrence),
+                compare_values('eq', created.facts.get('trigger_occurrence'), self.occurrence),
+                None if producer is None else producer == created.producer_key == maker.key,
             )
         )
 
@@ -379,7 +404,7 @@ def evaluate(
             grant = edge
         if edge.output.event == 'card-exiled' and edge.created_by == maker.key:
             delayed = edge
-    return CopyEvidence(triggered, available, possible, occurrence, created, grant, delayed, last_known)
+    return CopyEvidence(triggered, available, possible, occurrence, created, grant, delayed, last_known, _graph=graph)
 
 
 def bound_copy(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
@@ -424,11 +449,7 @@ def bound_copy(graph: CompiledGraph, edge: Ability, pending: Observation) -> boo
     elif edge is proof.grant:
         valid = compare_values('eq', pending.facts.get('object_controller'), proof.created.facts['object_controller'])
     elif edge is proof.delayed:
-        valid = (
-            proof.exile(pending.survivor, beginning=pending.beginning, producer=maker.key, occurrence=use.occurrence)
-            if pending.survivor
-            else None
-        )
+        valid = _due(pending.survivor, use.token, pending.beginning) if pending.survivor else None
     else:
         return False
     return conjunction((parent, valid))

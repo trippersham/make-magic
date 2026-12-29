@@ -83,32 +83,85 @@ def departure(
 
 
 def target_evidence(graph: CompiledGraph, producer: Ability, pending: Observation) -> bool | None:
-    """A pending result alone cannot witness its spell's mandatory selection (CR 608.2b)."""
+    """Bind the pending selection, cast or result to the same selected instruction."""
     from pipeline.transforms.strategy.ability_contract import SpellAbility
+    from pipeline.transforms.strategy.event_evidence import CastPaymentTotal
+    from pipeline.transforms.strategy.fuse_rules import selected_spell
 
-    declaration = producer.declaration
-    if not isinstance(declaration, SpellAbility) or not producer.targets or producer.result_index is None:
+    cast = printed(producer) and pending.event == 'spell-cast'
+    if not cast and (not isinstance(producer.declaration, SpellAbility) or producer.holder or producer.granted_by):
         return True
-    evidence, receipt = pending.participants, pending.cast_payment
-    if not evidence or not receipt:
+    position = producer.position
+    # A later trigger can depend on this spell, never the reverse. Other
+    # unsupported lines may hide an instruction, selection or casting term.
+    if position in graph.incomplete:
+        delayed = {a.line for a in graph.abilities if a.position == position and a.next_upkeep_from}
+        if any(g.position == position and (not g.lines or set(g.lines) - delayed) for g in graph.gaps):
+            return None
+    if not cast and isinstance(producer.declaration, SpellAbility) and not producer.declaration.targets:
+        return True
+    try:
+        spell = selected_spell(graph, position)
+        slots, announced, complete = spell.announcement()
+    except ValueError:
         return None
-    if evidence.edge is not producer or not receipt.matches(
-        spell=producer.object_id, cast_id=pending.facts.get('cast_id'), caster=evidence.actor
+    # One ParticipantEvidence covers one declaration. A fused announcement
+    # needs both local assignments and must go through SplitSpell.bind.
+    if not complete or len(slots) != 1:
+        return None
+    (selector,) = announced
+    edge = selector if cast else producer
+    evidence, receipt = pending.participants, pending.cast_payment
+    if not evidence:
+        return None
+    ((_, name),) = slots
+    facts = pending.facts
+    if (
+        evidence.edge is not producer
+        or (set(evidence.assignments) | set(evidence.pools)) - {name}
+        or facts.get('caster', evidence.actor) != evidence.actor
+        or (cast and facts.get('origin_player', evidence.actor) != evidence.actor)
     ):
+        return False
+    if not _identity(evidence.actor) or evidence.actor == 'you':
+        return None
+
+    # CR 601.2c precedes payment. A selection still needs its own stack
+    # identity. A completed cast or result also needs the actual price.
+    identity = facts.get('cast_id')
+    paid: bool | None = True
+    if receipt is not None:
+        if not isinstance(receipt, CastPaymentTotal) or not receipt.matches(
+            spell=producer.object_id, cast_id=identity, caster=evidence.actor
+        ):
+            return False
+        identity = receipt.cast_id
+    if producer is not selector:
+        paid = spell.fixed_payment(receipt) if receipt else None
+    if not _identity(identity):
+        return None
+    if facts.get('stack_identity', identity) != identity:
         return False
     uses = None
     slot = getattr(getattr(producer.printed_result, 'subject', None), 'origin', None)
-    if slot in evidence.assignments:
-        target = _identity(pending.facts.get('object'))
+    target = _identity(pending.facts.get('object'))
+    if producer is selector:
+        chosen = evidence.assignments.get(name)
+        if not chosen or not target:
+            return None
+        if len(chosen) != 1 or chosen[0].identity != target:
+            return False
+    elif producer.result_index is not None and slot in evidence.assignments:
         if not target:
             return None
         uses = {(producer.result_index, 'subject'): (target,)}
-    return graph.participants(
-        producer,
+    eligible = graph.participants(
+        edge,
         evidence.assignments,
         pools=evidence.pools,
         actor=evidence.actor,
-        stack_identity=receipt.cast_id,
+        stack_identity=identity,
         uses=uses,
         context=pending.context(),
     ).possible
+    return conjunction((eligible, paid))
