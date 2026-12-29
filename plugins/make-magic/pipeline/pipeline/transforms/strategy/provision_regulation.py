@@ -171,6 +171,14 @@ class AllowImmediate(Closed):
     The permission itself represents the option. Leave optional null on
     the provision. Cite the granting clause on the resolving Ability.
     A waiver preserves taxes, additional payments and spending prohibitions.
+
+    For exiled-card, exile the single search result with role found.
+    Both the offer and any fallback name that exile in after. Put any
+    keyword price on the binding and leave the effect's payment null.
+    For linked-exile, library names another Ability and its exile result
+    on this holder. In both the binding and the effect, set payment to
+    the result that exiles the triggering spell. Leave after empty.
+    Exclude the current payment from the offered cards.
     """
 
     model_config = ConfigDict(
@@ -181,7 +189,32 @@ class AllowImmediate(Closed):
                     'origin': 'command',
                     'mana_cost': 'waived',
                     'binding': {'kind': 'commander'},
-                }
+                },
+                {
+                    'kind': 'allow-immediate',
+                    'origin': 'exile',
+                    'mana_cost': 'waived',
+                    'binding': {
+                        'kind': 'exiled-card',
+                        'exiled': 'away',
+                        'payment': None,
+                        'face_down': False,
+                        'fallback': 'return',
+                    },
+                },
+                {
+                    'kind': 'allow-immediate',
+                    'origin': 'exile',
+                    'mana_cost': 'waived',
+                    'binding': {
+                        'kind': 'linked-exile',
+                        'actor': 'trigger-caster',
+                        'library': {'ability': 'seed', 'result': 'initial'},
+                        'payment': 'deposit',
+                        'exclude': 'current-payment',
+                        'card_filter': '',
+                    },
+                },
             ]
         }
     )
@@ -245,10 +278,10 @@ class CastRule(Rule):
                 'examples': [
                     {
                         'kind': 'regulate',
-                        'clause': 'You may cast spells from your graveyard during your turn.',
+                        'clause': 'During each of your turns, you may cast one spell from your graveyard.',
                         'duration': 'while-source-applies',
                         'timing': 'actor == turn_player',
-                        'limit': None,
+                        'limit': {'scope': 'grant', 'maximum': 1, 'reset': 'turn'},
                         'operation': 'cast',
                         'eligibility': 'actor == controller && actor == origin_player',
                         'consequence': {'kind': 'allow-origin', 'origin': 'graveyard'},

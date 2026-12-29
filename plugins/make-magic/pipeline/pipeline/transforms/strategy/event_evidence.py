@@ -471,6 +471,14 @@ class Observation:
         if self.event == 'card-moved-from-exile' and facts.get('token') is True:
             return False
         obj = facts.get('object')
+        if producer and port.subject == 'player' and self.event in ('search-library', 'library-shuffled'):
+            # A side alone cannot name a seat. The caster need not still control the spell.
+            if obj in ('you', 'opponent'):
+                results.append(compare_values('eq', obj, facts.get('actor')))
+            elif obj != 'player' and port.actor == 'you' and (holder is not None or 'source_controller' in facts):
+                # A holder-free port check can test the declared side alone.
+                controller = _identity(facts.get('source_controller'))
+                results.append(compare_values('eq', _identity(obj), None if controller == 'you' else controller))
         if port.guards and port.subject != 'player' and isinstance(obj, str) and obj.strip():
             # The actor of an entry is the entrant's controller. Targeting has
             # separate actors for the selecting spell and the selected permanent.

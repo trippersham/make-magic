@@ -34,6 +34,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     stages = parser.add_subparsers(dest='stage', required=True)
     stages.add_parser('inventory')
+    stages.add_parser('references', allow_abbrev=False).add_argument('--all', action='store_true', required=True)
     stages.add_parser('behavior', allow_abbrev=False).add_argument('--all', action='store_true', required=True)
     scope = stages.add_parser('calibrate', allow_abbrev=False).add_mutually_exclusive_group(required=True)
     scope.add_argument('--baseline', action='store_true')
@@ -124,6 +125,14 @@ def main(argv: list[str] | None = None) -> None:
                 from tools.whole_card_dispatch import report
 
                 result = report(work, panel.inputs, protocol, arm=args.arm, evidence=root)
+    elif args.stage == 'references':
+        from tools.whole_card_references import references
+
+        digest = os.getenv('MAKE_MAGIC_REFERENCES_SHA256')
+        if not digest:
+            raise ValueError('Expected independent review pin in MAKE_MAGIC_REFERENCES_SHA256')
+        result = references(root, panel, index, {'path': 'references.json', 'sha256': digest})
+        record(work / 'references.json', result)
     elif args.stage == 'inventory':
         result = {
             'subjects': len(panel.inputs),

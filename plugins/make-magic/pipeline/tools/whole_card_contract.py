@@ -69,6 +69,7 @@ def _validate(schema: dict) -> dict:
     for name in (
         'Cost',
         'ActionRestriction',
+        'SourcePresence',
         'ActivationLimit',
         'ActivationRule',
         'CastRule',

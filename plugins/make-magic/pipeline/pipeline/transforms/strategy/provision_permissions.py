@@ -162,11 +162,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
                 raise ValueError('Block restriction must recheck the selected object at resolution')
     elif ability.kind != 'static':
         raise ValueError('This permission or prohibition is continuous and static')
-    elif isinstance(rule, CastManaValueProhibition) and (
-        rule.clause != f"Your opponents can't cast spells with mana value {rule.maximum} or less."
-        or lines[ability.line - 1] != rule.clause
-    ):
-        raise ValueError('The opponent restriction and mana value must agree with the printed static ability')
+    elif isinstance(rule, CastManaValueProhibition) and lines[ability.line - 1] != rule.clause:
+        raise ValueError('The restriction must cite its complete static ability')
 
 
 @dataclass(frozen=True)

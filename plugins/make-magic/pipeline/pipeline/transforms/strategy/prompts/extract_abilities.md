@@ -380,9 +380,9 @@ The guard qualifies the incoming activation. The draw is mandatory.
 - Choose the narrowest permitted rule. A prohibition and a timing
   permission can both apply. Specify the action, controller, duration
   and source scope independently. Paying mana as any color does not
-  remove other restrictions. A later opportunity to cast exiled cards
-  must identify the earlier exile by name and require its success
-  via after with role action. Use card_filter at resolution, spell_filter
+  remove other restrictions. For cast-from-exile, name the earlier
+  exile of the selected group and require its success via after with
+  role action. Use card_filter at resolution, spell_filter
   when casting and the empty string for an unrestricted face. Set
   mana_cost to waived only when printed. Additional costs still apply.
 - For an emblem give the creating ability an id and the emblem result

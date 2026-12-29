@@ -543,6 +543,28 @@ clause. Keep ordinary Events and payments on the same declaration. A rule
 may narrow an existing Event, describe a change to a selected object, or
 enable a proposed action. It supplies no occurrence on its own.
 
+Use `regulate` for the terms that govern a proposed action or prohibit
+a proposed occurrence. Use `replace` for a change to a pending Event.
+Share the citation, source, holder, scope, Participant binding and CEL
+interfaces. Keep the outcomes distinct. A regulation can grant access,
+restrict it, set a limit or change the price. A replacement can change
+what occurs during payment. A prohibition can make payment impossible.
+[CR 614.17](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.pdf#page=119)
+explains why a prohibited payment and a payment modified to zero differ.
+The [payment tests](../../pipeline/pipeline/transforms/strategy/tests/test_pending_payments.py)
+exercise this distinction. Existing pending modifiers can carry a ban.
+Give each rule one authoritative declaration and one applicable meaning.
+The `regulate` edge retains the grant identity and eligibility. Traverse
+that same edge from either direction. Do not add a reverse `require` to
+record that the route used the grant. Keep independent prerequisites
+and the trigger that enabled the grant on their own terms.
+
+Bind an intrinsic use limit to its action. A separate effect can govern
+other actions. Neither requires a new graph node. A once-per-turn cap can
+exclude two uses of the same allowance in one turn. Do not store current
+turns, use counts, player choices or probabilities in the mechanical graph.
+Only evaluate timing and repetition to establish compatibility of a route.
+
 Any ability kind can supply a permission or prohibition. Evaluate it
 against a typed proposed action. The action kind establishes which rules
 apply. For example, an activation restriction can exempt mana abilities

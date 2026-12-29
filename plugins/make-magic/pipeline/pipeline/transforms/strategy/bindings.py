@@ -78,6 +78,30 @@ class Guard(BaseModel):
             result[key] = operand
         return result
 
+    def same_constraints(self, other: Guard) -> bool:
+        """Recognize identical selectors and proven CEL conjunctions, independent of spelling.
+
+        Keep the original program for evaluation. A partial proof cannot
+        stand in for a disjunction or silently discard an extra condition.
+        """
+        if self == other:
+            return True
+        if self.model_copy(update={'condition': other.condition}) != other:
+            return False
+        left, right = self.program, other.program
+        if not left or not right or not left.exact or not right.exact:
+            return False
+
+        def claims(program: Program) -> set[tuple[str, str, object]]:
+            result = set()
+            for name, op, value in program.mandatory:
+                if op in ('==', '!=') and isinstance(value, FieldRef) and value.name < name:
+                    name, value = value.name, FieldRef(name)
+                result.add((name, op, value))
+            return result
+
+        return claims(left) == claims(right)
+
     def links(self, left: str, right: str, *, different: bool = False) -> bool:
         """Does every admitted branch require this relationship between Event roles?"""
         program = self.program

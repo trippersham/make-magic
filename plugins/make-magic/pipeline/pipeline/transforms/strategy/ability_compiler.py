@@ -504,7 +504,9 @@ def _movement_guard(clause: str, guard: Guard, source: str, *, enters: bool) -> 
                 condition='event.object != event.source' if article == 'another' else None,
                 snapshot=guard.snapshot,
             )
-            if guard == verified or guard == Guard(fragment=guard.fragment, snapshot=guard.snapshot):
+            if guard.same_constraints(verified):
+                return guard
+            if guard == Guard(fragment=guard.fragment, snapshot=guard.snapshot):
                 return verified
     raise ValueError('Unverified type or identity on the returned object')
 
@@ -693,8 +695,11 @@ def _schedule(a: ac.TriggeredAbility, text: str) -> str:
     elif clause != printed:
         raise ValueError('An embedded schedule needs its creating action')
     schedule, comma, _ = clause.partition(', ')
-    if not comma and a.created_by and (timing := return_schedule(a)):
-        return timing
+    if not comma and a.created_by:
+        from pipeline.transforms.strategy.entrant_copy import exile_schedule
+
+        if timing := return_schedule(a) or exile_schedule(a):
+            return timing
     schedule = schedule.rpartition(' — ')[2]
     steps = [t for t in a.triggers if isinstance(t, ac.Step)]
     if not comma or not schedule.casefold().startswith('at ') or len(steps) != len(a.triggers):
@@ -1234,7 +1239,14 @@ class Routes(ABC):
                     elif (
                         is_targeting(slot)
                         and supply.kind == 'object'
-                        and supply.fields['origin'] in (None, 'battlefield')
+                        and (
+                            supply.fields['origin'] in (None, 'battlefield')
+                            or (
+                                supply.fields['origin'] == 'graveyard'
+                                and isinstance(a, ac.SpellAbility)
+                                and self.card.get('split_costs')
+                            )
+                        )
                     ):
                         spec = Effect(output=selector(supply), **citation(n, slot.mode))
                         key = append(spec, Receipt(ability=index, route=route, slot=slot.id))
@@ -1347,6 +1359,26 @@ class Routes(ABC):
                     from pipeline.transforms.strategy.ability_provisions import admit
 
                     effect, links = admit(a, ordinal, self.lines, extras), ()
+                elif (
+                    self.independent_prerequisites
+                    and isinstance(value, ev.TokenResult)
+                    and value.rule == 'copy'
+                    and not value.definition
+                    and isinstance(value.subject, p.Ref)
+                ):
+                    from pipeline.transforms.strategy.entrant_copy import lower_entrant
+
+                    # Prove the reference in this mode before attributing an unsupported
+                    # template to the graph. A broken reference still needs author repair.
+                    assignment.resolve(value.subject, {'object'})
+                    if value.subject.origin != 'trigger' or not isinstance(a, ac.TriggeredAbility) or not a.payments:
+                        raise RuleViolation(
+                            'The graph cannot bind this token copy template on this action',
+                            code='copy-template-unsupported',
+                            expected='Keep the template reference. Do not substitute a fixed token definition.',
+                            observed=f'action={a.kind}, subject={value.subject.model_dump(by_alias=True)}',
+                        )
+                    effect, links = lower_entrant(a, value, extras), ()
                 elif self.independent_prerequisites and isinstance(value, ev.GrantResult) and value.inherit:
                     from pipeline.transforms.strategy.ability_inheritance import admit_grant
 

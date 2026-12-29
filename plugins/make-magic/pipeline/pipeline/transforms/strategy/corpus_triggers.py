@@ -292,10 +292,9 @@ def _attack(term: str) -> dict:
             ),
         )
     if term == 'Battle Cry':
-        return _when(
-            attack,
-            _result(_creature(_BOOST, other=True), 'Each other attacking creature gets +1/+0 until end of turn.'),
-        )
+        recipient = _creature(_BOOST, other=True)
+        recipient['guards'].append({'condition': 'event.attacking'})
+        return _when(attack, _result(recipient, 'Each other attacking creature gets +1/+0 until end of turn.'))
     if term == 'Melee':
         return _when(
             attack,

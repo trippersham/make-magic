@@ -157,12 +157,17 @@ def _attack_destination(guard: Guard) -> Guard:
     return bound
 
 
+def _player_recipient(guard: Guard) -> bool:
+    """Only the recipient's own player kind can stand in for the victim type."""
+    return guard.same_constraints(Guard.equals('kind', 'player', slot='recipient'))
+
+
 def _damage_guard(guard: Guard) -> Guard:
     """Keep the action's source distinct from the object dealing damage."""
     if guard.slot == 'source':
         return _participant_guard(guard, 'dealer', 'source_controller', 'dealer_controller')
-    if guard == Guard(slot='recipient', condition='event.kind == "player"'):
-        return Guard(condition='event.victim_type == "player"')
+    if _player_recipient(guard):
+        return _participant_guard(guard, 'object', 'kind', 'victim_type')
     return guard
 
 
@@ -172,9 +177,8 @@ def _damage_source(port: Endpoint, *, attached: bool) -> Endpoint:
     The action may instruct a different permanent to deal the damage. Its
     source ID and controller cannot substitute for those of the dealer.
     """
-    recipient = Guard(slot='recipient', condition='event.kind == "player"')
     others = [g for g in port.guards if g.slot != 'source']
-    player = others == [recipient]
+    player = len(others) == 1 and _player_recipient(others[0])
     if (
         port.subject not in ('self', 'any')
         or port.token is not None
@@ -195,7 +199,7 @@ def _damage_source(port: Endpoint, *, attached: bool) -> Endpoint:
     # Keep the recipient before source restrictions in published evidence,
     # regardless of the order in which the author supplied the two roles.
     if player:
-        guards.append(_damage_guard(recipient))
+        guards.append(_damage_guard(others[0]))
     guards.extend(_damage_guard(g) for g in port.guards if g.slot == 'source')
     return Endpoint(event=port.event, actor='either', subject='player' if player else 'any', fragment='', guards=guards)
 

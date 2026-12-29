@@ -132,8 +132,54 @@ def test_meld_face_cast_limit_checks_real_opponents_and_proposed_spell_value():
         assert result.effect == 'prohibition' and result.applies is expected
     for change, expected in [({'opponents': None}, None), ({'controller': None}, None), ({'applies': False}, False)]:
         assert pp.evaluate(bound, action, replace(facts, **change)).applies is expected
-    invalid = deck((face, face_document(maximum=4)))
-    assert invalid.gaps and not invalid.provisions
+    # An unrelated or truncated citation must never supply this restriction.
+    for clause in [LIMIT[:-1], 'Unprinted restriction.']:
+        invalid = deck((face, face_document(clause=clause)))
+        assert invalid.gaps and not invalid.provisions
+
+
+def test_permission_threshold_is_scored_on_the_actual_proposed_cast():
+    from tools.whole_card_grading import verify_replays
+
+    facts = pp.PermissionFacts(0, 'joined', 'alice', applies=True, result_eligible=True, opponents=('bob',))
+    probes = [('at', 3, 'compatible'), ('above', 4, 'incompatible')]
+    checks = [
+        {'id': key, 'source': FACE, 'expect': expected, 'witness': f'prohibit/{mv}'} for key, mv, expected in probes
+    ]
+
+    def observe(maximum, clause=LIMIT):
+        face = card(FACE, 'Legendary Creature — Eldrazi Angel', clause)
+        graph = deck((face, face_document(maximum=maximum, clause=clause)))
+        assert not graph.gaps
+        (bound,) = graph.provisions
+        rows = []
+        for key, mv, _ in probes:
+            action = pp.ProposedAction('cast', 'bob', 'spell', mana_value=mv)
+            banned = pp.evaluate(bound, action, facts).applies
+            assert banned is not None
+            rows.append(
+                {
+                    'id': key,
+                    'source': FACE,
+                    'status': 'compatible' if banned else 'incompatible',
+                    'proof': f'prohibit/{mv}',
+                }
+            )
+        return {'version': 'observations-v1', 'layer': 'graph', 'delivered': [FACE], 'observations': rows, 'extras': []}
+
+    spec = {'version': 'expectations-v1', 'layer': 'graph', 'subjects': [FACE], 'checks': checks}
+    scored = verify_replays(
+        {'spec': spec, 'lost': ['at'], 'invented': ['above']},
+        {
+            'original': observe(3),
+            'equivalent': observe(3, LIMIT.replace("can't", 'cannot')),
+            'narrowed': observe(2),
+            'broadened': observe(4),
+            'restored': observe(3),
+        },
+    )
+    assert scored['narrowed']['missed'] == ['at']
+    assert scored['broadened']['failed_exclusions'] == ['above']
 
 
 def catalog() -> list[dict]:

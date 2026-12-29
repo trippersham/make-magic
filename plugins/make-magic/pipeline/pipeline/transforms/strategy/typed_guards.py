@@ -443,7 +443,7 @@ def _action_value(context: PredicateContext, path: str) -> int | None:
         if (
             _citation(context.action) != evidence.source
             or context.facts.get(evidence.identity_field) != evidence.identity
-            or context.facts.get('actor') != evidence.actor
+            or not evidence.matches_actor(context)
         ):
             return None
         return evidence.effective_x if path == 'effective_x' else evidence.chosen_x

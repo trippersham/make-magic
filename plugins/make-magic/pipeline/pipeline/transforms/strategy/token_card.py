@@ -125,7 +125,8 @@ class TokenCard:
     def __post_init__(self) -> None:
         # Compact references must survive reordering the deck and replay in a new process.
         payload = [
-            self.subject(),
+            # Keep the catalog key independent of the inferred display name.
+            dict(self.subject(), name=self.name or self.type_line),
             self.unsupported,
             self.direct.rows if self.direct else [ins.model_dump(exclude_defaults=True) for ins in self.instructions],
         ]
@@ -134,8 +135,10 @@ class TokenCard:
 
     def subject(self) -> dict:
         """Expose the same card fields to both local evaluators."""
+        # CR 111.4. Unnamed tokens take their subtype words followed by “Token”.
+        subtypes = self.type_line.partition(' — ')[2]
         return {
-            'name': self.name or self.type_line,
+            'name': self.name or (f'{subtypes} Token' if subtypes else self.type_line),
             'type_line': self.type_line,
             'colors': list(self.colors) if self.colors is not None else None,
             'power': self.power,

@@ -119,6 +119,7 @@ def test_an_arm_cannot_silently_drop_its_guidance():
         ('TriggeredAbility', 'triggers'),
         ('PendingReplacement', 'disposition'),
         ('multiply-x', None),
+        ('source-presence', None),
     ],
 )
 def test_author_contract_rejects_missing_guidance(shape, field):

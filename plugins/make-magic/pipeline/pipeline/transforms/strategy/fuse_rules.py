@@ -7,7 +7,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
-from pipeline.transforms.strategy import regulations
+from pipeline.transforms.strategy import aftermath_rules, regulations
 from pipeline.transforms.strategy.ability_contract import SpellAbility
 from pipeline.transforms.strategy.ability_selection import single_target
 from pipeline.transforms.strategy.casting_costs import SelectedCost, mana_symbols
@@ -21,7 +21,9 @@ from pipeline.transforms.strategy.typed_guards import PredicateContext
 if TYPE_CHECKING:
     from pipeline.transforms.strategy import immediate_cast
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.instructions import CardRecord
+    from pipeline.transforms.strategy.replacement_rules import ReplacementOutcome
 
 
 def _base(mana: str) -> SelectedCost:
@@ -115,6 +117,7 @@ class SplitOutcome:
     permitted: bool | None
     resolves: bool | None
     results: tuple[tuple[Ability, Member], ...] = ()
+    departure: ReplacementOutcome | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +178,7 @@ class SplitSpell:
         ordinary: bool | None,
         timing: bool | None,
         countered: bool | None,
+        departure: Observation | None = None,
         decisions: Sequence[regulations.Decision] = (),
         prior: Sequence[tuple[regulations.Decision, int | None]] = (),
         bans: Sequence[regulations.BanEvidence] = (),
@@ -184,7 +188,8 @@ class SplitSpell:
 
         A successful immediate offer supplies origin and timing for its exact receipt.
         The caller still supplies the selected printed price and targets. A known
-        departure maps to None. An omitted occurrence has unknown current eligibility.
+        target departure maps to None. An omitted occurrence has unknown current eligibility.
+        Supply the pending exit separately to apply a stack replacement to this cast.
         """
         # An equal edge from another deck cannot supply a missing price or selector.
         selected = split_spell(self.graph, self.cast.position)
@@ -200,6 +205,7 @@ class SplitSpell:
             None if identity is None else _identity(identity) is not None,
             True if _identity(action.actor) and action.actor != 'you' else None,
             True if action.origin else None,
+            action.priority if offer is None else True,
             action.subject == self.cast.object_id,
             compare_values('eq', action.permanent_spell, False),
             compare_values('eq', action.mana_value, _base(''.join(self.costs)).total_mana),
@@ -250,9 +256,16 @@ class SplitSpell:
             ):
                 raise ValueError('Expected one required target per instruction')
             key = declaration.line, declaration.targets[0].id
-            if key in slots or edge.mode or edge.optional or edge.requires or edge.after or edge.conditions:
-                raise ValueError('Expected independent results on separate target declarations')
-            slots[key] = edge
+            if edge.mode or edge.optional or edge.requires or edge.after or edge.conditions:
+                raise ValueError('Expected independent results on each target declaration')
+            siblings = slots.setdefault(key, [])
+            if siblings and edge.source_id != siblings[0].source_id:
+                raise ValueError('Ambiguous target declaration')
+            siblings.append(edge)
+        for siblings in slots.values():
+            declaration = siblings[0].declaration
+            if [e.result_index for e in siblings] != list(range(len(declaration.effects))):
+                checks.append(None)
         # A missing result must not shrink the announcement. Match each selector to
         # the same declaration and action, including repeated local slot names.
         announced = [
@@ -264,28 +277,35 @@ class SplitSpell:
             and edge.output
             and edge.output.event == 'became-target'
         ]
-        expected = Counter((e.source_id, e.action_id, slot) for (_, slot), e in slots.items())
+        expected = Counter((group[0].source_id, group[0].action_id, slot) for (_, slot), group in slots.items())
         observed = Counter((e.source_id, e.action_id, e.selection_id) for e in announced)
         if not slots or expected != observed:
             checks.append(None)
         checks.append(not (targets.keys() - slots.keys() - {(e.line, e.selection_id) for e in announced}))
         chosen = {}
-        for key, edge in slots.items():
+        for key, group in slots.items():
             member = targets.get(key)
             if member is None or not member.identity:
                 checks.append(None)
                 continue
             checks.append(chosen.setdefault(member.identity, member) == member)
-            checks.append(self._eligible(edge, key[1], member, action, identity))
+            checks.extend(self._eligible(edge, key[1], member, action, identity) for edge in group)
 
         allowed = conjunction(checks)
+        exit_move = (
+            aftermath_rules.departure(self.graph, self.cast, departure, payment[1])
+            if allowed is True and payment
+            else None
+        )
         if allowed is not True or countered is not False:
-            return SplitOutcome(allowed, conjunction((allowed, compare_values('eq', countered, False))))
+            return SplitOutcome(
+                allowed, conjunction((allowed, compare_values('eq', countered, False))), departure=exit_move
+            )
 
         legal = []
         results = []
         gone = set()
-        for key, edge in slots.items():
+        for key, group in slots.items():
             original = targets[key]
             target = original.identity
             assert target is not None
@@ -296,22 +316,37 @@ class SplitSpell:
             if now is None or (now.identity, now.kind, now.position) != (target, original.kind, original.position):
                 legal.append(False)
                 continue
-            valid = self._eligible(edge, key[1], now, action, identity, recheck=True)
+            valid = conjunction(self._eligible(e, key[1], now, action, identity, recheck=True) for e in group)
             legal.append(valid)
             if valid is not True or target in gone:
                 continue
-            # CR 701.8a, 702.12b and 400.7. Legal targets can resist
-            # destruction. Only a successful move consumes this incarnation.
-            if edge.output and edge.output.event == 'permanent-destroyed':
-                printed = any(
-                    prop.position == now.position and not prop.holder and prop.property_name == 'indestructible'
-                    for prop in self.graph.abilities
-                )
-                if now.facts.get('indestructible', printed) is not False:
+            for edge in group:
+                if edge.output and edge.output.event == 'token-created':
+                    if edge.output.actor != 'you' or edge.quantity != 1 or edge.key not in self.graph._subjects:
+                        raise ValueError('Expected one defined token for the spell controller')
+                    token = Member(
+                        f'token:{edge.key}',
+                        'object',
+                        controller=action.actor,
+                        owner=action.actor,
+                        token=True,
+                        zone='battlefield',
+                        resolution=dict(self.graph._subjects[edge.key]),
+                    )
+                    results.append((edge, token))
                     continue
-                gone.add(target)
-            results.append((edge, now))
-        return SplitOutcome(True, disjunction(legal), tuple(results))
+                # CR 701.8a, 702.12b and 400.7. Legal targets can resist
+                # destruction. Only a successful move consumes this incarnation.
+                if edge.output and edge.output.event == 'permanent-destroyed':
+                    printed = any(
+                        prop.position == now.position and not prop.holder and prop.property_name == 'indestructible'
+                        for prop in self.graph.abilities
+                    )
+                    if now.facts.get('indestructible', printed) is not False:
+                        continue
+                    gone.add(target)
+                results.append((edge, now))
+        return SplitOutcome(True, disjunction(legal), tuple(results), exit_move)
 
     def _eligible(
         self,
@@ -335,20 +370,28 @@ class SplitSpell:
             {slot: (member,)},
             actor=action.actor,
             stack_identity=identity,
-            uses={(edge.result_index, 'subject'): (target,)},
+            uses={(edge.result_index, 'subject'): (target,)}
+            if getattr(getattr(edge.printed_result, 'subject', None), 'origin', None) == slot
+            else None,
             context=PredicateContext({'cast_id': identity}, objects, action=edge.source_id),
         ).possible
 
 
 def split_spell(graph: CompiledGraph, position: int) -> SplitSpell:
-    """The native producer owns the stack object. A keyword property never creates a cast."""
+    """Use the selected cast producer. A keyword property never creates a second cast."""
     card = graph._cards[position]
     costs = card.get('split_costs')
     if not costs or position in graph.incomplete:
         raise ValueError('Select a supported split spell')
-    (cast,) = (a for a, port in graph.native if a.position == position and port.event == 'spell-cast')
-    edges = [e for e in graph.abilities if e.object_id == cast.object_id and not e.granted_by]
+    edges = [e for e in graph.abilities if e.object_id == str(position) and not e.granted_by]
+    if card.get('aftermath'):
+        (cast,) = (e for e in edges if aftermath_rules.printed(e) and e.output and e.output.event == 'spell-cast')
+    else:
+        (cast,) = (a for a, port in graph.native if a.position == position and port.event == 'spell-cast')
     citations = tuple(sorted((e for e in edges if e.keyword_rule == e.property_name == 'fuse'), key=lambda e: e.line))
+    if card.get('aftermath'):
+        (exit_edge,) = (e for e in edges if aftermath_rules.replaces(e) and e.source_id == cast.source_id)
+        citations = (cast, exit_edge)
     if len(costs) == 2 and len(citations) != 2:
         raise ValueError('Fusion requires the printed keyword on both halves')
     effects = tuple(
@@ -371,12 +414,10 @@ def split_spell(graph: CompiledGraph, position: int) -> SplitSpell:
 
 def bound(graph: CompiledGraph, action: regulations.Cast | None) -> Iterator[SplitSpell]:
     """One elective rule from either printed citation or the matching proposal."""
-    if action is not None and _hand(action) is False:
-        return
     for pos, card in enumerate(graph._cards):
+        fused = len(card.get('split_costs', ())) == 2 and (action is None or _hand(action) is not False)
         if (
-            card.get('layout') == 'split'
-            and len(card.get('split_costs', ())) == 2
+            (fused or card.get('aftermath'))
             and (action is None or action.subject == str(pos))
             and pos not in graph.incomplete
         ):

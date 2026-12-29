@@ -1,15 +1,16 @@
-"""Check one locked spell price with optional contributions (CR 601.2f/h, 702.51, 702.66)."""
+"""Check one locked spell price with optional contributions (CR 601.2f/h, 702.51, 702.66, 702.126)."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import regulations
 from pipeline.transforms.strategy.ability_contract import SpellAbility
 from pipeline.transforms.strategy.ability_costs import Cost
 from pipeline.transforms.strategy.ability_events import Color
+from pipeline.transforms.strategy.action_values import ActionValues
 from pipeline.transforms.strategy.bargain_rules import matches_cast
 from pipeline.transforms.strategy.casting_costs import mana_symbols
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
@@ -29,7 +30,10 @@ type Unit = Observation | Color | Literal['C'] | None
 
 @dataclass(frozen=True)
 class Assessment:
-    """Only one proposal, even when several keyword prices contribute to it."""
+    """The allocation can cover the price even when the route is unavailable.
+
+    Neither verdict establishes that the proposed cast took place.
+    """
 
     spell: Observation
     paid: bool | None
@@ -41,7 +45,9 @@ class Assessment:
         return conjunction((self.paid, self.route))
 
 
-def _price(graph: CompiledGraph, cast: Ability, increase: int | None, reduction: int | None) -> str | None:
+def _price(
+    graph: CompiledGraph, cast: Ability, increase: int | None, reduction: int | None, chosen_x: int | None
+) -> str | None:
     """Apply the generic reduction after adding all mandatory mana, including taxes."""
     printed = graph._cards[cast.position].get('mana_cost')
     if not printed or increase is None or cast.position in graph.incomplete:
@@ -51,6 +57,10 @@ def _price(graph: CompiledGraph, cast: Ability, increase: int | None, reduction:
     extra = additional_mana(graph, cast.object_id)
     if extra is None:
         return None
+    # Only the printed cost shares this choice. A later trigger can change X on
+    # the stack without changing what the caster had to pay.
+    if chosen_x is not None:
+        printed = printed.replace('{X}', '{' + str(chosen_x) + '}')
     mana = printed + extra + '{' + str(increase) + '}'
     locked = reduce_price(Cost(mana=mana, events=(), loyalty=None, crew_power=None, additional=None), reduction)
     return locked.mana if locked else None
@@ -97,6 +107,8 @@ def _eligible(component: Ability, proposal: Observation, symbol: str | None, cas
                 facts.get('destination') in (None, 'exile'),
             )
         )
+    if component.keyword_rule == 'improvise':
+        return conjunction((symbol is None, _tappable(proposal)))
     if component.keyword_rule != 'convoke':
         return False
     obj = facts.get('object')
@@ -171,6 +183,9 @@ def _paid(
         (p.payment_id, p.payment_component, p.output.event) for p in components.values() if p.casting and p.output
     }
     checks: list[bool | None] = [True if declared == present else None]
+    # A component can identify its caster even when the pending spell only
+    # carries a cast ID. Compare it to the payer on the proposed action.
+    spell = replace(spell, facts=dict(spell.facts, caster=caster))
     spent = 0
     used = set()
     for index, unit in enumerate(units):
@@ -211,8 +226,14 @@ def _paid(
             checks.append(compare_values('eq', extra.facts.get('amount'), component.cost.life, strict=True))
     if required:
         return False
-    total = spell.cast_payment
-    if total and total.mana_spent is not None and not spent <= total.mana_spent <= spent + units.count(None):
+    # Each supplied total describes the entire cast, never just its own unit.
+    # A hidden amount on the spell cannot erase a known amount on a tap.
+    receipts = [spell.cast_payment, *(u.cast_payment for u in units if isinstance(u, Observation))]
+    receipts.extend(extra.cast_payment for extra in extras)
+    if isinstance(spell.announcement, ActionValues) and '{X}' in (graph._cards[cast.position].get('mana_cost') or ''):
+        receipts.append(spell.announcement.payment)
+    known = {r.mana_spent for r in receipts if isinstance(r, CastPaymentTotal) and type(r.mana_spent) is int}
+    if len(known) > 1 or any(not spent <= amount <= spent + units.count(None) for amount in known):
         return False
     return conjunction(checks)
 
@@ -237,6 +258,8 @@ def assess(
     A mana letter spends one mana. A pending payment names its graph component.
     None hides one unit's supplier. An omitted unit leaves a known shortfall.
     Supply mandatory nonmana Events separately, even after a full reduction.
+    Bind printed X through the same cast's ActionValues on spell.announcement.
+    A receipt checks the allocation but cannot supply a missing choice.
     """
     facts = spell.facts
     total = spell.cast_payment
@@ -294,6 +317,21 @@ def assess(
         prior=prior,
         bans=bans,
     )
-    price = _price(graph, cast, increase, reduction)
+    route = conjunction((route, face))
+    use = spell.announcement
+    chosen_x = None
+    if isinstance(use, ActionValues) and '{X}' in (card.get('mana_cost') or ''):
+        identity = total.cast_id if total else facts.get('cast_id')
+        if (
+            use.graph is not graph
+            or use.identity_field != 'cast_id'
+            or use.edge.object_id != cast.object_id
+            or use.actor != action.actor
+            or (identity is not None and use.identity != identity)
+        ):
+            return Assessment(spell, False, route)
+        if identity is not None and use.additional_index is None:
+            chosen_x = use.chosen_x
+    price = _price(graph, cast, increase, reduction, chosen_x)
     paid = _paid(graph, cast, action.actor, spell, price, units, extras, modifiers)
-    return Assessment(spell, paid, conjunction((route, face)), price)
+    return Assessment(spell, paid, route, price)

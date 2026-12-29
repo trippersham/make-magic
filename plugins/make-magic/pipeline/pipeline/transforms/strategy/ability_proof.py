@@ -573,6 +573,15 @@ def check_response(
             raise ValueError('Cite the original action and its protected targets')
 
 
+def is_holder_placement(port: Endpoint, label: str) -> bool:
+    """Require the exact placement on this holder, allowing equivalent CEL for its counter kind."""
+    return (
+        len(port.guards) == 1
+        and port.guards[0].same_constraints(Guard.equals('counter_kind', label))
+        and port == Endpoint(event='counter-placed', subject='self', actor='either', fragment='', guards=port.guards)
+    )
+
+
 def _positive_counter_clause(quantity: str, label: str) -> bool:
     """A named positive requirement can take a placement as supporting evidence."""
     from pipeline.transforms.strategy.corpus_spells import _COUNTS
@@ -620,6 +629,12 @@ def check_requirements(
             (guard,) = required.endpoint.guards
             label = guard.requirements['counter_kind']
             holder, _, quantity = clause.partition(' has ')
+            valid_counter = (
+                isinstance(label, str)
+                and bool(label)
+                and guard.same_constraints(Guard.equals('counter_kind', label))
+                and _positive_counter_clause(quantity, label)
+            )
             # A condition on one activated outcome can identify the issuer
             # by its own printed name or card type. The ordinary result of
             # the same activation must remain independent of this condition.
@@ -635,10 +650,7 @@ def check_requirements(
                     and before.endswith((': ', '. '))
                     and following.startswith(', ')
                     and clause in {c.casefold().removesuffix('.') for c in conditions}
-                    and isinstance(label, str)
-                    and label
-                    and guard == Guard.equals('counter_kind', label)
-                    and _positive_counter_clause(quantity, label)
+                    and valid_counter
                 ):
                     return
 
@@ -650,10 +662,7 @@ def check_requirements(
                 or not source.startswith(clause + ', ')
                 or not holder.startswith('as long as this ')
                 or holder.removeprefix('as long as this ') not in _CARD_TYPES
-                or not isinstance(label, str)
-                or not label
-                or guard != Guard.equals('counter_kind', label)
-                or not _positive_counter_clause(quantity, label)
+                or not valid_counter
             ):
                 in_conditions = clause in {c.casefold().removesuffix('.') for c in conditions}
                 raise RuleViolation(

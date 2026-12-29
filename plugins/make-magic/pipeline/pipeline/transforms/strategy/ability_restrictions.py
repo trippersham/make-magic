@@ -14,7 +14,7 @@ from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
-from pipeline.transforms.strategy.typed_guards import PredicateContext
+from pipeline.transforms.strategy.typed_guards import PredicateContext, _citation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
@@ -49,23 +49,37 @@ def _body(text: str, clause: str | None) -> str:
     return '"'.join(printed[::2])
 
 
-def _threshold(
-    kind: Literal['players-lost', 'unspent-mana', 'charge-counters'], clause: str, number: str
-) -> ev.ActionRestriction:
+_CountKind = Literal['players-lost', 'unspent-mana', 'charge-counters']
+
+
+@dataclass(frozen=True, slots=True)
+class _PrintedLimit:
+    """Identify the evidence window without choosing a comparison for the author."""
+
+    kind: _CountKind | Literal['sorcery-timing']
+    clause: str
+    minimum: int | None = None
+
+    @property
+    def field(self) -> str:
+        return 'event.' + self.kind.replace('-', '_')
+
+
+def _threshold(kind: _CountKind, clause: str, number: str) -> _PrintedLimit:
+    """Require a supported, positive count in the citation even when the CEL is valid."""
     value = int(number) if number.isdecimal() else _COUNTS.get(number.casefold())
     if value is None or value < 1:
         raise ValueError('Unknown threshold')
-    field = kind.replace('-', '_')
-    return ev.ActionRestriction(kind=kind, clause=clause, condition=f'event.{field} >= {value}')
+    return _PrintedLimit(kind, clause, value)
 
 
-def printed_limits(action: ac.Ability, lines: list[str]) -> tuple[ev.ActionRestriction, ...]:
+def _limit_citations(action: ac.Ability, lines: list[str]) -> tuple[_PrintedLimit, ...]:
     """Recognize the printed evidence for a declared limit, scoped to its owning clause."""
     body = _body(lines[action.line - 1], action.source_clause)
     if isinstance(action, ac.ActivatedAbility) and (
         match := re.search(r'(?:^|\. )(Activate only as a sorcery(?:\.|$))', body, re.I)
     ):
-        return (ev.ActionRestriction(kind='sorcery-timing', clause=match[1], condition=ev.SORCERY_TIMING),)
+        return (_PrintedLimit('sorcery-timing', match[1]),)
     if isinstance(action, ac.TriggeredAbility):
         match = re.search(r'^[^,]+, (if (\w+) or more players have lost the game), ', body, re.I)
         if match:
@@ -77,6 +91,18 @@ def printed_limits(action: ac.Ability, lines: list[str]) -> tuple[ev.ActionRestr
         if _paid_offer(action) and (band := _station(lines, action.line)):
             return (_threshold('charge-counters', band, band[:-1]),)
     return ()
+
+
+def printed_limits(action: ac.Ability, lines: list[str]) -> tuple[ev.ActionRestriction, ...]:
+    """Supply guards only for the offline migration of declarations without restrictions."""
+    return tuple(
+        ev.ActionRestriction(
+            kind=limit.kind,
+            clause=limit.clause,
+            condition=ev.SORCERY_TIMING if limit.minimum is None else f'{limit.field} >= {limit.minimum}',
+        )
+        for limit in _limit_citations(action, lines)
+    )
 
 
 def _paid_offer(action: ac.Ability) -> bool:
@@ -135,16 +161,18 @@ def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) ->
     return ()
 
 
-def _matches_limits(declared: tuple[ev.Restriction, ...], printed: tuple[ev.ActionRestriction, ...]) -> bool:
-    """Permit reordered conjunctions. Shared facts alone cannot prove an OR or an extra restriction."""
+def _matches_limits(declared: tuple[ev.Restriction, ...], printed: tuple[_PrintedLimit, ...]) -> bool:
+    """Check every operand against its window. Sorcery timing also needs proof of all three rules."""
     if len(declared) != len(printed):
         return False
     for rule, limit in zip(declared, printed, strict=True):
         if not isinstance(rule, ev.ActionRestriction) or rule.kind != limit.kind or rule.clause != limit.clause:
             return False
         program = compile_condition(rule.condition)
-        expected = compile_condition(limit.condition)
-        if not program.exact or program.mandatory != expected.mandatory:
+        if limit.kind == 'sorcery-timing':
+            if not program.exact or program.mandatory != compile_condition(ev.SORCERY_TIMING).mandatory:
+                return False
+        elif program.names != {limit.field}:
             return False
     return True
 
@@ -164,8 +192,18 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
             expected='One limit on the activated Ability',
             observed=str(limits),
         )
-    declared = tuple(r for r in declared if not isinstance(r, ev.ActivationLimit))
-    expected = printed_limits(action, lines)
+    presence = tuple(r for r in declared if isinstance(r, ev.SourcePresence))
+    if presence and (
+        not isinstance(action, ac.TriggeredAbility) or len(presence) != 1 or presence[0].clause not in body
+    ):
+        raise RuleViolation(
+            'A source recheck must cite its owning trigger',
+            code='action-restriction',
+            expected='One source condition on the triggered Ability',
+            observed=str(presence),
+        )
+    declared = tuple(r for r in declared if not isinstance(r, (ev.ActivationLimit, ev.SourcePresence)))
+    expected = _limit_citations(action, lines)
     if (
         len(declared) == len(expected) == 1
         and isinstance(declared[0], ev.ActionRestriction)
@@ -173,17 +211,16 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
         and declared[0].clause == expected[0].clause + '.'
         and declared[0].clause in body
     ):
-        # Allow the author to include the actual sentence stop. All other
-        # fields and the complete cited clause must still agree.
+        # Permit a printed sentence stop without weakening the clause or window check.
         declared = (declared[0].model_copy(update={'clause': expected[0].clause}),)
     if not _matches_limits(declared, expected):
         raise RuleViolation(
             'Restriction does not match its source action',
             code='action-restriction',
-            expected=f'Printed action restrictions {[r.model_dump() for r in expected]}',
+            expected=f'Printed action restrictions {[(r.kind, r.clause) for r in expected]}',
             observed=f'Declared action restrictions {[r.model_dump() for r in declared]}',
         )
-    rules: tuple[ev.Restriction | OnceOwnTurn, ...] = (*declared, *limits)
+    rules: tuple[ev.Restriction | OnceOwnTurn, ...] = (*declared, *limits, *presence)
     if _paid_offer(action) and (prefix := body.partition(', ')[0]).casefold() == 'once during each of your turns':
         if prefix not in action.conditions:
             raise ValueError('Missing once-per-own-turn offer prefix')
@@ -236,6 +273,8 @@ class RestrictionFacts:
     uses: TurnUses | None = None
     source_remained: bool | None = None
     cleanup_reached: bool | None = None
+    zone_at_trigger: str | None = None
+    zone_at_resolution: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,7 +308,7 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
     """Bind participants before CEL compares operands. A known failure survives unknown siblings."""
     if not any(a is edge for a in graph.abilities):
         raise ValueError('Restriction check needs an admitted edge of this graph')
-    if facts.source != edge.source_id:
+    if _citation(facts.source) != edge.source_id:
         raise ValueError('Evidence belongs to another ability')
     holder = compare_values('eq', facts.holder, edge.object_id)
     own_turn = _same_player(facts.controller, facts.turn_player)
@@ -292,11 +331,24 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
             else:
                 checks.extend(
                     (
-                        uses.source == edge.source_id,
+                        _citation(uses.source) == edge.source_id,
                         compare_values('eq', uses.turn, facts.turn),
                         under_limit(_count(uses.count), rule.maximum if isinstance(rule, ev.ActivationLimit) else 1),
                     )
                 )
+        elif isinstance(rule, ev.SourcePresence):
+            now = conjunction((holder, rule.matches(facts.zone_at_trigger)))
+            trigger = now if trigger is None else conjunction((trigger, now))
+            # A source leaving one allowed zone for another changes identity
+            # even if both snapshots separately satisfy the predicate.
+            checks.extend(
+                (
+                    now,
+                    rule.matches(facts.zone_at_resolution),
+                    compare_values('eq', facts.zone_at_trigger, facts.zone_at_resolution),
+                    compare_values('eq', facts.source_remained, True),
+                )
+            )
         elif rule.kind == 'sorcery-timing':
             # Validate before combining evidence. Python equates 1 with True.
             main_phase = facts.main_phase if type(facts.main_phase) is bool else None

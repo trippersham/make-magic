@@ -1,6 +1,16 @@
 """Bind a deck's explicit face choice to the original extraction lines (ADR 0028)."""
 
-from pipeline.transforms.strategy.card_extraction import card_input
+from dataclasses import dataclass
+
+from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
+
+
+@dataclass(frozen=True)
+class ReviewedBack:
+    """A verified second label for a flat front-only name. Never accept a catalog JSON field as review."""
+
+    fingerprint: str
+    name: str
 
 
 def _parts(value: str) -> list[str]:
@@ -65,6 +75,12 @@ def select_face(card: dict, lines: list[str]) -> tuple[dict, set[int]] | None:
         return None
     source = card_input(card)
     names = _parts(source['name'])
+    review = card.get('_reviewed_back')
+    if isinstance(review, ReviewedBack):
+        # This label affects selection only. The original source still owns the fingerprint.
+        if len(names) != 1 or review.fingerprint != fingerprint(source) or '//' in review.name or '|' in review.name:
+            return None
+        names.append(review.name)
     types = _parts(source['type_line'] or '')
     if len(names) < 2 or len(names) != len(types) or not all(names) or not all(types):
         return None

@@ -10,7 +10,7 @@ from typing import Literal
 
 # The declaration may be valid even when a single edge cannot represent the joint check.
 # Retain the diagnostic and avoid asking the author to discard that restriction.
-GRAPH_LIMITATIONS = frozenset({'joint-assignment-required', 'joint-result-unsupported'})
+GRAPH_LIMITATIONS = frozenset({'joint-assignment-required', 'joint-result-unsupported', 'copy-template-unsupported'})
 
 
 class AuthorOmission(ValueError):

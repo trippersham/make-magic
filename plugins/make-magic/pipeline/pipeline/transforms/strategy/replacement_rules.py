@@ -392,7 +392,9 @@ def copied_event(creation: Ability, ordinal: int) -> Ability:
 
 
 def copied_source(edge: Ability) -> int | AbilityKey | None:
-    """Only the validated local self-copy path can issue a placeholder creation."""
+    """Resolve the original holder of a shared Myriad rule or a verified self-copy."""
+    if edge.keyword_rule == 'myriad' and edge.output and edge.output.event == 'token-created':
+        return edge.holder if edge.holder is not None else edge.position
     result = edge.printed_result
     if (
         isinstance(result, ev.TokenResult)
@@ -539,14 +541,15 @@ def _temporary_prevention(
     # that exact redundant constraint when checking the printed command.
     # The compiled selector retains it and checks it against the hit.
     if port.subject == 'player':
-        player = Guard(slot='recipient', condition='event.kind == "player"')
-        port = port.model_copy(update={'guards': [g for g in port.guards if g != player]})
+        from pipeline.transforms.strategy.ability_resolution import _player_recipient
+
+        port = port.model_copy(update={'guards': [g for g in port.guards if not _player_recipient(g)]})
     # A combat restriction may be the Event itself or a predicate on damage.
     # Normalize only for corroboration. The original selector remains executable.
     if (
         port.event == 'damage-dealt'
-        and port.guards == [Guard(condition='event.combat')]
-        and port.guards[0].requirements['combat'] is True
+        and len(port.guards) == 1
+        and port.guards[0].same_constraints(Guard(condition='event.combat'))
     ):
         port = port.model_copy(update={'event': 'combat-damage-dealt', 'guards': []})
     if (port.subject, port.actor) not in (('player', 'you'), ('any', 'either')) or port != Endpoint(
@@ -1040,8 +1043,11 @@ def _card_witness(observation: Observation) -> bool | None:
 
 def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
+    from pipeline.transforms.strategy import aftermath_rules
     from pipeline.transforms.strategy.named_counters import placement_alias
 
+    if aftermath_rules.replaces(producer):
+        return None, pending
     port = producer.output
     if port and port.event != pending.event:
         port = placement_alias(producer)
@@ -1078,6 +1084,8 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
         None if producer.unresolved_actor else True,
     ]
+    if graph._cards[producer.position].get('aftermath'):
+        checks.append(aftermath_rules.target_evidence(graph, producer, pending))
     if port.event == 'spell-cast' and pending.cast_payment is not None:
         from pipeline.transforms.strategy.event_evidence import CastPaymentTotal
 
@@ -1170,7 +1178,9 @@ def matches_pending(modifier: Ability, producer: Ability | None, occurrence: Obs
     need = modifier.replacement.pending
     if need and need.event != occurrence.event:
         alias = placement_alias(producer)
-        if alias and {alias.event, producer.output.event} == {need.event, occurrence.event}:
+        if (alias and {alias.event, producer.output.event} == {need.event, occurrence.event}) or (
+            need.event == 'card-exiled' and producer.exile_port and occurrence.event == producer.output.event
+        ):
             occurrence = replace(occurrence, event=need.event)
     match = match_modifier(modifier, occurrence, player=producer.output.subject == 'player', producer=producer.output)
     # Only resolve_damage receives the cast, source choice and remaining allowance.
@@ -1217,12 +1227,12 @@ def payment_permission(
     components = {p.key: p for p in graph.payment_components if p.payment_id == effect.payment_id}
     supplied: dict[AbilityKey, list[Observation]] = {key: [] for key in components}
     tapped: set[str] = set()
-    cast_id = occurrence.facts.get('cast_id')
+    identities = {name: occurrence.facts.get(name) for name in ('cast_id', 'caster')}
     for proposal in proposals:
         key = proposal.producer_key
         if key is None or key not in components:
             return False, ()
-        if components[key].keyword_rule == 'bargain':
+        if components[key].keyword_rule == 'bargain' or _improvise_tap(components[key]):
             from pipeline.transforms.strategy import bargain_rules
 
             if not bargain_rules.matches_cast(occurrence, proposal):
@@ -1230,11 +1240,13 @@ def payment_permission(
         if _improvise_tap(components[key]):
             # A possibility query need not name a particular cast. When
             # supplied, all occurrence identities must agree.
-            identity = proposal.facts.get('cast_id')
-            if identity is not None:
-                if cast_id is not None and identity != cast_id:
-                    return False, ()
-                cast_id = identity
+            for field, expected in identities.items():
+                receipt = proposal.cast_payment
+                identity = getattr(receipt, field) if receipt else proposal.facts.get(field)
+                if identity is not None:
+                    if expected is not None and identity != expected:
+                        return False, ()
+                    identities[field] = identity
             obj = proposal.facts.get('object')
             if isinstance(obj, str) and obj.strip():
                 if obj in tapped:
@@ -1373,6 +1385,10 @@ def apply_pending(producer: Ability | None, pending: Observation, modifiers: Seq
 
 def _applied_move(graph: CompiledGraph, outcome: ReplacementOutcome) -> str | None:
     """Only an applied substitution can change which move a listener sees."""
+    from pipeline.transforms.strategy import aftermath_rules
+
+    if outcome.producer and outcome.producer.key in outcome.applied and aftermath_rules.replaces(outcome.producer):
+        return 'card-exiled'
     for modifier in graph.modifiers:
         if modifier.key in outcome.applied:
             change = _disposition(modifier)

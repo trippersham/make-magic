@@ -99,7 +99,7 @@ def test_intervening_if_is_checked_at_both_boundaries():
     source = card('Clock', 'Artifact', f'At the beginning of your end step, {LOSSES}, draw a card.')
     guard = {'kind': 'players-lost', 'condition': 'event.players_lost >= 3', 'clause': LOSSES}
     ability = dict(TRIGGER, triggers=[{'step': 'end-step', 'player': 'you'}], conditions=[LOSSES], effects=[DRAW])
-    for required in ([], [dict(guard, condition='event.players_lost >= 2')], [guard]):
+    for required in ([], [dict(guard, clause='if two or more players have lost the game')], [guard]):
         graph = deck((source, packet(dict(ability, requires=required))))
         if required != [guard]:
             assert graph.gaps and not graph.select(Selector(0, 'draw-a-card'))
@@ -116,9 +116,37 @@ def test_intervening_if_is_checked_at_both_boundaries():
             assert check.at_trigger is trigger and check.possible is result
 
 
-def test_unspent_pool_is_shared_across_grants_and_belongs_to_the_controller():
+@pytest.mark.parametrize('number', ['0', 'unknown'])
+def test_missing_printed_count_cannot_supply_a_window(number):
+    clause = f'if {number} or more players have lost the game'
+    source = card('Clock', 'Artifact', f'At the beginning of your end step, {clause}, draw a card.')
+    guard = {'kind': 'players-lost', 'condition': 'event.players_lost > 1', 'clause': clause}
+    ability = dict(TRIGGER, triggers=[{'step': 'end-step', 'player': 'you'}], requires=[guard], effects=[DRAW])
+    graph = deck((source, packet(ability)))
+    assert graph.gaps and not graph.select(Selector(0, 'draw-a-card'))
+
+
+def test_offline_migration_still_supplies_a_missing_intervening_condition():
+    from pipeline.transforms.strategy.ability_migration import migrate_restrictions
+
+    text = f'At the beginning of your end step, {LOSSES}, draw a card.'
+    action = dict(TRIGGER, triggers=[{'step': 'end-step', 'player': 'you'}], conditions=[LOSSES], effects=[DRAW])
+    original = packet(action)
+    migrated = migrate_restrictions(original, [text])
+    assert not original.abilities[0].restrictions
+    graph = deck((card('Clock', 'Artifact', text), migrated))
+    (draw,) = graph.select(Selector(0, 'draw-a-card'))
+    for count, expected in [(2, False), (3, True), (None, None)]:
+        evidence = facts(draw, lost_at_trigger=count, lost_at_resolution=3)
+        assert graph.check_restrictions(draw, evidence).possible is expected
+    with pytest.raises(ValueError, match='authored restriction'):
+        migrate_restrictions(migrated, [text])
+
+
+@pytest.mark.parametrize('condition', ['event.unspent_mana >= 4', '4 <= event.unspent_mana'])
+def test_unspent_pool_is_shared_across_grants_and_belongs_to_the_controller(condition):
     source = card('Flier', 'Creature', f'Flier has flying and vigilance {MANA}.')
-    rule = {'kind': 'unspent-mana', 'condition': 'event.unspent_mana >= 4', 'clause': MANA}
+    rule = {'kind': 'unspent-mana', 'condition': condition, 'clause': MANA}
     grants = [
         dict(HASTE, subject=ref('self'), granted_keyword=k, until='while-source-applies', conditions=[MANA])
         for k in ('flying', 'vigilance')
@@ -140,12 +168,13 @@ def test_unspent_pool_is_shared_across_grants_and_belongs_to_the_controller():
     assert not deck((source, packet(ability))).select(Selector(0, 'ability-granted'))
 
 
-def test_counter_band_and_use_limit_qualify_both_cast_and_payment():
+@pytest.mark.parametrize('condition', ['event.charge_counters >= 5', 'event.charge_counters > 4'])
+def test_counter_band_and_use_limit_qualify_both_cast_and_payment(condition):
     from pipeline.transforms.strategy.ability_restrictions import TurnUses
 
     text = 'Station\n2+ | Flying\n5+ | Vigilance\n' + TEXT
     source = card('Vessel', 'Artifact — Spacecraft', text)
-    guard = {'kind': 'charge-counters', 'condition': 'event.charge_counters >= 5', 'clause': '5+'}
+    guard = {'kind': 'charge-counters', 'condition': condition, 'clause': '5+'}
 
     def build(*guards):
         ability = dict(
@@ -168,6 +197,7 @@ def test_counter_band_and_use_limit_qualify_both_cast_and_payment():
             ({'turn_player': 'q'}, False),
             ({'uses': None}, None),
             ({'uses': replace(use, count=1)}, False),
+            ({'uses': replace(use, source=cast.source_id._replace(occurrence=True))}, False),
             ({'uses': replace(use, turn='turn-b')}, False),
             ({'uses': replace(use, source=cast.source_id._replace(line=3))}, False),
         ]:

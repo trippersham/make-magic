@@ -665,6 +665,14 @@ def evaluate_participants(
             )
             for o in slot.options
         )
+        # CR 601.2a precedes target choice. Another copy at the same deck position is legal.
+        if (
+            slot.targeting
+            and member.zone == 'graveyard'
+            and isinstance(edge.declaration, ac.SpellAbility)
+            and member.identity in (edge.object_id, stack_identity)
+        ):
+            return False
         if slot.targeting and (distinct := stack_target(stack_identity, member)) is not True:
             return _all((allowed, distinct))
         if isinstance(slot.eligible, p.Player):

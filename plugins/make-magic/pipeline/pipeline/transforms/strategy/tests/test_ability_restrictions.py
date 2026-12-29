@@ -72,7 +72,7 @@ def test_sorcery_condition_must_prove_the_entire_window_for_payment_and_draw():
         assert graph.check_restrictions(edge, facts(edge, empty_stack=True)).possible is None
 
 
-def test_intervening_condition_cannot_be_weakened_or_switched_to_another_supplier():
+def test_intervening_condition_cannot_read_another_supplier():
     source = card('Clock', 'Artifact', f'At the beginning of your end step, {LOSSES}, draw a card.')
     ability = dict(TRIGGER, triggers=[{'step': 'end-step', 'player': 'you'}], conditions=[LOSSES], effects=[DRAW])
 
@@ -83,12 +83,16 @@ def test_intervening_condition_cannot_be_weakened_or_switched_to_another_supplie
     printed = 'event.players_lost >= 3'
     for condition in (
         'event.charge_counters >= 3',
-        'event.players_lost > 3',
+        'event.unspent_mana > 3',
         printed + ' || event.cast',
         f'({printed} && event.cast) || ({printed} && !event.cast)',
     ):
         graph = build(condition)
         assert graph.gaps and not graph.select(Selector(0, 'draw-a-card'))
+    narrowed = build('event.players_lost > 3')
+    (late,) = narrowed.select(Selector(0, 'draw-a-card'))
+    boundary = facts(late, lost_at_trigger=3, lost_at_resolution=3)
+    assert narrowed.check_restrictions(late, boundary).possible is False
     graph = build(printed)
     (edge,) = graph.select(Selector(0, 'draw-a-card'))
     for first, second, expected in ((None, 2, False), (3, None, None), (3, 3, True)):

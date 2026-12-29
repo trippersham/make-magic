@@ -55,6 +55,8 @@ class Cast(Proposal):
             checks.append(compare_values('eq', compile_fragment(PERMANENT)(face), self.permanent_spell))
         if self.mana_value is not None:
             checks.append(compare_values('eq', _characteristic('mana_value', face.get('cmc')), self.mana_value))
+        if face.get('aftermath'):
+            checks.append(compare_values('eq', self.origin, 'graveyard'))
         if len(face.get('split_costs', ())) > 1:
             # Both the ordinary and alternative routes require Fuse from hand.
             from pipeline.transforms.strategy.fuse_rules import _hand
@@ -277,6 +279,15 @@ def resolve(
     origins = [ordinary]
     windows = [timing]
     required = [_requirements(graph, [action], decisions, bans)]
+    if isinstance(action, Cast):
+        from pipeline.transforms.strategy import aftermath_rules
+
+        pos = subject_position
+        if pos is None and action.subject.isdecimal() and len(action.subject) <= len(str(len(graph._cards))):
+            pos = int(action.subject)
+        if pos is not None and pos < len(graph._cards) and graph._cards[pos].get('aftermath'):
+            required.extend((action.matches_face(graph._cards[pos]), action.priority))
+            origins.append(aftermath_rules.permission(action))
     for d in decisions:
         if d.action is not action:
             raise ValueError('Regulation addresses a different proposed action')

@@ -38,7 +38,7 @@ from pipeline.transforms.strategy.ability_participants import (
     TrueFlag,
     Zone,
 )
-from pipeline.transforms.strategy.cel_program import Condition
+from pipeline.transforms.strategy.cel_program import Condition, compile_scoped, evaluate_scoped
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.mana_rules import Symbol
 from pipeline.transforms.strategy.provision_regulation import ActivationLimit
@@ -409,7 +409,44 @@ class DurationRestriction(Closed):
     until: Literal['end-of-turn', 'while-source-on-battlefield'] = Field(description='When the result expires.')
 
 
-type Restriction = ActionRestriction | DurationRestriction | ActivationLimit
+class PresenceFacts(Closed):
+    """The location of the bound source at one check window."""
+
+    source_zone: Literal['hand', 'library', 'graveyard', 'battlefield', 'stack', 'exile', 'command']
+
+
+class SourcePresence(Closed):
+    """An intervening source condition applies at trigger and resolution (CR 603.4)."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'kind': 'source-presence',
+                    'clause': 'if this permanent is on the battlefield',
+                    'condition': 'source_zone == "battlefield"',
+                }
+            ]
+        }
+    )
+    kind: Literal['source-presence'] = Field(
+        description='Use on the triggered ability, once for all dependent results.'
+    )
+    clause: Text = Field(description='Quote the complete intervening source-zone clause.')
+    condition: Text = Field(
+        description='CEL on source_zone only, e.g. source_zone in ["command", "battlefield"]. Recheck the same source.'
+    )
+
+    @model_validator(mode='after')
+    def bound_source(self) -> Self:
+        compile_scoped(self.condition, PresenceFacts)
+        return self
+
+    def matches(self, zone: str | None) -> bool | None:
+        return evaluate_scoped(self.condition, PresenceFacts, {} if zone is None else {'source_zone': zone})
+
+
+type Restriction = ActionRestriction | DurationRestriction | ActivationLimit | SourcePresence
 
 
 class Evidence(Closed):
@@ -1051,6 +1088,9 @@ class PendingReplacement(Closed):
     including the recipient's controller. Put restrictions on the damage
     dealer in a source guard. For noncombat include `!event.combat` on the
     occurrence. Use subject other to exclude the holder.
+    For prevent-next, name one unrestricted, non-targeted source slot
+    with exact count one. When exile replaces a move, use substitute.
+    Keep the original subject and leave the exile result unconditional.
     """
 
     kind: Literal['pending'] = Field(description='Modify one eligible occurrence supplied by another operation.')
@@ -1063,6 +1103,24 @@ class PendingReplacement(Closed):
             {'kind': 'multiply', 'factor': 2},
             {'kind': 'prohibit'},
             {'kind': 'prevent', 'amount': None, 'result': None},
+            {'kind': 'prevent-next', 'chosen': {'from': 'chosen', 'role': None, 'via': None}, 'duration': 'this-turn'},
+            {
+                'kind': 'substitute',
+                'result': {
+                    'event': 'card-exiled',
+                    'conditions': [],
+                    'requires': [],
+                    'line': None,
+                    'result_id': None,
+                    'mode': None,
+                    'payment': None,
+                    'guards': [],
+                    'after': [],
+                    'check': [],
+                    'optional': False,
+                    'subject': {'from': 'trigger', 'role': 'subject', 'via': None},
+                },
+            },
             {'kind': 'as-wither'},
         ],
     )

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.ability_proof import is_holder_placement
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, compile_fragment
@@ -179,14 +179,7 @@ def check_grant(effect: InheritedGrantEffect, text: str, card: dict | None) -> N
     if (
         not isinstance(label, str)
         or not label
-        or need.endpoint
-        != Endpoint(
-            event='counter-placed',
-            subject='self',
-            actor='either',
-            fragment='',
-            guards=[Guard.equals('counter_kind', label)],
-        )
+        or not is_holder_placement(need.endpoint, label)
         or len(links) != 1
         or clause != f'{recipient} you control with {label} counters on them'
         or text.removesuffix('.') != f'{clause} have all activated abilities of {links[0]}'

@@ -22,10 +22,12 @@ The rules for the created object or the printed card supply its abilities.
 
 ### Preserve the mechanic through expansion
 
-Keep the keyword, family, variant and citation on the declaring face and
-ability even after shared rules express every consequence using ordinary
-Events. Preserve the granting ability when another object gains the
-keyword. This lets a consumer distinguish a printed ability, a grant, a
+Keep the exact keyword identifier, variant details and citation on the
+declaring face and ability even after shared rules express every
+consequence using ordinary Events. Group identifiers with CEL membership
+on the specific activation. Do not add a separate keyword taxonomy.
+Preserve the granting ability when another object gains the keyword.
+This lets a consumer distinguish a printed ability, a grant, a
 reference to the mechanic and an actual use. A catalog tag can help find
 a card. It cannot identify which of its abilities was activated.
 

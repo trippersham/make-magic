@@ -285,7 +285,7 @@ def selection_slots(
                 ),
             )
             continue
-        if option.kind == 'player' and option.fields['guards']:
+        if option.kind == 'player' and (guards := option.fields['guards']):
             # A referenced destination belongs to this trigger alone. A player
             # selection has no card snapshot on which to run a generic filter.
             trigger = scope.names.get('trigger', [])
@@ -296,7 +296,8 @@ def selection_slots(
                 and len(options) == 1
                 and len(trigger) == 1
                 and trigger[0].event in ('creature-attacks', 'player-is-attacked')
-                and option.fields['guards'] == [attack_destination_guard()]
+                and len(guards) == 1
+                and guards[0].same_constraints(attack_destination_guard())
             ):
                 raise RuleViolation(
                     'Unsupported player selection guards',

@@ -526,6 +526,10 @@ class _Graph(Routes):
             from pipeline.transforms.strategy.damage_rules import prevention_creator
 
             return prevention_creator(self.edges, line, ref.origin, entry)
+        from pipeline.transforms.strategy.entrant_copy import exile_creator
+
+        if creator := exile_creator(a, self.edges):
+            return creator
         candidates = [
             b.branch
             for b in self.edges
@@ -806,6 +810,10 @@ class _Graph(Routes):
                 edge = replace(edge, granted_by=grant.key, after=(*edge.after, grant.branch))
             if origin.creator:
                 grant = next((e for e in self.edges if e.branch == origin.creator), None)
+                if grant and edge.kind == 'delayed' and edge.output and edge.output.event == 'card-exiled':
+                    from pipeline.transforms.strategy.entrant_copy import bind_exile
+
+                    edge = bind_exile(edge, grant)
                 if grant and edge.trigger and edge.trigger.event == 'damage-prevented':
                     edge = replace(edge, prevention_from=grant.occurrence)
                 if grant and edge.kind == 'delayed' and edge.trigger and edge.trigger.event == 'upkeep-begins':

@@ -108,6 +108,15 @@ lookups, comprehensions and presence tests. The runtime receives validated
 values as data. It can decide a disjunction with one true operand even if
 another is missing. Only the CEL runtime decides a condition.
 
+Expose only fields appropriate to the condition. A candidate filter has
+no access to play history or probabilities. Scope a pair condition to
+two named Participants on one action and mode. For overlap of permanent
+types, generate a bounded CEL disjunction from the reviewed type domain.
+Each term checks membership of the same type in both supplied lists.
+A missing list supplies no evidence of an empty set. Keep the two
+identities through selection and each dependent outcome. This design
+requires list suppliers for both Participants.
+
 Some graph operations need independent proof of a relationship. A listener
 requiring the same source must exclude unrelated sources on every successful
 arm. Finding the field name somewhere in a condition proves too little.

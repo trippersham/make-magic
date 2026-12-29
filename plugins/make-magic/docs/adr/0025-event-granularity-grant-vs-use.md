@@ -252,10 +252,11 @@ card must qualify independently. A display label must preserve the same
 witness and count it once. Introduce a reusable name only when consumers
 would otherwise duplicate the definition.
 
-Apply this test to Ninjutsu Activated. A listener for the family must
-recognize commander ninjutsu while preserving the variant for narrower
-queries. This requires the [keyword evidence](0029-shared-mechanics.md)
-and its expansion. The existing keyword operand alone cannot supply them.
+Define Ninjutsu Activated on `ability-activated` with the CEL condition
+`event.keyword in ["ninjutsu", "commander-ninjutsu"]`. Use equality for
+one exact variant. Both queries keep the same activation identity.
+Each [keyword definition](0029-shared-mechanics.md) must supply its own
+activation before the query can find it. A filter alone supplies neither.
 
 ## Related
 

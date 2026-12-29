@@ -154,6 +154,19 @@ class ActionValues:
     def identity_field(self) -> str:
         return 'activation_id' if isinstance(self.edge.declaration, ac.ActivatedAbility) else 'cast_id'
 
+    def matches_actor(self, context: PredicateContext) -> bool:
+        """A named caster can coexist with a relative searcher. Neither supplies the other's identity."""
+        actor = context.facts.get('actor')
+        if self.identity_field == 'cast_id' and context.event == 'search-library':
+            return self.search_actor(actor, context.facts.get('caster'))
+        return actor == self.actor
+
+    def search_actor(self, actor: object, caster: object) -> bool:
+        """Check the same evidence at selection and when consuming the found role."""
+        if self.actor in ('you', 'opponent'):
+            return actor == self.actor and caster in (None, self.actor)
+        return self.actor != 'player' and caster == self.actor and actor in ('you', self.actor)
+
     def owns(self, graph: CompiledGraph, edge: Ability) -> bool:
         """Only sibling results on the same admitted route can share this occurrence."""
         owner = self.edge
@@ -255,6 +268,11 @@ def bind_selection(
                 or receipt.search.action_id != edge.action_id
                 or receipt.search.source_id != edge.source_id
                 or receipt.evidence is not evidence
+                or (
+                    isinstance(evidence, ActionValues)
+                    and evidence.identity_field == 'cast_id'
+                    and not evidence.search_actor(actor, facts.get('caster'))
+                )
                 or (identity, actor, member, snapshot)
                 != (receipt.identity, receipt.actor, receipt.member, receipt.snapshot)
             ):

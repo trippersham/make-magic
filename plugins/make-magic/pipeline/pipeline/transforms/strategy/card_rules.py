@@ -177,6 +177,11 @@ class Endpoint(_Record):
         if self.granted_keyword == 'fabricate' and self.grant_amount is None:
             raise ValueError('A Fabricate grant needs its printed amount')
         if self.subject == 'created':
+            if self.token_type is None and self.event == 'token-created':
+                from pipeline.transforms.strategy.entrant_copy import EntrantCopy
+
+                if isinstance(self, EntrantCopy):
+                    return self
             if not self.token_type or self.token is False or '//' in self.token_type:
                 raise ValueError('A created token needs its own effective type line')
         elif any(v is not None for v in (self.token_type, self.token_power, self.token_toughness, self.token_colors)):
@@ -589,6 +594,12 @@ def _check_direction(edge: Branch | Ability) -> None:
         and edge.output.subject in ('deck', 'self')
         and edge.output.token
         and not (edge.output.subject == 'deck' and edge.output.event in ('permanent-sacrificed', 'ability-granted'))
+        and not (
+            edge.kind == 'delayed'
+            and edge.output.event == 'card-exiled'
+            and edge.from_results
+            and getattr(edge, 'created_by', None)
+        )
     ):
         raise ValueError('A printed card cannot supply a token')
     if edge.output and edge.output.subject in ('any', 'other'):

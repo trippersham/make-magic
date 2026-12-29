@@ -72,7 +72,7 @@ class CopyTargets(p.Closed):
 
 
 class ReturnOriginal(p.Closed):
-    """After a spell copy, return the original stack object to its owner's hand."""
+    """After attempting to copy a spell, return the original stack object to its owner's hand."""
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -90,7 +90,10 @@ class ReturnOriginal(p.Closed):
     kind: Literal['return-original']
     clause: p.Text
     original: p.DirectRole[Literal['original']] = Field(
-        description='Name the original role of spell-copied. Use that same result with role action in after.'
+        description=(
+            'Name the original role of the earlier spell-copied result. Leave after empty for ordinary sequence. '
+            'Require that result with role action in after only if returning depends on successful copying.'
+        )
     )
     destination: Literal['hand']
     recipient: Literal['owner']
@@ -207,10 +210,12 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             or not isinstance(owner, ev.ProvisionResult)
             or owner.provision != rule
             or owner.mode != copied.mode
-            or len(owner.after) != 1
-            or owner.after[0].origin != port.origin
-            or owner.after[0].role != 'action'
         ):
+            raise ValueError('Inherited choices and return require the selected spell copy action')
+        if isinstance(rule, ReturnOriginal) and not owner.after:
+            if owner.payment != copied.payment:
+                raise ValueError('An independent return requires the same payment scope as the copy attempt')
+        elif len(owner.after) != 1 or owner.after[0].origin != port.origin or owner.after[0].role != 'action':
             raise ValueError('Inherited choices and return require the selected spell copy action')
     else:
         if not isinstance(ability, ac.SpellAbility):
@@ -605,6 +610,51 @@ class SelectedCopy:
     card_in_hand: bool | None
 
 
+def _legal_original(
+    graph: CompiledGraph,
+    copied: Edge,
+    slot: str,
+    spell: Edge,
+    selected: Member,
+    original: Member,
+    actor: str | None,
+    stack_identity: str | None,
+    context: PredicateContext | None,
+) -> bool | None:
+    """Recheck the selected occurrence before either instruction (CR 608.2b)."""
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.typed_guards import PredicateContext
+
+    initial = graph.participants(
+        copied, {slot: (selected,)}, actor=actor, context=context, stack_identity=stack_identity
+    )
+    checks = [
+        initial.possible,
+        compare_values('eq', original.position, spell.position),
+        compare_values('eq', selected.position, spell.position),
+        compare_values('eq', _identity(original.identity), _identity(selected.identity)),
+        True if actor else None,
+    ]
+    if _identity(selected.owner) and _identity(original.owner):
+        checks.append(selected.owner == original.owner)
+    snapshot = original.resolution
+    if snapshot is None and context and context.resolution and original.identity:
+        snapshot = context.resolution.get(original.identity)
+    if original.identity and snapshot is not None:
+        # Do not fill gaps in a current snapshot from the printed card.
+        context = context or PredicateContext({}, {})
+        context = replace(context, objects={**context.objects, original.identity: snapshot})
+        original = replace(original, position=None)
+    if original is not selected:
+        current = graph.participants(
+            copied, {slot: (original,)}, actor=actor, context=context, stack_identity=stack_identity
+        )
+        checks.append(current.possible)
+    return conjunction(checks)
+
+
 def selected_copy(
     graph: CompiledGraph,
     copied: Edge,
@@ -615,6 +665,7 @@ def selected_copy(
     stack_identity: str | None,
     copy_identity: str | None,
     old: Targets,
+    selected: Member | None = None,
     new: Targets | None = None,
     division: Division | None = None,
     new_division: Division | None = None,
@@ -623,6 +674,11 @@ def selected_copy(
     context: PredicateContext | None = None,
 ) -> SelectedCopy:
     """Bind one selected spell to its actual action. No new cast or payment.
+
+    Supply the original at resolution and, if different, its earlier selection.
+    A copyable=False fact on that occurrence prevents only copying (CR 609.3).
+    Without that field this tests the ordinary copy proposal. Explicit unknown
+    evidence or a missing copy identity cannot establish a failed attempt.
 
     The controller of the copying effect owns the new spell. The selected
     spell retains its own owner. Missing owner evidence affects only the
@@ -646,38 +702,61 @@ def selected_copy(
         or not isinstance(spell.declaration, ac.SpellAbility)
     ):
         raise ValueError('Expected an admitted copy and the selected spell action in this graph')
-    selection = graph.participants(
-        copied, {result.original.origin: (original,)}, actor=actor, context=context, stack_identity=stack_identity
-    )
     controller = _identity(actor)
     identity = _identity(copy_identity)
-    possible = conjunction(
-        (
-            selection.possible,
-            compare_values('eq', original.position, spell.position),
-            compare_values('ne', identity, _identity(original.identity)),
-            compare_values('ne', identity, _identity(stack_identity)),
-            True if controller else None,
-        )
+    legal = _legal_original(
+        graph,
+        copied,
+        result.original.origin,
+        spell,
+        selected or original,
+        original,
+        controller,
+        stack_identity,
+        context,
     )
-    if possible is not True:
+    copyable = original.facts.get('copyable', True)
+    # Only a known prohibition permits omitting the proposed copy occurrence.
+    if copy_identity is not None or copyable is not False:
+        legal = conjunction(
+            (
+                legal,
+                compare_values('ne', identity, _identity(original.identity)),
+                compare_values('ne', identity, _identity(stack_identity)),
+            )
+        )
+    possible = conjunction((legal, copyable if isinstance(copyable, bool) else None))
+    if legal is not True or not isinstance(copyable, bool):
         return SelectedCopy(possible, copied, spell, None, possible, None, None, None, None, None)
-    duplicate = Member(identity, 'spell', spell.position, controller, controller, 'stack')
+
     choice = None
     move = None
     for bound in graph.provisions:
         if (
             bound.declaration is not copied.declaration
             or bound.position != copied.position
-            or bound.edge.after != (copied.branch,)
             or bound.edge.source_id != copied.source_id
             or bound.edge.route_index != copied.route_index
         ):
             continue
-        if isinstance(bound.rule, CopyTargets) and bound.rule.targets == 'inherited':
+        # An ordinary sequence still names this attempt, even without a success receipt.
+        if isinstance(bound.rule, ReturnOriginal) and bound.rule.original.origin == result.result_id:
+            if not bound.edge.after or (possible is True and bound.edge.after == (copied.branch,)):
+                move = _bound(bound, graph, ReturnOriginal)
+        elif (
+            isinstance(bound.rule, CopyTargets)
+            and bound.rule.targets == 'inherited'
+            and bound.edge.after == (copied.branch,)
+        ):
             choice = _bound(bound, graph, CopyTargets)
-        if isinstance(bound.rule, ReturnOriginal):
-            move = _bound(bound, graph, ReturnOriginal)
+
+    returned = original.identity if move else None
+    owner = _identity(original.owner) if move else None
+    card = original_is_card if move else None
+    if possible is not True:
+        return SelectedCopy(possible, copied, spell, None, possible, None, None, returned, owner, card)
+
+    duplicate = Member(identity, 'spell', spell.position, controller, controller, 'stack')
     valid = check_retarget(
         graph,
         spell,
@@ -704,9 +783,9 @@ def selected_copy(
         valid,
         targets if valid is True else None,
         division if valid is True else None,
-        original.identity if move else None,
-        _identity(original.owner) if move else None,
-        original_is_card if move else None,
+        returned,
+        owner,
+        card,
     )
 
 

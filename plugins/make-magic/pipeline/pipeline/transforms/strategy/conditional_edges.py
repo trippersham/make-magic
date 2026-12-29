@@ -442,10 +442,15 @@ def _face_down_card(event: str) -> dict:
 
 def _occurrence(path: Path, subject: dict) -> dict:
     """Facts explicitly supplied by the instruction, never an assumed board state."""
-    if path.source.tapped is not None and (path.producer.subject == 'created' or path.producer.is_battlefield_entry):
-        return {'tapped': path.source.tapped}
     if path.producer.subject == 'created':
-        return {}
+        from pipeline.transforms.strategy.battle_cry import entry_facts
+
+        return entry_facts(path.source)
+    if path.source.tapped is not None and path.producer.is_battlefield_entry:
+        return {'tapped': path.source.tapped}
+    if path.source.keyword_rule == 'battle-cry' and path.producer.event == 'power-toughness-changed':
+        # The conditional route retains this requirement. Only a supplied resolution proves a recipient.
+        return {'attacking': True}
     if path.event in ('mana-produced', 'ability-activated'):
         source = path.source
         return {
@@ -554,7 +559,11 @@ def _qualifies(
         if member.resolution is not None:
             subject = member.resolution
             path = replace(path, resolution={key: subject})
-    base = event_accepts(out.event, subject, path.event, token=token)
+    # A graveyard target is a card of any eligible type, outside battlefield protection rules.
+    if out.event == 'became-target' and out.origin == 'graveyard':
+        base = not token
+    else:
+        base = event_accepts(out.event, subject, path.event, token=token)
     if base is False:
         return False
     if (
@@ -638,8 +647,9 @@ def _qualifies(
             facts.update(counter_kind=path.source.counter_kind, amount=path.source.quantity, object_controller=actor)
         elif path.source.declaration and (out.event == 'counter-placed' or out.event in PLAYER_COUNTERS):
             facts['counter_kind'] = path.source.counter_kind
-        if 'tapped' in occurrence:
-            facts['tapped'] = occurrence['tapped']
+        for key_fact in ('tapped', 'attacking', 'declared'):
+            if key_fact in occurrence:
+                facts[key_fact] = occurrence[key_fact]
         if linked:
             # One permanent can deal damage to itself, but cannot have two
             # different controllers at that instant (CR 110.2).
@@ -725,6 +735,13 @@ def _qualifies(
                 },
                 {**objects, participant: ability.subject(cards, holders)},
             )
+            if port.subject == 'created':
+                from pipeline.transforms.strategy.battle_cry import entry_facts
+
+                # Creation precedes this selection. Only its own facts can witness its guards.
+                context.facts.pop('attacking', None)
+                context.facts.pop('declared', None)
+                context.facts.update(entry_facts(ability))
             eligible = context.check(port, holder=listener, producer=True)
             # A definition is not a creation witness. Use the maker's own
             # assignment, never the target or controller of this later action.
@@ -1205,6 +1222,7 @@ class CompiledGraph:
     _observed: Observation | None = field(repr=False)
     _opposing: frozenset[int] = field(repr=False)
     _outside_stack: Mapping[int, dict] = field(default_factory=dict, repr=False)
+    _withheld: frozenset[AbilityKey] = field(default=frozenset(), repr=False)
     _movements: Mapping[AbilityKey, tuple[bool | None, Member | None]] = field(default_factory=dict, repr=False)
 
     def card_at_rest(self, position: int) -> dict:
@@ -1289,7 +1307,7 @@ class CompiledGraph:
         return tuple((a, p) for a, p in self.supplies if a.line and p is not a.output)
 
     def select(self, query: Selector) -> tuple[Ability, ...]:
-        """Return all matching results, preserving alternate proofs."""
+        """Inspect declared results, including partial evidence. Only supplies can reach listeners."""
         return tuple(a for a in self.abilities if query.matches(a))
 
     def check_restrictions(self, edge: Ability, facts: RestrictionFacts) -> RestrictionCheck:
@@ -1454,6 +1472,8 @@ class CompiledGraph:
         """Check one graph occurrence and bind its original producer before any change."""
         if not any(producer is a for a in self.abilities):
             raise ValueError('Producer must belong to this graph')
+        if producer.key in self._withheld:
+            return None, pending
         if not producer.output or pending.completed:
             return False, pending
         obj = pending.facts.get('object')
@@ -1491,7 +1511,21 @@ class CompiledGraph:
             allowed = immediate_exile.bound_move(self, producer, pending)
             if allowed is not True:
                 return allowed, pending
+        if producer.output.token and producer.output.event in ('token-created', 'ability-granted', 'card-exiled'):
+            from pipeline.transforms.strategy.entrant_copy import bound_copy
+
+            allowed = bound_copy(self, producer, pending)
+            if allowed is not True:
+                return allowed, pending
         valid, occurrence = replacement_rules.bind_pending(self, producer, pending)
+        if producer.keyword_rule == 'battle-cry' and producer.output.event == 'power-toughness-changed':
+            from pipeline.transforms.strategy.battle_cry import bound_change
+
+            valid = conjunction((valid, bound_change(producer, pending)))
+        if producer.keyword_rule == 'myriad' and producer.output.event == 'card-exiled':
+            from pipeline.transforms.strategy.myriad_rules import bound_exile
+
+            valid = conjunction((valid, bound_exile(self, producer, pending)))
         if occurrence.event in ('damage-dealt', 'combat-damage-dealt'):
             from pipeline.transforms.strategy.damage_rules import qualify, selections
 
@@ -1612,6 +1646,7 @@ def compile_graph(
     citations = []
     causes: dict[AbilityKey, Ability] = {}
     missing: list[Gap] = []
+    withheld: list[Ability] = []
     missing_enchant = set()
     for pos, card in enumerate(cards):
         citations.append(Source(pos, card.get('oracle_id'), None, None))
@@ -1649,6 +1684,20 @@ def compile_graph(
                 from pipeline.transforms.strategy.fuse_rules import group_spell
 
                 primary_edges = group_spell(primary_edges)
+            if card.get('split_costs'):
+                from pipeline.transforms.strategy import aftermath_rules
+
+                # On a partial spell keep independently verified results for inspection.
+                # Without its full announcement they cannot supply a listener or holder.
+                incomplete = lines.intersection(unsupported)
+                withheld.extend(
+                    e for e in primary_edges if e.line in incomplete and (not e.ability_line or e.ability_line in lines)
+                )
+                primary_edges = [e for e in primary_edges if e.line not in unsupported]
+                card.pop('aftermath', None)
+                if any(e.line in lines and aftermath_rules.printed(e) for e in primary_edges):
+                    card['aftermath'] = True
+                    supplies = [(a, p) for a, p in supplies if a.position != pos or p.event != 'spell-cast']
             _extend_direct(primary_edges, lines, events | EXTRA_EVENTS, card, abilities, causes)
         else:
             extraction = record.extraction
@@ -1727,12 +1776,13 @@ def compile_graph(
     for pos, group in properties.items():
         cards[pos] = effective_characteristics(cards[pos], group)
 
-    from pipeline.transforms.strategy import ninjutsu
+    from pipeline.transforms.strategy import myriad_rules, ninjutsu
     from pipeline.transforms.strategy.direct_graph import rule_edges
 
     if direct:
         hand = [outside_stack.get(i, c) for i, c in enumerate(cards)]
         abilities.extend(ninjutsu.granted(abilities, hand, rule_edges))
+        abilities.extend(myriad_rules.granted(abilities, cards, rule_edges))
 
     from pipeline.transforms.strategy.death_copy import DeathCopy, copy_event
 
@@ -1784,6 +1834,9 @@ def compile_graph(
         # consequences only after binding the trigger (CR 702.21a).
         # A restricted counter also needs its particular targeting action.
         if ref.output and ref.keyword_rule != 'ward' and not ref.response:
+            if ref.keyword_rule == 'aftermath' and ref.output.origin == 'stack':
+                # The replacement needs a pending departure of an actual cast.
+                continue
             supplies.append((ref, ref.output))
             # Secondary ports describe the same action and retain its object and price.
             if direct and (alias := placement_alias(ref)):
@@ -1877,6 +1930,11 @@ def compile_graph(
             seen_auras.add(ref.object_id)
         supplies.extend((ref, port) for port in selections(ref))
 
+    if withheld:
+        # Retain token definitions, never the abilities or entries of an unproven holder.
+        _, definitions, _ = expand_tokens(withheld, cards, None, token_cards=token_cards)
+        derived.extend(definitions)
+
     # Derive once per distinct definition, with no otags inherited from the maker.
     catalog = assets or load_assets()
     definitions_with_attributes = tuple(
@@ -1895,10 +1953,11 @@ def compile_graph(
     movements.update((a.key, (None, None)) for a in abilities if immediate_exile.gated(a))
     return CompiledGraph(
         _movements=movements,
+        _withheld=frozenset(e.key for e in withheld),
         _outside_stack=outside_stack,
         sources=tuple(citations),
         gaps=tuple(missing),
-        abilities=tuple(abilities),
+        abilities=(*abilities, *withheld),
         _ordinary=tuple(supplies),
         _causes=causes,
         payments=tuple(a for a in abilities if causes.get(a.key, a).payment_component is not None),
@@ -1969,6 +2028,11 @@ def _joins(
             if result is True and source.from_results and matches and all(m.binds_input for m in matches if m.eligible):
                 bound = replace(bound, result_binds_input=True)
             if not preparing:
+                # Keep the path label stable. Eligibility uses the actual object name,
+                # including the name derived from its subtypes under CR 111.4.
+                participant = bound.participant
+                if participant and participant[0] == 'token' and (token := holders.get(participant[1])):
+                    bound = replace(bound, subject=token.name or token.type_line)
                 yield bound, subject, result, evidence
         if receipt:
             # Declaration order makes chains finite. Publish only after all
@@ -2496,7 +2560,10 @@ def _candidates(
             for event in relevant:
                 for target, need in consumers[event]:
                     path = Path(source, target, event, subject.get('name', ''), pos, out, need, support, linked=linked)
-                    if event == 'became-target':
+                    if event == 'became-target' and out.origin == 'graveyard':
+                        if pos != source.position and need.origin == 'graveyard':
+                            yield path, subject
+                    elif event == 'became-target':
                         # Printed holders are considered on our side. Other participants
                         # may have either controller, constrained by the same two guards.
                         if (source.kind == 'spell' or source.property_name == 'enchant') and (
@@ -2850,6 +2917,8 @@ def _participants(
             'permanent-leaves-battlefield',
             'damage-dealt',
         ) or (source.relation == 'same' and out.event in ('untap', 'became-tapped'))
+        if source.keyword_rule == 'battle-cry' and out.event == 'power-toughness-changed':
+            token_use = True
         # A named result may act on a token made on the same line. Check every
         # route against its receipt so an unrelated maker gets an explicit veto.
         named = bool(source.from_results) and out is source.output
