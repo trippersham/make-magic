@@ -169,32 +169,13 @@ def _dispatch(
 
 def report(root: Path, data: Sources, config: Protocol, *, arm: str, evidence: Path | None = None) -> dict:
     """Replay one author's sealed receipts in its matching installation. Never send a request."""
-    from tools.whole_card_admission import Admission, assess
+    from tools.whole_card_admission_slots import read_slots
 
-    baseline, candidate = verified_plan(root, data, config, evidence)
-    if {'baseline': baseline, 'candidate': candidate}.get(arm) != freeze(data):
-        raise ValueError('run admissions in the matching author installation')
-    ledger = Capture(root / 'capture.db')
-    history = ledger.reconcile(
-        schedule(data, baseline, candidate, config),
-        settings=(config.model, config.effort),
-        check_transport=False,
-    )
-    # Count both arms before grading either. A failed attempt also owns its session,
-    # even when a later retry in the same slot produced a valid delivery.
-    sessions = Counter(other_sessions(root, root))
-    sessions.update(reply.session for attempts in history.values() for reply in attempts if reply.session)
-    rows = []
-    for repeat in range(config.repeats):
-        name = f'{arm}-{repeat + 1}'
-        for key, source in data.items():
-            attempts = history.get((name, key), [])
-            reply = attempts[-1] if attempts else None
-            if any(sessions[attempt.session] > 1 for attempt in attempts):
-                disposition = Admission(status='invalid-transport')
-            else:
-                disposition = assess(source, reply, model=config.model, effort=config.effort, seen=set())
-            rows.append(dict(arm=name, key=key, attempts=len(attempts), **disposition.model_dump(mode='json')))
+    slots = read_slots(root, data, config, arm=arm, evidence=evidence)
+    rows = [
+        dict(arm=name, key=key, attempts=len(slot.history), **slot.admission.model_dump(mode='json'))
+        for (name, key), slot in slots.items()
+    ]
     return {'counts': dict(Counter(row['status'] for row in rows)), 'rows': rows}
 
 

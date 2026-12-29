@@ -12,6 +12,7 @@ from pipeline.transforms.strategy.tests.test_extraction_repair import draw, wire
 from pipeline.transforms.strategy.tests.test_wc_admission import OK
 from pipeline.transforms.strategy.tests.test_wc_capture import log
 from pipeline.transforms.strategy.tests.test_wc_cli import study_args
+from pipeline.transforms.strategy.tests.test_wc_judgment import register_study
 from tools import codex_receipt, whole_card_contract, whole_card_dispatch
 from tools.mechanical_capture import CaptureError
 from tools.whole_card import main
@@ -70,6 +71,10 @@ def test_losing_probe_evidence_cannot_release_a_colliding_session(monkeypatch, c
         assert invoke(*DRY)['calls'] == 0
         invoke('contract', '--wheel')
         assert invoke(*TRIAL)['retained']
+        with pytest.raises(ValueError, match='rubric'):
+            invoke(*LIVE)
+        assert len(replies) == 2
+        register_study(work, monkeypatch, invoke)
         with pytest.raises(CaptureError, match='Unverified'):
             invoke(*LIVE)
         assert not replies
@@ -99,3 +104,91 @@ def test_losing_probe_evidence_cannot_release_a_colliding_session(monkeypatch, c
                 assert not path.exists()
             saved.rename(path)
             assert invoke(*audit) == original
+
+
+def test_judgment_binds_both_repeats_per_arm_and_refuses_reused_evidence(tmp_path, monkeypatch, capsys):
+    from itertools import count
+
+    from pipeline.transforms.strategy.tests.test_wc_current import store
+
+    work, inputs, args = study_args(tmp_path, monkeypatch)
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    candidate = freeze(inputs)
+    stamp = candidate.model_dump(include={'contract', 'extraction', 'derivation'})
+    monkeypatch.setattr(whole_card_contract, 'check_contract', lambda *, wheel: dict(stamp, wheel=wheel))
+    for module in (codex_receipt, whole_card_dispatch):
+        monkeypatch.setattr(module, 'identify_cli', lambda: {'executable': 'offline', 'version': 'fixture'})
+    sessions = count(1)
+
+    def request(self, prompt, *, schema):
+        raw = OK.raw
+        session = next(sessions)
+        return Delivery(raw, log(prompt, body=raw).replace('000000000001', f'{session:012d}', 1), 0)
+
+    monkeypatch.setattr(CodexAuthor, 'request', request)
+
+    def invoke(*stage):
+        main([*args, *stage])
+        return json.loads(capsys.readouterr().out)
+
+    invoke(*DRY)
+    pin = register_study(work, monkeypatch, invoke)
+    invoke('contract', '--wheel')
+    invoke(*TRIAL)
+    assert invoke(*LIVE)['delivered'] == 12
+    opts = ['--cohort', 'development']
+    ledger = invoke('receipts', *opts)
+    assert len({digest for group in ledger.values() for digest in group.values()}) == 12
+
+    def review(layer, name):
+        observations = [
+            {
+                'id': f'fact-{key}.{line}',
+                'source': key,
+                'proof': f'{key}.{line}',
+                'status': 'missing' if name == 'candidate-2' and key == 'c' and line == 2 else 'compatible',
+                'detail': f'{key} synthetic probe for {line}',
+            }
+            for key in inputs
+            for line in (1, 2)
+        ]
+        return {
+            'receipts': ledger[name],
+            'reviewer': 'reviewer',
+            'extras_checked': list(inputs),
+            'observations': {
+                'version': 'observations-v1',
+                'layer': layer,
+                'delivered': list(inputs),
+                'extras': [],
+                'observations': observations,
+            },
+        }
+
+    packets = {
+        'version': 'judgments-v1',
+        'registration': pin,
+        **{layer: {name: review(layer, name) for name in ledger} for layer in ('extraction', 'graph')},
+    }
+
+    def submit():
+        verdict = store(work, 'judgments.json', packets)
+        monkeypatch.setenv('MAKE_MAGIC_JUDGMENTS_SHA256', verdict['sha256'])
+        return invoke('judge', *opts)
+
+    packets['graph']['candidate-2'] = packets['graph']['candidate-1']
+    with pytest.raises(ValueError, match='receipt'):
+        submit()
+    assert not (work / 'judged.json').exists()
+    packets['graph']['candidate-2'] = review('graph', 'candidate-2')
+    scored = submit()['scores']
+    for group in scored.values():
+        assert group['original']['reports']['candidate-2']['complete'] == ['a', 'b']
+        assert group['promoted']['reports']['candidate-2']['complete'] == []
+        changes = group['all']['changes']
+        assert changes['baseline-2/candidate-2']['lost'] == ['fact-c.2']
+        assert changes['candidate-1/candidate-2']['broken_cards'] == ['c']
+    assert next(sessions) == 14
+    (work / 'scoring.json').unlink()
+    with pytest.raises(ValueError, match='pre-delivery'):
+        invoke('register', *opts)

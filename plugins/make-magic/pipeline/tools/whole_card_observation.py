@@ -11,6 +11,8 @@ from dataclasses import KW_ONLY, dataclass, replace
 from functools import wraps
 from typing import Literal
 
+from pydantic import PositiveInt, TypeAdapter, ValidationError
+
 from pipeline.transforms.strategy import benchmark_contract as contract
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Ability
@@ -22,7 +24,10 @@ from pipeline.transforms.strategy.graph_observation import (
     check_absence,
     observe,
 )
+from pipeline.transforms.strategy.mana_rules import Symbol
+from pipeline.transforms.strategy.token_rules import RuleId
 
+type ReplacementRole = Literal['cause', 'original', 'replacement', 'modifier']
 type Status = Literal[
     'compatible', 'incompatible', 'conditional', 'unknown', 'absent', 'invalid', 'unsupported', 'missing'
 ]
@@ -35,6 +40,8 @@ class Ref:
     A missing holder or grant means exactly none. Use '*' for any.
     Identify a choice by its reviewed clause and role (e.g. rule).
     Local mode labels are accepted only to diagnose invalid questions.
+    Qualify sibling results by their compiled grant, production or replacement
+    role. An ordinary result without replacement evidence has neither role.
     """
 
     oracle_id: str
@@ -52,6 +59,15 @@ class Ref:
     origin: str | None = None
     holder: Ref | Literal['*'] | None = None
     grant: Ref | Literal['*'] | None = None
+    granted_keyword: RuleId | None = None
+    grant_amount: int | None = None
+    granted_type: str | None = None
+    mana_symbol: Symbol | None = None
+    replacement_role: ReplacementRole | None = None
+
+
+_RESULT = TypeAdapter(tuple[RuleId | None, PositiveInt | None, Symbol | None, ReplacementRole | None])
+_GRANTED_TYPE = TypeAdapter(Endpoint.model_fields['granted_type'].rebuild_annotation())
 
 
 @dataclass(frozen=True)
@@ -61,13 +77,29 @@ class _Scope(Selector):
     rule: str | None = None
     any_holder: bool = False
     any_grant: bool = False
+    granted_keyword: RuleId | None = None
+    grant_amount: int | None = None
+    granted_type: str | None = None
+    mana_symbol: Symbol | None = None
+    replacement_role: ReplacementRole | None = None
 
     def matches(self, ability: Ability, port: Endpoint | None = None) -> bool:
+        out = port or ability.output
         return (
             (self.any_holder or ability.holder == self.holder)
             and (self.any_grant or ability.granted_by == self.grant)
             and (self.rule is None or ability.rule == self.rule)
             and super().matches(ability, port)
+            and all(
+                want is None or want == got
+                for want, got in (
+                    (self.granted_keyword, out and out.granted_keyword),
+                    (self.grant_amount, out and out.grant_amount),
+                    (self.granted_type, out and out.granted_type),
+                    (self.mana_symbol, ability.production and ability.production.symbol),
+                    (self.replacement_role, ability.replacement and ability.replacement.role),
+                )
+            )
         )
 
 
@@ -111,6 +143,20 @@ def _selector(graph: CompiledGraph, ref: Ref) -> Selector:
     source = _source(graph, ref.oracle_id, ref.face)
     if not ref.event or type(ref.line) is not int or ref.line < 0 or ref.mode is not None:
         raise _Unresolved('invalid')
+    try:
+        _RESULT.validate_python(
+            (ref.granted_keyword, ref.grant_amount, ref.mana_symbol, ref.replacement_role), strict=True
+        )
+        _GRANTED_TYPE.validate_python(ref.granted_type, strict=True)
+    except ValidationError as exc:
+        raise _Unresolved('invalid') from exc
+    if (
+        (ref.granted_keyword is not None and ref.event != 'ability-granted')
+        or (ref.grant_amount is not None and ref.granted_keyword is None)
+        or (ref.granted_type is not None and ref.event != 'type-granted')
+        or (ref.mana_symbol is not None and ref.event != 'mana-produced')
+    ):
+        raise _Unresolved('invalid')
     for parent in (ref.holder, ref.grant):
         if parent is not None and parent != '*' and not isinstance(parent, Ref):
             raise _Unresolved('invalid')
@@ -133,6 +179,11 @@ def _selector(graph: CompiledGraph, ref: Ref) -> Selector:
         grant=_resolve(graph, ref.grant)[1].key if isinstance(ref.grant, Ref) else None,
         any_holder=ref.holder == '*',
         any_grant=ref.grant == '*',
+        granted_keyword=ref.granted_keyword,
+        grant_amount=ref.grant_amount,
+        granted_type=ref.granted_type,
+        mana_symbol=ref.mana_symbol,
+        replacement_role=ref.replacement_role,
     )
 
 

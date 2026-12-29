@@ -41,6 +41,8 @@ def main(argv: list[str] | None = None) -> None:
     scope.add_argument('--case')
     scope.add_argument('--all', action='store_true')
     stages.add_parser('prepare', allow_abbrev=False).add_argument('--dry-run', required=True, action='store_true')
+    for command in ('register', 'receipts', 'judge'):
+        stages.add_parser(command, allow_abbrev=False).add_argument('--cohort', choices=['development'], required=True)
     capture = stages.add_parser('capture', allow_abbrev=False)
     capture.add_argument('--live', action='store_true', required=True)
     capture.add_argument('--cohort', choices=['development'], required=True)
@@ -64,7 +66,7 @@ def main(argv: list[str] | None = None) -> None:
     index = question_index(panel, root, study['questions'], tuple(study['ids']))
     resume = args.stage in ('capture', 'admissions') or (work / 'requests.json').exists() or (work / 'started').exists()
     _checkpoint(work / 'campaign.json', {'sha256': sha256(raw).hexdigest()}, resume=resume)
-    if args.stage in ('contract', 'prepare', 'capture', 'admissions'):
+    if args.stage in ('contract', 'prepare', 'capture', 'admissions', 'register', 'receipts', 'judge'):
         # The immutable study seals the selected producer independently of its transport bundle.
         paired = approved_pair(root, work)
         if paired['study']['sha256'] != sha256(raw).hexdigest():
@@ -88,25 +90,40 @@ def main(argv: list[str] | None = None) -> None:
             from tools.whole_card_dispatch import require_probe
 
             require_probe(work, protocol, candidate)
-        if args.stage == 'contract':
-            from tools.whole_card_contract import check_contract
+        if args.stage in ('register', 'receipts', 'judge', 'capture'):
+            from tools.whole_card_judgment import register
+            from tools.whole_card_references import references
 
-            stamp = check_contract(wheel=args.wheel)
-            if args.wheel:
-                result = stamp
-                record(work / 'contract.json', result)
+            review_pin = os.getenv('MAKE_MAGIC_REFERENCES_SHA256', '')
+            rubric_pin = os.getenv('MAKE_MAGIC_RUBRIC_SHA256', '')
+            if not review_pin or not rubric_pin or not resume:
+                raise ValueError('Prepare the plan and supply independent reference and rubric pins')
+            checked_references = references(root, panel, index, {'path': 'references.json', 'sha256': review_pin})
+            if checked_references['held']:
+                raise ValueError('Remaining reference holds')
+            book = register(root, work, index, pin=rubric_pin, references=review_pin, create=args.stage == 'register')
+
+            if args.stage == 'register':
+                result = {
+                    'rubric': rubric_pin,
+                    'questions': len(index),
+                    'checks': {'extraction': len(book.extraction.checks), 'graph': len(book.graph.checks)},
+                }
+            elif args.stage in ('receipts', 'judge'):
+                from tools.whole_card_judgment import deliveries, judge_campaign
+
+                ledger = deliveries(root, work, panel, protocol)
+                if args.stage == 'receipts':
+                    result = ledger
+                else:
+                    verdict_pin = os.getenv('MAKE_MAGIC_JUDGMENTS_SHA256', '')
+                    if not verdict_pin:
+                        raise ValueError('Supply an independently reviewed judgments pin')
+                    verdict = sealed(work, {'path': 'judgments.json', 'sha256': verdict_pin})
+                    scored = judge_campaign(panel, book, ledger, registration=rubric_pin, judgments=verdict)
+                    result = {'rubric': rubric_pin, 'judgments': verdict_pin, 'scores': scored}
+                    record(work / 'judged.json', result)
             else:
-                from tools.whole_card_dispatch import probe
-
-                record_path = work / 'contract.json'
-                if not record_path.is_file() or study_object(record_path.read_bytes()) != {**stamp, 'wheel': True}:
-                    raise ValueError('verify the installed wheel before the live contract')
-                result = probe(work, card, protocol)
-                record(work / 'probe.json', result)
-        else:
-            if args.stage == 'prepare':
-                result = prepare(work, panel.inputs, original, protocol)
-            elif args.stage == 'capture':
                 from tools.whole_card_contract import check_contract
                 from tools.whole_card_dispatch import audit_probe, execute
 
@@ -121,10 +138,27 @@ def main(argv: list[str] | None = None) -> None:
                 if checked != study_object((work / 'probe.json').read_bytes()):
                     raise ValueError('Unverified provider trial')
                 result = execute(work, panel.inputs, original, protocol, limit=args.limit, evidence=root)
-            else:
-                from tools.whole_card_dispatch import report
+        elif args.stage == 'contract':
+            from tools.whole_card_contract import check_contract
 
-                result = report(work, panel.inputs, protocol, arm=args.arm, evidence=root)
+            stamp = check_contract(wheel=args.wheel)
+            if args.wheel:
+                result = stamp
+                record(work / 'contract.json', result)
+            else:
+                from tools.whole_card_dispatch import probe
+
+                record_path = work / 'contract.json'
+                if not record_path.is_file() or study_object(record_path.read_bytes()) != {**stamp, 'wheel': True}:
+                    raise ValueError('verify the installed wheel before the live contract')
+                result = probe(work, card, protocol)
+                record(work / 'probe.json', result)
+        elif args.stage == 'prepare':
+            result = prepare(work, panel.inputs, original, protocol)
+        else:
+            from tools.whole_card_dispatch import report
+
+            result = report(work, panel.inputs, protocol, arm=args.arm, evidence=root)
     elif args.stage == 'references':
         from tools.whole_card_references import references
 
