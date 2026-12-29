@@ -2,13 +2,14 @@
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy.ability_compiler import _cost
-from pipeline.transforms.strategy.ability_events import RequiredEvent, SpellResult
+from pipeline.transforms.strategy.ability_events import ProvisionResult, RequiredEvent, SpellResult
 from pipeline.transforms.strategy.ability_participants import Spell
 from pipeline.transforms.strategy.card_rules import payment_bindings
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.conditional_edges import _PERMANENT
 from pipeline.transforms.strategy.contingent_payments import _component
 from pipeline.transforms.strategy.fragments import _CARD_TYPES
+from pipeline.transforms.strategy.provision_regulation import AllowOrigin, CastRule
 from pipeline.transforms.strategy.source_citations import citation_body
 
 _PERMANENT_SPELL = f'{_PERMANENT} -t:land'
@@ -38,6 +39,31 @@ def _spell(spell: Spell) -> tuple[str, Spell]:
     return f'you may cast {article} {kind} spell from {origin}', spell
 
 
+def _regulation(result: ProvisionResult, body: str) -> None:
+    """Keep the cast as a proposal. Its grant and sacrifice share a single declaration."""
+    rule = result.provision
+    if (
+        not isinstance(rule, CastRule)
+        or not isinstance(rule.consequence, AllowOrigin)
+        or rule.duration != 'while-source-applies'
+        or rule.clause.casefold().removesuffix('.') != body
+        or not rule.eligibility
+    ):
+        raise ValueError('A paid origin grant needs the complete casting clause and its eligibility')
+    offer = body.partition(' by sacrificing ')[0]
+    origin = _ORIGIN.get(rule.consequence.origin)
+    if not origin or not offer.endswith(f' from {origin}'):
+        raise ValueError('The paid origin grant must identify the casting zone')
+    if ' '.join(offer.partition(',')[0].split()) == 'once during each of your turns' and (
+        not rule.timing
+        or not rule.limit
+        or rule.limit.scope != 'grant'
+        or rule.limit.maximum != 1
+        or rule.limit.reset != 'turn'
+    ):
+        raise ValueError('A once-per-own-turn offer needs timing and a turn limit on this grant')
+
+
 def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
     """Return a checked route, or None for a price outside this rule.
 
@@ -63,9 +89,7 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
     payment = ability.payments[0]
     cast = ability.effects[0]
     if (
-        not isinstance(cast, SpellResult)
-        or cast.event != 'spell-cast'
-        or not isinstance(cast.subject, Spell)
+        not (isinstance(cast, ProvisionResult) or (isinstance(cast, SpellResult) and cast.event == 'spell-cast'))
         or cast.line not in (None, ability.line)
         or payment.line != ability.line
         or cast.payment != payment.id
@@ -81,9 +105,8 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
             'Unverified sacrifice link for casting permission',
             code='sacrifice-permission',
             expected=(
-                'Use one spell-cast result with a spell selector, linked by payment to the '
-                'optional sacrifice on the same line. Preserve the printed restriction on the '
-                'offer.'
+                'Link one allow-origin cast regulation or spell-cast result to the optional sacrifice '
+                'on the same line. Preserve the printed restriction on the offer.'
             ),
             observed=(
                 f'result={type(cast).__name__}, payment={cast.payment!r}, price={payment.id!r}, '
@@ -94,13 +117,7 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
             ),
         )
 
-    command, spell = _spell(cast.subject)
     offer, _, price = body.partition(' by sacrificing ')
-    # A leading restriction must remain attached to the whole action.
-    if offer != command and not any(
-        offer == f'{citation_body(c.casefold(), body)}, {command}' for c in ability.conditions
-    ):
-        raise ValueError('Casting permission conflicts with the printed scope')
     if not price.endswith(_OTHER_COSTS) or payment.cost.sacrifice is None or payment.cost.sacrifice_self:
         raise ValueError('Missing additional sacrifice cost')
 
@@ -109,4 +126,16 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
     component = _component(f'sacrifice {price.removesuffix(_OTHER_COSTS)}', payment.cost.as_cost(), name='')
     if not payment_bindings(component, _cost(payment)['cost']):
         raise ValueError('Incomplete or conflicting sacrifice payment')
+    if isinstance(cast, ProvisionResult):
+        _regulation(cast, body)
+        return ability
+
+    if not isinstance(cast.subject, Spell):
+        raise ValueError('A paid casting permission needs a spell selector')
+    command, spell = _spell(cast.subject)
+    # A leading restriction must remain attached to the whole action.
+    if offer != command and not any(
+        offer == f'{citation_body(c.casefold(), body)}, {command}' for c in ability.conditions
+    ):
+        raise ValueError('Casting permission conflicts with the printed scope')
     return ability.model_copy(update={'effects': [cast.model_copy(update={'subject': spell})]})

@@ -61,7 +61,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         from pipeline.transforms.strategy import immediate_exile
 
         if card := immediate_exile.binding_of(ability.effects[index]):
-            immediate_exile.validate(card, ability, index)
+            source = ability.source_clause or lines[(ability.effects[index].line or ability.line) - 1]
+            immediate_exile.validate(card, ability, index, source=source)
         return
     if isinstance(
         rule,

@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import replace
 from typing import Any
 
 from pipeline.transforms.strategy import ability_contract as ac
@@ -17,7 +18,7 @@ from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import compile_fragment, covers_all_permanents, object_fragment
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.payment_selectors import cards_match
-from pipeline.transforms.strategy.token_rules import Mana, TokenSpec, definitions
+from pipeline.transforms.strategy.token_rules import Definition, Mana, TokenSpec, definitions
 
 
 class DealerEndpoint(Endpoint):
@@ -96,6 +97,47 @@ def declined_payment(a: ac.Ability, text: str) -> str | None:
     return None
 
 
+def _selection_original(source: object, rule: Definition) -> bool:
+    """Only the exact resolution selector can share a rule's template enumeration."""
+    return (
+        isinstance(source, p.Object)
+        and source.zone == 'battlefield'
+        and source.snapshot == 'resolution'
+        and source.controller == rule.controller
+        and source.token is True
+        and source.fragment == rule.selection
+        and not (source.destination or source.guards)
+    )
+
+
+def _selection_subject(obj: p.Object | p.LinkedToken | p.ObjectRef, rule: Definition, scope: Scope) -> bool:
+    """A direct subject describes the copy. A named choice identifies its original."""
+    if isinstance(obj, p.Ref):
+        if not isinstance(obj.origin, str) or obj.via:
+            return False
+        original = scope.single(obj, {'object'})
+        slot = original.object_slot
+        return (
+            original.selection
+            and slot is not None
+            and slot.id == obj.origin
+            and slot.mode == scope.mode
+            and not (slot.targeting or slot.group_by or slot.distinct_from)
+            and (original.single_selection or (isinstance(slot.count, p.PossibleCount) and slot.count.amount == 1))
+            and _selection_original(slot.eligible, rule)
+        )
+    return (
+        isinstance(obj, p.Object)
+        and obj.token is not False
+        and not obj.fragment
+        and obj.zone in (None, 'battlefield')
+        and obj.destination in (None, 'battlefield')
+        and obj.snapshot == 'objects'
+        and obj.controller in (None, rule.controller)
+        and not obj.guards
+    )
+
+
 def explicit_selection_copy(creation: ev.Effect, annotation: ev.Effect) -> bool:
     """Recognize two descriptions of the same selection, never two creations.
 
@@ -112,13 +154,7 @@ def explicit_selection_copy(creation: ev.Effect, annotation: ev.Effect) -> bool:
     if not isinstance(link, p.Ref) or link.origin != creation.result_id or link.role or link.via:
         return False
     return (
-        isinstance(source, p.Object)
-        and source.zone == 'battlefield'
-        and source.snapshot == 'resolution'
-        and source.controller == rule.controller
-        and source.token is True
-        and source.fragment == rule.selection
-        and not (source.destination or source.guards)
+        _selection_original(source, rule)
         and annotation.payment == creation.payment
         and annotation.line == creation.line
         and annotation.mode == creation.mode
@@ -688,6 +724,54 @@ def prerequisite(value: ev.Effect, scope: Scope, *, independent: bool) -> tuple[
     return (prior.receipt,)
 
 
+def _occurrence(fields: dict[str, Any]) -> dict[str, Any]:
+    """An alternative predicate cannot change the controller, zone or snapshot."""
+    return {key: val for key, val in fields.items() if key not in ('fragment', 'guards')}
+
+
+def _alternative_guard(options: list[dict[str, Any]]) -> Guard:
+    """Require a matching fragment and all of its own guards on the same object."""
+    return Guard(
+        any_of=[
+            [
+                Guard(fragment=option.get('fragment', ''), snapshot=option.get('snapshot', 'objects')),
+                *option.get('guards', []),
+            ]
+            for option in options
+        ]
+    )
+
+
+def target_alternatives(slot: p.Declaration, supplies: list[Supply]) -> list[Supply]:
+    """Issue one target receipt for the alternative filters of one named object slot.
+
+    Keep the declaration intact for participant binding and resolution. Only the
+    projection shared by the announcement and its dependent results needs a union.
+    """
+    if not isinstance(slot, p.NamedParticipant) or not slot.targeting or len(supplies) < 2:
+        return supplies
+    first = supplies[0]
+    common = _occurrence(first.fields)
+    if any(s.kind != 'object' or _occurrence(s.fields) != common for s in supplies):
+        return supplies
+    options = [s.fields for s in supplies]
+    fragments = [o['fragment'].strip() for o in options]
+    if all(fragments) and all(o['guards'] == first.fields['guards'] for o in options):
+        # OR has the lowest precedence in a fragment. Each validated expression
+        # retains its conjunctions, including any nested alternatives.
+        fragment = ' or '.join(fragments)
+        try:
+            compile_fragment(fragment)
+        except ValueError:
+            # Individually valid filters can exceed the fragment limit together.
+            # Keep the full predicates in separate guard branches below.
+            pass
+        else:
+            return [replace(first, fields={**first.fields, 'fragment': fragment})]
+    fields = {**common, 'fragment': '', 'guards': [_alternative_guard(options)]}
+    return [replace(first, fields=fields)]
+
+
 def lower(
     value: ev.Effect,
     scope: Scope,
@@ -743,22 +827,15 @@ def lower(
                 or value.result_id
                 or value.tapped is not None
                 or value.quantity not in (None, 1)
-                or not isinstance(obj, p.Object)
-                or obj.token is False
-                or obj.fragment
-                or obj.zone not in (None, 'battlefield')
-                or obj.destination not in (None, 'battlefield')
-                or obj.snapshot != 'objects'
-                or obj.controller not in (None, definition.controller)
-                or obj.guards
+                or not _selection_subject(obj, definition, scope)
             ):
                 raise RuleViolation(
                     'Unsupported restriction on a token selection',
                     code='token-selection',
                     expected=(
-                        'For a shared token selection rule use its direct token subject at the '
-                        'objects snapshot. The rule supplies its eligibility. Preserve additional '
-                        'restrictions as gaps if needed.'
+                        'Use a direct token subject at the objects snapshot or name one non-targeted '
+                        'choice in the same mode. The original must match the rule exactly at resolution. '
+                        'Preserve additional restrictions as gaps if needed.'
                     ),
                     observed=(
                         f'rule={value.rule!r}, subject={obj.model_dump(by_alias=True)}, quantity={value.quantity!r}, '
@@ -910,20 +987,10 @@ def lower(
                         option['actor'] = 'either'
                     option['guards'] = predicates
                 fields = options[0]
-            common = {key: val for key, val in fields.items() if key not in ('fragment', 'guards')}
-            if any(
-                {key: val for key, val in option.items() if key not in ('fragment', 'guards')} != common
-                for option in options
-            ):
+            common = _occurrence(fields)
+            if any(_occurrence(option) != common for option in options):
                 raise ValueError('Homogeneous alternatives need compatible roles and occurrence qualifiers')
-            alternatives = [
-                [
-                    Guard(fragment=option.get('fragment', ''), snapshot=option.get('snapshot', 'objects')),
-                    *option.get('guards', []),
-                ]
-                for option in options
-            ]
-            fields = {**common, 'fragment': '', 'guards': [Guard(any_of=alternatives)]}
+            fields = {**common, 'fragment': '', 'guards': [_alternative_guard(options)]}
         elif len(suppliers) > 1 and (
             len(origins) != len(suppliers) or any((other := s.transferred(event)) != fields for s in suppliers)
         ):

@@ -13,7 +13,8 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_proof import is_holder_placement
-from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, compile_fragment
 from pipeline.transforms.strategy.instructions import InheritedGrantEffect
@@ -51,17 +52,40 @@ def inherited_grant(edge: Ability) -> ev.InheritedGrant | None:
     return None
 
 
-def _card_type(obj: p.Object) -> str:
+def _card_type(obj: p.Object, *, counter: Guard | None = None) -> str:
+    """Only the recipient's proven counter predicate can qualify a type selector."""
     word = obj.fragment.casefold().removeprefix('t:')
     if (
         word not in _CARD_TYPES
         or obj.fragment.casefold() != 't:' + word
-        or obj.guards
+        or [g.as_guard() for g in obj.guards] != ([counter] if counter else [])
         or obj.destination
         or obj.snapshot != 'objects'
     ):
         raise ValueError('A linked grant requires an explicit type selector')
     return word
+
+
+def _recipient_counter(value: ev.GrantResult) -> Guard | None:
+    """Project an exact positive counter test onto the holder's placement witness.
+
+    A placement can support presence, never a higher threshold or an unrelated
+    predicate. The original CEL remains on the declared recipient.
+    """
+    holder = value.subject
+    if value.requires or len(value.conditions) != 1 or not isinstance(holder, p.Object) or len(holder.guards) != 1:
+        return None
+    guard = holder.guards[0].as_guard()
+    program = guard.program
+    label = guard.requirements.get('counter_kind')
+    if not isinstance(label, str) or not label or not program or not program.exact:
+        return None
+    if guard.fragment or guard.slot != 'object' or guard.snapshot != 'objects':
+        return None
+    remaining = program.mandatory - {('event.counter_kind', '==', label)}
+    if remaining not in ({('event.has_counter', '==', True)}, {('event.counter_count', '>', 0)}):
+        return None
+    return guard
 
 
 def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> InheritedGrantEffect:
@@ -117,6 +141,12 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
         )
     eligible = rule.eligible
     holder = value.subject
+    counter = _recipient_counter(value)
+    explicit = (
+        len(value.requires) == 1
+        and isinstance(value.requires[0], ev.RequiredEvent)
+        and value.requires[0].window == 'on-holder'
+    )
     if (
         eligible.zone != 'exile'
         or eligible.token is not False
@@ -125,9 +155,7 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
         or holder.zone != 'battlefield'
         or holder.token is not None
         or holder.controller != 'you'
-        or len(value.requires) != 1
-        or not isinstance(value.requires[0], ev.RequiredEvent)
-        or value.requires[0].window != 'on-holder'
+        or not (counter or (explicit and not holder.guards))
     ):
         fields = {'kind', 'zone', 'controller', 'token', 'snapshot', 'origin', 'role', 'via'}
         requires = 'requires=[]' if not value.requires else f'requires count={len(value.requires)}'
@@ -144,9 +172,11 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
             expected=(
                 'inherit.eligible.zone=exile, inherit.eligible.token=false, inherit.eligible.controller=either. '
                 'The recipient has subject.kind=object, subject.zone=battlefield, subject.token=null, '
-                'subject.controller=you. Both selectors use snapshot=objects and guards=[]. '
-                'The effect has exactly one requires entry with requires[0].window=on-holder, '
-                'requires[0].endpoint.event=counter-placed and requires[0].endpoint.subject=self.'
+                'subject.controller=you. Both selectors use snapshot=objects. Keep inherit.eligible.guards empty. '
+                'Use an unguarded recipient and one requires entry with requires[0].window=on-holder, '
+                'requires[0].endpoint.event=counter-placed and requires[0].endpoint.subject=self. '
+                'Alternatively, cite the counter condition and use one object guard on the recipient testing '
+                'event.counter_kind and either event.has_counter or event.counter_count > 0, with requires=[].'
             ),
             observed=(
                 f'inherit.eligible={eligible.model_dump_json(include=fields)}, '
@@ -156,12 +186,21 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
                 f'{requires}'
             ),
         )
-    _card_type(holder)
+    if counter:
+        kind = Guard.equals('counter_kind', counter.requirements['counter_kind'])
+        required = RequiredEvent(
+            window='on-holder',
+            clause=value.conditions[0],
+            endpoint=Endpoint(event='counter-placed', subject='self', actor='either', fragment='', guards=[kind]),
+        )
+        extras = {**extras, 'requires': required}
+    _card_type(holder, counter=counter)
     return InheritedGrantEffect(
         output=Endpoint(
             event=value.event, subject='deck', actor=holder.controller, fragment=holder.fragment, origin=holder.zone
         ),
         eligible_type=_card_type(eligible),
+        recipient_guard=counter,
         **extras,
     )
 
@@ -176,26 +215,35 @@ def check_grant(effect: InheritedGrantEffect, text: str, card: dict | None) -> N
     label = need.endpoint.guards[0].requirements.get('counter_kind')
     recipient = effect.output.fragment.removeprefix('t:') + 's'
     clause = need.clause.casefold()
+    printed, _, donor = text.removesuffix('.').partition(' have all activated abilities of ')
+    full = f'{recipient} you control with {label} counters on them'
     links = [citation_body(s.casefold(), text) for s in effect.conditions if s != need.clause]
+    if effect.recipient_guard:
+        # The selector cites the counter restriction alone. Check both
+        # typed participants against the same complete grant as an explicit need.
+        complete = clause == printed.partition(' you control ')[2]
+        linked = effect.conditions == [need.clause] and effect.recipient_guard.requirements.get('counter_kind') == label
+    else:
+        complete = clause == full
+        linked = links == [donor]
+    matches = printed == full and linked
     if (
         not isinstance(label, str)
         or not label
         or not is_holder_placement(need.endpoint, label)
-        or len(links) != 1
-        or clause != f'{recipient} you control with {label} counters on them'
-        or text.removesuffix('.') != f'{clause} have all activated abilities of {links[0]}'
+        or not complete
+        or not matches
     ):
         guard = need.endpoint.guards[0]
         extra = sorted(guard.model_dump(exclude={'condition'}, exclude_defaults=True))
-        complete = clause == f'{recipient} you control with {label} counters on them'
-        matches = len(links) == 1 and text.removesuffix('.') == f'{clause} have all activated abilities of {links[0]}'
         raise RuleViolation(
             'The recipient condition must qualify this grant',
             code='inherited-grant-condition',
             expected=(
                 'requires[0].clause covers the complete recipient, controller and counter condition. '
                 'requires[0].endpoint.guards[0].condition tests only event.counter_kind. One other entry in conditions '
-                'cites the linked cards and completes the printed grant.'
+                'cites the linked cards and completes the printed grant. A recipient guard instead needs '
+                'one citation of the counter restriction on that same recipient.'
             ),
             observed=(
                 f'requires[0].clause complete recipient={complete}, counter_kind present={bool(label)}, '
@@ -204,9 +252,9 @@ def check_grant(effect: InheritedGrantEffect, text: str, card: dict | None) -> N
             ),
         )
     prefix = f'all {effect.eligible_type} cards exiled with '
-    source = links[0].removeprefix(prefix)
+    source = donor.removeprefix(prefix)
     names = {card['name'].casefold(), *(f'this {t}' for t in card['type_line'].casefold().split() if t in _CARD_TYPES)}
-    if not links[0].startswith(prefix) or source not in names:
+    if not donor.startswith(prefix) or source not in names:
         raise ValueError('The eligible cards must be linked to this source')
 
 

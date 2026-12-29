@@ -40,6 +40,8 @@ class Supply:
     single_selection: bool = False
     at_most_one: bool = False
     ordered_library: bool = False
+    # Bounds alone cannot distinguish a required choice if possible from an optional one.
+    object_slot: p.NamedParticipant | None = None
 
     def transferred(self, event: str) -> dict[str, Any]:
         """Check the previous object through its receipt before assigning a new controller."""
@@ -400,7 +402,8 @@ def participant(
         fields.update(origin=value.zone, destination=value.destination, token=value.token, snapshot=value.snapshot)
     elif isinstance(value, (p.Spell, p.SpellSelection)):
         fields.update(origin=value.zone)
-    return Supply(value.kind, fields, single_target=single)
+    slot = declaration if isinstance(declaration, p.NamedParticipant) and isinstance(value, p.Object) else None
+    return Supply(value.kind, fields, single_target=single, object_slot=slot)
 
 
 def selector(supply: Supply) -> Endpoint:

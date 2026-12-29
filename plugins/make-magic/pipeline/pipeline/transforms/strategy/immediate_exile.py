@@ -9,10 +9,13 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy import provision_regulation as terms
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_program import compile_scoped
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.event_evidence import Ability as Edge
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.participant_assignments import Member
+from pipeline.transforms.strategy.source_citations import citation_body
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
@@ -46,7 +49,86 @@ def _you(subject: object) -> bool:
     return isinstance(subject, p.Ref) and subject.origin == 'you' and not subject.via and not subject.role
 
 
-def validate(binding: terms.ExiledCard, ability: Ability, index: int) -> None:
+def _single_search(ability: Ability) -> ev.SearchResult | None:
+    """Do not infer a link or assign a citation across competing movements or a shared restriction."""
+    if ability.conditions or ability.requires:
+        return None
+    searches = [e for e in ability.effects if isinstance(e, ev.SearchResult)]
+    exiles = [e for e in ability.effects if isinstance(e, ev.ObjectResult) and e.event == 'card-exiled']
+    return searches[0] if len(searches) == len(exiles) == 1 else None
+
+
+def require_search(ability: Ability, exile: ev.ObjectResult) -> ev.ObjectResult:
+    """A unique card found at resolution exists only if that search succeeded.
+
+    Project the dependency before ordinary scope and receipt checks. Keep
+    explicit dependencies and the submitted declaration intact. An earlier
+    snapshot alone cannot prove that a selection occurred at resolution.
+    """
+    ref = exile.subject
+    if (
+        exile.after
+        or not isinstance(ref, p.Ref)
+        or ref.role != 'found'
+        or ref.via
+        or not isinstance(ref.origin, str)
+        or not any((b := binding_of(e)) and b.exiled == exile.result_id for e in ability.effects)
+    ):
+        return exile
+    search = _single_search(ability)
+    if not search or search.result_id != ref.origin or not search.found or search.found.snapshot != 'resolution':
+        return exile
+    after = p.Operation[p.Role].model_validate({'from': ref.origin, 'role': 'action', 'via': None})
+    return exile.model_copy(update={'after': [after]})
+
+
+def _offer_citation(rule: terms.CastRule, binding: terms.ExiledCard, quote: str) -> bool:
+    """A repeated condition must belong to the grant and have its own executable proof."""
+    if quote == 'If this spell was bargained':
+        return binding.payment == 'bargain' and rule.clause.startswith(quote + ', ')
+    if not rule.eligibility or not quote.startswith('if ') or not rule.clause.removesuffix('.').endswith(' ' + quote):
+        return False
+    # This receipt can cite the offered spell, never another controller's
+    # permanent or an independent conjunct. Confirm the operand is actually
+    # required. CEL owns the comparison and the number.
+    program = compile_scoped(rule.eligibility, terms.Casting)
+    return (
+        quote.startswith(('if its mana value ', 'if the spell has mana value ', "if that spell's mana value "))
+        and ' and ' not in quote
+        and program.requires_same('actor', 'controller')
+        and any(field == 'mana_value' for field, _, _ in program.mandatory)
+    )
+
+
+def _cited(effect: ev.Effect, binding: terms.ExiledCard, source: str) -> bool:
+    """Require complete, unique spans on this operation. Preserve the submitted citations."""
+    seen = set()
+    for citation in effect.conditions:
+        quote = citation_body(citation, source)
+        if citation not in source or not quote or quote in seen or source.count(quote) != 1:
+            return False
+        seen.add(quote)
+        before, _, after = source.partition(quote)
+        if (before and not before.endswith(' ')) or (after and after[0] not in ',.'):
+            return False
+        if isinstance(effect, ev.ProvisionResult) and isinstance(effect.provision, terms.CastRule):
+            if not _offer_citation(effect.provision, binding, quote):
+                return False
+        elif isinstance(effect, ev.ObjectResult) and effect.event == 'card-exiled':
+            if not binding.face_down or quote != 'exile it face down':
+                return False
+        elif isinstance(effect, ev.ObjectResult) and effect.event == 'card-moved-from-exile':
+            if not before.endswith('into your hand ') or quote not in (
+                "if it wasn't cast this way",
+                'if it was not cast this way',
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
+def validate(binding: terms.ExiledCard, ability: Ability, index: int, *, source: str = '') -> None:
     """Require a single earlier selection, its own exile and a distinct later fallback."""
     offer = ability.effects[index]
     if any(
@@ -75,8 +157,8 @@ def validate(binding: terms.ExiledCard, ability: Ability, index: int) -> None:
             'Offer the earlier exile of the found card on this spell',
             code='offer-exile',
             expected=(
-                'The exile selects the search result with role found and requires that search '
-                'action in after. The offer requires the named exile action in after.'
+                'The exile selects the search result with role found. Require that action in after '
+                'unless one unique search supplies the card at resolution. The offer requires the exile in after.'
             ),
             observed=(
                 f'exile={binding.exiled!r}, offer after={[ref.origin for ref in offer.after]!r}, '
@@ -113,20 +195,24 @@ def validate(binding: terms.ExiledCard, ability: Ability, index: int) -> None:
         ):
             raise ValueError('The fallback needs the very same exiled card')
         moves.append(hand)
+    route = [*moves, offer]
     if any(m.optional is not False for m in moves) or any(
         m.mode != offer.mode
         or (m.line or ability.line) != (offer.line or ability.line)
         or m.payment
-        or m.conditions
         or m.guards
         or m.check
         or m.requires
-        for m in [*moves, offer]
+        for m in route
     ):
         raise ValueError('Use mandatory movements on the same route as the offer')
+    if any(m.conditions for m in route):
+        body = _printed(source).partition('"')[0]
+        if _single_search(ability) is not search or not all(_cited(m, binding, body) for m in route):
+            raise ValueError('Each citation needs an unambiguous executable check on its own result')
 
 
-def movement(ability: Ability, index: int) -> bool:
+def movement(ability: Ability, index: int, *, source: str = '') -> bool:
     """Only a typed offer assigns a destination to the otherwise unspecified fallback."""
     result = ability.effects[index]
     if not result.result_id or not isinstance(result, (ev.ObjectResult, ev.SearchResult)):
@@ -145,7 +231,7 @@ def movement(ability: Ability, index: int) -> bool:
                 for e in ability.effects
             )
         ):
-            validate(binding, ability, i)
+            validate(binding, ability, i, source=source)
             return True
     return False
 
@@ -204,11 +290,28 @@ def _route(graph: CompiledGraph, decision: Decision) -> tuple[terms.ExiledCard, 
     if not binding or not isinstance(decision.action, Cast):
         raise ValueError('Expected the immediate offer of a named card')
     grant.bind(graph, decision.action, decision.source)
-    (move,) = graph.dependency_roles(grant.edge).get('after', (None,))
-    if move is None or move.action_id != grant.edge.action_id or move.source_id != grant.edge.source_id:
+    moves = graph.dependency_roles(grant.edge).get('after', ())
+    if (
+        len(moves) != 1
+        or (move := moves[0]) is None
+        or move.action_id != grant.edge.action_id
+        or move.source_id != grant.edge.source_id
+        or move.declaration is not grant.edge.declaration
+    ):
         return binding, None, None
-    (search,) = graph.dependency_roles(move).get('subject', (None,))
-    if search is None or search.action_id != move.action_id or search.source_id != move.source_id:
+    roles = graph.dependency_roles(move)
+    subjects = roles.get('subject', ())
+    required = roles.get('after', ())
+    if (
+        len(subjects) != 1
+        or len(required) != 1
+        or (search := subjects[0]) is None
+        or search is not required[0]
+        or search.action_id != move.action_id
+        or search.source_id != move.source_id
+        or search.declaration is not move.declaration
+        or not isinstance(search.printed_result, ev.SearchResult)
+    ):
         return binding, None, None
     return binding, search, move
 

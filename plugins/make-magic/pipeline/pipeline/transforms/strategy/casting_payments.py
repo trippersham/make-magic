@@ -133,7 +133,9 @@ def _component(
         return False
     facts = proposal.facts
     total = spell.cast_payment
-    if total and not total.matches(spell=component.object_id, cast_id=facts.get('cast_id'), caster=facts.get('caster')):
+    if total and not total.matches(
+        spell=spell.facts.get('object'), cast_id=facts.get('cast_id'), caster=facts.get('caster')
+    ):
         return False
     if (
         total
@@ -156,6 +158,7 @@ def _paid(
     units: Sequence[Unit],
     extras: Sequence[Observation],
     modifiers: Sequence[Ability],
+    grant_costs: Sequence[Ability],
 ) -> bool | None:
     """Verify the proposed allocation. Each method consumes a distinct object for exactly one unit."""
     if price is None:
@@ -183,6 +186,9 @@ def _paid(
         (p.payment_id, p.payment_component, p.output.event) for p in components.values() if p.casting and p.output
     }
     checks: list[bool | None] = [True if declared == present else None]
+    for charge in grant_costs:
+        components[charge.key] = charge
+        required.add(charge.key)
     # A component can identify its caster even when the pending spell only
     # carries a cast ID. Compare it to the payer on the proposed action.
     spell = replace(spell, facts=dict(spell.facts, caster=caster))
@@ -211,16 +217,32 @@ def _paid(
             checks.extend(
                 (_eligible(component, unit, symbol, caster), _component(graph, component, spell, unit, modifiers))
             )
+    # The spell is already on the stack. A permanent can be tapped and
+    # sacrificed, but cannot be sacrificed to two independent components.
+    sacrificed = {cast.object_id}
     for extra in extras:
         key = extra.producer_key
         if key is None or key not in required:
             return False
-        if extra.event in ('became-tapped', 'card-exiled') and extra.facts.get('object') in used:
-            return False
+        component = components[key]
+        if extra.event in ('became-tapped', 'card-exiled', 'permanent-sacrificed'):
+            # Only the declared selection may supply additional payment identities.
+            identities = [extra.facts.get('object')]
+            if component.output and any(g.slot == 'second' for g in component.output.guards):
+                identities.append(extra.facts.get('second'))
+            consumed = sacrificed if extra.event == 'permanent-sacrificed' else used
+            for obj in identities:
+                if not isinstance(obj, str) or not obj.strip():
+                    checks.append(None)
+                elif obj in consumed:
+                    return False
+                else:
+                    consumed.add(obj)
+        if extra.event == 'permanent-sacrificed':
+            checks.append(compare_values('eq', extra.facts.get('actor'), extra.facts.get('object_controller')))
         if extra.event == 'became-tapped':
             checks.append(_tappable(extra))
         required.remove(key)
-        component = components[key]
         checks.append(_component(graph, component, spell, extra, modifiers))
         if component.cost and component.cost.life and extra.event == 'life-loss-drain':
             checks.append(compare_values('eq', extra.facts.get('amount'), component.cost.life, strict=True))
@@ -307,11 +329,21 @@ def assess(
     spent = total.mana_spent if total else None
     if spent is None:
         spent = sum(isinstance(unit, str) for unit in units) or None
+    # A static permission may add a nonmana price on a different card.
+    # Only the proposed components choose a route. Never charge every
+    # available grant or use a free grant to authorize an unrelated cost.
+    offered = {d.regulation.origin_price for d in decisions if d.regulation.origin_price}
+    keys = {extra.producer_key for extra in extras}
+    prices = frozenset(
+        p.payment_id for p in graph.payment_components if p.key in keys and p.payment_id and p.payment_id in offered
+    )
+    grant_costs = [p for p in graph.payment_components if p.payment_id in prices]
     route = regulations.resolve(
         graph,
         action,
         decisions,
         ordinary=ordinary,
+        origin_prices=prices,
         timing=timing,
         mana_spent=spent,
         prior=prior,
@@ -333,5 +365,5 @@ def assess(
         if identity is not None and use.additional_index is None:
             chosen_x = use.chosen_x
     price = _price(graph, cast, increase, reduction, chosen_x)
-    paid = _paid(graph, cast, action.actor, spell, price, units, extras, modifiers)
+    paid = _paid(graph, cast, action.actor, spell, price, units, extras, modifiers, grant_costs)
     return Assessment(spell, paid, route, price)

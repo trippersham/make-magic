@@ -478,8 +478,18 @@ class _Graph(Routes):
 
     def base(self, a, entry, modes):
         from pipeline.transforms.strategy.provision_exile import holder_trigger
+        from pipeline.transforms.strategy.trigger_links import activation_continuation
 
+        clause = None
+        if isinstance(a, ac.TriggeredAbility) and isinstance(entry, ac.Trigger):
+            clause = activation_continuation(a, entry, self.lines[a.line - 1])
+            if clause and not a.source_clause:
+                a = a.model_copy(update={'source_clause': clause})
         base, bindings = super().base(a, entry, modes)
+        if clause:
+            # The shared verifier reserves source_clause for quoted abilities.
+            # Keep the reflexive span for participant checks on the emitted edge.
+            base['_reflexive_clause'] = clause
         if holder := holder_trigger(a, self.edges, self.lines):
             base['_command_holder'] = holder
         return base, bindings
@@ -550,7 +560,15 @@ class _Graph(Routes):
         return candidates[0]
 
     def keyword_use(self, citation: ac.Keyword) -> KeywordUse:
+        from pipeline.transforms.strategy.ability_restrictions import station_band
         from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
+
+        if (
+            isinstance(citation.keyword, ac.PrintedKeyword)
+            and citation.keyword.clause.casefold() in _NEIGHBORS
+            and station_band(self.lines, citation.line)
+        ):
+            return citation.printed_use()
 
         # A flat record can retain the face divider even when the card view
         # contains just one type line. Never promote a conditional property
@@ -601,6 +619,28 @@ class _Graph(Routes):
                     occurrence=occurrence,
                 )
             )
+        from pipeline.transforms.strategy.ability_restrictions import station_property
+
+        if band := station_property(citation, self.lines):
+            if len(edges) != 1 or edges[0].property_name != use.name:
+                raise ValueError('A banded keyword needs a standalone property')
+            # A conditional ability is a grant on this holder. Never publish
+            # unconditional properties such as hexproof to other consumers.
+            grant = Endpoint(
+                event='ability-granted', subject='self', actor='you', fragment='', granted_keyword=use.name
+            )
+            edge = replace(
+                edges[0],
+                property_name=None,
+                output=grant,
+                restrictions=(band,),
+                conditions=tuple(citation.conditions),
+                occurrence=citation.occurrence,
+            )
+            card_rules.validate_edge(edge, self.lines)
+            self.edges.append(edge)
+            cited.add(clause)
+            return
         # Only an admitted standalone property can supply rules for this occurrence.
         from pipeline.transforms.strategy.ability_provisions import admit
 
@@ -692,6 +732,21 @@ class _Graph(Routes):
             raise ValueError('Missing casting payment')
         owner = next(iter(receipts.values()))
         source = self.doc.abilities[owner.ability]
+        if base.get('_reflexive_clause'):
+            # Check the branches returned by resolve_trigger, including the
+            # price on each result. An unrelated paid action cannot substitute.
+            paid = {
+                edge.branch
+                for edge in self.edges
+                if edge.line == line
+                and isinstance(edge.declaration, ac.ActivatedAbility)
+                and edge.declaration.line == line
+                and not edge.declaration.source_clause
+                and edge.cost
+                and edge.payment_id
+            }
+            if not owner.trigger_from or not paid.issuperset(owner.trigger_from):
+                raise ValueError('The linked result must belong to a paid activation on this line')
         number = self.number + 1
         key = (owner.ability, owner.route)
         action = self.actions.get(key, number)
@@ -754,7 +809,7 @@ class _Graph(Routes):
                 trigger_from=origin.trigger_from,
                 occurrence=ability.occurrence,
                 action_id=(self.position, action),
-                source_clause=ability.source_clause or edge.source_clause,
+                source_clause=ability.source_clause or base.get('_reflexive_clause') or edge.source_clause,
             )
             if owner.on_payment:
                 if receipt:

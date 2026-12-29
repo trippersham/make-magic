@@ -13,7 +13,7 @@ from pipeline.transforms.strategy import provision_regulation as terms
 from pipeline.transforms.strategy.ability_participants import Closed, Text, Zone
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, disjunction
 from pipeline.transforms.strategy.cel_program import evaluate_scoped
-from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
+from pipeline.transforms.strategy.event_evidence import Ability, ActionId, SourceAbilityId
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
@@ -86,6 +86,9 @@ class Source(Closed):
     controller: Text | None
     active: bool | None
     turn_player: Text | None = None
+    charge_counters: int | None = Field(
+        default=None, ge=0, description='Optional evidence for a Station band on this holder.'
+    )
     resolution: Text | None = Field(
         default=None, description='One resolving offer. Reuse its identity across alternative choices.'
     )
@@ -123,6 +126,24 @@ class Regulation:
     verb: Literal['regulate'] = 'regulate'
 
     @property
+    def origin_price(self) -> ActionId | None:
+        """Only a static offer adds its own linked price to the proposed cast.
+
+        An activated or triggered grant may itself have cost something to create.
+        That payment does not belong to a later cast.
+        """
+        if (
+            isinstance(self.rule, terms.CastRule)
+            and isinstance(self.rule.consequence, terms.AllowOrigin)
+            and self.edge.declaration
+            and self.edge.declaration.kind == 'static'
+            and self.edge.printed_result
+            and self.edge.printed_result.payment
+        ):
+            return self.edge.payment_id
+        return None
+
+    @property
     def printed_flash(self) -> bool:
         """Only the intrinsic keyword can supply its own source evidence."""
         return (
@@ -142,6 +163,11 @@ class Regulation:
         if self.printed_flash and isinstance(action, Cast):
             face = action.matches_face(graph._cards[self.edge.position])
             return Decision(self, action, source, conjunction((face, action.priority)))
+        if any(rule.kind == 'charge-counters' for rule in self.edge.restrictions):
+            from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
+
+            evidence = RestrictionFacts(self.edge.source_id, source.holder, charge_counters=source.charge_counters)
+            return Decision(self, action, source, graph.check_restrictions(self.edge, evidence).possible)
         return Decision(self, action, source)
 
 
@@ -241,8 +267,13 @@ def resolve(
     subject_position: int | None = None,
     prior: Sequence[tuple[Decision, int | None]] = (),
     bans: Sequence[BanEvidence] = (),
+    origin_prices: frozenset[ActionId] | None = None,
 ) -> bool | None:
     """Combine all routes. Pair prior counts with the exact decisions for this proposal.
+
+    Omit origin_prices for an eligibility query. For an allocation, an empty
+    set selects only ordinary and unpriced routes. A paid grant must authorize
+    its own proposal, even when an unrelated grant would also permit the cast.
 
     Omit a count to leave it unknown. A grant changes only origin or timing, but
     a player limit applies to matching actions through every route. Supply
@@ -276,7 +307,9 @@ def resolve(
         if decision.limit is None or id(decision) in counts or not any(decision is d for d in decisions):
             raise ValueError('Supply at most one prior count per bound limit on this proposal')
         counts[id(decision)] = count
-    origins = [ordinary]
+    if origin_prices and len(origin_prices) != 1:
+        return False
+    origins: list[bool | None] = [ordinary]
     windows = [timing]
     required = [_requirements(graph, [action], decisions, bans)]
     if isinstance(action, Cast):
@@ -288,6 +321,8 @@ def resolve(
         if pos is not None and pos < len(graph._cards) and graph._cards[pos].get('aftermath'):
             required.extend((action.matches_face(graph._cards[pos]), action.priority))
             origins.append(aftermath_rules.permission(action))
+    if origin_prices:
+        origins = [False]  # Only this grant may authorize its paid route.
     for d in decisions:
         if d.action is not action:
             raise ValueError('Regulation addresses a different proposed action')
@@ -305,7 +340,9 @@ def resolve(
         if rule.limit and rule.limit.scope == 'player':
             required.append(_unless_matched(result.applicable, terms.under_limit(count, rule.limit.maximum)))
         if isinstance(rule.consequence, terms.AllowOrigin):
-            origins.append(allowed)
+            price = d.regulation.origin_price
+            if origin_prices is None or (not origin_prices and price is None) or price in origin_prices:
+                origins.append(allowed)
         elif isinstance(rule.consequence, terms.AllowTiming):
             if d.regulation.printed_flash and timing is None:
                 continue

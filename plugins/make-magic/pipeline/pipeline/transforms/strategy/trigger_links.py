@@ -16,7 +16,7 @@ from pipeline.transforms.strategy.ability_resolution import Scope, Supply
 from pipeline.transforms.strategy.attachment_roles import attached_role
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
-from pipeline.transforms.strategy.source_citations import cites_only
+from pipeline.transforms.strategy.source_citations import citation_body, cites_only
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_compiler import Receipt
@@ -140,7 +140,11 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
 
 
 def return_schedule(action: ac.TriggeredAbility) -> str | None:
-    """Corroborate a trailing step only on a declared return of the named cards."""
+    """Check the typed step against the complete return command.
+
+    The typed step specifies whose turn qualifies. The command fixes the
+    next occurrence. A separate timing citation must agree when present.
+    """
     timing = 'at the beginning of the next end step'
     if (
         not action.created_by
@@ -148,7 +152,7 @@ def return_schedule(action: ac.TriggeredAbility) -> str | None:
         or action.created_by.role not in (None, 'action')
         or action.triggers != [ac.Step(step='end-step', player='either')]
         or not action.source_clause
-        or not cites_only(action.conditions, action.source_clause, timing)
+        or (action.conditions and not cites_only(action.conditions, action.source_clause, timing))
         or action.targets
         or len(action.effects) != 1
     ):
@@ -215,6 +219,14 @@ def scheduled_transfer(
         or not 0 <= receipt.effect < len(owner.effects)
     ):
         raise ValueError('A scheduled return needs its creating spell on the same line')
+    if action.occurrence <= owner.occurrence:
+        raise RuleViolation(
+            'The scheduled return must follow its creator',
+            code='schedule',
+            suffix='/occurrence',
+            expected=f'Use a later ability number than {owner.occurrence} on line {owner.line}.',
+            observed=str(action.occurrence),
+        )
     effect = owner.effects[receipt.effect]
     target = evidence.get(supply.selected_by[0])
     if (
@@ -229,6 +241,44 @@ def scheduled_transfer(
     ):
         raise ValueError('The exile must use a target of the creating spell')
     return key
+
+
+def activation_continuation(action: ac.TriggeredAbility, entry: ac.Trigger, text: str) -> str | None:
+    """Scope a reflexive trigger to its own sentence on a paid activation.
+
+    The price belongs to an admitted action. Only its named result can
+    witness this trigger. resolve_trigger verifies that receipt and its role.
+    """
+    from pipeline.transforms.strategy.corpus_rules import _printed
+
+    if ':' not in text or not entry.same_as:
+        return None
+    header, _, clause = _printed(text).partition('. ')
+    condition, _, result = clause.partition(', ')
+    if ':' not in header or '"' in header or not condition.startswith('When ') or not condition.endswith(' this way'):
+        return None
+    if not action.created_by:
+        raise RuleViolation(
+            'A reflexive trigger needs its paid activation and result',
+            code='reflexive-creator',
+            expected='Name the earlier activation on this line in created_by and its result_id in same_as.',
+            observed=f'line={action.line}, created_by=null, same_as={entry.same_as!r}',
+        )
+    if (
+        (not action.source_clause and (action.occurrence != 2 or len(action.triggers) != 1))
+        or '. ' in clause
+        or ':' in clause
+        or '"' in clause
+        or not result
+        or (action.source_clause and citation_body(action.source_clause, clause) != clause.removesuffix('.'))
+    ):
+        raise RuleViolation(
+            'A linked trigger needs one complete reflexive sentence',
+            code='activation-header',
+            expected='Cite the complete trailing trigger in source_clause or identify it as the second occurrence.',
+            observed=f'occurrence={action.occurrence}, source_clause={action.source_clause!r}, trailing={clause!r}',
+        )
+    return clause
 
 
 def resolve_trigger(

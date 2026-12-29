@@ -27,6 +27,7 @@ from pipeline.transforms.strategy.ability_lowering import (
     lower,
     prerequisite,
     requirements,
+    target_alternatives,
 )
 from pipeline.transforms.strategy.ability_proof import selected_payment
 from pipeline.transforms.strategy.ability_resolution import (
@@ -72,6 +73,7 @@ from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.instruction_recovery import review
 from pipeline.transforms.strategy.instructions import Action, Effect, derive_events
 from pipeline.transforms.strategy.result_table import mode_line, roll_ranges
+from pipeline.transforms.strategy.source_citations import cites_only
 from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
 from pipeline.transforms.strategy.trigger_links import (
     resolve_trigger,
@@ -1020,7 +1022,11 @@ class Routes(ABC):
         if isinstance(a, ac.TriggeredAbility):
             if isinstance(entry, ac.Step):
                 schedule = _schedule(a, self.lines[a.line - 1])
-                if schedule not in base['conditions']:
+                # Keep the original quote on the declaration. A printed stop
+                # on the same verified timing must not add a second condition.
+                if a.created_by and a.source_clause and cites_only(base['conditions'], a.source_clause, schedule):
+                    base['conditions'] = [schedule]
+                elif schedule not in base['conditions']:
                     base['conditions'].append(schedule)
                 base['source_clause'] = None
                 if a.created_by:
@@ -1258,7 +1264,7 @@ class Routes(ABC):
                 options = slot_options(slot)
                 n = modes[slot.mode].line if slot.mode else a.line
                 supplies = []
-                for supply in selection_slots(
+                selected = selection_slots(
                     slot,
                     [participant(o, trigger=base['trigger'], declaration=slot, scope=scope) for o in options],
                     scope,
@@ -1266,7 +1272,8 @@ class Routes(ABC):
                     lambda line, error, target=target_index: self.gap(
                         line, str(error), pointer=f'/abilities/{index}/targets/{target}', error=error
                     ),
-                ):
+                )
+                for supply in target_alternatives(slot, selected):
                     key = None
                     if slot.id in derived:
                         if len(options) != 1 or single_target([slot]) is not True or slot.mode:
@@ -1465,7 +1472,7 @@ class Routes(ABC):
                         text=self.lines[n - 1],
                         kind=a.kind,
                         player_link=player_link,
-                        exile_route=immediate_exile.movement(a, ordinal),
+                        exile_route=immediate_exile.movement(a, ordinal, source=source),
                     )
                 output = effect.output
                 if after and not output and not isinstance(value, ev.ProvisionResult):

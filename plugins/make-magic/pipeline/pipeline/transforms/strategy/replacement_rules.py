@@ -1111,11 +1111,20 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
                 facts['tapped'] = producer.tapped
             else:
                 checks.append(compare_values('eq', facts['tapped'], producer.tapped, strict=True))
-        # A copy reference identifies a template. Its own proof binds the creator.
-        if isinstance(result, ev.TokenResult) and not isinstance(result.subject, participants.Ref):
-            from pipeline.transforms.strategy.participant_assignments import linked_token_target, token_controller
+        # A shared selection supplies the original. The creator still controls the new token.
+        # Entrant copies bind both participants through their own payment evidence.
+        if isinstance(result, ev.TokenResult) and (
+            producer.template or not isinstance(result.subject, participants.Ref)
+        ):
+            from pipeline.transforms.strategy.participant_assignments import (
+                linked_token_target,
+                selected_token,
+                token_controller,
+            )
 
             checks.append(token_controller(producer, pending))
+            if isinstance(result.subject, participants.Ref):
+                checks.append(selected_token(graph, producer, pending, result.subject))
             if (
                 isinstance(result.subject, participants.LinkedToken)
                 and result.subject.controller.via == 'controller-before-move'
@@ -1134,6 +1143,9 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         facts.update(cast_id=paid.cast_id, caster=paid.caster)
     if port.subject == 'player' and obj in ('you', 'opponent'):
         checks.append(compare_values('eq', obj, facts.get('actor')))
+    if port.event == 'permanent-sacrificed' and producer.payment_component and 'object_controller' in facts:
+        # A sacrifice needs control. Ownership alone neither grants nor precludes it.
+        checks.append(compare_values('eq', facts.get('actor'), facts['object_controller']))
     improvise = _improvise_tap(producer)
     if improvise:
         # A proposed tap needs the artifact's state before payment. The
@@ -1507,13 +1519,18 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         # verified creator or entry state. A listener may ask for their side.
         if any(seen.facts.get(k) != outcome.proposed.facts.get(k) for k in ('actor', 'object_controller', 'tapped')):
             return False
+        if source.template and (
+            seen.participants is not outcome.proposed.participants
+            or any(seen.facts.get(k) != outcome.proposed.facts.get(k) for k in ('original', 'token'))
+        ):
+            return False
         actor = seen.facts.get('actor')
         if (
             actor in ('you', 'opponent')
             and seen.participants
             and seen.participants.edge is source
             and isinstance(source.printed_result, ev.TokenResult)
-            and not isinstance(source.printed_result.subject, participants.Ref)
+            and (source.template or not isinstance(source.printed_result.subject, participants.Ref))
         ):
             seen = replace(seen, facts=seen.facts | {'object_controller': actor})
     if seen.event == port.event and port.is_battlefield_entry and need.event in BATTLEFIELD_ENTRY_EVENTS:

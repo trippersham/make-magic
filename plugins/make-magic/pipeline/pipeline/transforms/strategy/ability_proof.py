@@ -436,7 +436,7 @@ def qualify_participants(edge: Ability, prior: list[Ability] | None = None) -> A
     if edge.payment_component and edge.output and edge.output.event == 'counter-placed':
         # A later target or counted exile qualifies the effect alone.
         body = body.partition(':')[0]
-    _check_participants(body, edge.trigger, edge.output)
+    _check_participants(body, edge, prior)
     for required in edge.requires:
         if fact := _selection_fact(required):
             from pipeline.transforms.strategy.ability_events import ProvisionResult
@@ -472,10 +472,11 @@ def qualify_participants(edge: Ability, prior: list[Ability] | None = None) -> A
     return edge
 
 
-def _check_participants(body: str, trigger: Endpoint | None, result: Endpoint | None) -> None:
+def _check_participants(body: str, edge: Ability, prior: list[Ability] | None) -> None:
     """Veto widened declarations for unambiguous printed slots. Never synthesize a target."""
     from pipeline.transforms.strategy.corpus_properties import CONTROLLED_OBJECTS
 
+    trigger, result = edge.trigger, edge.output
     header = body.partition(',')[0]
     if trigger and trigger.event == 'spell-cast':
         for suffix, zone in (
@@ -497,6 +498,21 @@ def _check_participants(body: str, trigger: Endpoint | None, result: Endpoint | 
         return
     required = CONTROLLED_OBJECTS.get(descriptor)
     if required:
+        if result.event == 'counter-placed' and edge.trigger_from and edge.source_clause:
+            # A witnessed input and an eligible creature do not establish
+            # that the placement used this trigger's battlefield target.
+            bound = any(
+                edge.from_results == (target.branch,)
+                and target.action_id == edge.action_id
+                and target.trigger_from == edge.trigger_from
+                and target.selection_id
+                and target.output
+                and target.output.event == 'became-target'
+                and target.output.origin == result.origin == 'battlefield'
+                for target in prior or ()
+            )
+            if not edge.single_target or not bound:
+                raise ValueError('The linked counter must use its own battlefield target')
         # Compare simple type conjunctions using the graph's fragment vocabulary.
         terms = {t.replace('type:', 't:') for t in _tokens(subject.fragment) if t not in ('(', ')')}
         if subject.actor != required.requirements['actor'] or terms != set(required.fragment.split()):

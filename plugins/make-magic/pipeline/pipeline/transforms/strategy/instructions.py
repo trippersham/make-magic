@@ -138,6 +138,7 @@ class InheritedGrantEffect(Effect):
     """The direct compiler verified an external definition on the original declaration."""
 
     eligible_type: str
+    recipient_guard: StoredGuard | None = None
 
 
 class Action(_Input):

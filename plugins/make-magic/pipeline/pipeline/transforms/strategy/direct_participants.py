@@ -7,6 +7,7 @@ change of viewpoint or the route remains unavailable.
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy import immediate_exile
 from pipeline.transforms.strategy.ability_selection import is_targeting, single_target
 
 
@@ -95,6 +96,10 @@ def participants(ability: ac.Ability, text: str) -> ac.Ability:
         else set()
     )
     results = [_local_checks(_selected_creator(e, ability, text), targets) for e in ability.effects]
+    if isinstance(ability, ac.SpellAbility):
+        for i, effect in enumerate(results):
+            if isinstance(effect, ev.ObjectResult) and effect.event == 'card-exiled':
+                results[i] = immediate_exile.require_search(ability, effect)
     updates: dict = {}
     if any(a is not b for a, b in zip(ability.effects, results, strict=True)):
         updates['effects'] = results

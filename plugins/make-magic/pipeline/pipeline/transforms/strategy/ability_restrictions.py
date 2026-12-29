@@ -37,7 +37,7 @@ class OnceOwnTurn:
     kind: Literal['once-own-turn'] = 'once-own-turn'
 
 
-def _station(lines: list[str], line: int) -> str | None:
+def station_band(lines: list[str], line: int) -> str | None:
     """CR 722.2b. A band includes subsequent lines up to the next symbol on this face."""
     band = None
     for text in reversed(lines[:line]):
@@ -81,6 +81,10 @@ class _PrintedLimit:
     def field(self) -> str:
         return 'event.' + self.kind.replace('-', '_')
 
+    @property
+    def condition(self) -> str:
+        return ev.SORCERY_TIMING if self.minimum is None else f'{self.field} >= {self.minimum}'
+
 
 def _threshold(kind: _CountKind, clause: str, number: str) -> _PrintedLimit:
     """Require a supported, positive count in the citation even when the CEL is valid."""
@@ -103,21 +107,51 @@ def _limit_citations(action: ac.Ability, lines: list[str]) -> tuple[_PrintedLimi
             return (_threshold('players-lost', match[1], match[2]),)
     if isinstance(action, ac.StaticAbility):
         match = re.search(r'\b(as long as you have (\w+) or more unspent mana)\.?$', body, re.I)
+        limits = []
         if match:
-            return (_threshold('unspent-mana', match[1], match[2]),)
-        if _paid_offer(action) and (band := _station(lines, action.line)):
-            return (_threshold('charge-counters', band, band[:-1]),)
+            limits.append(_threshold('unspent-mana', match[1], match[2]))
+        if band := station_band(lines, action.line):
+            limits.append(_threshold('charge-counters', band, band[:-1]))
+        return tuple(limits)
     return ()
 
 
+class DerivedRestriction(ev.ActionRestriction):
+    """A shared rule supplied this guard. It is never evidence of an authored CEL program."""
+
+    provenance: Literal['shared-rule']
+
+
+def _shared_limit(limit: _PrintedLimit) -> DerivedRestriction:
+    return DerivedRestriction(kind=limit.kind, clause=limit.clause, condition=limit.condition, provenance='shared-rule')
+
+
+def station_property(citation: ac.Keyword, lines: list[str]) -> ev.ActionRestriction | None:
+    """A printed property in a Station band belongs to that band on this face."""
+    from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
+
+    if (
+        not isinstance(citation.keyword, ac.PrintedKeyword)
+        or citation.keyword.clause.casefold() not in _NEIGHBORS
+        or not (band := station_band(lines, citation.line))
+    ):
+        return None
+    limit = _threshold('charge-counters', band, band[:-1])
+    if citation.conditions and citation.conditions != [band]:
+        raise ValueError('A Station property may cite only its own charge band')
+    if not citation.requires:
+        return _shared_limit(limit)
+    if not _matches_limits(citation.restrictions, (limit,)) or len(citation.requires) != 1:
+        raise ValueError('A Station property needs its own charge restriction')
+    rule = citation.requires[0]
+    assert isinstance(rule, ev.ActionRestriction)
+    return rule
+
+
 def printed_limits(action: ac.Ability, lines: list[str]) -> tuple[ev.ActionRestriction, ...]:
-    """Supply guards only for the offline migration of declarations without restrictions."""
+    """Supply guards for offline migration of declarations without restrictions."""
     return tuple(
-        ev.ActionRestriction(
-            kind=limit.kind,
-            clause=limit.clause,
-            condition=ev.SORCERY_TIMING if limit.minimum is None else f'{limit.field} >= {limit.minimum}',
-        )
+        ev.ActionRestriction(kind=limit.kind, clause=limit.clause, condition=limit.condition)
         for limit in _limit_citations(action, lines)
     )
 
@@ -223,6 +257,16 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
         )
     declared = tuple(r for r in declared if not isinstance(r, (ev.ActivationLimit, ev.SourcePresence)))
     expected = _limit_citations(action, lines)
+    # The printed band itself scopes static properties, even when the
+    # author supplied only its citation. A paid route needs its own guard.
+    if expected and expected[-1].kind == 'charge-counters':
+        band = expected[-1]
+        if any(c.endswith('+') and c[:-1].isdecimal() and c != band.clause for c in action.conditions):
+            raise ValueError('A static ability cannot cite a different Station band')
+        if not action.payments and not any(r.kind == band.kind for r in declared):
+            declared += (_shared_limit(band),)
+        # Multiple conjuncts are independent of the order on the wire.
+        declared = tuple(sorted(declared, key=lambda r: r.kind == band.kind))
     if (
         len(declared) == len(expected) == 1
         and isinstance(declared[0], ev.ActionRestriction)

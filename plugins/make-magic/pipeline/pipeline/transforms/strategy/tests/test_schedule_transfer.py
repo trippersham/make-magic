@@ -2,12 +2,18 @@
 
 import pytest
 
+from pipeline.transforms.strategy import provision_values as values
+from pipeline.transforms.strategy.ability_contract import Step, TriggeredAbility
+from pipeline.transforms.strategy.action_values import action_values
+from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_observation import Selector
+from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
     ACT,
     BASE,
     CREATURE,
     DRAW,
+    OBJ,
     RESULT,
     SLOT,
     SPELL,
@@ -20,6 +26,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
 )
 from pipeline.transforms.strategy.tests.test_direct_graph import disable_reader
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
 from pipeline.transforms.strategy.token_rules import Cost
 
 STEP = 'at the beginning of the next end step'
@@ -130,6 +137,146 @@ def test_return_keeps_investigate_separate_from_the_named_exile():
         and entry.tapped
         and any(g.condition == 'event.object_owner == event.actor' for g in entry.output.guards)
     )
+
+
+GROUP_OWNER = "under their owners' control"
+GROUP_CLAUSE = f'Return the exiled cards to the battlefield tapped {GROUP_OWNER} {STEP}.'
+GROUP_ENTRY = 'permanent-enters-battlefield'
+
+
+def _group_return(*, schedule=None, result=None, snapshot='objects'):
+    """A named X group and the investigation share a cast, but only the exile supplies the return."""
+    text = f'Exile X target creatures, then investigate X times. {GROUP_CLAUSE}'
+    source = card('Inquiry', 'Instant', text, mana_cost='{X}{U}') | {'cmc': 1}
+    slot = named(
+        'body',
+        targeting=True,
+        count={'kind': 'exact', 'amount': {'from': 'action', 'property': 'chosen_x'}},
+        eligible=dict(OBJ, zone='battlefield', destination='exile', fragment='t:creature', controller='either'),
+    )
+    investigate = dict(
+        RESULT, rule='investigate', participant=ref('you'), quantity=None, conditions=['investigate X times']
+    )
+    amount = {
+        'kind': 'event-quantity',
+        'clause': 'investigate X times',
+        'amount': {'from': 'action', 'property': 'effective_x'},
+        'result_index': 1,
+    }
+    spell = dict(CAST, targets=[slot], effects=[EXILE, investigate, dict(RESULT, provision=amount)])
+    guard = {
+        'slot': 'object',
+        'snapshot': snapshot,
+        'fragment': '',
+        'condition': 'event.object_controller == event.object_owner',
+    }
+    entry = dict(RETURN, event=GROUP_ENTRY, conditions=[GROUP_OWNER], guards=[guard]) | (result or {})
+    later = dict(LATER, source_clause=GROUP_CLAUSE, conditions=[], effects=[entry]) | (schedule or {})
+    tapped = dict(guard, condition='event.tapped', snapshot='objects')
+    return deck(
+        (source, packet(spell, later)),
+        (card('Body', 'Creature'), packet()),
+        (card('Rock', 'Artifact'), packet()),
+        watcher(GROUP_ENTRY, origin='exile', guards=[tapped]),
+    )
+
+
+@pytest.mark.parametrize(
+    ('quotes', 'snapshot', 'role'),
+    [([], 'objects', None), ([STEP], 'resolution', 'subject'), ([STEP + '.'], 'objects', None)],
+)
+def test_typed_return_keeps_one_schedule_and_checks_each_owner(quotes, snapshot, role):
+    graph = _group_return(schedule={'conditions': quotes}, result={'subject': ref('gone', role)}, snapshot=snapshot)
+    assert not graph.gaps
+    (target,) = graph.select(Selector(0, 'became-target'))
+    (exile,) = graph.select(Selector(0, 'card-exiled'))
+    (entry,) = graph.select(Selector(0, GROUP_ENTRY, kind='delayed', origin='exile', clause=GROUP_CLAUSE, occurrence=2))
+    assert graph.dependency_roles(entry) == {'subject': (exile,)}
+    assert graph.dependency_roles(exile) == {'subject': (target,)}
+    assert isinstance(entry.declaration, TriggeredAbility)
+    assert entry.declaration.triggers == [Step(step='end-step', player='either')]
+    assert entry.declaration.conditions == quotes
+    assert entry.trigger is None and entry.tapped and entry.conditions == (STEP, GROUP_OWNER)
+    assert entry.output and any(
+        g.condition == 'event.object_controller == event.object_owner' and g.snapshot == snapshot
+        for g in entry.output.guards
+    )
+    assert [p.position for p in graph.traverse().paths if p.source is entry] == [1]
+
+    def permits(**changes):
+        facts = {'object': 'a', 'origin': 'exile', 'actor': 'you', 'object_owner': 'you'} | changes
+        return graph.bind_pending(entry, Observation(GROUP_ENTRY, facts, {'a': graph.cards[1]}))[0]
+
+    assert permits() is True
+    assert permits(object_owner='opponent') is False
+    assert permits(object_controller='opponent') is False
+    assert permits(object_owner=None) is None
+    assert permits(origin='graveyard') is False
+    assert permits(actor='opponent', object_owner='opponent') is True
+    assert permits() is True
+
+
+def test_an_additional_guard_cannot_replace_or_bypass_the_owner_on_entry():
+    guard = {'slot': 'object', 'snapshot': 'objects', 'fragment': '', 'condition': 'event.object_owner == "opponent"'}
+    graph = _group_return(result={'guards': [guard]})
+    assert not graph.gaps
+    (entry,) = graph.select(Selector(0, GROUP_ENTRY, kind='delayed'))
+    assert not any(p.source is entry for p in graph.traverse().paths)
+    for actor, owner, expected in [('you', 'you', False), ('you', 'opponent', False), ('opponent', 'opponent', True)]:
+        facts = {'object': 'a', 'origin': 'exile', 'actor': actor, 'object_owner': owner}
+        assert graph.bind_pending(entry, Observation(GROUP_ENTRY, facts, {'a': graph.cards[1]}))[0] is expected
+
+
+def test_scheduled_group_uses_the_announced_targets_and_keeps_investigate_x():
+    graph = _group_return()
+    assert not graph.gaps
+    (exile,) = graph.select(Selector(0, 'card-exiled'))
+    (clue,) = graph.select(Selector(0, 'token-created'))
+    (entry,) = graph.select(Selector(0, GROUP_ENTRY, kind='delayed'))
+    assert clue.rule == 'clue' and clue.action_id == exile.action_id != entry.action_id
+    use = action_values(graph, exile, identity='cast', actor='you', chosen_x=2)
+    context = values.ValueContext(exile.source_id, action=use, resolves=True)
+    members = tuple(Member(key, 'object', 1, zone='battlefield') for key in ('a', 'b'))
+    proposal = values.propose(graph, exile, context, {'body': members})
+    assert proposal.possible is True and proposal.values[0].amount == 2
+    assert proposal.values[0].result_index == clue.result_index
+    for invalid in (members[:1], (members[0], members[0])):
+        assert values.propose(graph, exile, context, {'body': invalid}).possible is False
+    objects: dict[str, dict] = dict.fromkeys(('a', 'b', 'unselected'), graph.cards[1])
+    for key, expected in [('a', True), ('unselected', False), ('b', True)]:
+        facts = {'actor': 'you', 'object': key, 'cast_id': 'cast', 'origin': 'battlefield', 'token': False}
+        pending = Observation(
+            'card-exiled',
+            facts,
+            objects,
+            resolution=objects,
+            announcement=use,
+            participants=proposal.selection.evidence,
+        )
+        assert graph.bind_pending(exile, pending)[0] is expected
+
+
+@pytest.mark.parametrize(
+    ('schedule', 'result'),
+    [
+        ({'conditions': ['the next end step']}, {}),
+        ({'conditions': [STEP, GROUP_OWNER]}, {}),
+        ({'triggers': [{'step': 'draw-step', 'player': 'either'}]}, {}),
+        ({'triggers': [{'step': 'end-step', 'player': 'opponent'}]}, {}),
+        ({'created_by': ref('gone', 'action')}, {}),
+        ({'occurrence': 1, 'conditions': [STEP]}, {}),
+        ({'source_clause': GROUP_CLAUSE.replace('next ', '')}, {}),
+        ({}, {'subject': ref('body')}),
+        ({}, {'conditions': []}),
+        ({}, {'tapped': False}),
+    ],
+)
+def test_typed_step_cannot_replace_the_exact_return_instruction(schedule, result):
+    graph = _group_return(schedule=schedule, result=result)
+    assert graph.gaps and not graph.select(Selector(0, GROUP_ENTRY))
+    (exile,) = graph.select(Selector(0, 'card-exiled'))
+    (target,) = graph.select(Selector(0, 'became-target'))
+    assert graph.dependencies(exile) == (target,)
 
 
 def test_unconfirmed_selection_cannot_supply_the_delayed_move():

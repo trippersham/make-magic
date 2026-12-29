@@ -423,6 +423,37 @@ def token_controller(edge: Ability, pending: Observation) -> bool | None:
     return compare_values('eq', _identity(controller), _identity(actor))
 
 
+def selected_token(graph: CompiledGraph, edge: Ability, pending: Observation, ref: p.Ref) -> bool | None:
+    """Bind a copy to the surviving original on this branch, independent of the new token."""
+    evidence = pending.participants
+    if not evidence:
+        return None
+    action = edge.declaration
+    if evidence.edge is not edge or not isinstance(ref.origin, str) or not isinstance(action, ac.Selecting):
+        return False
+    slots = {s.id: s for s in action.targets if s.mode in (None, edge.mode)}
+    slot = slots.get(ref.origin)
+    if not isinstance(slot, p.NamedParticipant) or (evidence.assignments.keys() | evidence.pools.keys()) - slots.keys():
+        return False
+    selected = evidence.assignments.get(ref.origin)
+    if selected is None:
+        return None
+    if len(selected) != 1:
+        return False
+    member = selected[0]
+    assignment = graph.participants(
+        edge, evidence.assignments, pools=evidence.pools, actor=evidence.actor, context=pending.context()
+    )
+    return _all(
+        (
+            assignment.possible,
+            _current_target(graph, edge, pending, evidence, slot, member),
+            compare_values('ne', member.identity, pending.facts.get('object')),
+            compare_values('eq', member.identity, pending.facts.get('original', member.identity)),
+        )
+    )
+
+
 def linked_token_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
     """CR 608.2b. Recheck the sole target supplying the creator, independent of the move."""
     from pipeline.transforms.strategy.ability_selection import is_targeting, slot_bounds
@@ -478,7 +509,7 @@ def _current_target(
     slot: p.NamedSlot,
     member: Member,
 ) -> bool | None:
-    """Recheck just the affected target at resolution, independent of its siblings."""
+    """Recheck the affected participant at resolution, independent of its siblings."""
     # Both inputs describe the same occurrence. Reject contradictory fields
     # before either snapshot can mask the other.
     supplied = (pending.resolution or {}).get(member.identity or '')
@@ -997,6 +1028,11 @@ def evaluate_participants(
             tests.append(_group_count(decl, selected, pool, scalars, graph, context, assignments))
         role = 'recipient' if isinstance(printed, (ev.DamageResult, ev.AttachmentResult)) else 'subject'
         reference = getattr(printed, role, None)
+        if edge.template and isinstance(reference, p.Ref) and reference.origin == name:
+            # An empty choice can resolve the instruction, but cannot produce a copy.
+            # Identical copiable values from another maker do not identify this template.
+            tests.append(len(selected) == 1)
+            tests.extend(compare_values('eq', m.identity, f'token:{edge.template}') for m in selected)
         if edge.output and (
             (isinstance(reference, p.Ref) and reference.origin == name and not reference.via)
             or edge.selection_id == name

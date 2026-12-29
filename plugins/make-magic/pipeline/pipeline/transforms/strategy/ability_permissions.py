@@ -193,6 +193,15 @@ def printed_permission(value: Permission, text: str, kind: str, *, from_library:
     body = _printed(text).casefold().removesuffix('.')
     obj = value.subject
     allowance = isinstance(value, PlayResult) and (value.attribute or value.additional_plays)
+    # An extra play is an allowance for its actor. It selects no card
+    # from a zone and therefore cannot establish control over one.
+    player_scope = (
+        isinstance(value, PlayResult)
+        and value.additional_plays is not None
+        and not value.from_top
+        and isinstance(obj, Object)
+        and obj.controller in ('either', value.actor)
+    )
     cited = False
     if (
         kind == 'triggered'
@@ -222,7 +231,7 @@ def printed_permission(value: Permission, text: str, kind: str, *, from_library:
 
     if (
         not isinstance(obj, Object)
-        or (obj.controller is not None and not cited)
+        or (obj.controller is not None and not cited and not player_scope)
         or obj.guards
         or obj.destination
         or obj.snapshot != 'objects'
@@ -241,8 +250,8 @@ def printed_permission(value: Permission, text: str, kind: str, *, from_library:
             'Unsupported restriction on a permission or top-library selection',
             code='permission-scope',
             expected='An object with snapshot objects and no guards, destination or token restriction. '
-            'No guards, check, after, mode or requires on the result. Only a verified reveal can carry '
-            'a controller or linked payment here.',
+            'No guards, check, after, mode or requires on the result. An additional play may repeat its '
+            'actor or use either. Only a verified reveal can carry a linked payment here.',
             observed=f'subject={subject}, cited reveal={cited}, active fields={active}',
         )
     if isinstance(value, RevealResult) and kind in ('spell', 'activated', 'triggered'):
