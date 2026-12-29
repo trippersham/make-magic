@@ -1,11 +1,14 @@
 """Bind a Saga's quoted tap ability to the chapter that grants it (CR 715.2)."""
 
 import re
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_proof import activation_source, is_holder_placement
+from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.token_rules import Cost
@@ -21,6 +24,83 @@ def chapter_threshold(line: str) -> int:
 def chapter_line(line: str) -> bool:
     """A missing grant must not turn its quotation into an intrinsic action."""
     return ' — This Saga gains "' in line.rpartition(' | ')[2]
+
+
+def chapter_order(
+    actions: Iterator[tuple[int, ac.Ability]], grants: Mapping[str, object]
+) -> Iterator[tuple[int, ac.Ability]]:
+    """Defer only a validated chapter use. Preserve wire coordinates and unrelated action order."""
+    pending: dict[str, tuple[int, ac.Ability]] = {}
+    seen: set[str] = set()
+    for index, action in actions:
+        if (
+            isinstance(action, ac.ActivatedAbility)
+            and action.id
+            and grants.get(action.id) is action
+            and action.id not in seen
+        ):
+            pending[action.id] = index, action
+            continue
+        yield index, action
+        for result in action.effects:
+            if isinstance(result, ev.GrantResult) and result.granted_ability:
+                seen.add(result.granted_ability)
+                if use := pending.pop(result.granted_ability, None):
+                    yield use
+    # Let chapter_origin report a missing supplier, even if its route was rejected.
+    yield from pending.values()
+
+
+def _chapter_placement(port: Endpoint) -> bool:
+    """Keep the authored actor, ordinal and CEL tests. Every match must still place lore on this Saga."""
+    if port != Endpoint(
+        event='counter-placed', subject='self', actor=port.actor, fragment='', ordinal=port.ordinal, guards=port.guards
+    ):
+        return False
+    kinds = set()
+    for guard in port.guards:
+        if guard.slot != 'object' or guard.snapshot != 'objects' or guard.fragment:
+            return False
+        if (kind := guard.requirements.get('counter_kind')) is not None:
+            kinds.add(kind)
+    return not port.guards or kinds == {'lore'}
+
+
+def bind_chapter(edge: Ability, lines: list[str], card: dict) -> Ability:
+    """An independent chapter's results share its own crossing, never a prior grant."""
+    from pipeline.transforms.strategy.ability_restrictions import ChapterCrossing
+
+    action = edge.declaration
+    if not isinstance(action, ac.TriggeredAbility) or action.source_clause or action.created_by:
+        return edge
+    text = lines[action.line - 1]
+    chapter, separator, _ = text.rpartition(' | ')[2].partition(' — ')
+    if (
+        not separator
+        or chapter not in _NUMERALS
+        or chapter_line(text)
+        or 'Saga' not in (card.get('type_line') or '').split()
+    ):
+        return edge
+    # The printed symbol supplies the threshold even when the author does not repeat it.
+    citations = [action.conditions, *(result.conditions for result in action.effects)]
+    if (
+        any([c for c in conditions if c in _NUMERALS] not in ([], [chapter]) for conditions in citations)
+        or len(action.triggers) != 1
+        or not isinstance(trigger := action.triggers[0], ac.Trigger)
+        or trigger.same_as
+        or not _chapter_placement(trigger.match.as_endpoint())
+    ):
+        raise ValueError('A chapter needs consistent numerals and lore placement on this holder')
+    # CR 715.2b supplies the kind as well as the crossing. Preserve the
+    # authored trigger and never let a generic placement match another kind.
+    if edge.trigger and not trigger.match.as_endpoint().guards:
+        from pipeline.transforms.strategy.bindings import Guard
+
+        lore = Guard.equals('counter_kind', 'lore')
+        placement = edge.trigger.model_copy(update={'guards': [*edge.trigger.guards, lore]})
+        edge = replace(edge, trigger=placement)
+    return replace(edge, restrictions=(*edge.restrictions, ChapterCrossing(chapter_threshold(text))))
 
 
 def _self(subject: object) -> bool:
@@ -79,8 +159,10 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
         or grant.optional
         or not action.source_clause
         or not matches_quote
-        or not issuer.conditions
-        or issuer.conditions[0] != chapter
+        or not (issuer.conditions or grant.conditions)
+        or (issuer.conditions and issuer.conditions[0] != chapter)
+        or (grant.conditions and grant.conditions != [chapter])
+        or len(issuer.conditions) > 2
         or any(
             label != chapter
             for condition in action.conditions
@@ -91,10 +173,11 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
             'Unverified chapter grant or recipient',
             code='chapter-grant',
             expected='One trigger grants one unconditional quoted ability to self on this Saga line. '
-            'Cite the chapter numeral on the issuer. The chapter rule supplies its threshold.',
+            'Cite the chapter numeral on the issuer or its grant. The chapter supplies its threshold.',
             observed=f'Chapter {chapter!r}, issuer line {issuer.line}, issuer kind {issuer.kind}, '
             f'self={_self(grant.subject)}, matching quote={matches_quote}, '
-            f'issuer condition count={len(issuer.conditions)}, first matches={issuer.conditions[:1] == [chapter]}',
+            f'condition count={len(issuer.conditions)}, issuer conditions={issuer.conditions!r}, '
+            f'grant conditions={grant.conditions!r}',
         )
     # Archived answers also supplied a redundant explanation. Reject a
     # conflicting legacy assertion without using it to set the threshold.
@@ -127,7 +210,7 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
     ):
         raise ValueError('Unverified quoted chapter activation')
     effect = action.effects[0]
-    if effect.line not in (None, action.line):
+    if effect.line not in (None, action.line) or effect.optional:
         raise ValueError('A chapter result must be in the quotation')
     body = action.source_clause.partition(': ')[2]
     if isinstance(effect, ev.ManaResult):
@@ -145,6 +228,8 @@ def validate(action: ac.ActivatedAbility, doc: ac.Extraction, lines: list[str], 
         and effect.quantity == 1
         and isinstance(effect.subject, p.Object)
         and effect.subject.controller == 'you'
+        and effect.subject.token is True
+        and not effect.tapped
     ):
         return
     raise ValueError('Unsupported chapter action result')
@@ -167,8 +252,8 @@ def chapter_origin(action: ac.ActivatedAbility, edges: list[Ability]) -> Ability
             'Missing admitted chapter grant',
             code='chapter-supplier',
             expected=(
-                'An earlier admitted chapter grant on this line must name this quoted '
-                'activation by ID. Check the supplier before the use.'
+                'An admitted chapter grant on this line must name this quoted '
+                'activation by ID. Check the grant and its trigger.'
             ),
             observed=f'activation={action.id!r}, matching grants={len(matches)}',
         )

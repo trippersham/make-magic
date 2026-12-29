@@ -66,7 +66,7 @@ from pipeline.transforms.strategy.card_rules import (
     payment_bindings,
 )
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
-from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, RuleViolation, describe
+from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, IncompleteToken, RuleViolation, describe
 from pipeline.transforms.strategy.contingent_payments import choice_source, verify_link, verify_price
 from pipeline.transforms.strategy.corpus_rules import _printed, check_trigger_action, printed_keyword_items
 from pipeline.transforms.strategy.event_evidence import Ability
@@ -81,6 +81,10 @@ from pipeline.transforms.strategy.trigger_links import (
     scheduled_transfer,
     upkeep_continuation,
 )
+
+
+class _CrossScope(RuleViolation):
+    """A verified route used a result outside the local success scope."""
 
 
 class _TriggerGap(ValueError):
@@ -830,6 +834,11 @@ class Routes(ABC):
             Diagnostic('declared-unsupported', g.line, f'/unsupported/{i}', g.reason, '', '', 'author')
             for i, g in enumerate(doc.unsupported)
         ]
+        # Only a localized failure can leave an independent producer on the
+        # same line. Never derive this scope from a human-facing diagnostic.
+        self.failed_effects: dict[int, list[tuple[int, int] | None]] = {}
+        for g in doc.unsupported:
+            self.failed_effects.setdefault(g.line, []).append(None)
         self.partial_triggers: dict[int, set[ac.Gap]] = {}
         self.number = 0
         self.evidence: dict[str, Receipt] = {}
@@ -840,7 +849,10 @@ class Routes(ABC):
         self.casts = casting_scope(lines)
         self.owners: dict[tuple[int, int], tuple[int, int]] = {}
         self.price_owners: dict[int, int] = {}
-        self.results = Counter(e.result_id for a in doc.abilities for e in a.effects if e.result_id)
+        self.movements: dict[tuple[int, int], ValueError | None] = {}
+        # Keep submitted indices for receipts even if a holder must exclude
+        # a declaration before resolving grants and visiting its actions.
+        self.declarations = dict(enumerate(doc.abilities))
 
     def independent_price(self, action: ac.Ability) -> bool:
         """Only a graph with independent payment ports can retain a resultless activation."""
@@ -867,6 +879,14 @@ class Routes(ABC):
                     return f'/abilities/{owner}/additional'
         return f'/abilities/{index}'
 
+    def _record_gap(self, line: int, reason: str, scoped_effect: tuple[int, int] | None = None) -> None:
+        self.failed_effects.setdefault(line, []).append(scoped_effect)
+        # Gap equality controls partial admission. A diagnostic must never
+        # change that equality or lose two failures on the same printed line.
+        gap = ac.Gap(line=line, reason=reason)
+        if gap not in self.gaps:
+            self.gaps.append(gap)
+
     def gap(
         self,
         line: int,
@@ -878,12 +898,9 @@ class Routes(ABC):
         expected: str = '',
         observed: str = '',
         author: bool = False,
+        scoped_effect: tuple[int, int] | None = None,
     ) -> None:
-        # Gap equality controls partial admission. A diagnostic must never
-        # change that equality or lose two failures on the same printed line.
-        gap = ac.Gap(line=line, reason=reason)
-        if gap not in self.gaps:
-            self.gaps.append(gap)
+        self._record_gap(line, reason, scoped_effect)
         diagnostic = (
             Diagnostic(code, line, pointer, reason, '', '', 'author')
             if author
@@ -1311,6 +1328,8 @@ class Routes(ABC):
                     )
                 scope.put(slot.id, supplies)
 
+        from pipeline.transforms.strategy import immediate_exile
+
         offers: dict[str, tuple[ev.Effect, str]] = {}
         folded: int | None = None
         for ordinal, value, assignment in _assignments(scope, values):
@@ -1350,10 +1369,14 @@ class Routes(ABC):
                     shuffle_groups(a, value)
                 if size := collection(value):
                     slot = population_slot(a, size)
-                    if isinstance(slot.eligible, p.Object) and slot.eligible.snapshot == 'objects':
-                        if not self.card or self.token_definition:
+                    if (isinstance(slot.eligible, p.Object) and slot.eligible.snapshot == 'objects') or (
+                        self.token_definition and isinstance(a, ac.StaticSelection)
+                    ):
+                        if not self.card:
                             raise ValueError('Printed population requires direct card evidence')
-                        attached_population(a, value, slot, self.card, self.lines[a.line - 1])
+                        attached_population(
+                            a, value, slot, self.card, self.lines[a.line - 1], token=self.token_definition
+                        )
                     if not assignment.single(
                         p.DirectRef.model_validate({'from': size.origin, 'role': None, 'via': None}), {'object'}
                     ).selection:
@@ -1377,9 +1400,10 @@ class Routes(ABC):
                 for key in after:
                     prior = receipts.get(key)
                     if not prior or prior.effect is None:
-                        raise RuleViolation(
+                        raise _CrossScope(
                             'Ordered prerequisite crosses action or payment scopes',
                             code='after-scope',
+                            suffix='/after/0/from',
                             expected='Each after reference needs an earlier result in this action and payment scope.',
                             observed=f'after={[ref.origin for ref in value.after]!r}, payment={value.payment!r}',
                         )
@@ -1461,10 +1485,11 @@ class Routes(ABC):
                         selector_object = entry_original(a, projected.original)
                         assignment.single(projected.original, {'object'})
                         projected = projected.model_copy(update={'original': selector_object})
-                    from pipeline.transforms.strategy import immediate_exile
-
+                    exile_route = (index, ordinal) in self.movements
+                    if failure := self.movements.get((index, ordinal)):
+                        raise failure
                     effect, links = lower(
-                        projected,
+                        immediate_exile.project_movement(projected) if exile_route else projected,
                         assignment,
                         extras,
                         self.tokens,
@@ -1472,7 +1497,7 @@ class Routes(ABC):
                         text=self.lines[n - 1],
                         kind=a.kind,
                         player_link=player_link,
-                        exile_route=immediate_exile.movement(a, ordinal, source=source),
+                        exile_route=exile_route,
                     )
                 output = effect.output
                 if after and not output and not isinstance(value, ev.ProvisionResult):
@@ -1529,6 +1554,10 @@ class Routes(ABC):
                     scope.put(value.result_id, [supply])
                     if not value.mode and not scope.row:
                         exports[value.result_id] = [supply]
+            except immediate_exile.MovementViolations as error:
+                # The independent operand diagnostics already exist. Preserve
+                # the original gap and reference blocking at the failed port.
+                self._record_gap(n, f'Effect {ordinal + 1}: {error}')
             except ValueError as error:
                 self.gap(
                     n if n <= len(self.lines) else a.line,
@@ -1536,6 +1565,9 @@ class Routes(ABC):
                     pointer=self.effect_pointer(index, ordinal),
                     error=error,
                     code='invalid-effect',
+                    scoped_effect=(
+                        self.owners.get((index, ordinal), (index, ordinal)) if isinstance(error, _CrossScope) else None
+                    ),
                 )
         if empty_names and not effects and values and all(_uses_empty(value, empty_names) for _, value in values):
             lines = {a.line, *(value.line or a.line for _, value in values)}
@@ -1573,10 +1605,10 @@ class Routes(ABC):
         coordinates so its evidence cannot migrate to the header paragraph.
         """
         shared: dict[int, list[tuple[int, ac.SpellAbility]]] = {}
-        for i, a in enumerate(self.doc.abilities):
+        for i, a in self.declarations.items():
             if isinstance(a, ac.SpellAbility) and a.line in self.casts:
                 shared.setdefault(self.casts[a.line], []).append((i, a))
-        for i, a in enumerate(self.doc.abilities):
+        for i, a in self.declarations.items():
             group = shared.get(self.casts.get(a.line, 0), []) if isinstance(a, ac.SpellAbility) else []
             if len(group) < 2:
                 yield i, a
@@ -1621,27 +1653,51 @@ class Routes(ABC):
                     )
             yield i, group[0][1].model_copy(update={'effects': effects, 'conditions': [], 'additional': prices[0]})
 
-    def _custom_token(self, creation: ac.TokenCreation) -> tuple[dict, TokenSpec]:
+    def _custom_token(self, index: int, creation: ac.TokenCreation) -> tuple[dict, TokenSpec]:
         """Check each maker citation before sharing a normalized definition."""
         from pipeline.transforms.strategy.token_evidence import quoted, repeated_keyword, verify_identity
 
         token = creation.token
-        if not token.lines:
-            return self.custom(token)
         uses = {
             e.line or a.line
             for a in self.doc.abilities
             for e in a.effects
             if isinstance(e, ev.TokenResult) and e.definition == creation.definition
         }
-        if any(n > len(self.lines) for n in uses):
-            return self.custom(token)
+        prefix = f'/tokens/{index}/token'
+
+        def compile_holder(holder: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
+            try:
+                return self.custom(holder)
+            except IncompleteToken as error:
+                # A complete quotation can preserve the maker. Keep the local
+                # causes in either case, without turning them into card gaps.
+                if uses:
+                    self.diagnostics.extend(issue.nested(prefix) for issue in error.diagnostics)
+                    # A capture refers to an outer assignment, so its evidence
+                    # belongs to each maker rather than to any local token line.
+                    self.diagnostics.extend(
+                        Diagnostic(
+                            'token-capture',
+                            line,
+                            f'{prefix}/captures/{i}',
+                            'Token capture has no outer assignment',
+                            'Bind this role at the creation site or report the unavailable relationship.',
+                            capture.id,
+                        )
+                        for i, capture in enumerate(token.captures)
+                        for line in sorted(uses)
+                    )
+                raise
+
+        if not token.lines or any(n > len(self.lines) for n in uses):
+            return compile_holder(token)
         citations = {self.lines[n - 1] for n in uses}
         if repeated_keyword(token, citations):
             verify_identity(token, citations)
-            return self.custom(token.model_copy(update={'lines': []}))
+            return compile_holder(token.model_copy(update={'lines': []}))
         try:
-            fields, spec = self.custom(token)
+            fields, spec = compile_holder(token)
         except ValueError:
             # Keep the source declaration intact. A failed holder contributes
             # no local edges, even if one payment or result compiled alone.
@@ -1659,32 +1715,70 @@ class Routes(ABC):
             self.gap(
                 n,
                 'Unsupported action on the created token',
-                pointer=f'/tokens/{self.doc.tokens.index(creation)}/token/abilities',
+                pointer=f'{prefix}/abilities',
                 code='token-ability',
                 expected='The quoted actions must compile on the token holder.',
                 observed=creation.definition,
             )
         return fields, spec
 
+    def _movement_diagnostic(self, index: int, position: int, failure: RuleViolation) -> Diagnostic:
+        """Undo the paragraph and citation concatenations in _actions by position.
+
+        A shared citation can fail on several operations. Attribute it once to
+        the submitted paragraph, even when a local citation has the same text.
+        """
+        owner, local = self.owners.get((index, position), (index, position))
+        row = self.declarations[owner]
+        effect = row.effects[local]
+        line = effect.line or row.line
+        pointer = self.effect_pointer(index, position)
+        issue = describe(line, pointer, str(failure), error=failure)
+        if (index, position) not in self.owners or not failure.suffix.startswith('/conditions/'):
+            return issue
+
+        offset = int(failure.suffix.removeprefix('/conditions/'))
+        if offset < len(row.conditions):
+            line = row.line
+            pointer = f'/abilities/{owner}'
+            value = row.conditions[offset]
+        else:
+            offset -= len(row.conditions)
+            value = effect.conditions[offset]
+        suffix = f'/conditions/{offset}'
+        return replace(issue, line=line, pointer=pointer + suffix, observed=f'{suffix}={value!r}')
+
+    def _inspect_movements(self, index: int, ability: ac.Ability) -> None:
+        """Attribute independently knowable faults even when binding later fails."""
+        from pipeline.transforms.strategy import immediate_exile
+
+        for positions, error in immediate_exile.inspect_movements(ability, self.lines):
+            for position in positions:
+                self.movements.setdefault((index, position), error)
+            if isinstance(error, immediate_exile.MovementViolations):
+                for position, cause in error.failures:
+                    issue = self._movement_diagnostic(index, position, cause)
+                    if issue not in self.diagnostics:
+                        self.diagnostics.append(issue)
+
     def visit(self) -> None:
         """Resolve source identity and participant scope once, in declaration order."""
-        identities = Counter((a.line, a.source_clause, a.occurrence) for a in self.doc.abilities)
+        actions = self.declarations.values()
+        self.results = Counter(e.result_id for a in actions for e in a.effects if e.result_id)
+        identities = Counter((a.line, a.source_clause, a.occurrence) for a in actions)
         token_names = Counter(t.definition for t in self.doc.tokens)
-        for t in self.doc.tokens:
+        for index, t in enumerate(self.doc.tokens):
             if token_names[t.definition] == 1:
                 try:
-                    self.tokens[t.definition] = self._custom_token(t)
+                    self.tokens[t.definition] = self._custom_token(index, t)
                 except ValueError:
                     # The using result will report a missing token on its maker's line.
                     continue
         granted = {
-            e.granted_ability
-            for a in self.doc.abilities
-            for e in a.effects
-            if isinstance(e, ev.GrantResult) and e.granted_ability
+            e.granted_ability for a in actions for e in a.effects if isinstance(e, ev.GrantResult) and e.granted_ability
         }
-        ids = Counter(a.id for a in self.doc.abilities if a.id)
-        for index, a in enumerate(self.doc.abilities):
+        ids = Counter(a.id for a in actions if a.id)
+        for index, a in self.declarations.items():
             if a.id and a.id in granted and ids[a.id] == 1:
                 try:
                     self.grants[a.id] = self.grant_definition(a)
@@ -1740,6 +1834,7 @@ class Routes(ABC):
             except ValueError as error:
                 self.gap(a.line, _reason(error), pointer=f'/abilities/{index}', error=error)
                 continue
+            self._inspect_movements(index, a)
             routes: list[ac.Trigger | ac.Step | None] = (
                 list(a.triggers)
                 if isinstance(a, ac.TriggeredAbility)
@@ -1784,7 +1879,7 @@ class Routes(ABC):
                 linkage = linked_exile.binding_of(e)
                 if linkage:
                     ref = linkage.library
-                    named = [item for item in self.doc.abilities if item.id == ref.ability]
+                    named = [item for item in actions if item.id == ref.ability]
                     if (
                         len(named) != 1
                         or sum(
@@ -1881,13 +1976,13 @@ class Routes(ABC):
                         self.check_price(a, options[0], fields['cost'])
                         payment = _instruction_cost(fields)
                     except ValueError as error:
-                        self.gap(
-                            a.line,
-                            _reason(error),
-                            pointer=f'/abilities/{index}/payments',
-                            error=error,
-                            code='invalid-payment',
-                        )
+                        # Distinct prices can fail the same check. If the
+                        # named price is absent, cite the references to it.
+                        pointers = [
+                            f'/abilities/{index}/payments/{i}' for i, pmt in enumerate(a.payments) if pmt.id == label
+                        ] or [self.effect_pointer(index, i) + '/payment' for i, _ in values]
+                        for pointer in pointers:
+                            self.gap(a.line, _reason(error), pointer=pointer, error=error, code='invalid-payment')
                         continue
                 checked.append((payment, values))
             for route, entry in enumerate(routes):

@@ -18,6 +18,8 @@ from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.source_citations import citation_body, cites_only
 
+UPKEEP_WINDOW = "at the beginning of the next turn's upkeep"
+
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_compiler import Receipt
     from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey
@@ -59,13 +61,14 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
     match = Endpoint(event='upkeep-begins', subject='player', actor='either', fragment='')
     if trigger.match.as_endpoint() != match:
         raise _upkeep_error('triggers/0/match', 'Match the upkeep of either player.', trigger.match.model_dump())
-    timing = "at the beginning of the next turn's upkeep"
+    timing = UPKEEP_WINDOW
     clause = action.source_clause
     suffix = f' {timing}.'
     if not clause or not clause.endswith(suffix):
         raise _upkeep_error('source_clause', f'Cite the whole command ending in {suffix!r}.', clause)
-    if not cites_only(action.conditions, clause, timing):
-        raise _upkeep_error('conditions', f'Cite the schedule as {[timing]!r}.', action.conditions)
+    # The full command fixes the window. A separate citation must agree when present.
+    if action.conditions and not cites_only(action.conditions, clause, timing):
+        raise _upkeep_error('conditions', f'Omit the timing or cite {[timing]!r}.', action.conditions)
     if result.line not in (None, action.line):
         raise _upkeep_error('effects/0/line', f'Use null or the schedule line {action.line}.', result.line)
     if result.after:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
@@ -893,7 +893,13 @@ def payment_bindings(
 
 
 def _independent_result(
-    b: Branch | Ability, source: str, modern: bool, *, paid: bool, verified_mana: bool = False
+    b: Branch | Ability,
+    source: str,
+    modern: bool,
+    *,
+    paid: bool,
+    verified_mana: bool = False,
+    verified_producer: bool = False,
 ) -> bool:
     """Decide whether a branch can survive a gap on its own line."""
     from pipeline.transforms.strategy.branch_coverage import conditional_investigate
@@ -955,26 +961,55 @@ def _independent_result(
         return grant != 'fabricate' and not b.rule
     if not b.output or b.output.event != 'token-created':
         return not b.rule
+    if verified_producer and b.kind == 'spell':
+        return True
     if 'investigate' in body.casefold():
         return conditional_investigate(b, body)
     return not b.rule and (b.trigger is not None or not body.startswith(('When ', 'Whenever ')))
 
 
 def supported_edges(
-    edges: list[Ability], lines: list[str], unsupported: set[int], *, partial: set[str]
+    edges: list[Ability],
+    lines: list[str],
+    unsupported: set[int],
+    *,
+    partial: set[str],
+    producers: Set[str] = frozenset(),
 ) -> list[Ability]:
     """Only the source declaration can attest to a modal header on a direct edge."""
-    return _supported(
+    kept = _supported(
         edges,
         lines,
         unsupported,
         independent_effects=True,
+        producers=producers,
         verified=frozenset(
             e.payment_id[1] for e in edges if e.payment_evidence is not None and e.payment_id is not None
         ),
         partial=lambda edge: edge.branch in partial,
         has_header=lambda edge: edge.declaration is not None and edge.ability_line == edge.declaration.line,
     )
+    if not unsupported:
+        return kept
+    from pipeline.transforms.strategy.ability_events import ProvisionResult
+    from pipeline.transforms.strategy.provision_values import QuantityValue
+
+    # A scalar on a disputed line cannot survive without the operation it annotates.
+    return [
+        edge
+        for edge in kept
+        if not (
+            edge.line in unsupported
+            and isinstance(effect := edge.printed_result, ProvisionResult)
+            and isinstance(effect.provision, QuantityValue)
+            and not any(
+                other.declaration is edge.declaration
+                and other.action_id == edge.action_id
+                and other.result_index == effect.provision.result_index
+                for other in kept
+            )
+        )
+    ]
 
 
 def _supported[T: (Branch, Ability)](
@@ -986,6 +1021,7 @@ def _supported[T: (Branch, Ability)](
     verified: frozenset[int],
     partial: Callable[[T], bool],
     has_header: Callable[[T], bool],
+    producers: Set[str] = frozenset(),
 ) -> list[T]:
     """A shared gap blocks every mode unless the compiler verified an independent alternative."""
     if not gaps:
@@ -1027,6 +1063,7 @@ def _supported[T: (Branch, Ability)](
             independent_effects,
             paid=price is not None and price in verified,
             verified_mana=not isinstance(b, Branch) and partial(b),
+            verified_producer=b.branch in producers,
         )
 
     return [b for b in edges if supported(b)]

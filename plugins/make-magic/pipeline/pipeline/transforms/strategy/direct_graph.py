@@ -494,6 +494,11 @@ class _Graph(Routes):
             base['_command_holder'] = holder
         return base, bindings
 
+    def _actions(self):
+        from pipeline.transforms.strategy.chapter_grants import chapter_order
+
+        return chapter_order(super()._actions(), self.grants)
+
     def grant_definition(self, a: ac.Ability) -> Mana | ac.StaticAbility | ac.ActivatedAbility:
         from pipeline.transforms.strategy.chapter_grants import chapter_line, validate
 
@@ -666,6 +671,7 @@ class _Graph(Routes):
             bracketed = cleave_rules.qualify(edges[0], self.edges, self.lines) if len(edges) == 1 else ()
             if bracketed:
                 edges = [replace(edges[0], bracketed=bracketed)]
+                self.edges = cleave_rules.bind_success(edges[0], self.edges)
             else:
                 edges = [replace(edges[0], cost=None, payment_id=None)]
                 self.gap(line, 'Cleave needs every bracket linked to its result', code='keyword')
@@ -858,6 +864,10 @@ class _Graph(Routes):
                     player_link=receipt.player_link,
                     from_results=receipt.player_link.selectors if receipt.player_link else edge.from_results,
                 )
+            if edge.optional and edge.printed_result and edge.kind != 'delayed':
+                from pipeline.transforms.strategy.contingent_payments import offer_conditions
+
+                edge = replace(edge, conditions=offer_conditions(edge.printed_result, edge.evidence, edge.conditions))
             if ability.id and isinstance(self.grants.get(ability.id), ac.StaticAbility):
                 from pipeline.transforms.strategy.provision_copies import grant_origin
 
@@ -952,6 +962,7 @@ class _Graph(Routes):
     ) -> None:
         """Keep final qualification separate from the earlier partial-acceptance checks."""
         gaps.add(edge.line)
+        self.failed_effects.setdefault(edge.line, []).append(None)
         receipt = self.evidence.get(edge.branch)
         pointer = None
         if receipt:
@@ -1044,8 +1055,12 @@ class _Graph(Routes):
                 ):
                     partial.add(e.branch)
         disputed = {e.payment_id for e in edges if e.kind == 'activated' and (e.line in gaps or e.ability_line in gaps)}
-        kept = card_rules.supported_edges(edges, self.lines, gaps, partial=partial)
+        from pipeline.transforms.strategy.schedule_siblings import schedule_suppliers
+
+        suppliers = schedule_suppliers(edges, gaps, self.doc, self.failed_effects, self.evidence)
+        kept = card_rules.supported_edges(edges, self.lines, gaps, partial=partial, producers=suppliers.keys())
         from pipeline.transforms.strategy.ability_restrictions import bind_restrictions
+        from pipeline.transforms.strategy.chapter_grants import bind_chapter
         from pipeline.transforms.strategy.provision_foundry import LinkedPaidExileOffer, has_producer
 
         valid = set()
@@ -1070,6 +1085,7 @@ class _Graph(Routes):
             try:
                 if edge.declaration:
                     edge = bind_restrictions(edge, self.lines)
+                    edge = bind_chapter(edge, self.lines, self.card)
                     edge = qualify_participants(edge, result)
                     if edge.counted_exile and not edge.after:
                         self._reject(
@@ -1116,6 +1132,7 @@ class _Graph(Routes):
                 'trigger': edge.trigger_from,
                 'damage source': edge.dealer_from,
                 'after': edge.after,
+                'schedule producer': suppliers.get(edge.branch, ()),
             }
             missing = [kind for kind, refs in dependencies.items() if any(ref not in valid for ref in refs)]
             if missing:

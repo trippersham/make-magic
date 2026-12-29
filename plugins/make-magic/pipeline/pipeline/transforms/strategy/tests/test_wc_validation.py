@@ -160,9 +160,14 @@ def test_changed_contract_blocks_warm_reads_and_failed_refresh_preserves_bytes(t
         patch.setattr(machine_vocab, 'author_contract', lambda: 'different-contract')
         with pytest.raises(machine_vocab.IncompatibleRecord):
             read(tmp_path)
-        with pytest.raises(GenerationError):
-            read(tmp_path, valid[:-1], force=True)
+        # An incompatible contract requires an isolated store even on force.
+        # Supply no reply, so dispatching before this check would also fail.
+        with pytest.raises(machine_vocab.IncompatibleRecord):
+            read(tmp_path, force=True)
         assert path.read_bytes() == before
+    with pytest.raises(GenerationError):
+        read(tmp_path, valid[:-1], force=True)
+    assert path.read_bytes() == before
     assert read(tmp_path) == original
 
 

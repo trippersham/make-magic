@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
+from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -12,6 +14,7 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy.ability_compiler import Receipt, validate_citations
 from pipeline.transforms.strategy.ability_selection import collection, population_slot
+from pipeline.transforms.strategy.compiler_diagnostics import IncompleteToken
 from pipeline.transforms.strategy.direct_graph import _Graph
 from pipeline.transforms.strategy.enablement import counter_goal
 from pipeline.transforms.strategy.event_evidence import Ability
@@ -23,11 +26,34 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.token_card import TokenCard
 
 
+def _local_name(action: int, effect: int, *, slot: bool) -> str:
+    """Catalog actions start at one and effects at zero. Slots and results have separate names."""
+    return f'{"s" if slot else "r"}{action}_{effect}'
+
+
 class DirectSpec(TokenSpec):
     """In-memory evidence. The wire format belongs to the maker's typed declaration."""
 
     rows: tuple[dict, ...] = Field(default=(), max_length=128)
     edges: tuple[InstanceOf[Ability], ...] = Field(default=(), exclude=True)
+
+    @staticmethod
+    def comparison_rows(rows: list[dict]) -> list[dict]:
+        """Compare independent actions by content. Preserve effect order and cross-action links."""
+        actions = deepcopy(rows)
+        for number, action in enumerate(actions, 1):
+            names = {}
+            for index, effect in enumerate(action['effects']):
+                if isinstance(link := effect.get('relation'), dict):
+                    if any(name not in names for name in link['from']):
+                        return rows
+                    link['from'] = [names[name] for name in link['from']]
+                if name := effect.get('result_id'):
+                    slot = name == _local_name(number, index, slot=True)
+                    if not slot and name != _local_name(number, index, slot=False):
+                        return rows
+                    names[name] = effect['result_id'] = ('slot' if slot else 'result', index)
+        return sorted(actions, key=lambda row: json.dumps(row, sort_keys=True))
 
     @property
     def has_actions(self) -> bool:
@@ -41,8 +67,37 @@ class _TokenGraph(_Graph):
     """Save the canonical catalog data before a route splits into payment and result edges."""
 
     def __init__(self, packet: ac.Extraction, lines: list[str], subject: dict):
-        validate_citations(packet, lines)
         super().__init__(packet, lines, subject, 0, token_definition=True, opposing=False)
+        # The local packet contains only actions. Withhold an invalid action
+        # from both grant resolution and routing, keeping its submitted index.
+        self.invalid_citation = False
+        try:
+            validate_citations(packet, lines)
+        except ValueError as error:
+            self.invalid_citation = True
+            for i, action in enumerate(packet.abilities):
+                if action.line > len(lines):
+                    del self.declarations[i]
+                    self.gap(
+                        action.line,
+                        str(error),
+                        pointer=f'/abilities/{i}/line',
+                        code='token-citation',
+                        expected=f'Cite one of the {len(lines)} lines of this token.',
+                        observed=str(action.line),
+                    )
+        # A forbidden kind is knowable even without a valid source line.
+        for i, action in enumerate(packet.abilities):
+            if action.kind == 'spell':
+                self.declarations.pop(i, None)
+                self.gap(
+                    action.line,
+                    'A created token cannot supply a spell',
+                    pointer=f'/abilities/{i}/kind',
+                    code='token-spell',
+                    expected='A triggered, activated or static ability of this holder.',
+                    observed=action.kind,
+                )
         self.rows: list[dict] = []
         self.names: dict[str, str] = {}
 
@@ -58,15 +113,21 @@ class _TokenGraph(_Graph):
             if out.event in ('ability-granted', 'type-granted'):
                 return True
             line = self.lines[base['line'] - 1]
-            return (
-                out.event == 'power-toughness-changed'
-                and out.subject == 'self'
-                and line.startswith('This token gets ')
-                and (effect.conditions == [line] or (not effect.conditions and isinstance(result, ev.StatChangeResult)))
-            )
+            if (
+                out.event != 'power-toughness-changed'
+                or out.subject != 'self'
+                or not line.startswith('This token gets ')
+            ):
+                return False
+            if not isinstance(result, ev.StatChangeResult):
+                return effect.conditions == [line]
+            # The shared population verifier checks the signed change and selector
+            # together. A citation alone cannot make a scaled change constant.
+            if result.delta.per is not None:
+                return True
+            return ' for each ' not in line and effect.conditions in ([], [line])
 
         row = _FIELDS.dump_python({k: v for k, v in base.items() if v is not None and v != []}, exclude_defaults=True)
-        # The persisted ID numbers actions from one and their results from zero.
         # Local references must survive renaming a selection in the declaration.
         number = self.number + 1
         results = []
@@ -96,14 +157,14 @@ class _TokenGraph(_Graph):
             if result and (size := collection(result)):
                 data['population'] = population_slot(source, size).model_dump(exclude={'id'})
             if receipt.slot:
-                self.names[key] = f's{number}_{index}'
+                self.names[key] = _local_name(number, index, slot=True)
             elif (
                 receipt.effect is not None
                 and source.effects[receipt.effect].result_id
                 and effect.output
                 and effect.output.subject in ('self', 'deck')
             ):
-                self.names[key] = f'r{number}_{index}'
+                self.names[key] = _local_name(number, index, slot=False)
             if key in self.names:
                 data['result_id'] = self.names[key]
             if receipt.created_from:
@@ -117,8 +178,6 @@ class _TokenGraph(_Graph):
 
 def custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
     """Check the entire local declaration before admitting a reference to it."""
-    if token.captures:
-        raise ValueError('Token captures require an outer assignment')
     fields = {
         'token_type': token.type_line,
         'token_colors': token.colors,
@@ -126,10 +185,10 @@ def custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
         'token_toughness': token.toughness,
     }
     if not token.abilities:
+        if token.captures:
+            raise IncompleteToken([])
         return fields, TokenSpec(name=token.name, lines=token.lines, keywords=token.keywords)
 
-    if any(a.kind == 'spell' for a in token.abilities):
-        raise ValueError('A created token cannot supply a spell')
     packet = ac.Extraction(abilities=token.abilities, keywords=[], tokens=[], unsupported=[], ignored=[])
     subject = token.model_dump(exclude={'abilities', 'captures', 'lines'})
     subject.update(name=token.name or token.type_line, cmc=0, oracle_text='\n'.join(token.lines))
@@ -137,8 +196,12 @@ def custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
     builder = _TokenGraph(packet, token.lines, subject)
     builder.visit()
     edges, gaps = builder.finish()
-    if gaps or not edges:
-        raise ValueError('Incomplete token action')
+    if builder.invalid_citation:
+        # An invalid citation makes full coverage unknowable. Retain
+        # independent route failures without guessing which line was omitted.
+        raise IncompleteToken([d for d in builder.diagnostics if d.code != 'uncovered-line'])
+    if token.captures or gaps or not edges:
+        raise IncompleteToken(builder.diagnostics)
     for edge in edges:
         out = edge.output
         if edge.rule or edge.token_card or (out and out.event == 'token-created'):

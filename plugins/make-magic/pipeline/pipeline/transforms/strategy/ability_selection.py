@@ -103,7 +103,9 @@ def population_slot(action: ac.Ability, size: ev.Population) -> p.NamedParticipa
     )
 
 
-def attached_population(action: ac.Ability, effect: ev.Effect, slot: p.NamedParticipant, card: dict, line: str) -> None:
+def attached_population(
+    action: ac.Ability, effect: ev.Effect, slot: p.NamedParticipant, card: dict, line: str, *, token: bool = False
+) -> None:
     """Corroborate a printed filter on one continuous modifier. Never infer a selector from text."""
     obj = slot.eligible
     if not (
@@ -119,11 +121,12 @@ def attached_population(action: ac.Ability, effect: ev.Effect, slot: p.NamedPart
         )
         and isinstance(effect, ev.StatChangeResult)
         and effect.line in (None, action.line)
-        and effect.optional is False
+        and (effect.optional is False or (token and effect.optional is None))
         and not (effect.mode or effect.requires or effect.check or effect.after or effect.payment or slot.mode)
         and isinstance(effect.subject, p.Ref)
         and effect.subject.origin == 'self'
-        and effect.subject.via in ('equipped', 'enchanted')
+        and (effect.subject.via is None if token else effect.subject.via in ('equipped', 'enchanted'))
+        and not (token and (effect.subject.role or effect.guards))
         and isinstance(obj, p.Object)
         and obj.token is None
         and not obj.guards
@@ -132,16 +135,21 @@ def attached_population(action: ac.Ability, effect: ev.Effect, slot: p.NamedPart
         raise ValueError('A printed collection requires a corroborated continuous modifier')
     via = effect.subject.via
     equipment = via == 'equipped'
-    if compile_fragment('t:equipment' if equipment else 't:aura')(card) is not True:
+    if not token and compile_fragment('t:equipment' if equipment else 't:aura')(card) is not True:
         raise ValueError('The holder must supply the declared attachment')
     # Equipment requires a creature (CR 301.5c). Auras need independent typed evidence.
-    if not equipment and not any(
-        g.slot == 'object' and g.fragment == 't:creature' and g.snapshot == 'objects' for g in effect.guards
+    if (
+        not token
+        and not equipment
+        and not any(
+            g.slot == 'object' and g.fragment == 't:creature' and g.snapshot == 'objects' for g in effect.guards
+        )
     ):
         raise ValueError('Missing creature restriction on the enchanted object')
     delta = effect.delta
     scale = f'for each {obj.fragment[2:]} you control'
-    expected = f'{via.capitalize()} creature gets {delta.power:+d}/{delta.toughness:+d} {scale}.'
+    holder = f'{via.capitalize()} creature' if via else 'This token'
+    expected = f'{holder} gets {delta.power:+d}/{delta.toughness:+d} {scale}.'
     if line != expected or effect.conditions not in ([], [scale], [expected]):
         raise ValueError('The declared population and modifier need their own printed command')
 

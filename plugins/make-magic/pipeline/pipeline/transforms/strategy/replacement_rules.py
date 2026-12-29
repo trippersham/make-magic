@@ -1062,6 +1062,55 @@ def _card_witness(observation: Observation) -> bool | None:
     return True
 
 
+def _copy_original(graph: CompiledGraph, producer: Ability, pending: Observation) -> bool | None:
+    """Bind the chosen original after the graph establishes template availability."""
+    from pipeline.transforms.strategy.participant_assignments import selected_token
+
+    result = producer.printed_result
+    if not isinstance(result, ev.TokenResult):
+        return None
+    if isinstance(result.subject, participants.Ref):
+        return selected_token(graph, producer, pending, result.subject)
+    if isinstance(result.subject, participants.Object):
+        return _implicit_original(producer, pending)
+    return None
+
+
+def _implicit_original(producer: Ability, pending: Observation) -> bool | None:
+    """A shared choice has no named slot. Its original must identify the selected maker."""
+    from pipeline.transforms.strategy.fragments import compile_fragment
+    from pipeline.transforms.strategy.token_rules import definitions
+
+    rule = definitions().get(producer.rule or '')
+    if not rule or not rule.selection:
+        return True
+    evidence = pending.participants
+    if evidence and evidence.edge is not producer:
+        return False
+    original = f'token:{producer.template}'
+    checks = [
+        compare_values('eq', pending.facts.get('original'), original),
+        compare_values('ne', pending.facts.get('object'), original),
+    ]
+    # The branch already qualified the template. A supplied snapshot can
+    # disqualify that survivor independently of the new token's characteristics.
+    current = (pending.resolution or {}).get(original, pending.objects.get(original))
+    if current is not None:
+        checks.append(compile_fragment(rule.selection)(current))
+        for key, expected in (('token', True), ('zone', 'battlefield')):
+            if key in current:
+                checks.append(compare_values('eq', current[key], expected))
+        if 'controller' in current:
+            controller = current['controller']
+            if controller in ('you', 'opponent'):
+                checks.append(controller == rule.controller)
+            elif controller == 'either' or not evidence or evidence.actor in ('you', 'either'):
+                checks.append(None)
+            else:
+                checks.append(compare_values('eq', controller, evidence.actor))
+    return conjunction(checks)
+
+
 def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
     from pipeline.transforms.strategy import aftermath_rules
@@ -1118,13 +1167,12 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         ):
             from pipeline.transforms.strategy.participant_assignments import (
                 linked_token_target,
-                selected_token,
                 token_controller,
             )
 
             checks.append(token_controller(producer, pending))
-            if isinstance(result.subject, participants.Ref):
-                checks.append(selected_token(graph, producer, pending, result.subject))
+            if producer.template:
+                checks.append(_copy_original(graph, producer, pending))
             if (
                 isinstance(result.subject, participants.LinkedToken)
                 and result.subject.controller.via == 'controller-before-move'
@@ -1514,6 +1562,7 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
             return None
         return False
     eligible = True
+    original = True
     if seen.event == port.event == 'token-created':
         # Replacements currently change the number of these tokens, never the
         # verified creator or entry state. A listener may ask for their side.
@@ -1524,6 +1573,11 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
             or any(seen.facts.get(k) != outcome.proposed.facts.get(k) for k in ('original', 'token'))
         ):
             return False
+        if source.template:
+            for receipt in (outcome.proposed, seen):
+                if receipt.action != source.source_id or receipt.facts.get('source') != source.object_id:
+                    return False
+            original = _copy_original(graph, source, outcome.proposed)
         actor = seen.facts.get('actor')
         if (
             actor in ('you', 'opponent')
@@ -1549,4 +1603,4 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         else:
             return False
     bound = replace(seen, action=listener.source_id)
-    return conjunction((eligible, _card_witness(bound), bound.check(need, holder=listener.object_id)))
+    return conjunction((original, eligible, _card_witness(bound), bound.check(need, holder=listener.object_id)))

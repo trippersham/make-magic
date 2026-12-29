@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy import regulations
+    from pipeline.transforms.strategy.bindings import Guard
     from pipeline.transforms.strategy.casting_costs import SelectedCost
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, CastPaymentTotal, Observation
@@ -35,6 +36,37 @@ def resolve(term: str, clause: str, line: int) -> dict:
     return dict(_property(line, term), cost=_price(term, ' ' + price))
 
 
+def _alternate_mana(edge: Ability, search: Ability) -> str | None:
+    """Verify the keyword's own price. The spell supplies any separate additional costs."""
+    from pipeline.transforms.strategy import corpus_rules
+    from pipeline.transforms.strategy.token_rules import Cost
+
+    if (
+        edge.keyword_rule != 'cleave'
+        or edge.property_name != edge.keyword_rule
+        or edge.object_id != search.object_id
+        or edge.oracle_id != search.oracle_id
+        or not edge.payment_id
+        or edge.payment_id != edge.action_id
+        or edge.payment_id[0] != edge.position
+        or edge.payment_id == search.action_id
+        or edge.payment_component is not None
+        or edge.mode is not None
+        or edge.route_index is not None
+        or not edge.cost
+        or not edge.source_clause
+        or not edge.evidence
+    ):
+        return None
+    # Use the compiler's receipt to check the whole price. Only the surviving edge can supply mana.
+    try:
+        ((occurrence, rule),) = corpus_rules.resolve(edge.keyword_rule, edge.source_clause, edge.line, edge.evidence)
+        expected = Cost.model_validate(rule['cost'])
+    except ValueError:
+        return None
+    return edge.cost.mana if edge.occurrence == occurrence and edge.cost == expected else None
+
+
 def _linked(edge: Ability, abilities: Sequence[Ability]) -> tuple[Ability, Ability, Ability] | None:
     """Bind one quality and a whole reveal to the same named search. Leave independent effects alone."""
     from pipeline.transforms.strategy import ability_contract as ac
@@ -53,9 +85,24 @@ def _linked(edge: Ability, abilities: Sequence[Ability]) -> tuple[Ability, Abili
     if len(searches) != 1:
         return None
     search = searches[0]
+    if _alternate_mana(edge, search) is None:
+        return None
+    # Local numbering can change with declaration order. A different source cannot own the same action.
+    if any(
+        e.action_id == edge.payment_id and e.object_id == edge.object_id and e.source_id != edge.source_id
+        for e in abilities
+    ):
+        return None
     result = search.printed_result
     if not isinstance(result, ev.SearchResult) or not (
-        result.result_id
+        search.action_id is not None
+        and search.route_index is not None
+        and not search.after
+        and search.output
+        and search.output.actor == 'you'
+        and search.output.snapshot == 'resolution'
+        and search.output.origin == 'library'
+        and result.result_id
         and result.found
         and result.found.fragment.strip()
         and result.maximum == 1
@@ -71,22 +118,78 @@ def _linked(edge: Ability, abilities: Sequence[Ability]) -> tuple[Ability, Abili
     if len(uses) != 2:
         return None
     reveal, move = uses
-    shown = reveal.printed_result
+    shown, moved = reveal.printed_result, move.printed_result
     if not (
         isinstance(shown, ev.RevealResult)
         and not shown.from_top
         and isinstance(shown.subject, Ref)
+        and shown.subject.via is None
         and shown.subject.role == 'found'
         and shown.subject.origin == result.result_id
-        and isinstance(move.printed_result, ev.ObjectResult)
-        and move.printed_result.event == 'card-put-into-hand'
-        and move.printed_result.subject == shown.subject
+        and isinstance(moved, ev.ObjectResult)
+        and moved.event == 'card-put-into-hand'
+        and moved.subject == shown.subject
     ):
         return None
-    for e in (search, reveal, move):
-        if e.optional is not False or e.mode or e.after or e.requires or e.targets or e.action_id != search.action_id:
+    for e, printed in ((search, result), (reveal, shown), (move, moved)):
+        if (
+            not e.output
+            or e.output.event != printed.event
+            or any(g.as_guard() not in e.output.guards for g in printed.guards)
+            or e.optional is not False
+            or e.mode
+            or e.requires
+            or e.targets
+            or e.source_id != search.source_id
+            or e.action_id != search.action_id
+            or e.payment_id != search.payment_id
+            or e.route_index != search.route_index
+            or e.after_filters
+            or e.counted_exile
+        ):
+            return None
+        # Bare success may corroborate this exact selection. An explicit
+        # dependency must already have resolved before we infer anything.
+        if e.after and e.after != (search.branch,):
+            return None
+        if printed.after and (not e.after or printed.after[0].origin != result.result_id):
             return None
     return search, reveal, move
+
+
+def _owner_guard() -> Guard:
+    """Constrain the found card alone so the searcher can still find nothing."""
+    from pipeline.transforms.strategy.bindings import Guard
+
+    return Guard(snapshot='resolution', condition='candidate.owner == "you"')
+
+
+def _brackets(search: Ability, reveal: Ability) -> tuple[AbilityKey, ...]:
+    """Use the verified citations on the two operations, independent of the proposed election."""
+    return tuple(e.key for e in (search, reveal) if e.printed_result and e.printed_result.conditions)
+
+
+def bind_success(edge: Ability, abilities: Sequence[Ability]) -> list[Ability]:
+    """A reveal or hand move needs an actual find, even without an explicit success citation."""
+    linked = _linked(edge, abilities)
+    if not linked or not edge.bracketed:
+        return list(abilities)
+    search, reveal, move = linked
+    if edge.bracketed != _brackets(search, reveal):
+        return list(abilities)
+    assert search.output
+    # The qualified search explicitly names your library. CR 400.3 keeps
+    # each card in its owner's library regardless of the elected quality.
+    owner = _owner_guard()
+    bound = []
+    for e in abilities:
+        if e is search and not any(g.same_constraints(owner) for g in search.output.guards):
+            port = search.output.model_copy(update={'guards': [*search.output.guards, owner]})
+            e = replace(e, output=port)
+        elif (e is reveal or e is move) and not e.after:
+            e = replace(e, after=(search.branch,))
+        bound.append(e)
+    return bound
 
 
 def qualify(edge: Ability, abilities: Sequence[Ability], lines: list[str]) -> tuple[AbilityKey, ...]:
@@ -94,7 +197,7 @@ def qualify(edge: Ability, abilities: Sequence[Ability], lines: list[str]) -> tu
     import re
 
     linked = _linked(edge, abilities)
-    if not linked or edge.occurrence != 1:
+    if not linked:
         return ()
     search, reveal, move = linked
     if move.conditions or len(search.conditions) > 1 or len(reveal.conditions) > 1:
@@ -111,7 +214,7 @@ def qualify(edge: Ability, abilities: Sequence[Ability], lines: list[str]) -> tu
         spans.extend((n, bracket) for bracket in brackets)
     if spans != [(e.line, citation) for e in (search, reveal) for citation in e.conditions]:
         return ()
-    return tuple(e.key for e in (search, reveal) if e.conditions)
+    return _brackets(search, reveal)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +239,9 @@ class Cleave:
             raise ValueError('Choose a single alternative cost')
         if type(increase) is not int or increase < 0:
             raise ValueError('Expected a nonnegative generic increase')
-        mana = self.edge.cost.mana if elected and self.edge.cost else self.mana
+        mana = _alternate_mana(self.edge, self.search) if elected else self.mana
+        if elected and mana is None:
+            raise ValueError('Cleave needs its verified alternative price')
         if waived:
             mana = '{0}'
         if mana and (increase or reduction):
@@ -146,6 +251,45 @@ class Cleave:
         if self.search.casting:
             return self.search.casting.select(mana)
         return SelectedCost(base_mana=mana, modes=(), additional=())
+
+    def _operations(
+        self, graph: CompiledGraph, candidate: Member | None, *, unrestricted: bool, omit_reveal: bool
+    ) -> bool | None:
+        """Bind each surviving operation to the same library card and resolving player."""
+        from pipeline.transforms.strategy.cel_predicates import conjunction
+        from pipeline.transforms.strategy.combat_events import _identity
+        from pipeline.transforms.strategy.conditional_edges import _searcher
+        from pipeline.transforms.strategy.event_evidence import Observation
+        from pipeline.transforms.strategy.participant_assignments import _member_card
+
+        search = self.search.output
+        assert search and self.reveal.output and self.move.output
+        holder = self.search.object_id
+        objects = {holder: self.search.subject(list(graph._cards), graph._subjects)}
+        facts = {'actor': 'you', 'source': holder, 'source_controller': 'you', 'origin': 'library'}
+        if candidate is None:
+            empty = Observation(search.event, dict(facts, object='you'), objects, action=self.search.source_id)
+            return empty.check(_searcher(search), holder=holder, producer=True)
+
+        identity = _identity(candidate.identity)
+        if identity == 'you':
+            identity = None
+        if identity == holder:
+            return False
+        if identity:
+            objects[identity] = _member_card(graph, candidate)
+        current = {identity: candidate.resolution} if identity and candidate.resolution is not None else {}
+        card = dict(facts, object=identity, object_owner=candidate.owner, origin=candidate.zone, token=candidate.token)
+        selection = search.model_copy(update={'fragment': ''}) if unrestricted else search
+        selected = Observation(search.event, card, objects, current, action=self.search.source_id)
+        tests = [True if identity else None, selected.check(selection, holder=holder, producer=True)]
+        if not omit_reveal:
+            shown = replace(selected, event=self.reveal.output.event)
+            tests.append(shown.check(self.reveal.output, holder=holder, producer=True))
+        # The reveal leaves the card in the library. Only the transfer supplies a hand destination.
+        moved = replace(selected, event=self.move.output.event, facts=dict(card, destination='hand'))
+        tests.append(moved.check(self.move.output, holder=holder, producer=True))
+        return conjunction(tests)
 
     def check(
         self,
@@ -244,12 +388,19 @@ class Cleave:
             update={'controller': None, 'fragment': '' if unrestricted else result.found.fragment}
         )
         ids = tuple(m.identity for m in selected)
+        if not selected:
+            tests.append(self._operations(graph, None, unrestricted=unrestricted, omit_reveal=omit_reveal))
         for member in selected:
             # The printed selector sees a relative side. Establish actual ownership first.
             owned = compare_values('eq', member.owner, controller)
             tests.append(owned)
-            candidate = replace(member, owner='you') if owned else member
+            pos = member.position
+            if pos is not None and (type(pos) is not int or not 0 <= pos < len(graph._cards)):
+                return False
+            facts = dict(member.facts, origin=member.zone, token=member.token)
+            candidate = replace(member, owner='you' if owned else member.owner, facts=facts)
             tests.append(_eligible(graph, self.search, found, candidate, {}, 'you', None))
+            tests.append(self._operations(graph, candidate, unrestricted=unrestricted, omit_reveal=omit_reveal))
         if pool:
             tests.extend((_identities(pool.members), _consistent(selected, pool.members)))
             for candidate in pool.members:
@@ -273,7 +424,7 @@ class Cleave:
 def bound(graph: CompiledGraph, action: regulations.Cast | None = None) -> Iterator[Cleave]:
     """Discover the same source by holder or proposal, with one native spell."""
     for edge in graph.abilities:
-        if edge.property_name != 'cleave' or edge.keyword_rule != 'cleave' or not edge.payment_id:
+        if edge.property_name != 'cleave':
             continue
         if edge.holder or edge.granted_by or edge.command_source or (action and action.subject != edge.object_id):
             continue
@@ -282,7 +433,11 @@ def bound(graph: CompiledGraph, action: regulations.Cast | None = None) -> Itera
         links = _linked(edge, graph.abilities)
         if not links or not edge.bracketed:
             continue
-        search, reveal, _ = links
-        if edge.bracketed != tuple(e.key for e in (search, reveal) if e.key in edge.bracketed):
+        search, reveal, move = links
+        if not search.output or not any(g.same_constraints(_owner_guard()) for g in search.output.guards):
+            continue
+        if any(not use.after or graph.requires(use)[0] is not search for use in (reveal, move)):
+            continue
+        if edge.bracketed != _brackets(search, reveal):
             continue
         yield Cleave(edge, *links, graph._cards[edge.position].get('mana_cost'))

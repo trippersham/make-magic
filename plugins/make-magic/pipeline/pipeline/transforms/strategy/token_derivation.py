@@ -326,6 +326,11 @@ def expand_tokens(
     return abilities, tokens, gaps
 
 
+def template_condition(card: str, branch: str) -> str:
+    """Explain which maker supplies the original token on a selection branch."""
+    return f'A token from {card} ({branch}) must remain under your control.'
+
+
 def _derive(
     refs: list[Ability],
     cards: list[dict],
@@ -453,7 +458,7 @@ def _derive(
                 conditions=(
                     *selection.conditions,
                     *maker.conditions,
-                    f'A token from {maker.card} ({maker.branch}) must remain under your control.',
+                    template_condition(maker.card, maker.branch),
                 ),
             )
             abilities.append(produced)

@@ -181,10 +181,17 @@ def test_granted_activation_requires_an_admitted_supplier():
     from pipeline.transforms.strategy.tests.test_chapter_and_face import chapter
 
     source, issuer, use, tokens = chapter()
-    doc = packet(use, issuer, tokens=tokens)
+    # Order alone is immaterial. A failed issuer must still withhold its quoted use.
+    incomplete = dict(issuer, missing_trigger='Unrepresented trigger alternative')
+    doc = packet(use, incomplete, tokens=tokens)
     report = direct_graph.compile_card(doc, [source['oracle_text']], source, 0)
-    (issue,) = report.diagnostics
-    assert (issue.code, issue.pointer) == ('chapter-supplier', '/abilities/0')
-    assert 'earlier' in issue.expected and 'use' in issue.observed
+    assert {(d.code, d.pointer) for d in report.diagnostics} == {
+        ('missing-trigger-scope', '/abilities/1'),
+        ('chapter-supplier', '/abilities/0'),
+    }
+    issue = next(d for d in report.diagnostics if d.code == 'chapter-supplier')
+    assert 'admitted' in issue.expected and 'use' in issue.observed
+    restored = packet(use, issuer, tokens=tokens)
+    assert not direct_graph.compile_card(restored, [source['oracle_text']], source, 0).gaps
     fixed = packet(issuer, use, tokens=tokens)
     assert not direct_graph.compile_card(fixed, [source['oracle_text']], source, 0).gaps

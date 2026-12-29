@@ -1228,6 +1228,7 @@ class CompiledGraph:
     _outside_stack: Mapping[int, dict] = field(default_factory=dict, repr=False)
     _withheld: frozenset[AbilityKey] = field(default=frozenset(), repr=False)
     _movements: Mapping[AbilityKey, tuple[bool | None, Member | None]] = field(default_factory=dict, repr=False)
+    _movement_offers: Mapping[AbilityKey, AbilityKey] = field(default_factory=dict, repr=False)
 
     def card_at_rest(self, position: int) -> dict:
         """The casting choice must not change the same card in a library or hand."""
@@ -1395,8 +1396,17 @@ class CompiledGraph:
         return self._results.get(_result_key(result, ref))
 
     def dependencies(self, result: Ability) -> tuple[Ability | None, ...]:
-        """Visit every cited supplier for completeness. Use dependency_roles for necessity."""
-        return tuple(supplier for group in self.dependency_roles(result).values() for supplier in group)
+        """Visit each supplier once. Keep unresolved roles visible for completeness checks."""
+        suppliers: list[Ability | None] = []
+        seen: set[AbilityKey] = set()
+        for group in self.dependency_roles(result).values():
+            for supplier in group:
+                if supplier is not None:
+                    if supplier.key in seen:
+                        continue
+                    seen.add(supplier.key)
+                suppliers.append(supplier)
+        return tuple(suppliers)
 
     @cached_property
     def _results(self) -> dict[_ResultKey, Ability]:
@@ -1484,11 +1494,39 @@ class CompiledGraph:
         """These abilities require a pending operation, so they never supply an Event themselves."""
         return tuple(a for a in self.abilities if a.replacement and a.replacement.role == 'modifier')
 
+    def _available(self, edge: Ability) -> bool:
+        """A receipt and a fresh proposal need the same surviving evidence.
+
+        A selection rule requires an original even when a projection has
+        removed the template link. Both token definitions and the maker
+        must agree on that link. An index alone cannot establish membership.
+        """
+        if edge.key in self._withheld:
+            return False
+        if not edge.output or edge.output.event != 'token-created':
+            return True
+        rule = definitions().get(edge.rule or '')
+        key = edge.template
+        if key is None:
+            return not (rule and rule.selection)
+        if key in self._withheld or key not in self._subjects:
+            return False
+        maker = self._makers.get(key)
+        if not maker or maker.key != key or not maker.output or maker.output.event != 'token-created':
+            return False
+        if not any(current is maker for current in self.abilities):
+            return False
+        return (
+            any(s.position == maker.position and s.oracle_id == maker.oracle_id for s in self.sources)
+            and any(t.maker == key and not t.unresolved_rule for t in self.tokens)
+            and any(t.maker == edge.key and t.original == key for t in self.tokens)
+        )
+
     def bind_pending(self, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
         """Check one graph occurrence and bind its original producer before any change."""
         if not any(producer is a for a in self.abilities):
             raise ValueError('Producer must belong to this graph')
-        if producer.key in self._withheld:
+        if not self._available(producer):
             return None, pending
         if not producer.output or pending.completed:
             return False, pending
@@ -1622,6 +1660,8 @@ class CompiledGraph:
             outcome.producer is not None and not any(outcome.producer is a for a in self.abilities)
         ):
             raise ValueError('Listener and producer must belong to this graph')
+        if not self._available(listener) or (outcome.producer and not self._available(outcome.producer)):
+            return None
         return replacement_rules.matches_outcome(self, listener, outcome)
 
     def modified_creation(
@@ -2007,7 +2047,10 @@ def _withhold_dependents(graph: CompiledGraph) -> CompiledGraph:
     blocked = set(graph._withheld)
     positions = {key[0] for key in blocked}
     roles = {
-        edge.key: [{a.key for a in group if a} for group in graph.dependency_roles(edge).values()]
+        edge.key: [
+            *({a.key for a in group if a} for group in graph.dependency_roles(edge).values()),
+            *({key} for key in (edge.holder, edge.created_by) if key is not None),
+        ]
         for edge in graph.abilities
         if edge.position in positions and edge.key not in blocked
     }
@@ -2097,12 +2140,33 @@ def _joins(
             receipts.selections[_result_key(source, source.branch)] = receipt
 
 
+def _traversal_view(deck: CompiledGraph) -> CompiledGraph:
+    """Recheck the evidence of a projected graph before joining any of its ports."""
+    # A projected deck can retain the declaration and its cached ports
+    # after losing a token maker. Apply the same test as receipt replay
+    # before any local receipt, holder or listener can use that route.
+    blocked = deck._withheld | {
+        a.key for a in deck.abilities if a.output and a.output.event == 'token-created' and not deck._available(a)
+    }
+    if not blocked:
+        return deck
+    view = _withhold_dependents(replace(deck, _withheld=blocked))
+    # Other cards can select a token without listening to its creation.
+    # Keep the declaration inspectable, but withhold its object as well.
+    return replace(
+        view,
+        _subjects={k: v for k, v in view._subjects.items() if k not in view._withheld},
+        _makers={k: v for k, v in view._makers.items() if k not in view._withheld},
+    )
+
+
 def _traverse(
     deck: CompiledGraph,
     on_failure: Callable[[Path, bool | None], None] | None,
     player: Literal['you', 'opponent'] | None,
     draws: tuple[DelayedDraw, ...] = (),
 ) -> ConditionalGraph:
+    deck = _traversal_view(deck)
     cards = list(deck._cards)
     subjects, makers = deck._subjects, deck._makers
     observed, opposing_targeters = deck._observed, deck._opposing
@@ -2115,7 +2179,10 @@ def _traverse(
             consumers[ref.trigger.event].append((ref, ref.trigger))
     holders = {token.maker: token for token in deck.tokens if not token.unresolved_rule}
     rules = AttachmentRules(
-        abilities, missing_enchant=deck._missing_enchant, holders={k: t.actor for k, t in holders.items()}
+        abilities,
+        missing_enchant=deck._missing_enchant,
+        holders={k: t.actor for k, t in holders.items()},
+        shrouded_tokens=(k for k, t in holders.items() if 'shroud' in t.keywords),
     )
     paths = []
     unresolved = []

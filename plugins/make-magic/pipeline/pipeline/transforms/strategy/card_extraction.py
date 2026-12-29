@@ -377,21 +377,20 @@ def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Ex
     return result
 
 
-def _trigger_inputs(packet: ability_contract.Extraction) -> set[tuple]:
-    """Compare declared inputs by printed action, independent of result and alternative order."""
-    return {
-        (
-            action.line,
-            action.source_clause,
-            action.occurrence,
-            (entry.step, entry.player)
-            if isinstance(entry, ability_contract.Step)
-            else (entry.match.event, entry.match.actor, entry.match.subject, entry.role),
+def _check_refresh(previous: CardRecord, result: ability_contract.Extraction, data: dict) -> None:
+    """A forced delivery is a proposal. Only a lossless one may replace the same source."""
+    from pipeline.transforms.strategy.extraction_repair import review_evidence
+
+    if not isinstance(previous.packet, ability_contract.Extraction):
+        raise machine_vocab.IncompatibleRecord('Cannot compare archived instructions. Use an isolated store.')
+    review = review_evidence(data, previous.packet, result)
+    if review.after.gaps or (review.before.abilities and not review.after.abilities):
+        raise ValueError('Incomplete evidence cannot replace the current record')
+    if review.review_required:
+        reason = 'Changed trigger' if review.lost_triggers else 'Evidence loss'
+        raise ValueError(
+            f'{reason} on unchanged source. Review the new answer in an isolated store before replacement.'
         )
-        for action in packet.abilities
-        if isinstance(action, ability_contract.TriggeredAbility)
-        for entry in action.triggers
-    }
 
 
 def _materialize(
@@ -407,7 +406,11 @@ def _materialize(
     incompatible = False
     try:
         record = machine_vocab.read_card(path) if path.exists() else None
-    except machine_vocab.IncompatibleRecord:
+    except machine_vocab.IncompatibleRecord as exc:
+        if direct:
+            raise machine_vocab.IncompatibleRecord(
+                'An incompatible author contract cannot be compared. Use an isolated store for a new extraction.'
+            ) from exc
         if archived or not force:
             raise
         incompatible = True
@@ -417,6 +420,11 @@ def _materialize(
     digest = prompt_digest(prompt) if prompt is not None else None
     current_source = record is not None and same_source(record, data)
     if record is not None:
+        if direct and record.extraction_version != machine_vocab.EXTRACTION_VERSION:
+            raise machine_vocab.IncompatibleRecord(
+                f'An incompatible extraction version ({record.extraction_version}) cannot attest to the '
+                f'current v{machine_vocab.EXTRACTION_VERSION} prompt. Use an isolated store.'
+            )
         if replay_branches and not record.replayed_branches:
             raise ValueError('Use an isolated store for archived branches')
         # An override requests another generation from this author. It never
@@ -471,22 +479,19 @@ def _materialize(
     )
     if isinstance(result, ability_contract.Extraction):
         if direct:
-            edges, gaps = record.direct_evidence()
-            has_results = bool(edges)
+            if previous is not None and current_source:
+                _check_refresh(previous, result, data)
+            else:
+                record.direct_evidence()
         else:
             validated = record.extraction
             validated.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
-            gaps = set(validated.unsupported)
-            has_results = bool(validated.branches)
-        if previous is not None and current_source:
-            if gaps or (not has_results and previous.has_results):
-                raise ValueError('Incomplete evidence cannot replace the current record')
             if (
-                direct
-                and isinstance(previous.packet, ability_contract.Extraction)
-                and _trigger_inputs(previous.packet) - _trigger_inputs(result)
+                previous is not None
+                and current_source
+                and (validated.unsupported or (not validated.branches and previous.has_results))
             ):
-                raise ValueError('Changed trigger on unchanged source. Review the new answer in an isolated store.')
+                raise ValueError('Incomplete evidence cannot replace the current record')
 
     # Publish all branches together, including removal of obsolete branches. A
     # rejected correction cannot discard the last complete record.

@@ -19,6 +19,7 @@ class AttachmentRules:
         *,
         missing_enchant: Iterable[str] = (),
         holders: Mapping[AbilityKey, str] | None = None,
+        shrouded_tokens: Iterable[AbilityKey] = (),
     ):
         self._holders = holders or {}
         self._selectors: dict[tuple[ActionId, str | None, str], list[Endpoint]] = defaultdict(list)
@@ -28,7 +29,9 @@ class AttachmentRules:
         self._enchant: dict[str, list[Ability]] = defaultdict(list)
         self._attach: dict[str, list[Ability]] = defaultdict(list)
         self._protection: dict[str, list[Ability]] = defaultdict(list)
-        self._shroud: set[str] = set()
+        # A token can carry a copiable keyword without a separate ability.
+        # Each copy has its own maker key, even when it shares a definition.
+        self._shroud = {f'token:{key}' for key in shrouded_tokens}
         self._hexproof: dict[str, bool] = {}
         self._moves: list[Ability] = []
         for ability in abilities:

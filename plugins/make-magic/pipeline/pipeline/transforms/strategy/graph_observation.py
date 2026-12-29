@@ -244,7 +244,9 @@ def observe(
         elif item not in ('you', 'opponent', None):
             return Interaction('missing')
     selected = ('printed', prior_object) if isinstance(prior_object, int) else prior_object
-    if any(type(i) is not int or i < 0 or i >= len(deck.sources) or not deck.sources[i].fingerprint for i in positions):
+    # Removing one citation does not renumber the other source positions.
+    cited = {source.position for source in deck.sources if source.fingerprint}
+    if any(type(i) is not int or i < 0 or i not in cited for i in positions):
         return Interaction('missing')
     producers = [(a, p) for a, p in deck.supplies if source.matches(a, p)]
     targets = [a for a in deck.select(listener) if a.trigger]

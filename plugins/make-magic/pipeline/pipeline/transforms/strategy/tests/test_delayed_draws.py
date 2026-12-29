@@ -204,7 +204,7 @@ def test_delayed_choice_receipt_distinguishes_zero_and_unknown_from_decline():
 @pytest.mark.parametrize(
     'change',
     [
-        {'conditions': []},
+        {'conditions': ['upkeep']},
         {'created_by': None},
         {'created_by': ref('wrong', 'action')},
         {'occurrence': 1},

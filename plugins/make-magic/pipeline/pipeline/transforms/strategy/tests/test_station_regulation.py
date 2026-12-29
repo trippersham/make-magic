@@ -87,13 +87,15 @@ def offer(**changes):
     return deck((source, packet(a | changes, ignored=[2], keywords=[STATION])))
 
 
-def test_paid_regulation_is_a_conditional_grant_and_never_a_free_cast():
-    graph = offer()
+@pytest.mark.parametrize('optional', [False, True])
+def test_paid_regulation_is_a_conditional_grant_and_never_a_free_cast(optional):
+    graph = offer(payments=[dict(PRICE, line=3, optional=optional)])
     assert not graph.gaps
     (route,) = graph.regulations
     (cost,) = [e for e in graph.payments if e.line == 3]
     assert not graph.select(Selector(0, 'spell-cast'))
-    assert cost.payment_id and cost.payment_id == route.edge.payment_id
+    assert cost.payment_id and cost.payment_id == route.edge.payment_id == route.origin_price
+    assert route.edge.declaration and route.edge.declaration.payments[0].optional is optional
     assert cost.output and cost.output.event == 'permanent-sacrificed' and cost.output.fragment == 't:land'
     assert graph.regulations_on(cost) == (route,)
     for e in cost, route.edge:
@@ -101,6 +103,7 @@ def test_paid_regulation_is_a_conditional_grant_and_never_a_free_cast():
 
     def allows(**changes):
         count = changes.pop('count', 5)
+        prices = changes.pop('prices', None)
         turn = changes.pop('turn', 'p')
         uses = changes.pop('uses', 0)
         fields = {
@@ -117,9 +120,13 @@ def test_paid_regulation_is_a_conditional_grant_and_never_a_free_cast():
             holder=cost.object_id, controller='p', active=True, turn_player=turn, charge_counters=count
         )
         decision = route.bind(graph, proposal, source)
-        return regulations.resolve(graph, proposal, [decision], ordinary=False, prior=[(decision, uses)])
+        return regulations.resolve(
+            graph, proposal, [decision], ordinary=False, prior=[(decision, uses)], origin_prices=prices
+        )
 
     assert allows() is True
+    assert allows(prices=frozenset()) is False
+    assert allows(prices=frozenset({cost.payment_id})) is True
     for changes in ({'count': None}, {'uses': None}, {'origin_player': None}, {'permanent_spell': None}):
         assert allows(**changes) is None
     for changes in (
@@ -137,7 +144,7 @@ def test_paid_regulation_is_a_conditional_grant_and_never_a_free_cast():
 def test_rejected_payment_or_missing_qualifier_cannot_leave_an_independent_grant():
     for alterations in (
         {'payments': []},
-        {'payments': [dict(PRICE, line=3, optional=False)]},
+        {'payments': [dict(PRICE, line=2, optional=False)]},
         {'requires': [band(2)]},
         {'requires': []},
         {'effects': [dict(RESULT, provision=RULE, payment='other')]},

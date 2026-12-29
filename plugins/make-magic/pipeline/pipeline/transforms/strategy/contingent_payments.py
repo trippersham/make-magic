@@ -52,6 +52,38 @@ def _offers(effect: ev.Effect, text: str) -> Iterator[str]:
         yield quote
 
 
+def offer_conditions(effect: ev.Effect, source: str, conditions: tuple[str, ...]) -> tuple[str, ...]:
+    """Expose one verified offer independent of its redundant subject and punctuation.
+
+    Keep the original citation on the declaration. Never widen a partial quote
+    into a different choice or discard other conditions on the same result.
+    """
+    from pipeline.transforms.strategy.ability_participants import is_unguarded_you
+    from pipeline.transforms.strategy.source_citations import citation_body
+
+    if (
+        not isinstance(effect, ev.CountedResult)
+        or effect.optional is not True
+        or not is_unguarded_you(effect.subject)
+        or len(effect.conditions) != 1
+        or conditions[-1:] != tuple(effect.conditions)
+    ):
+        return conditions
+    text = _printed(source).casefold()
+    quote = effect.conditions[0].casefold()
+    command = citation_body(quote, text).removeprefix('you ')
+    full = f'you {command}'
+    if (
+        command.startswith('may ')
+        and text.count(command) == 1
+        and full in text
+        and quote in text
+        and not text.partition(full)[2].strip('.')
+    ):
+        return (*conditions[:-1], full)
+    return conditions
+
+
 def choice_source(
     ability: ac.Ability, effect: ev.Effect, source: str, offers: dict[str, tuple[ev.Effect, str]]
 ) -> str | None:

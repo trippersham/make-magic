@@ -5,7 +5,7 @@ citations. Derivation can combine declarations, so a line alone cannot
 identify the failed operand.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 # The declaration may be valid even when a single edge cannot represent the joint check.
@@ -47,6 +47,19 @@ class Diagnostic:
     expected: str
     observed: str
     source: Literal['compiler', 'author'] = 'compiler'
+
+    def nested(self, prefix: str) -> 'Diagnostic':
+        """An uncovered local line has source text but no declaration to cite."""
+        fallback = f'/lines/{self.line - 1}' if self.code == 'uncovered-line' else ''
+        return replace(self, pointer=prefix + (self.pointer or fallback))
+
+
+class IncompleteToken(ValueError):
+    """Carry local findings through the maker's all-or-nothing token check."""
+
+    def __init__(self, diagnostics: list[Diagnostic]) -> None:
+        super().__init__('Incomplete token action')
+        self.diagnostics = tuple(diagnostics)
 
 
 def describe(

@@ -93,7 +93,9 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
         or cast.line not in (None, ability.line)
         or payment.line != ability.line
         or cast.payment != payment.id
-        or not payment.optional
+        # A regulation offers the route. Its payment can be mandatory on use.
+        # A cast result has no such offer and still needs the explicit election.
+        or (isinstance(cast, SpellResult) and not payment.optional)
         or payment.sacrifice_guards
         or cast.mode
         or cast.guards
@@ -105,8 +107,8 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
             'Unverified sacrifice link for casting permission',
             code='sacrifice-permission',
             expected=(
-                'Link one allow-origin cast regulation or spell-cast result to the optional sacrifice '
-                'on the same line. Preserve the printed restriction on the offer.'
+                'Link the sacrifice on this line to the allow-origin grant as the price of using it. '
+                'A spell-cast result instead requires an optional sacrifice. Preserve the offer restrictions.'
             ),
             observed=(
                 f'result={type(cast).__name__}, payment={cast.payment!r}, price={payment.id!r}, '

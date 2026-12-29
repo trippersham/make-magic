@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SerializationInfo, SerializerFunctionWrapHandler, WrapSerializer
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Set
@@ -15,7 +15,22 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.event_evidence import Ability
     from pipeline.transforms.strategy.instructions import Action, Effect
 
-ResultName = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]{0,47}$')]
+
+@dataclass(frozen=True)
+class ReferenceLabels:
+    """Optional display labels for scoped references. Never rename arbitrary strings or CEL."""
+
+    names: dict[str, str]
+
+
+def _label(name: str, default: SerializerFunctionWrapHandler, info: SerializationInfo) -> str:
+    labels = info.context
+    if isinstance(labels, ReferenceLabels) and isinstance(name, str) and name in labels.names:
+        return labels.names[name]
+    return default(name)
+
+
+ResultName = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]{0,47}$'), WrapSerializer(_label)]
 
 
 class ResultReference(BaseModel):

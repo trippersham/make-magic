@@ -1297,6 +1297,7 @@ def population_value(
             pool = replace(pool, complete=False)
         elif (
             holder.kind != 'object'
+            or (holder.token is False and any(token.maker == edge.holder for token in graph.tokens))
             or holder.zone not in (None, 'battlefield')
             or _side('you', holder.controller, actor) is False
         ):

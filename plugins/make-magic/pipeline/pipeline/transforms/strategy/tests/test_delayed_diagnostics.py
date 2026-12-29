@@ -97,7 +97,7 @@ def test_delayed_result_identifies_the_rejected_operand(index, changes, field, e
 @pytest.mark.parametrize(
     'changes,field',
     [
-        ({'conditions': []}, 'conditions'),
+        ({'conditions': ['upkeep']}, 'conditions'),
         ({'occurrence': 1}, 'occurrence'),
         ({'created_by': ref('absent', 'action')}, 'created_by/from'),
         ({'triggers': [trigger('upkeep-begins', actor='you', subject='player')]}, 'triggers/0/match'),

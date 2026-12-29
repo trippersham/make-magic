@@ -145,7 +145,8 @@ def test_wire_and_store_reject_the_same_ambiguous_document(tmp_path):
     assert backend.calls == 1 and path.read_bytes() == corrupt
 
 
-def test_incompatible_contract_requires_explicit_refresh_and_preserves_rollback(tmp_path):
+def test_reader_incompatible_contract_requires_explicit_refresh_and_preserves_rollback(tmp_path, monkeypatch):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'reader')
     from pipeline.transforms.strategy.machine_vocab import card_record_path, load_store
 
     backend = Author(REPLY)

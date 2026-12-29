@@ -133,17 +133,17 @@ def test_removed_or_incompatible_exile_cannot_supply_an_offer():
         assert graph.gaps and not graph.provisions
 
 
-def test_command_zone_creation_is_independent_of_the_permanent(monkeypatch):
+def emblem(name='sigil', amount=1):
     clause = 'Whenever you cast a red spell, this emblem deals 1 damage to each opponent.'
     parent = card('Beacon', 'Sorcery', f'You get an emblem with "{clause}"')
     rule = {'kind': 'emblem', 'clause': 'You get an emblem', 'zone': 'command', 'owner': 'you', 'controller': 'you'}
-    maker = dict(SPELL, id='make', effects=[dict(RESULT, provision=rule, result_id='sigil')])
+    maker = dict(SPELL, id='make', effects=[dict(RESULT, provision=rule, result_id=name)])
     burn = dict(
         RESULT,
         event='damage-dealt',
-        amount=1,
+        amount=amount,
         recipient={'kind': 'player', 'player': 'opponent', 'guards': []},
-        source=ref('sigil'),
+        source=ref(name),
     )
     child = dict(
         TRIGGER,
@@ -153,6 +153,29 @@ def test_command_zone_creation_is_independent_of_the_permanent(monkeypatch):
         triggers=[trigger('spell-cast', subject='any', fragment='c:r', actor='you')],
         effects=[burn],
     )
+    return parent, maker, child
+
+
+def test_emblem_damage_proof_follows_the_issuing_ability(tmp_path):
+    from pipeline.transforms.strategy.card_extraction import card_input
+    from pipeline.transforms.strategy.extraction_repair import review_evidence
+    from pipeline.transforms.strategy.tests.test_wc_payment_names import check_refresh
+
+    source, maker, child = emblem()
+    original = packet(maker, child)
+    renamed = packet(*emblem('other')[1:])
+    changed = packet(*emblem('other', amount=2)[1:])
+    data = card_input(source)
+    review = review_evidence(data, original, renamed)
+    assert not review.before.gaps and not review.after.gaps
+    assert not review.review_required
+    assert review_evidence(data, renamed, changed).review_required
+    assert not review_evidence(data, renamed, original).review_required
+    check_refresh(tmp_path, source, original, renamed, changed)
+
+
+def test_command_zone_creation_is_independent_of_the_permanent(monkeypatch):
+    parent, maker, child = emblem()
     graph = deck((parent, packet(maker, child)))
     (damage,) = [e for e in graph.abilities if e.output and e.output.event == 'damage-dealt']
     (bound,) = graph.provisions

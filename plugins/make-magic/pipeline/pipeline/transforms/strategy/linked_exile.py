@@ -205,14 +205,12 @@ def _paid(graph: CompiledGraph, price: Edge, payment: Payment) -> bool | None:
     )
 
 
-def _library(graph: CompiledGraph, link: LibrarySource, grant: Edge, deposit: LibraryDeposit) -> bool | None:
-    """One actual exile must belong to the named producer's checked library prefix."""
-    edge = deposit.edge
+def library_source(link: LibrarySource, grant: Edge, edge: Edge) -> tuple[str, int] | None:
+    """Resolve the selection and result on a candidate edge of the same holder."""
     slot = edge.selection_id
     if (
         not slot
         or edge.result_index is None
-        or not any(edge is e for e in graph.abilities)
         or edge.object_id != grant.object_id
         or edge.position != grant.position
         or not edge.declaration
@@ -222,7 +220,19 @@ def _library(graph: CompiledGraph, link: LibrarySource, grant: Edge, deposit: Li
         or not edge.output
         or edge.output.origin != 'library'
     ):
+        return None
+    return slot, edge.result_index
+
+
+def _library(graph: CompiledGraph, link: LibrarySource, grant: Edge, deposit: LibraryDeposit) -> bool | None:
+    """One actual exile must belong to the named producer's checked library prefix."""
+    edge = deposit.edge
+    if not any(edge is e for e in graph.abilities):
         return False
+    source = library_source(link, grant, edge)
+    if source is None:
+        return False
+    slot, index = source
     facts = deposit.pending.facts
     identity = facts.get('object')
     if identity is not None and not isinstance(identity, str):
@@ -231,7 +241,7 @@ def _library(graph: CompiledGraph, link: LibrarySource, grant: Edge, deposit: Li
         edge,
         {slot: deposit.members},
         pools={slot: deposit.pool} if deposit.pool else None,
-        uses={(edge.result_index, 'subject'): (identity,)} if identity else None,
+        uses={(index, 'subject'): (identity,)} if identity else None,
     )
     selected = next((m for m in deposit.members if m.identity and m.identity == identity), None)
     return conjunction(

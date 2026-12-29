@@ -60,7 +60,17 @@ def bind_upkeep(edge: Ability, creator: Ability) -> Ability:
             raise ValueError('Delayed action needs the original single targeted spell')
     elif linked or isinstance(creator.printed_result, ev.CounterSpell):
         raise ValueError('Missing selected spell for the delayed controller')
-    return replace(edge, next_upkeep_from=creator.branch, unresolved_actor=linked)
+    # upkeep_continuation has proved both the timing and the entire offer.
+    # Keep the submitted citations on the declaration and expose the window once.
+    from pipeline.transforms.strategy.trigger_links import UPKEEP_WINDOW
+
+    offer = (text.removesuffix(f' {UPKEEP_WINDOW}.') for text in draw.conditions)
+    return replace(
+        edge,
+        next_upkeep_from=creator.branch,
+        unresolved_actor=linked,
+        conditions=(UPKEEP_WINDOW, *offer),
+    )
 
 
 @dataclass(frozen=True)
