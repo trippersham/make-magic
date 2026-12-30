@@ -11,7 +11,7 @@ from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.fragments import covers_all_permanents, object_fragment
-from pipeline.transforms.strategy.graph_builder import direct_enabled
+from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.payment_selectors import cards_match
 
@@ -190,6 +190,11 @@ def _cited_reveal(value: RevealResult, obj: Object, body: str) -> bool:
 
 def printed_permission(value: Permission, text: str, kind: str, *, from_library: bool = False) -> Permission | None:
     """CR 305.2. An allowance and a zone permission are separate from the actual play."""
+    if CANONICAL:
+        if kind == 'static':
+            raise ValueError('Use regulate for land permissions and display for continuous visibility')
+        if isinstance(value, PlayResult):
+            return None
     body = _printed(text).casefold().removesuffix('.')
     obj = value.subject
     allowance = isinstance(value, PlayResult) and (value.attribute or value.additional_plays)

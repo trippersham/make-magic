@@ -3,7 +3,12 @@
 import pytest
 
 from pipeline.transforms.strategy.ability_contract import Extraction
-from pipeline.transforms.strategy.ability_migration import migrate_evidence, migrate_operations, migrate_requirements
+from pipeline.transforms.strategy.ability_migration import (
+    migrate_evidence,
+    migrate_land,
+    migrate_operations,
+    migrate_requirements,
+)
 from pipeline.transforms.strategy.benchmark_continuity import compare_graphs, snapshot
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph
 from pipeline.transforms.strategy.graph_builder import CANONICAL
@@ -23,7 +28,11 @@ def direct(monkeypatch: pytest.MonkeyPatch) -> None:
 def build(source: dict, action: dict) -> ConditionalGraph:
     doc = dict(EMPTY, abilities=[action])
     packet = Extraction.model_validate(
-        migrate_evidence(migrate_operations(migrate_requirements(doc)))[0] if CANONICAL else doc
+        migrate_evidence(
+            migrate_land(migrate_operations(migrate_requirements(doc)), source['oracle_text'].splitlines())
+        )[0]
+        if CANONICAL
+        else doc
     )
     graph = deck((source, packet))
     assert not graph.gaps
@@ -91,6 +100,14 @@ def test_permission_keeps_its_allowance_and_empty_evidence_domains(direct: None)
     action = dict(STATIC, effects=[ALLOW], conditions=['on each of your turns'])
     graph = build(card('Guide', 'Enchantment', LINES[0]), action)
     (row,) = snapshot(graph)['refs']
+    if CANONICAL:
+        assert row['permission'] is row['output'] is None
+        assert row['provision']['operation'] == 'play-land'
+        assert row['provision']['consequence'] == {'kind': 'additional-plays', 'count': 1}
+        assert row['requires'] == row['after'] == []
+        (edge,) = graph.abilities
+        assert edge.printed_result is not None and not edge.printed_result.check
+        return
     permission = row['permission']
     assert permission['additional_plays'] == 1
     assert permission['requires'] == permission['check'] == permission['after'] == []

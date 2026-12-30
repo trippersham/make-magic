@@ -212,11 +212,11 @@ def evaluate(
     if not (
         isinstance(action, regulations.Cast)
         and isinstance(rule, terms.CastRule)
-        and isinstance(rule.consequence, terms.AllowImmediate)
+        and isinstance(rule.disposition, terms.AllowImmediate)
         and any(r is d for r in decisions)
     ):
         raise ValueError('Expected the selected immediate cast decision for this proposal')
-    binding = rule.consequence.binding
+    binding = rule.disposition.binding
     tax: int | None = 0
     if isinstance(binding, terms.Commander) and isinstance(member, Commander):
         match = _commander(graph, d, member)
@@ -244,7 +244,6 @@ def evaluate(
 
         if type(position) is not int or not 0 <= position < len(graph._cards):
             return Result(opportunity, False, False, tax, None, member=member)
-        match = conjunction((match, action.matches_face(graph._cards[position])))
         mandatory = None if position in graph.incomplete else additional_mana(graph, str(position), selected=True)
     # The resolving grant supplies both origin and timing. Other prohibitions
     # and player-wide limits still bind this very same proposed action.

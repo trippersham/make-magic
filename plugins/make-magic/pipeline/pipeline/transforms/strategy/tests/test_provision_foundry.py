@@ -474,3 +474,18 @@ def test_linked_offer_requires_a_surviving_mana_replacement(failure):
     assert any(2 in g.lines for g in graph.gaps)
     if failure in ('different-group', 'other-producer'):
         assert any(isinstance(b.rule, PaidSpellResolutionExile) for b in graph.provisions)
+
+
+def test_only_an_applied_replacement_supplies_an_exile_identity():
+    m, bound, source, payment, move = setup()
+    for owner, choice, applied in [('p0', True, True), ('p1', True, False), ('p0', False, False), ('p0', None, None)]:
+        result = m.payment_resolution(
+            bound,
+            source=source,
+            payment=payment,
+            move=replace(move, choose_exile=choice),
+            spell=stack_spell(owner=owner),
+            actor='p0',
+        )
+        assert result.replacement is applied
+        assert result.exile_occurrence == ('exile-1' if applied else None)

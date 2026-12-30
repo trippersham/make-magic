@@ -156,7 +156,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     if not 0 <= index < len(ability.effects):
         raise ValueError('Characteristic effect index is outside its owning ability')
     effect = ability.effects[index]
-    if getattr(effect, 'provision', None) != rule:
+    if getattr(effect, 'rule', None) != rule:
         raise ValueError('Characteristic rule does not belong to this effect')
     line = effect.line or ability.line
     if not 1 <= line <= len(lines) or rule.clause not in (ability.source_clause or lines[line - 1]):

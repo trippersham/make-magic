@@ -2,13 +2,14 @@
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy.ability_compiler import _cost
-from pipeline.transforms.strategy.ability_events import ProvisionResult, RequiredEvent, SpellResult
+from pipeline.transforms.strategy.ability_events import RequiredEvent, RuleResult, SpellResult
 from pipeline.transforms.strategy.ability_participants import Spell
 from pipeline.transforms.strategy.card_rules import payment_bindings
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.conditional_edges import _PERMANENT
 from pipeline.transforms.strategy.contingent_payments import _component
 from pipeline.transforms.strategy.fragments import _CARD_TYPES
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.provision_regulation import AllowOrigin, CastRule
 from pipeline.transforms.strategy.source_citations import citation_body
 
@@ -39,19 +40,19 @@ def _spell(spell: Spell) -> tuple[str, Spell]:
     return f'you may cast {article} {kind} spell from {origin}', spell
 
 
-def _regulation(result: ProvisionResult, body: str) -> None:
+def _regulation(result: RuleResult, body: str) -> None:
     """Keep the cast as a proposal. Its grant and sacrifice share a single declaration."""
-    rule = result.provision
+    rule = result.rule
     if (
         not isinstance(rule, CastRule)
-        or not isinstance(rule.consequence, AllowOrigin)
+        or not isinstance(rule.disposition, AllowOrigin)
         or rule.duration != 'while-source-applies'
         or rule.clause.casefold().removesuffix('.') != body
         or not rule.eligibility
     ):
         raise ValueError('A paid origin grant needs the complete casting clause and its eligibility')
     offer = body.partition(' by sacrificing ')[0]
-    origin = _ORIGIN.get(rule.consequence.origin)
+    origin = _ORIGIN.get(rule.disposition.origin)
     if not origin or not offer.endswith(f' from {origin}'):
         raise ValueError('The paid origin grant must identify the casting zone')
     if ' '.join(offer.partition(',')[0].split()) == 'once during each of your turns' and (
@@ -88,8 +89,18 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
 
     payment = ability.payments[0]
     cast = ability.effects[0]
+    if CANONICAL and isinstance(cast, SpellResult):
+        raise RuleViolation(
+            'A static casting permission does not perform a cast',
+            code='sacrifice-permission',
+            expected=(
+                'Use effects[].regulate for this proposed cast. Bind its allow-origin disposition to the '
+                'price, eligibility, timing and any usage limit. Do not emit spell-cast.'
+            ),
+            observed=f'static result={cast.event}, payment={cast.payment!r}',
+        )
     if (
-        not (isinstance(cast, ProvisionResult) or (isinstance(cast, SpellResult) and cast.event == 'spell-cast'))
+        not (isinstance(cast, RuleResult) or (isinstance(cast, SpellResult) and cast.event == 'spell-cast'))
         or cast.line not in (None, ability.line)
         or payment.line != ability.line
         or cast.payment != payment.id
@@ -108,7 +119,7 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
             code='sacrifice-permission',
             expected=(
                 'Link the sacrifice on this line to the allow-origin grant as the price of using it. '
-                'A spell-cast result instead requires an optional sacrifice. Preserve the offer restrictions.'
+                'Preserve the offer restrictions.'
             ),
             observed=(
                 f'result={type(cast).__name__}, payment={cast.payment!r}, price={payment.id!r}, '
@@ -128,7 +139,7 @@ def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:
     component = _component(f'sacrifice {price.removesuffix(_OTHER_COSTS)}', payment.cost.as_cost(), name='')
     if not payment_bindings(component, _cost(payment)['cost']):
         raise ValueError('Incomplete or conflicting sacrifice payment')
-    if isinstance(cast, ProvisionResult):
+    if isinstance(cast, RuleResult):
         _regulation(cast, body)
         return ability
 

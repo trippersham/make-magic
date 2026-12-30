@@ -40,8 +40,8 @@ class BoundProvision:
             and self.result_index == self.edge.result_index
             and self.line == self.edge.line
             and 0 <= self.result_index < len(self.declaration.effects)
-            and isinstance(result := self.edge.printed_result, ev.ProvisionResult)
-            and self.rule is result.provision
+            and isinstance(result := self.edge.printed_result, ev.RuleResult)
+            and self.rule is result.rule
         )
 
     def belongs_to(self, graph: CompiledGraph) -> bool:
@@ -51,11 +51,11 @@ class BoundProvision:
 
 def bound(edges: tuple[Edge, ...]) -> tuple[BoundProvision, ...]:
     return tuple(
-        BoundProvision(e.position, e.declaration, e.result_index, e.line, result.provision, e)
+        BoundProvision(e.position, e.declaration, e.result_index, e.line, result.rule, e)
         for e in edges
         if e.declaration is not None
         and e.result_index is not None
-        and isinstance(result := e.printed_result, ev.ProvisionResult)
+        and isinstance(result := e.printed_result, ev.RuleResult)
     )
 
 
@@ -65,9 +65,9 @@ class ProvisionEffect(Effect):
 
 def admit(ability: Ability, index: int, lines: list[str], extras: dict) -> ProvisionEffect:
     result = ability.effects[index]
-    if not isinstance(result, ev.ProvisionResult):
+    if not isinstance(result, ev.RuleResult):
         raise ValueError('Expected a typed provision')
-    rule = result.provision
+    rule = result.rule
     n = result.line or ability.line
     source = ability.source_clause or _printed(lines[n - 1])
     if not rule.clause.strip() or rule.clause not in source:

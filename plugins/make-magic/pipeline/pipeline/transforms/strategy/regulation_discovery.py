@@ -17,6 +17,7 @@ from pipeline.transforms.strategy.ability_events import PlayResult
 from pipeline.transforms.strategy.cel_predicates import conjunction
 from pipeline.transforms.strategy.provision_exile import ExileCast
 from pipeline.transforms.strategy.provision_foundry import LinkedPaidExileOffer
+from pipeline.transforms.strategy.provision_land import LandOrigin, LandRule
 from pipeline.transforms.strategy.provision_regulation import ActivationLimit
 from pipeline.transforms.strategy.regulations import Action, Activate, BanEvidence, Cast, Regulation
 
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability
+    from pipeline.transforms.strategy.participant_assignments import Member
     from pipeline.transforms.strategy.provision_schema import Rule
 
 type Proposal = Action | permissions.ProposedAction | companion_rules.SpecialAction
@@ -50,6 +52,36 @@ class LandRegulation:
     edge: Ability
     operation: Literal['play-land'] = 'play-land'
     verb: Literal['regulate'] = 'regulate'
+    bound: BoundProvision | None = None
+
+    @property
+    def role(self) -> str:
+        """Expose the same discovery roles for both author contracts."""
+        if self.bound and isinstance(self.bound.rule, LandRule):
+            disposition = self.bound.rule.disposition
+            if isinstance(disposition, LandOrigin) and disposition.origin == 'library-top':
+                return 'from-top'
+            return disposition.kind
+        play = self.edge.permission
+        if not isinstance(play, PlayResult):
+            raise ValueError('Missing land permission')
+        return 'from-top' if play.from_top else 'additional-plays'
+
+    def evaluate(
+        self,
+        graph: CompiledGraph,
+        action: permissions.ProposedAction,
+        card: Member,
+        facts: permissions.PermissionFacts,
+        *,
+        charge_counters: int | None = None,
+    ) -> bool | None:
+        """Use only the canonical rule admitted on this exact edge."""
+        from pipeline.transforms.strategy.provision_land import evaluate
+
+        if self.bound is None or self.edge is not self.bound.edge:
+            raise ValueError('Expected the bound land regulation for this edge')
+        return evaluate(graph, self.bound, action, card, facts, charge_counters=charge_counters)
 
 
 type Route = (
@@ -111,6 +143,10 @@ def _candidates(graph: CompiledGraph, action: Proposal | None) -> Iterator[Route
             if isinstance(edge.permission, PlayResult):
                 yield LandRegulation(edge)
     for item in graph.provisions:
+        if isinstance(item.rule, LandRule):
+            if action is None or action.kind == item.rule.operation:
+                yield LandRegulation(item.edge, bound=item)
+            continue
         operation = _operation(item.rule)
         if not operation or (action and operation != action.kind):
             continue

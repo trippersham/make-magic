@@ -588,9 +588,9 @@ def _check_direction(edge: Branch | Ability) -> None:
 
             permission = isinstance(edge, PermissionBranch)
         else:
-            from pipeline.transforms.strategy.ability_events import ProvisionResult
+            from pipeline.transforms.strategy.ability_events import RuleResult
 
-            permission = edge.permission is not None or isinstance(edge.printed_result, ProvisionResult)
+            permission = edge.permission is not None or isinstance(edge.printed_result, RuleResult)
         if not permission:
             raise ValueError('A branch needs an input or an output')
     if edge.trigger and edge.trigger.subject in ('deck', 'created'):
@@ -1048,7 +1048,7 @@ def supported_edges(
     )
     if not unsupported:
         return kept
-    from pipeline.transforms.strategy.ability_events import ProvisionResult
+    from pipeline.transforms.strategy.ability_events import RuleResult
     from pipeline.transforms.strategy.provision_values import QuantityValue
 
     # A scalar on a disputed line cannot survive without the operation it annotates.
@@ -1057,12 +1057,12 @@ def supported_edges(
         for edge in kept
         if not (
             edge.line in unsupported
-            and isinstance(effect := edge.printed_result, ProvisionResult)
-            and isinstance(effect.provision, QuantityValue)
+            and isinstance(effect := edge.printed_result, RuleResult)
+            and isinstance(effect.rule, QuantityValue)
             and not any(
                 other.declaration is edge.declaration
                 and other.action_id == edge.action_id
-                and other.result_index == effect.provision.result_index
+                and other.result_index == effect.rule.result_index
                 for other in kept
             )
         )

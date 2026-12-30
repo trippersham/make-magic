@@ -803,8 +803,46 @@ class CounterEither(CounterResult, _Event[Literal['spell-or-ability-countered']]
 class EntryResult(Outcome, _Event[Entry]):
     """A returning object can enter by reference to an earlier move."""
 
+    if CANONICAL:
+        __doc__ = """Declare an entry, including the tapped state on that entry.
+        For a static enters-tapped clause on this permanent use self, tapped true, optional false.
+        This changes its pending entry. Do not produce a tap or a second entry.
+        """
+
     subject: Object | ObjectRef = Field(description='Object entering the battlefield.')
     tapped: bool | None = Field(description='Printed tapped state on entry, or null if unspecified.')
+
+
+def own_tapped_entry(result: EntryResult) -> bool:
+    """Only an intrinsic change to this permanent describes its own pending entry."""
+    ref = result.subject
+    return (
+        isinstance(ref, Ref)
+        and ref.origin == 'self'
+        and ref.role in (None, 'subject')
+        and ref.via is None
+        and result.tapped is True
+        and result.optional is False
+    )
+
+
+def entry_supplier(event: Entry) -> dict:
+    """The same self entry is both the incoming occurrence and the qualified result."""
+    return {
+        'match': {
+            'event': event,
+            'subject': 'self',
+            'actor': 'you',
+            'fragment': '',
+            'guards': [],
+            'snapshot': 'objects',
+            'origin': None,
+            'ordinal': None,
+            'token': None,
+        },
+        'role': None,
+        'same_as': None,
+    }
 
 
 class AttackingEntryResult(EntryResult):
@@ -875,10 +913,13 @@ class PlayResult(Outcome, _PlayEvent):
     """Keep a land play distinct from putting a land onto the battlefield."""
 
     subject: Object | ObjectRef = Field(description='Card to play.')
-    attribute: Literal['play-additional-land'] | None
-    additional_plays: Line | None
-    until: Duration | None
-    from_top: TrueFlag | None
+    if TYPE_CHECKING or not CANONICAL:
+        attribute: Literal['play-additional-land'] | None
+        additional_plays: Line | None
+        until: Duration | None
+        from_top: TrueFlag | None
+    else:
+        __doc__ = 'Play a card during resolution. Declare land allowances and zone permissions with regulate.'
 
 
 class TokenResult(Outcome, _Event[Literal['token-created']]):
@@ -1234,8 +1275,15 @@ class LocalReplacement(Closed):
 
     kind: Literal['local']
     pending: Operation[Literal['action']]
-    consequence: Literal['result', 'counter-graveyard']
-    outcome: ResultName
+    if TYPE_CHECKING or not CANONICAL:
+        consequence: Literal['result', 'counter-graveyard']
+    if TYPE_CHECKING or CANONICAL:
+        displaced: Literal['result', 'counter-graveyard'] = Field(
+            description='Displace the entire result or only the move to the graveyard after a successful counter.'
+        )
+        outcome: ResultName = Field(description='Name the distinct result performed instead on the same action.')
+    else:
+        outcome: ResultName
     optional: bool
     clause: Text
 
@@ -1464,7 +1512,10 @@ class PendingReplacement(Closed):
         return self
 
 
-type Replacement = LocalReplacement | PendingReplacement | TokenMultiplier | ManaRetention | EntryCopy
+if TYPE_CHECKING or not CANONICAL:
+    type Replacement = LocalReplacement | PendingReplacement | TokenMultiplier | ManaRetention | EntryCopy
+else:
+    type Replacement = LocalReplacement | PendingReplacement | ManaRetention | EntryCopy
 
 
 class ReplacementResult(_NonEvent):
@@ -1473,15 +1524,130 @@ class ReplacementResult(_NonEvent):
     replace: Replacement
 
 
-class ProvisionResult(_NonEvent):
+class RuleResult(_NonEvent):
+    """A rule belongs to the granting Ability. Evaluating it never creates an Event."""
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        raise NotImplementedError
+
+
+class RegulateResult(RuleResult):
+    """Specify the terms of a proposed action, independently of taking that action."""
+
+    regulate: provision_schema.Regulation = Field(
+        description='Select one operation and disposition. Bind the grant to its own printed clause.'
+    )
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        if isinstance(self.regulate, provision_schema.Terms):
+            return self.regulate.disposition
+        return self.regulate
+
+
+class DisplayResult(RuleResult):
+    """Continuously show a library position without generating a reveal Event."""
+
+    display: provision_schema.provision_land.DisplayRule
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.display
+
+
+class LinkedCopyEntry(provision_schema.provision_copies.EntryCopyValues):
+    """Apply the existing copy and its quoted exception to the same pending entry."""
+
+    match: EventMatch[Entry] = Field(description='Holder entering as the copy. Keep the original on creature-copied.')
+
+    @model_validator(mode='after')
+    def same_entrant(self) -> Self:
+        if self.match.subject != 'self':
+            raise ValueError('A copy on entry must change the entering holder')
+        return self
+
+
+class EntryCopyResult(RuleResult):
+    """Only the accepted entry uses the original and the granted exception."""
+
+    replace: LinkedCopyEntry
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.replace
+
+
+class SetupResult(RuleResult):
+    """An optional setup operation with one identified mandatory result."""
+
+    setup: provision_schema.provision_windows.PregameOption
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.setup
+
+
+class EntryQualification(RuleResult):
+    """Place counters as part of an entry. A later placement has no such relationship."""
+
+    enters_with: provision_schema.provision_windows.EntryWithCounters
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.enters_with
+
+
+class PaymentReplacementResult(RuleResult):
+    """Replace only the paid spell's resolution move. A separate offer can refer to this exile group."""
+
+    replace: provision_schema.provision_foundry.PaidSpellResolutionExile = Field(
+        description='Bind this move to the actual mana result that paid for the spell on this route.'
+    )
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.replace
+
+
+class ProvisionResult(RuleResult):
     """Change an eligible action or participant without declaring a new occurrence."""
 
-    provision: provision_schema.Rule
+    if TYPE_CHECKING or not CANONICAL:
+        provision: provision_schema.Rule
+    else:
+        provision: provision_schema.OtherRules
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.provision
 
 
-type Effect = (
-    EventResult | StaticProperty | ResponseOnly | KeywordEffect | MissingResult | ReplacementResult | ProvisionResult
-)
+if TYPE_CHECKING or CANONICAL:
+    type Effect = (
+        EventResult
+        | ResponseOnly
+        | KeywordEffect
+        | MissingResult
+        | ReplacementResult
+        | RegulateResult
+        | DisplayResult
+        | EntryCopyResult
+        | SetupResult
+        | EntryQualification
+        | PaymentReplacementResult
+        | ProvisionResult
+    )
+else:
+    type Effect = (
+        EventResult
+        | StaticProperty
+        | ResponseOnly
+        | KeywordEffect
+        | MissingResult
+        | ReplacementResult
+        | ProvisionResult
+    )
 
 
 def _is_trigger_read(value: object) -> TypeGuard[Incoming]:

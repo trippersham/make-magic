@@ -106,19 +106,21 @@ def offers(
     rule = bound.rule
     if not isinstance(rule, ExileCast) or not bound.belongs_to(graph):
         raise ValueError('Use a cast permission from this graph')
-    (supplier,) = [
+    suppliers = [
         edge
         for edge in graph.abilities
         if edge.declaration is bound.declaration
-        and edge.position == bound.position
+        and edge.source_id == bound.edge.source_id
+        and edge.route_index == bound.edge.route_index
         and edge.action_id == bound.edge.action_id
         and edge.branch in bound.edge.after
         and edge.output
         and edge.output.event == 'card-exiled'
     ]
-    slot = supplier.selection_id
-    if slot is None:
-        raise ValueError('Missing library selection receipt')
+    # A projected graph can retain the grant without its selected group.
+    if len(suppliers) != 1 or (slot := suppliers[0].selection_id) is None:
+        return CastOffer(None, rule.mana_cost == 'waived')
+    supplier = suppliers[0]
     assignment = graph.participants(supplier, {slot: members}, actor=actor, pools={slot: pool} if pool else None)
     known = {m.identity: m for m in members if m.identity}
     allowed = [assignment.possible]
@@ -137,6 +139,12 @@ def offers(
         if not (member := known.get(request.identity)):
             allowed.append(False if all(m.identity for m in members) else None)
             continue
+        # An occurrence ID binds the proposal to the chosen card. When catalog
+        # evidence accompanies it, a spell face cannot belong to a different card.
+        card_id = (member.resolution or {}).get('oracle_id')
+        spell_id = (request.spell or {}).get('oracle_id')
+        if card_id or spell_id:
+            allowed.append(compare_values('eq', card_id, spell_id))
         allowed.extend(
             (
                 compile_fragment(rule.card_filter)(member.resolution or {}),
@@ -159,14 +167,14 @@ def holder_trigger(ability: Ability, edges: list[Edge], lines: list[str]) -> tup
         if e.line == ability.line
         and e.declaration
         and e.declaration.id == ability.created_by.origin
-        and isinstance(e.printed_result, ev.ProvisionResult)
-        and isinstance(e.printed_result.provision, Emblem)
+        and isinstance(e.printed_result, ev.RuleResult)
+        and isinstance(e.printed_result.rule, Emblem)
     ]
     if not creators:
         return None
     creator = creators[0]
     result = creator.printed_result
-    assert isinstance(result, ev.ProvisionResult)
+    assert isinstance(result, ev.RuleResult)
     quoted = f'"{ability.source_clause}"'
     if (
         len(creators) != 1

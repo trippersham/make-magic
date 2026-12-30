@@ -9,10 +9,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import Field
+
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, disjoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
@@ -36,7 +39,16 @@ class PregameOption(p.Closed):
     starting: Literal['nonstarting']
     window: Literal['after-mulligans-before-first-turn']
     entry: p.Operation[Literal['action']]
-    consequence: p.Operation[Literal['action']]
+    if TYPE_CHECKING or CANONICAL:
+        required_result: p.Operation[Literal['action']] = Field(
+            description='Name the mandatory result of choosing this entry, such as the exile. It is not a cost.'
+        )
+    else:
+        consequence: p.Operation[Literal['action']]
+
+        @property
+        def required_result(self) -> p.Operation[Literal['action']]:
+            return self.consequence
 
 
 class EntryWithCounters(p.Closed):
@@ -132,7 +144,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
                 expected='player.from must be you and card.from self. Each needs role subject or null, and via null.',
                 observed=f'player={rule.player.model_dump(by_alias=True)}, card={rule.card.model_dump(by_alias=True)}',
             )
-        consequence = _result(ability, rule.consequence, index)
+        consequence = _result(ability, rule.required_result, index)
         if not isinstance(consequence, ev.ObjectResult) or consequence.event != 'card-exiled':
             raise ValueError('Pregame consequence must be the declared exile Event')
         subject = consequence.subject
@@ -182,12 +194,12 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
 
 def pregame_consequence(ability: Ability, effect: Effect, source: str) -> bool:
     """Only a cited, verified entry rule can exempt an offer from payment linkage."""
-    from pipeline.transforms.strategy.ability_events import ProvisionResult
+    from pipeline.transforms.strategy.ability_events import RuleResult
 
     for index, result in enumerate(ability.effects):
-        if not isinstance(result, ProvisionResult) or not isinstance(rule := result.provision, PregameOption):
+        if not isinstance(result, RuleResult) or not isinstance(rule := result.rule, PregameOption):
             continue
-        if rule.consequence.origin == effect.result_id and rule.clause.strip() and rule.clause in source:
+        if rule.required_result.origin == effect.result_id and rule.clause.strip() and rule.clause in source:
             validate(rule, ability, index, (source,))
             return True
     return False
@@ -381,13 +393,13 @@ def query(
         raise ValueError('Window provision does not belong to this graph')
     rule = bound.rule
     if isinstance(rule, PregameOption):
-        dependencies = (rule.entry.origin, rule.consequence.origin)
+        dependencies = (rule.entry.origin, rule.required_result.origin)
         if pregame is None:
             return WindowResult(None, bound, dependencies, 'pregame option chosen')
         if pregame.source_position != bound.position:
             raise ValueError('Setup facts refer to another holder')
         arrival = _admitted_result(graph, bound, rule.entry.origin)
-        exile = _admitted_result(graph, bound, rule.consequence.origin)
+        exile = _admitted_result(graph, bound, rule.required_result.origin)
         selection = None
         admitted = None
         if arrival and exile:

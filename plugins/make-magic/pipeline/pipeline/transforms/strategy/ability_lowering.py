@@ -803,7 +803,7 @@ def lower(
         from pipeline.transforms.strategy.provision_copies import lower_copy
 
         return lower_copy(value, scope, extra)
-    if isinstance(value, ev.ProvisionResult):
+    if isinstance(value, ev.RuleResult):
         raise ValueError('Non-Event results require dedicated admission')
     if isinstance(value, ev.ReplacementResult):
         raise ValueError('Replacement evidence requires the direct graph builder')

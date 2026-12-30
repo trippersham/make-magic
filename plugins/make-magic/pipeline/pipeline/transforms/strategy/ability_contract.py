@@ -526,7 +526,32 @@ class TriggeredAbility(Selecting[bool | None], _AbilityKind[Literal['triggered']
 class StaticAbility(Shared[bool | None], _AbilityKind[Literal['static']]):
     """A continuous rule or replacement can constrain an Event without causing it."""
 
-    modifies: Trigger | None = Field(description='Incoming Event modified by this ability, if applicable.')
+    if TYPE_CHECKING or not CANONICAL:
+        modifies: Trigger | None = Field(description='Incoming Event modified by this ability, if applicable.')
+    else:
+
+        @property
+        def modifies(self) -> Trigger | None:
+            """Project the one incoming selector from the operation that owns it."""
+            for effect in self.effects:
+                if isinstance(effect, ev.EntryCopyResult):
+                    return Trigger.model_validate(
+                        {'match': effect.replace.match.model_dump(by_alias=True), 'role': None, 'same_as': None}
+                    )
+                if isinstance(effect, ev.EntryResult) and ev.own_tapped_entry(effect):
+                    return Trigger.model_validate(ev.entry_supplier(effect.event))
+            return None
+
+        @model_validator(mode='after')
+        def one_incoming_entry(self) -> Self:
+            copies = [e for e in self.effects if isinstance(e, ev.EntryCopyResult)]
+            if len(copies) > 1 or (
+                len(self.effects) > 1
+                and any(isinstance(e, ev.EntryResult) and ev.own_tapped_entry(e) for e in self.effects)
+            ):
+                raise ValueError('An intrinsic tapped entry or entry copy requires a unique incoming entry')
+            return self
+
     effects: Results
 
 

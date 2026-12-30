@@ -215,8 +215,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             not isinstance(copied, ev.SpellCopy)
             or not isinstance(copied.original, p.Ref)
             or _self(copied.original)
-            or not isinstance(owner, ev.ProvisionResult)
-            or owner.provision != rule
+            or not isinstance(owner, ev.RuleResult)
+            or owner.rule != rule
             or owner.mode != copied.mode
         ):
             raise ValueError('Inherited choices and return require the selected spell copy action')
@@ -237,8 +237,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             # Naming the stack object alone does not establish success of its action.
             owner = ability.effects[index] if 0 <= index < len(ability.effects) else None
             if (
-                not isinstance(owner, ev.ProvisionResult)
-                or owner.provision != rule
+                not isinstance(owner, ev.RuleResult)
+                or owner.rule != rule
                 or len(owner.after) != 1
                 or owner.after[0].origin != rule.copied.origin
                 or owner.after[0].role != 'action'
@@ -283,7 +283,7 @@ def _bound[T: Rule](bound: BoundProvision, graph: CompiledGraph, wanted: type[T]
     if not 0 <= bound.result_index < len(bound.declaration.effects):
         raise ValueError('Copy provision has no owning result')
     effect = bound.declaration.effects[bound.result_index]
-    if getattr(effect, 'provision', None) != bound.rule:
+    if getattr(effect, 'rule', None) != bound.rule:
         raise ValueError('Copy provision differs from its owning result')
     if not bound.belongs_to(graph):
         raise ValueError('Copy provision is not bound in this graph')
@@ -291,6 +291,25 @@ def _bound[T: Rule](bound: BoundProvision, graph: CompiledGraph, wanted: type[T]
     if not any(edge.position == bound.position and edge.declaration == bound.declaration for edge in graph.abilities):
         raise ValueError('Copy provision does not belong to this graph')
     return cast(T, bound.rule)
+
+
+def _copy_grant(graph: CompiledGraph, bound: BoundProvision) -> Edge | None:
+    """Bind the exact admitted exception. A quoted definition alone cannot grant an ability."""
+    rule = bound.rule
+    if not isinstance(rule, EntryCopyValues):
+        raise ValueError('Expected an entry copy')
+    grant = _result(bound.declaration, rule.grant, bound.result_index)
+    matches = [
+        edge
+        for edge in graph.abilities
+        if edge.source_id == bound.edge.source_id
+        and edge.declaration is bound.declaration
+        and edge.route_index == bound.edge.route_index
+        and edge.printed_result is grant
+        and edge.output
+        and edge.output.event == 'ability-granted'
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def copy_values(
@@ -334,7 +353,7 @@ def copy_values(
     result = _result(bound.declaration, rule.copied.origin, bound.result_index)
     if not isinstance(result, ev.CreatureCopy):
         raise ValueError('Entry values require a creature copy')
-    grant = _result(bound.declaration, rule.grant, bound.result_index)
+    grant = _copy_grant(graph, bound)
     possible: bool | None = True if identity else None
     if not accept:
         possible = conjunction((possible, rule.optional))
@@ -345,7 +364,11 @@ def copy_values(
     else:
         selector = entry_original(bound.declaration, result.original)
         possible = conjunction((possible, _eligible(graph, copied, selector, original, {}, actor, context)))
-    ability = getattr(grant, 'granted_ability', None) if accept and possible is not False else None
+    ability = (
+        grant.printed_result.granted_ability
+        if grant and isinstance(grant.printed_result, ev.GrantResult) and accept and possible is not False
+        else None
+    )
     return CopyValues(possible, identity, original_id, ability, bound, copied, accept)
 
 
@@ -368,9 +391,12 @@ def namesake(
     _bound(copied.bound, graph, EntryCopyValues)
     if not any(edge is copied.copied for edge in graph.abilities):
         raise ValueError('Copy proof belongs to another graph')
-    if copied.bound.position != bound.position or copied.ability != bound.declaration.id:
+    if copied.bound.position != bound.position or not copied.accepted or copied.possible is False or active is False:
         return False
-    if not copied.accepted or copied.possible is False or active is False:
+    grant = _copy_grant(graph, copied.bound)
+    if grant is None:
+        return None
+    if grant.key != bound.edge.granted_by or copied.ability != bound.declaration.id:
         return False
     if not copied.identity or not candidate.identity or active is None or copied.possible is None:
         return None
@@ -872,9 +898,9 @@ def static_definition(row: Ability, lines: list[str]) -> bool:
     if not 0 < row.line <= len(lines) or '"' + row.source_clause + '"' not in lines[row.line - 1]:
         raise ValueError('Copied static definition requires its exact quoted source')
     rules = [
-        (i, value.provision)
+        (i, value.rule)
         for i, value in enumerate(row.effects)
-        if isinstance(value, ev.ProvisionResult) and isinstance(value.provision, SharedName)
+        if isinstance(value, ev.RuleResult) and isinstance(value.rule, SharedName)
     ]
     if not rules:
         return False
@@ -954,9 +980,9 @@ def grant_origin(doc, definition, edges):
     candidates = []
     for ability in doc.abilities:
         for index, value in enumerate(ability.effects):
-            if not isinstance(value, ev.ProvisionResult) or not isinstance(value.provision, EntryCopyValues):
+            if not isinstance(value, ev.RuleResult) or not isinstance(value.rule, EntryCopyValues):
                 continue
-            rule = cast(EntryCopyValues, value.provision)
+            rule = cast(EntryCopyValues, value.rule)
             validate(rule, ability, index, ())
             grant = _result(ability, rule.grant, index)
             if not isinstance(grant, ev.GrantResult):
@@ -966,7 +992,7 @@ def grant_origin(doc, definition, edges):
             if (
                 definition.line != ability.line
                 or not definition.source_clause
-                or '"' + definition.source_clause + '"' not in value.provision.clause
+                or '"' + definition.source_clause + '"' not in value.rule.clause
             ):
                 raise ValueError('Copied definition must match the cited copiable exception')
             candidates.extend(

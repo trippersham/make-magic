@@ -57,7 +57,7 @@ def validate(rule: Meld, ability: Ability, index: int, lines: tuple[str, ...]) -
     result = ability.effects[index]
     if not isinstance(ability, (ac.TriggeredAbility, ac.ActivatedAbility)) or result.after or result.check:
         raise ValueError('Meld needs a trigger or activation with two explicit exile references')
-    if sum(isinstance(e, ev.ProvisionResult) and isinstance(e.provision, Meld) for e in ability.effects) != 1:
+    if sum(isinstance(e, ev.RuleResult) and isinstance(e.rule, Meld) for e in ability.effects) != 1:
         raise ValueError('One instruction cannot supply two combined permanents')
     if isinstance(ability, ac.TriggeredAbility) and not (
         len(ability.triggers) == 1 and isinstance(ability.triggers[0], ac.Step) and ability.triggers[0].player == 'you'
@@ -113,10 +113,10 @@ def validate(rule: Meld, ability: Ability, index: int, lines: tuple[str, ...]) -
 
 def suppliers(edge: Edge, edges: Sequence[Edge]) -> dict[str, tuple[Edge | None, ...]]:
     """Require each role separately. A list of alternatives would let either exile suffice."""
-    from pipeline.transforms.strategy.ability_events import ProvisionResult
+    from pipeline.transforms.strategy.ability_events import RuleResult
 
     effect = edge.printed_result
-    if not isinstance(effect, ProvisionResult) or not isinstance(rule := effect.provision, Meld):
+    if not isinstance(effect, RuleResult) or not isinstance(rule := effect.rule, Meld):
         return {}
     roles = {}
     for role, ref in (('source-exile', rule.source_exile), ('partner-exile', rule.partner_exile)):

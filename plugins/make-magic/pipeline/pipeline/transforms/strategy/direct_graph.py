@@ -358,6 +358,7 @@ class _Graph(Routes):
         from pipeline.transforms.strategy.replacement_rules import (
             copied_event,
             copy_receipts,
+            displaces_result,
             independent_siblings,
             modifier_edge,
             qualify_local,
@@ -398,7 +399,7 @@ class _Graph(Routes):
                         for _, r in replacements
                         if isinstance(r.replace, LocalReplacement) and r.replace.outcome == value.result_id
                     ]
-                    if len(claims) != 1 or claims[0].consequence != 'result':
+                    if len(claims) != 1 or not displaces_result(claims[0]):
                         raise ValueError('A self-copy needs one local replacement relationship')
                     candidates = [
                         e
@@ -914,10 +915,10 @@ class _Graph(Routes):
                     from pipeline.transforms.strategy.delayed_draws import bind_upkeep
 
                     edge = bind_upkeep(edge, grant)
-                if grant and isinstance(grant.printed_result, ev.ProvisionResult):
+                if grant and isinstance(grant.printed_result, ev.RuleResult):
                     from pipeline.transforms.strategy.provision_exile import Emblem
 
-                    if isinstance(grant.printed_result.provision, Emblem):
+                    if isinstance(grant.printed_result.rule, Emblem):
                         edge = replace(edge, command_source=grant.key, after=(*edge.after, grant.branch))
             card_rules.validate_edge(edge, self.lines)
             pending.append(qualify_branch(edge, edge.evidence))
@@ -1130,9 +1131,9 @@ class _Graph(Routes):
             if edge.payment_id and edge.payment_id in disputed:
                 edge = replace(edge, is_mana_ability=None)
             if (
-                isinstance(effect := edge.printed_result, ev.ProvisionResult)
-                and isinstance(effect.provision, LinkedPaidExileOffer)
-                and not has_producer(effect.provision, result)
+                isinstance(effect := edge.printed_result, ev.RuleResult)
+                and isinstance(effect.rule, LinkedPaidExileOffer)
+                and not has_producer(effect.rule, result)
             ):
                 self._reject(
                     gaps,

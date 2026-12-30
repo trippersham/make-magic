@@ -46,13 +46,20 @@ class CommanderPriceCount(p.Closed):
     period: Literal['game']
 
 
-class GenericPriceReduction(p.Closed):
+class GenericPriceReduction[Count: ControlledPriceCount | CommanderPriceCount](p.Closed):
     """Reduce by one generic mana per witness, with a floor of zero generic."""
 
     kind: Literal['generic-price-reduction']
     clause: p.Text
-    scope: Literal['activation', 'blitz']
-    per: ControlledPriceCount | CommanderPriceCount
+    if TYPE_CHECKING or not CANONICAL:
+        scope: Literal['activation', 'blitz']
+        per: ControlledPriceCount | CommanderPriceCount
+    else:
+        per: Count
+
+        @property
+        def scope(self) -> Literal['activation', 'blitz']:
+            return 'activation' if isinstance(self.per, ControlledPriceCount) else 'blitz'
 
 
 class GrantedKeywordPrice(p.Closed):
@@ -351,14 +358,14 @@ def owns_alternative_payment(ability: Ability, payment: object) -> bool:
     alternatives = [
         (index, effect)
         for index, effect in enumerate(ability.effects)
-        if isinstance(effect, ev.ProvisionResult) and isinstance(effect.provision, AlternativeManaPayment)
+        if isinstance(effect, ev.RuleResult) and isinstance(effect.rule, AlternativeManaPayment)
     ]
     if not alternatives:
         return False
     if len(alternatives) != 1 or len(ability.payments) != 1 or ability.payments[0] is not payment:
         raise ValueError('Alternative price must own one unambiguous payment')
     index, effect = alternatives[0]
-    alternative = effect.provision
+    alternative = effect.rule
     assert isinstance(alternative, AlternativeManaPayment)
     validate(alternative, ability, index, ())
     if effect.payment != alternative.payment:

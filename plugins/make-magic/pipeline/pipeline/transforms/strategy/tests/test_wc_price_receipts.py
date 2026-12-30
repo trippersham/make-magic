@@ -293,12 +293,13 @@ def test_only_selected_modes_supply_results_and_trigger_listeners():
 def test_spending_rule_can_use_a_known_zero_on_the_same_cast(method, symbol):
     from pipeline.transforms.strategy.tests.test_ability_compiler import packet
     from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+    from pipeline.transforms.strategy.tests.test_wc_cast_assessment import spending_ban
     from pipeline.transforms.strategy.tests.test_wc_participant_contract import STATIC
-    from pipeline.transforms.strategy.tests.test_wc_payment_ban import NO_MANA, RULE, offer
+    from pipeline.transforms.strategy.tests.test_wc_payment_ban import NO_MANA, offer
     from pipeline.transforms.strategy.tests.test_wc_payment_occurrence import HEADER
     from pipeline.transforms.strategy.tests.test_wc_regulate_routes import source
 
-    rule = dict(STATIC, line=1, effects=[effect(provision=dict(RULE, kind='regulate', clause=NO_MANA))])
+    rule = dict(STATIC, line=1, effects=[effect(regulate=spending_ban())])
     keyword = dict(HEADER, line=2, keyword={'name': method.lower(), 'clause': method})
     graph = deck(
         (

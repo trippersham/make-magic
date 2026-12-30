@@ -77,7 +77,7 @@ def payment(
         grants = [
             d
             for d in decisions
-            if isinstance(d.regulation.rule, CastRule) and isinstance(d.regulation.rule.consequence, AllowContribution)
+            if isinstance(d.regulation.rule, CastRule) and isinstance(d.regulation.rule.disposition, AllowContribution)
         ]
         if not grants:
             return False

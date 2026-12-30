@@ -240,7 +240,20 @@ def _operation_guidance() -> dict[str, str]:
     """Use the same examples and operand names as the issued schema."""
     if not CANONICAL:
         return {
+            'regulation_key': 'provision',
+            'regulation_guidance': (
+                '- A cast or activation regulation belongs to the granting Ability as a\n'
+                '  provision. Its duration governs the grant. Eligibility and timing\n'
+                '  govern a proposed use. Keep genuine prerequisites on the granting\n'
+                '  effect. Do not invent a cast, an activation or a reverse requirement.'
+            ),
+            'action_guidance': (
+                '- A provision is a result in effects. Use it for a rule about an action,\n'
+                '  price, holder or affected object. Keep actual changes such as exile,'
+            ),
             # The archived v34 request must still reproduce its original fingerprint.
+            'displaced_part': 'consequence',
+            'multiplier_guidance': 'multiply-tokens scales an existing creation,',
             'keyword_parameters': (
                 'Use numbered keyword values only for crew, fabricate and firebending.\n'
                 '  Cycling takes its mana and optional land type. Populate takes no argument.\n'
@@ -267,6 +280,25 @@ def _operation_guidance() -> dict[str, str]:
     payment = ability_costs.SacrificeObject.model_fields['guards'].description
     assert payment
     return {
+        'regulation_key': 'regulate',
+        'regulation_guidance': (
+            f'- Use effects[].regulate on the granting Ability. {inspect.getdoc(ability_events.RegulateResult)} '
+            f'{ability_events.RegulateResult.model_fields["regulate"].description} '
+            'A printed permission produces no occurrence or reverse requirement. '
+            'Use eligibility and timing for a proposed use. Duration governs the grant.'
+        ),
+        'action_guidance': (
+            '- Use regulate.disposition for terms that change a price, a casting window, combat eligibility '
+            'or an offer from exile. Bind a payment-dependent move to effects[].replace. '
+            'Keep actual changes such as exile,'
+        ),
+        'displaced_part': 'displaced',
+        'multiplier_guidance': (
+            'use pending with disposition multiply for token-created or damage-dealt. '
+            'Use factor 2 for double or twice and 3 for triple or three times. '
+            'Use a source guard for the dealer. The actor selects the recipient side. '
+            'For other changes,'
+        ),
         'keyword_parameters': _keyword_parameters(),
         'payment_guidance': payment,
         'standalone_keyword': (
@@ -385,7 +417,19 @@ def ability_prompt(data: dict[str, Any]) -> str:
             'The cost verifier binds the holder. Never use a role name as a filter.'
             '\nReturn filters by activation line: ' + json.dumps(returns, separators=(',', ':'))
         )
-    scope = json.dumps(grounding(data), ensure_ascii=False, separators=(',', ':'))
+    references = grounding(data)
+    if CANONICAL:
+        # The inventory also serves the historical reader. Only project the author-facing copies.
+        for reference in references:
+            for key in ('via', 'ports'):
+                if key in reference:
+                    reference[key] = [
+                        'replace.pending.multiply'
+                        if item in ('property:double-damage', 'property:triple-damage')
+                        else item
+                        for item in reference[key]
+                    ]
+    scope = json.dumps(references, ensure_ascii=False, separators=(',', ':'))
     tokens = ', '.join(sorted(definitions()))
     source = json.dumps(data, ensure_ascii=False)
     return f'{rules}\nShared definitions: {tokens}\nScoped rules: {scope}\nCard data:\n{source}'

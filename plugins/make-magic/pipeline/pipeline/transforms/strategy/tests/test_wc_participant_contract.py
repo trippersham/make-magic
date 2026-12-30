@@ -42,7 +42,7 @@ type Row = dict[str, Any]
 
 
 ACTION = dict(BASE, payments=[], choices=None)
-STATIC = dict(ACTION, kind='static', modifies=None)
+STATIC = dict(ACTION, kind='static')
 PRICE = {'mana': '{1}', 'events': [], 'loyalty': None, 'crew_power': None, 'additional': None}
 
 
@@ -92,7 +92,7 @@ def check_wire() -> None:
     triggered = dict(
         base, kind='triggered', triggers=[trigger('permanent-dies')], created_by=None, missing_trigger=None
     )
-    static = dict(base, kind='static', modifies=None)
+    static = dict(base, kind='static')
     for action in (dict(base, kind='spell', additional=None), activated, triggered, static):
         for token in (False,) if action['kind'] == 'spell' else (False, True):
             chosen = dict(action, participants=[named()])

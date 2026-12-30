@@ -12,12 +12,24 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, card,
 from pipeline.transforms.strategy.tests.test_cost_events import BASE as COST
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
-from pipeline.transforms.strategy.tests.test_wc_cast_routes import NO_MANA, RULE
+from pipeline.transforms.strategy.tests.test_wc_cast_routes import NO_MANA
 from pipeline.transforms.strategy.tests.test_wc_participant_contract import ACTION, STATIC, effect
 from pipeline.transforms.strategy.tests.test_wc_payment_ban import offer
 from pipeline.transforms.strategy.tests.test_wc_regulate_routes import cast, source
 
 pytestmark = pytest.mark.skipif(not CANONICAL, reason='Canonical price selection')
+
+
+def spending_ban():
+    return {
+        'operation': 'cast',
+        'eligibility': 'subject == holder',
+        'timing': None,
+        'duration': 'while-source-applies',
+        'disposition': {'kind': 'prohibit-mana'},
+        'limit': None,
+        'clause': NO_MANA,
+    }
 
 
 def hogaak():
@@ -27,18 +39,17 @@ def hogaak():
     face = card('Hogaak, Arisen Necropolis', 'Legendary Creature — Avatar', text, mana_cost='{5}{B/G}{B/G}')
     face['cmc'] = 7
     origin = dict(
-        RULE,
+        spending_ban(),
         clause=yard,
         eligibility='actor == origin_player && subject == holder',
-        consequence={'kind': 'allow-origin', 'origin': 'graveyard'},
+        disposition={'kind': 'allow-origin', 'origin': 'graveyard'},
     )
     keywords = [
         dict(BASE, line=line, occurrence=index, keyword={'name': term.lower(), 'clause': term})
         for line, index, term in [(2, 1, 'Convoke'), (2, 2, 'delve'), (4, 1, 'Trample')]
     ]
     rules = [
-        dict(STATIC, line=line, effects=[effect(provision=dict(rule, kind='regulate'))])
-        for line, rule in [(1, dict(RULE, clause=NO_MANA)), (3, origin)]
+        dict(STATIC, line=line, effects=[effect(regulate=rule)]) for line, rule in [(1, spending_ban()), (3, origin)]
     ]
     return deck((face, packet(*rules, keywords=keywords)))
 

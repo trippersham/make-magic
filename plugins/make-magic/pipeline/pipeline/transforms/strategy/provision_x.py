@@ -36,12 +36,12 @@ class Rule(Closed):
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     """Only a direct cast trigger supplies a spell without a separate selection or dependency."""
     from pipeline.transforms.strategy import ability_contract as ac
-    from pipeline.transforms.strategy.ability_events import ProvisionResult
+    from pipeline.transforms.strategy.ability_events import RuleResult
 
     if not isinstance(ability, ac.TriggeredAbility) or not 0 <= index < len(ability.effects):
         raise ValueError('An X multiplier needs its owning cast trigger')
     result = ability.effects[index]
-    if not isinstance(result, ProvisionResult) or result.provision != rule:
+    if not isinstance(result, RuleResult) or result.rule != rule:
         raise ValueError('The X multiplier must belong to this result')
     if (
         len(ability.triggers) != 1

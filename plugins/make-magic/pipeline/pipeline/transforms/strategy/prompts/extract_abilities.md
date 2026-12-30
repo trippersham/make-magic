@@ -252,7 +252,7 @@ sibling. Never omit a restriction to make an operation representable.
   the selection. A resulting entry uses the found role of that result.
   When exiling the found card for an immediate offer, bind its subject
   to the found role and reference the search action in {{success}}. Keep the printed
-  offer on its provision. Include a separate shuffle when printed.
+  offer on its {{regulation_key}}. Include a separate shuffle when printed.
 - A move out of a graveyard uses recursion-from-graveyard. State the
   destination on the result itself, even for self or a named participant.
   For a destination other than battlefield, tapped must be null.
@@ -343,17 +343,17 @@ The guard qualifies the incoming activation. The draw is mandatory.
   printed clause. Preserve its guards and optionality. For a local change
   first give both ordinary and alternative results distinct result_id values.
   Add a replace result on the same ability referencing those names. Use
-  consequence result to displace the whole pending result. For a counter
+  {{displaced_part}} result to displace the whole pending result. For a counter
   that exiles instead of moving to the graveyard, keep the successful
   counter, link the exile to the countered spell, and displace only the move.
   The replace field in that last effect would look like this
-{"kind":"local","pending":{"from":"countered","role":"action","via":null},"consequence":"counter-graveyard","outcome":"exiled","optional":false,"clause":"exile it instead of putting it into its owner's graveyard"}
+{"kind":"local","pending":{"from":"countered","role":"action","via":null},"{{displaced_part}}":"counter-graveyard","outcome":"exiled","optional":false,"clause":"exile it instead of putting it into its owner's graveyard"}
 - For a local replacement creating a copy of this very permanent, use
   token-created with rule copy, definition null and subject referencing self.
   For a creature copy also link creature-copied to the original self and
   the exact replacement token result via copy. Keep the ordinary token
   definition separate. Do not infer arbitrary copies.
-- On static replacements, multiply-tokens scales an existing creation,
+- On static replacements, {{multiplier_guidance}}
   retain-mana replaces losing unspent mana, and copy-entry modifies the
   entrant. None independently creates a token, produces mana or triggers
   on a completed Event.
@@ -391,15 +391,11 @@ The guard qualifies the incoming activation. The draw is mandatory.
 - Put a printed activation cap in the owning Ability's requires. Keep any
   sorcery timing restriction separate. Count the activation once, regardless
   of its number of effects. Never supply a current turn or prior use count.
-- A cast or activation regulation belongs to the granting Ability as a
-  provision. Its duration governs the grant. Eligibility and timing
-  govern a proposed use. Keep genuine prerequisites on the granting
-  effect. Do not invent a cast, an activation or a reverse requirement.
+{{regulation_guidance}}
 - Use the chosen X for a price or locked choice. Use effective X on
   resolution. Cite an explicit modifier on its own supplying Ability.
 {{action_examples}}
-- A provision is a result in effects. Use it for a rule about an action,
-  price, holder or affected object. Keep actual changes such as exile,
+{{action_guidance}}
   creation or sacrifice in their usual positions. A permission to cast
   does not mean a spell was cast. Keep the granting ability even if its
   only effect is this rule. Cite a contiguous clause from its own line

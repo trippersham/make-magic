@@ -85,9 +85,9 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             raise ValueError('The modified participant must belong to this action')
         if isinstance(ability, ac.ActivatedAbility) and ability.cost.sacrifice is not None:
             prices = [
-                (i, e.provision)
+                (i, e.rule)
                 for i, e in enumerate(ability.effects[:index])
-                if isinstance(e, ev.ProvisionResult) and isinstance(e.provision, SacrificeValue)
+                if isinstance(e, ev.RuleResult) and isinstance(e.rule, SacrificeValue)
             ]
             if len(prices) != 1:
                 raise ValueError('A shared variable sacrifice needs one earlier exact price annotation')
@@ -109,9 +109,9 @@ def price_citations(ability: ac.ActivatedAbility, price: str) -> tuple[str, ...]
     from pipeline.transforms.strategy.payment_selectors import price_clauses
 
     claims = [
-        (i, e, e.provision)
+        (i, e, e.rule)
         for i, e in enumerate(ability.effects)
-        if isinstance(e, ev.ProvisionResult) and isinstance(e.provision, SacrificeValue)
+        if isinstance(e, ev.RuleResult) and isinstance(e.rule, SacrificeValue)
     ]
     if not claims:
         return tuple(ability.conditions)
@@ -276,8 +276,8 @@ def propose(
     expected = {
         i
         for i, effect in enumerate(edge.declaration.effects)
-        if isinstance(effect, ev.ProvisionResult)
-        and isinstance(effect.provision, (SacrificeValue, StatValue, QuantityValue))
+        if isinstance(effect, ev.RuleResult)
+        and isinstance(effect.rule, (SacrificeValue, StatValue, QuantityValue))
         and effect.mode in (None, edge.mode)
     }
     proofs = tuple(

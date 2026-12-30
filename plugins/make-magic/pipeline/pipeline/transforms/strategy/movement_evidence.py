@@ -97,9 +97,9 @@ def _movement(ability: ac.Ability, effect: ev.Effect, edges: list[Ability] | Non
                 and isinstance(effect, ev.EntryResult)
                 and any(
                     edge.declaration is ability
-                    and isinstance(rule := edge.printed_result, ev.ProvisionResult)
-                    and isinstance(rule.provision, PregameOption)
-                    and rule.provision.entry.origin == effect.result_id
+                    and isinstance(rule := edge.printed_result, ev.RuleResult)
+                    and isinstance(rule.rule, PregameOption)
+                    and rule.rule.entry.origin == effect.result_id
                     for edge in edges
                 )
             ):
@@ -110,7 +110,7 @@ def _movement(ability: ac.Ability, effect: ev.Effect, edges: list[Ability] | Non
         case ev.ReplacementResult(replace=ev.PendingReplacement(disposition=ev.Substitute(result=ev.ObjectResult()))):
             # The displaced entry or graveyard move can originate in a library.
             return None
-        case ev.ProvisionResult() | ev.ReplacementResult():
+        case ev.RuleResult() | ev.ReplacementResult():
             # Provisions qualify other operations or govern nonlibrary zones.
             # Local alternatives have separate results. The remaining replacements
             # modify an occurrence without supplying a zone transfer.

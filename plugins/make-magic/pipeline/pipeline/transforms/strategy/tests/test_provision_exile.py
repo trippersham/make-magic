@@ -55,7 +55,10 @@ def permission(*, spell=False, immediate=False):
 
 def build(**kwargs):
     source, route = permission(**kwargs)
-    graph = deck((source, packet(route)))
+    from pipeline.transforms.strategy.tests.test_wc_default_roles import declaration
+
+    doc = declaration(route)
+    graph = deck((source, doc))
     assert not graph.gaps
     (bound,) = graph.provisions
     (moved,) = [e for e in graph.abilities if e.output and e.output.event == 'card-exiled']
@@ -205,3 +208,40 @@ def test_reject_a_relabelled_permission_and_an_unrelated_ability():
     ):
         with pytest.raises(ValueError, match='from this graph'):
             offers(graph, forged, (), (), actor='p0', same_turn=True, during_resolution=False)
+
+
+def test_missing_exile_evidence_cannot_be_replaced_by_a_sibling():
+    graph, bound, moved = build()
+    selected = Member(
+        'card',
+        'object',
+        owner='p0',
+        zone='library',
+        token=False,
+        resolution={'type_line': 'Creature', 'colors': ['R']},
+        facts={'library_rank': 1},
+    )
+    request = CastRequest('card', moved, 'p0', 'exile', selected.resolution)
+    remaining = tuple(e for e in graph.abilities if e is not moved)
+    for extra, expected in [((moved,), True), ((), None), ((replace(moved, route_index=1),), None), ((moved,), True)]:
+        view = replace(graph, abilities=remaining + extra)
+        offer = offers(view, bound, (selected,), (request,), actor='p0', during_resolution=False, same_turn=True)
+        assert offer.possible is expected
+
+
+def test_a_spell_face_cannot_borrow_an_unrelated_exile():
+    graph, bound, moved = build(spell=True)
+    original = {'type_line': 'Creature', 'colors': ['B', 'G'], 'oracle_id': 'one'}
+    selected = Member(
+        'card', 'object', owner='p0', zone='library', token=False, resolution=original, facts={'library_rank': 1}
+    )
+    for face, expected in [
+        ({'oracle_id': 'two', 'colors': ['R']}, False),
+        ({'colors': ['R']}, None),
+        ({'oracle_id': 'one', 'colors': ['R']}, True),
+    ]:
+        choice = CastRequest('card', moved, 'p0', 'exile', face)
+        assert (
+            offers(graph, bound, (selected,), (choice,), actor='p0', during_resolution=False, same_turn=True).possible
+            is expected
+        )

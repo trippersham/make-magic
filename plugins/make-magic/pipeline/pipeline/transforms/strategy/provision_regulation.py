@@ -1,6 +1,6 @@
 """Rules governing proposed actions. A grant never supplies the action it permits."""
 
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, Self, get_args
 
 from pydantic import ConfigDict, Field, PositiveInt, model_validator
 
@@ -8,6 +8,7 @@ from pipeline.transforms.strategy import cel_program
 from pipeline.transforms.strategy.ability_participants import Closed, Text
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.linked_exile import LinkedExile
+from pipeline.transforms.strategy.provision_permissions import PermanentType
 from pipeline.transforms.strategy.result_references import ResultName
 
 type Origin = Literal['graveyard', 'hand', 'exile', 'command', 'library']
@@ -38,7 +39,12 @@ class Casting(Eligibility):
 
 
 class Activating(Eligibility):
+    """Characteristics belong to the source of the proposed activation, never the issuer."""
+
     mana_ability: bool
+    if CANONICAL:
+        source_zone: Literal['battlefield', 'hand', 'library', 'graveyard', 'exile', 'stack', 'command']
+        source_types: list[PermanentType] = Field(max_length=len(get_args(PermanentType)))
 
 
 class Timing(Actors):
@@ -192,7 +198,7 @@ class AllowImmediate(Closed):
         __doc__ = """Offer one cast as this Ability resolves, without creating a spell-cast Event.
 
         Use duration during-resolution and limit null. The permission represents
-        the option. Leave optional null on the provision and cite the granting
+        the option. Leave optional null on the rule and cite the granting
         clause on the resolving Ability. Preserve additional costs and prohibitions.
         For exiled-card, exile the single search result with role found. Require
         that exile to succeed for both the offer and any fallback. Put any keyword
@@ -257,7 +263,11 @@ class AllowImmediate(Closed):
 class Rule(Closed):
     """Supply one regulation as a provision. Neither the rule nor a query is a cast or activation."""
 
-    kind: Literal['regulate']
+    if TYPE_CHECKING or not CANONICAL:
+        kind: Literal['regulate']
+    else:
+        __doc__ = 'A rule on a proposed action, owned by the issuing Ability.'
+        kind: ClassVar[Literal['regulate']] = 'regulate'
     clause: Text = Field(description='Exact printed clause granting or restricting this action on the owning Ability.')
     duration: Literal['while-source-applies', 'while-on-stack', 'end-of-turn', 'during-resolution'] = Field(
         description='Lifetime of the rule at its source. A separate timing condition restricts when it may be used.'
@@ -271,7 +281,7 @@ class Rule(Closed):
 
     @model_validator(mode='after')
     def check_scope(self) -> Self:
-        immediate = isinstance(self, CastRule) and isinstance(self.consequence, AllowImmediate)
+        immediate = isinstance(self, CastRule) and isinstance(self.disposition, AllowImmediate)
         if immediate != (self.duration == 'during-resolution'):
             raise ValueError('Only an immediate cast can bind a single resolution window')
         if immediate and self.limit:
@@ -283,7 +293,7 @@ class Rule(Closed):
             and self.limit.scope == 'grant'
             and (
                 isinstance(self, ActivationRule)
-                or (isinstance(self, CastRule) and isinstance(self.consequence, Prohibit))
+                or (isinstance(self, CastRule) and isinstance(self.disposition, Prohibit))
             )
         ):
             raise ValueError('An outright prohibition supplies no grant to count')
@@ -298,14 +308,17 @@ class CastRule(Rule):
             'json_schema_extra': {
                 'examples': [
                     {
-                        'kind': 'regulate',
+                        **({} if CANONICAL else {'kind': 'regulate'}),
                         'clause': 'During each of your turns, you may cast one spell from your graveyard.',
                         'duration': 'while-source-applies',
                         'timing': 'actor == turn_player',
                         'limit': {'scope': 'grant', 'maximum': 1, 'reset': 'turn'},
                         'operation': 'cast',
                         'eligibility': 'actor == controller && actor == origin_player',
-                        'consequence': {'kind': 'allow-origin', 'origin': 'graveyard'},
+                        ('disposition' if CANONICAL else 'consequence'): {
+                            'kind': 'allow-origin',
+                            'origin': 'graveyard',
+                        },
                     }
                 ]
             }
@@ -316,15 +329,28 @@ class CastRule(Rule):
         description=f'Boolean CEL over {names(Casting)}. Null matches every cast. '
         'Use opponent for an opponent of the source controller.'
     )
-    consequence: Prohibit | ProhibitMana | AllowOrigin | AllowTiming | AllowContribution | AllowImmediate = Field(
-        description='Ban spending or casting, allow origin, timing, one immediate cast, or generic contributions. '
-        'For printed Assist use the keyword instead.',
-        examples=[{'kind': 'allow-generic-contribution'}],
-    )
+    if TYPE_CHECKING or CANONICAL:
+        disposition: Prohibit | ProhibitMana | AllowOrigin | AllowTiming | AllowContribution | AllowImmediate = Field(
+            description='Ban spending or casting, allow origin, timing, one immediate cast, or generic contributions. '
+            'For printed Assist use the keyword instead.',
+            examples=[{'kind': 'allow-generic-contribution'}],
+        )
+    else:
+        consequence: Prohibit | ProhibitMana | AllowOrigin | AllowTiming | AllowContribution | AllowImmediate = Field(
+            description='Ban spending or casting, allow origin, timing, one immediate cast, or generic contributions. '
+            'For printed Assist use the keyword instead.',
+            examples=[{'kind': 'allow-generic-contribution'}],
+        )
+
+        @property
+        def disposition(
+            self,
+        ) -> Prohibit | ProhibitMana | AllowOrigin | AllowTiming | AllowContribution | AllowImmediate:
+            return self.consequence
 
     @model_validator(mode='after')
     def checked(self) -> Self:
-        if isinstance(self.consequence, ProhibitMana) and self.limit:
+        if isinstance(self.disposition, ProhibitMana) and self.limit:
             raise ValueError('A mana spending ban has no usage allowance')
         if self.eligibility is not None:
             cel_program.compile_scoped(self.eligibility, Casting)
@@ -339,14 +365,14 @@ class ActivationRule(Rule):
             'json_schema_extra': {
                 'examples': [
                     {
-                        'kind': 'regulate',
+                        **({} if CANONICAL else {'kind': 'regulate'}),
                         'clause': 'Players cannot activate nonmana abilities.',
                         'duration': 'while-source-applies',
                         'timing': None,
                         'limit': None,
                         'operation': 'activate',
                         'eligibility': '!mana_ability',
-                        'consequence': {'kind': 'prohibit'},
+                        ('disposition' if CANONICAL else 'consequence'): {'kind': 'prohibit'},
                     }
                 ]
             }
@@ -356,8 +382,24 @@ class ActivationRule(Rule):
     eligibility: Text | None = Field(
         description=f'Boolean CEL over {names(Activating)}. Null matches every activation. '
         'Use opponent for an opponent of the source controller.'
+        + (
+            ' Match the proposed permanent with source_zone == "battlefield" && "artifact" in source_types.'
+            if CANONICAL
+            else ''
+        )
     )
-    consequence: Prohibit = Field(description='Prohibit the selected activations. Triggered abilities are independent.')
+    if TYPE_CHECKING or CANONICAL:
+        disposition: Prohibit = Field(
+            description='Prohibit the selected activations. Triggered abilities are independent.'
+        )
+    else:
+        consequence: Prohibit = Field(
+            description='Prohibit the selected activations. Triggered abilities are independent.'
+        )
+
+        @property
+        def disposition(self) -> Prohibit:
+            return self.consequence
 
     @model_validator(mode='after')
     def checked(self) -> Self:

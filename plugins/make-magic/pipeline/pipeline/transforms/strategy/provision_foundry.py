@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import field_validator
+
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
@@ -29,7 +31,16 @@ class PaidSpellResolutionExile(p.Closed):
 
     kind: Literal['paid-spell-resolution-exile']
     clause: p.Text
-    mana: p.DirectRef
+    if TYPE_CHECKING or CANONICAL:
+        mana: p.Operation[Literal['subject']]
+
+        @field_validator('mana')
+        @classmethod
+        def mana_subject(cls, ref: p.Operation[Literal['subject']]) -> p.Operation[Literal['subject']]:
+            # A mana port has one subject, including when the author names it explicitly.
+            return ref if ref.role is None else ref.model_copy(update={'role': None})
+    else:
+        mana: p.DirectRef
     spell: p.Spell
     exile_group: ResultName
     optional: p.TrueFlag
@@ -42,6 +53,14 @@ class LinkedPaidExileOffer(p.Closed):
     kind: Literal['linked-paid-exile-offer']
     clause: p.Text
     producer: p.Operation[Literal['action']]
+
+    if TYPE_CHECKING or CANONICAL:
+
+        @field_validator('producer')
+        @classmethod
+        def producer_action(cls, ref: p.Operation[Literal['action']]) -> p.Operation[Literal['action']]:
+            return ref if ref.role else ref.model_copy(update={'role': 'action'})
+
     exile_group: ResultName
     optional: p.TrueFlag
     window: Literal['during-resolution']
@@ -57,7 +76,7 @@ def has_producer(offer: LinkedPaidExileOffer, earlier: list[Edge]) -> bool:
     This is a reference between declarations, not a prerequisite on activating
     the second ability. A player may activate it with nothing in exile.
     """
-    from pipeline.transforms.strategy.ability_events import ProvisionResult
+    from pipeline.transforms.strategy.ability_events import RuleResult
 
     return (
         sum(
@@ -65,9 +84,9 @@ def has_producer(offer: LinkedPaidExileOffer, earlier: list[Edge]) -> bool:
             for edge in earlier
             if edge.declaration
             and edge.declaration.id == offer.producer.origin
-            and isinstance(effect := edge.printed_result, ProvisionResult)
-            and isinstance(effect.provision, PaidSpellResolutionExile)
-            and effect.provision.exile_group == offer.exile_group
+            and isinstance(effect := edge.printed_result, RuleResult)
+            and isinstance(effect.rule, PaidSpellResolutionExile)
+            and effect.rule.exile_group == offer.exile_group
         )
         == 1
     )
@@ -87,7 +106,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     if not 0 <= index < len(ability.effects):
         raise ValueError('Provision result index is outside its ability')
     effect = ability.effects[index]
-    if getattr(effect, 'provision', None) != rule:
+    if not isinstance(effect, ev.RuleResult) or effect.rule != rule:
         raise ValueError('Provision does not belong to the selected result')
     if isinstance(rule, LinkedPaidExileOffer):
         if rule.producer.role not in (None, 'action') or rule.producer.via is not None:
@@ -251,6 +270,7 @@ def payment_resolution(
             compare_values('eq', move.origin, 'stack'),
             compare_values('eq', move.destination, 'graveyard'),
             compare_values('eq', move.owner, move.destination_owner),
+            compare_values('eq', spell.owner, move.owner) if spell.owner is not None else True,
             compare_values('eq', move.is_card, True),
             compare_values('eq', move.cause, 'resolution'),
             compare_values('eq', move.trigger_resolved, True),
@@ -258,7 +278,8 @@ def payment_resolution(
         )
     )
     destination = 'exile' if applied is True else move.destination if applied is False else None
-    return PaymentResolution(bound, source, payment.spell, linked, linked, applied, destination, move.exile_occurrence)
+    occurrence = move.exile_occurrence if applied is True else None
+    return PaymentResolution(bound, source, payment.spell, linked, linked, applied, destination, occurrence)
 
 
 @dataclass(frozen=True)
@@ -286,7 +307,10 @@ def linked_exile(
         raise ValueError('A linked exile requires a payment-bound replacement')
     return conjunction(
         (
+            applied.payment_linked,
+            applied.trigger_created,
             applied.replacement,
+            compare_values('eq', applied.destination, 'exile'),
             compare_values('eq', applied.spell, exile.spell),
             compare_values('eq', applied.source.holder, exile.source_holder),
             compare_values('eq', holder, exile.source_holder),

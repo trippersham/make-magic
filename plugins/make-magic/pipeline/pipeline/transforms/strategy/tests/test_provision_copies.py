@@ -238,7 +238,9 @@ def candidate_graph(case, *, named_original=False, copy_role='action'):
             modifies=None,
             effects=[goad, same],
         )
-        document = packet(ability, definition)
+        from pipeline.transforms.strategy.tests.test_wc_default_roles import declaration
+
+        document = declaration(ability, definition)
         source = card('Mirror', 'Creature — Shapeshifter', text)
     else:
         text = (
@@ -706,3 +708,34 @@ def test_named_original_retains_nontoken_and_mana_value_restrictions():
             bound, graph, edge, entrant=entrant, original=replace(model, **change), accept=True, actor='p0'
         )
         assert result.possible is expected
+
+
+def test_copied_exception_loses_proof_when_its_grant_is_removed():
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy import provision_copies as c
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+    graph, _ = candidate_graph('entry')
+    values, names = graph.provisions
+    (grant,) = graph.select(Selector(0, 'ability-granted'))
+    (copied,) = graph.select(Selector(0, 'creature-copied'))
+    reduced = replace(graph, abilities=tuple(e for e in graph.abilities if e is not grant))
+    entrant = Member('holder', 'object', position=0, controller='p0', zone='battlefield')
+    original = Member('other', 'object', position=1, controller='p1', zone='battlefield')
+
+    def proof(view):
+        return c.copy_values(values, view, copied, entrant=entrant, original=original, accept=True, actor='p0')
+
+    def check(view, receipt):
+        return c.namesake(
+            names, view, receipt, original, holder_names=('Small',), candidate_names=('Small',), active=True
+        )
+
+    saved = proof(graph)
+    assert check(graph, saved) is True
+    assert check(reduced, saved) is None
+    assert proof(reduced).ability is None
+    assert check(reduced, proof(reduced)) is None
+    assert check(graph, proof(graph)) is True

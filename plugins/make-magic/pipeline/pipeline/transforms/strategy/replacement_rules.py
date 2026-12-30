@@ -58,6 +58,15 @@ def _scale(command: str, factor: int) -> bool:
     )
 
 
+def _token_scale(command: str, factor: int) -> None:
+    if (
+        not re.search(r'\btokens?\b', command)
+        or not re.search(r'\bwould\b[^.]*\bcreat(?:e|ed)\b', command)
+        or not _scale(command, factor)
+    ):
+        raise ValueError('Token multiplier requires printed pending creation and scale')
+
+
 def _counter_recipient(port: Endpoint, command: str) -> None:
     """Corroborate simple printed recipients without creating a missing selector."""
     from pipeline.transforms.strategy.branch_coverage import counter_kind
@@ -183,8 +192,20 @@ def _pending_citation(claim: ev.PendingReplacement, command: str) -> None:
             if n == abs(change.delta)
         ):
             raise ValueError('Preserve the printed quantity adjustment')
-    if isinstance(change, ev.MultiplyQuantity) and not _scale(command, change.factor):
-        raise ValueError('Preserve the printed multiplier')
+    if isinstance(change, ev.MultiplyQuantity):
+        if CANONICAL and event == 'token-created':
+            _token_scale(command, change.factor)
+        elif CANONICAL and event in ('damage-dealt', 'combat-damage-dealt'):
+            from pipeline.transforms.strategy.corpus_rules import replacement
+
+            # Reuse the historical damage citation check. Only the typed match can supply the participants.
+            alias = {2: 'double-damage', 3: 'triple-damage'}.get(change.factor)
+            if 'damage' not in command or not (
+                _scale(command, change.factor) or (alias and replacement(command, alias))
+            ):
+                raise ValueError('Preserve the printed damage multiplier')
+        elif not _scale(command, change.factor):
+            raise ValueError('Preserve the printed multiplier')
     if isinstance(change, (ev.Prevent, ev.Substitute)) and (result := change.result):
         if isinstance(result, ev.ReplacementPlacement):
             if (
@@ -230,12 +251,7 @@ def _citation(value: ReplacementResult, text: str) -> None:
     if isinstance(claim, TokenMultiplier):
         if 'under your control' in command and claim.match.actor != 'you':
             raise ValueError('Token creation must preserve the printed controller')
-        if (
-            not re.search(r'\btokens?\b', command)
-            or not re.search(r'\bwould\b[^.]*\bcreat(?:e|ed)\b', command)
-            or not _scale(command, claim.factor)
-        ):
-            raise ValueError('Token multiplier requires printed pending creation and scale')
+        _token_scale(command, claim.factor)
     if isinstance(claim, ManaRetention) and not re.search(r'\bwould lose unspent mana\b', command):
         raise ValueError('Mana retention requires printed loss of unspent mana')
     if value.result_id or value.mode or value.payment or value.check or value.after or value.requires:
@@ -252,6 +268,11 @@ def _citation(value: ReplacementResult, text: str) -> None:
         )
     for guard in value.guards:
         guard.as_guard()
+
+
+def displaces_result(claim: LocalReplacement) -> bool:
+    """The original action can succeed even when its following move is displaced."""
+    return (claim.displaced if CANONICAL else claim.consequence) == 'result'
 
 
 def _local_pair(
@@ -288,7 +309,7 @@ def _local_pair(
             raise ValueError('Continuation replacement must cite the same participant on its outcome line')
     if source.action_id != outcome.action_id or source.route_index != outcome.route_index:
         raise ValueError('Replacement crosses action or route scopes')
-    if claim.consequence == 'counter-graveyard':
+    if not displaces_result(claim):
         result = outcome.printed_result
         subject = getattr(result, 'subject', None)
         if (
@@ -305,6 +326,8 @@ def _local_pair(
         pending = source.output.model_copy(update={'event': 'card-enters-graveyard', 'destination': 'graveyard'})
         role = 'cause'
     else:
+        if CANONICAL and source.branch in outcome.after:
+            raise ValueError('A substitute cannot require the displaced result to succeed')
         pending = source.output
         role = 'original'
     evidence = ReplacementEvidence(value, pending, source.key, (source.key, index), role)
@@ -726,7 +749,7 @@ def expand(edge: Ability) -> list[Ability]:
     if not evidence or evidence.role != 'cause':
         return expanded
     claim = evidence.declaration.replace
-    if not isinstance(claim, LocalReplacement) or claim.consequence != 'counter-graveyard':
+    if not isinstance(claim, LocalReplacement) or displaces_result(claim):
         return expanded
     results = []
     for result in expanded:
@@ -926,7 +949,7 @@ def apply_modifier(
     evidence = modifier.replacement
     if (
         not evidence
-        or not isinstance(change := _disposition(modifier), (TokenMultiplier, ev.MultiplyQuantity))
+        or not isinstance(change := _disposition(modifier), ev.MultiplyQuantity)
         or observation.event != 'token-created'
         or modifier.key in applied
         or producer.unresolved_actor
@@ -1362,6 +1385,8 @@ def _disposition(modifier: Ability):
     """Share the application rule with existing printed token multipliers."""
     assert modifier.replacement
     claim = modifier.replacement.declaration.replace
+    if isinstance(claim, TokenMultiplier):
+        return ev.MultiplyQuantity(kind='multiply', factor=claim.factor)
     return claim.disposition if isinstance(claim, ev.PendingReplacement) else claim
 
 
@@ -1592,7 +1617,7 @@ def apply_pending(producer: Ability | None, pending: Observation, modifiers: Seq
         if match is None:
             possible = unresolved_result(producer, current, modifiers)
             return ReplacementOutcome(producer, pending, None, True, applied, 'unknown', unresolved_result=possible)
-        if isinstance(change, (ev.AdjustQuantity, ev.MultiplyQuantity, TokenMultiplier)):
+        if isinstance(change, (ev.AdjustQuantity, ev.MultiplyQuantity)):
             amount = current.facts.get('amount')
             if amount is None:
                 return ReplacementOutcome(producer, pending, None, True, applied, 'unknown')

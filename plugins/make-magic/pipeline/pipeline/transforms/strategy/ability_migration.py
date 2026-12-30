@@ -460,7 +460,138 @@ def _price_guards(price: dict, path: str) -> None:
         participant['guards'] = guards
 
 
-def migrate_evidence(payload: dict) -> tuple[dict, tuple[MovementEvidence, ...]]:
+def _entry_terms(action: dict, path: str) -> None:
+    """Move a proved qualifier to the exact entry it changes. A different selector requires review."""
+    from pipeline.transforms.strategy import ability_events as ev
+
+    incoming = action.pop('modifies', None)
+    for effect in action.get('effects', []):
+        rule = effect.get('provision', {})
+        match rule.get('kind'):
+            case 'pregame-option':
+                if 'setup' in effect or 'required_result' in rule:
+                    raise ValueError(f'Duplicate setup at {path}')
+                rule['required_result'] = rule.pop('consequence')
+                effect['setup'] = effect.pop('provision')
+            case 'entry-with-counters':
+                if 'enters_with' in effect:
+                    raise ValueError(f'Duplicate counter relationship at {path}')
+                effect['enters_with'] = effect.pop('provision')
+            case 'copy-values':
+                if (
+                    'replace' in effect
+                    or 'match' in rule
+                    or not incoming
+                    or incoming['same_as'] is not None
+                    or incoming['role'] not in (None, 'subject')
+                ):
+                    raise ValueError(f'Unbound copy at {path}/modifies')
+                effect['replace'] = effect.pop('provision') | {'match': incoming['match']}
+                incoming = None
+    if incoming is not None:
+        if len(action['effects']) == 1:
+            result = action['effects'][0]
+            if (
+                result.get('tapped') is True
+                and incoming == ev.entry_supplier(result['event'])
+                and ev.own_tapped_entry(ev.EntryResult.model_validate(result))
+            ):
+                return
+        raise ValueError(f'Unresolved incoming selector at {path}/modifies')
+
+
+def _action_rule(effect: dict, path: str) -> None:
+    """Only translate unambiguous historical terms on an offline copy."""
+    rule = effect.get('provision')
+    if not rule:
+        return
+    kind = rule['kind']
+    if kind == 'paid-spell-resolution-exile':
+        if 'replace' in effect:
+            raise ValueError(f'Duplicate resolution replacement at {path}')
+        effect['replace'] = effect.pop('provision')
+        return
+    if kind == 'regulate':
+        if 'disposition' in rule or 'consequence' not in rule:
+            raise ValueError(f'Conflicting regulation terms at {path}')
+        del rule['kind']
+        rule['disposition'] = rule.pop('consequence')
+    elif kind == 'activation-prohibition':
+        from pipeline.transforms.strategy.provision_permissions import ActivationProhibition
+
+        ban = ActivationProhibition.model_validate(rule)
+        categories = ' || '.join(f'"{t}" in source_types' for t in sorted(ban.source_types))
+        rule = {
+            'operation': 'activate',
+            'clause': ban.clause,
+            'eligibility': f'opponent && source_zone == "battlefield" && ({categories})',
+            'timing': 'controller == turn_player',
+            'duration': 'while-source-applies',
+            'limit': None,
+            'disposition': {'kind': 'prohibit'},
+        }
+    elif kind == 'casting-as-flash':
+        from pipeline.transforms.strategy.provision_permissions import CastingAsFlash
+
+        flash = CastingAsFlash.model_validate(rule)
+        own = flash.scope == 'self'
+        if own != (flash.until == 'while-source-applies'):
+            raise ValueError(f'Conflicting timing scope at {path}')
+        rule = {
+            'operation': 'cast',
+            'clause': flash.clause,
+            'eligibility': 'actor == controller && subject == holder' if own else 'actor == controller',
+            'timing': None,
+            'duration': flash.until,
+            'limit': None,
+            'disposition': {'kind': 'allow-timing'},
+        }
+    elif kind in ('cast-prohibition', 'cast-mana-value-prohibition'):
+        from pipeline.transforms.strategy.provision_permissions import CastManaValueProhibition, CastProhibition
+
+        if kind == 'cast-prohibition':
+            CastProhibition.model_validate(rule)
+            guard = 'opponent'
+            timing = 'controller == turn_player'
+        else:
+            ban = CastManaValueProhibition.model_validate(rule)
+            guard = f'opponent && mana_value <= {ban.maximum}'
+            timing = None
+        rule = {
+            'operation': 'cast',
+            'clause': rule['clause'],
+            'disposition': {'kind': 'prohibit'},
+            'duration': 'while-source-applies',
+            'eligibility': guard,
+            'timing': timing,
+            'limit': None,
+        }
+    elif kind == 'generic-price-reduction':
+        per = rule['per']['kind']
+        expected = {'controlled-objects': 'activation', 'commander-casts': 'blitz'}.get(per)
+        if expected is None or rule.pop('scope') != expected:
+            raise ValueError(f'Incompatible reduction at {path}')
+        rule = {'operation': 'activate' if expected == 'activation' else 'cast', 'disposition': rule}
+    elif operation := {
+        'cast-from-exile': 'cast',
+        'linked-paid-exile-offer': 'cast',
+        'alternative-mana-payment': 'cast',
+        'granted-keyword-price': 'cast',
+        'activation-mana-any-color': 'activate',
+        'attack-alone': 'attack',
+        'blocking-prohibition': 'block',
+        'combat-assignment-prohibition': 'assign-combat-damage',
+    }.get(kind):
+        rule = {'operation': operation, 'disposition': rule}
+    else:
+        return
+    if 'regulate' in effect:
+        raise ValueError(f'Duplicate regulation at {path}')
+    del effect['provision']
+    effect['regulate'] = rule
+
+
+def migrate_evidence(payload: dict, *, lines: list[str] | None = None) -> tuple[dict, tuple[MovementEvidence, ...]]:
     """Reconcile authenticated archive prices and movement after migrate_operations.
 
     Return a new document and (source pointer, supplied, derived) comparisons.
@@ -472,7 +603,7 @@ def migrate_evidence(payload: dict) -> tuple[dict, tuple[MovementEvidence, ...]]
 
     if not CANONICAL:
         raise ValueError('Evidence migration requires a fresh canonical process')
-    copy = deepcopy(payload)
+    copy = migrate_replacements(payload, lines or [])
     supplied: dict[str, bool | None] = {}
     groups = [
         ('', copy['abilities']),
@@ -480,6 +611,9 @@ def migrate_evidence(payload: dict) -> tuple[dict, tuple[MovementEvidence, ...]]
     ]
     for owner, rows in groups:
         for i, row in enumerate(rows):
+            _entry_terms(row, f'{owner}/abilities/{i}')
+            for j, effect in enumerate(row.get('effects', [])):
+                _action_rule(effect, f'{owner}/abilities/{i}/effects/{j}')
             if 'moves_library' not in row:
                 continue
             path = f'{owner}/abilities/{i}'
@@ -506,3 +640,234 @@ def migrate_evidence(payload: dict) -> tuple[dict, tuple[MovementEvidence, ...]]
                 raise ValueError(f'Conflicting library movement at {pointer}')
             review.append((pointer, old, derived))
     return copy, tuple(review)
+
+
+_PLAY_FIELDS = {'attribute', 'additional_plays', 'until', 'from_top'}
+
+
+def _land_result(action: dict, effect: dict, lines: list[str]) -> None:
+    """Translate only complete historical selections. Never obtain a missing operand from the citation."""
+    from pipeline.transforms.strategy.ability_participants import Object
+    from pipeline.transforms.strategy.bindings import Guard
+    from pipeline.transforms.strategy.corpus_rules import _printed
+    from pipeline.transforms.strategy.provision_land import AdditionalPlays, DisplayRule, LandOrigin, LandRule
+
+    play = effect.get('event') == 'card-played'
+    static = action['kind'] == 'static'
+    if play:
+        if _PLAY_FIELDS.isdisjoint(effect):
+            if static:
+                raise ValueError('Missing static permission terms')
+            return
+        if not effect.keys() >= _PLAY_FIELDS:
+            raise ValueError('Incomplete archive play')
+        if not static and all(effect[k] is None for k in _PLAY_FIELDS):
+            for k in _PLAY_FIELDS:
+                del effect[k]
+            return
+    elif not static or effect.get('event') != 'card-revealed':
+        return
+
+    # An allowance offers a choice to play. It cannot require an actual play
+    # or share the election of another outcome.
+    if play and effect['optional'] is True:
+        effect['optional'] = None
+    if (
+        'regulate' in effect
+        or 'display' in effect
+        or any(effect.get(k) is not None for k in ('optional', 'result_id', 'mode', 'payment'))
+        or effect['guards']
+        or effect['requires']
+    ):
+        raise ValueError('Unverified grant scope or election')
+    line = effect['line'] or action['line']
+    if not 1 <= line <= len(lines) or (static and line != action['line']):
+        raise ValueError('Unbound permission citation')
+    clause = action['source_clause'] or _printed(lines[line - 1])
+    if not clause or clause not in lines[line - 1]:
+        raise ValueError('Unverified permission citation')
+    obj = Object.model_validate(effect['subject'])
+    if obj.destination or obj.snapshot != 'objects' or obj.token is True:
+        raise ValueError('Unverified land or library selection')
+    if not play:
+        if (
+            effect['from_top'] is not True
+            or obj.zone != 'library'
+            or obj.fragment
+            or obj.controller
+            or obj.guards
+            or obj.token is not None
+        ):
+            raise ValueError('Unverified continuous library display')
+        display = DisplayRule(clause=clause, position='library-top', player='you')
+        effect['display'] = display.model_dump()
+        del effect['from_top']
+    else:
+        actor = effect['actor']
+        duration = effect['until']
+        if duration != ('while-source-applies' if static else 'end-of-turn'):
+            raise ValueError('Missing or conflicting grant duration')
+        if effect['attribute'] == 'play-additional-land':
+            if (
+                obj.zone
+                or obj.guards
+                or obj.controller not in (None, 'either', actor)
+                or effect['from_top'] is not None
+            ):
+                raise ValueError('An allowance cannot select a zone or a different player')
+            disposition = AdditionalPlays(kind='additional-plays', count=effect['additional_plays'])
+        else:
+            if effect['attribute'] or effect['additional_plays'] is not None or actor != 'you' or not static:
+                raise ValueError('Ambiguous land grant')
+            if effect['from_top'] is True and obj.zone == 'library' and not obj.controller and not obj.guards:
+                # The verified v34 top permission selects only the actor's library.
+                disposition = LandOrigin(kind='allow-origin', origin='library-top', owner='actor')
+            elif (
+                effect['from_top'] is None
+                and obj.zone == 'graveyard'
+                and obj.token is False
+                and obj.controller in (None, 'either')
+                and len(obj.guards) == 1
+                and obj.guards[0].as_guard().same_constraints(Guard(condition='event.object_owner == event.actor'))
+            ):
+                disposition = LandOrigin(kind='allow-origin', origin='graveyard', owner='actor')
+            else:
+                raise ValueError('Missing exact origin or owner evidence')
+        grant = LandRule(
+            operation='play-land',
+            clause=clause,
+            actor=actor,
+            duration=duration,
+            fragment=obj.fragment,
+            disposition=disposition,
+        )
+        grant.check_selector()
+        effect['regulate'] = grant.model_dump()
+        for k in _PLAY_FIELDS:
+            del effect[k]
+        del effect['actor']
+    del effect['event'], effect['subject']
+
+
+def migrate_land(payload: dict, lines: list[str]) -> dict:
+    """Run on verified copies after migrate_operations and before migrate_evidence.
+
+    Pass the original numbered lines for citations. A missing distinction needs review.
+    Token rules use the token's own lines. Keep all unrelated facts and payments intact.
+    """
+    from pipeline.transforms.strategy.graph_builder import CANONICAL
+
+    if not CANONICAL:
+        raise ValueError('Land migration requires a fresh canonical process')
+    copy = deepcopy(payload)
+    for owner, actions, source in [
+        ('', copy['abilities'], lines),
+        *((f'/tokens/{i}/token', t['token']['abilities'], t['token']['lines']) for i, t in enumerate(copy['tokens'])),
+    ]:
+        for i, action in enumerate(actions):
+            for j, effect in enumerate(action['effects']):
+                try:
+                    _land_result(action, effect, source)
+                except (KeyError, ValueError) as error:
+                    raise ValueError(f'{owner}/abilities/{i}/effects/{j}: {error}') from error
+    return copy
+
+
+def _damage_selector(action: dict, path: str) -> dict:
+    """Keep the role of the archived selector. An actor on the source is the dealer's controller."""
+    from pipeline.transforms.strategy.ability_contract import Trigger
+
+    incoming = action.get('modifies')
+    if not incoming:
+        raise ValueError(f'Missing damage selector at {path}')
+    try:
+        trigger = Trigger.model_validate(incoming)
+    except ValueError as error:
+        raise ValueError(f'Invalid damage selector at {path}') from error
+    port = trigger.match
+    if trigger.same_as or port.event not in ('damage-dealt', 'combat-damage-dealt'):
+        raise ValueError(f'Expected an independent damage selector at {path}')
+    match = port.model_dump(mode='json', by_alias=True)
+    if trigger.role in (None, 'subject', 'recipient'):
+        return match
+    if (
+        trigger.role != 'source'
+        or match['subject'] != 'any'
+        or match['origin'] is not None
+        or match['token'] is not None
+        or match['ordinal'] is not None
+        or match['guards']
+    ):
+        raise ValueError(f'Cannot move this dealer restriction onto the recipient at {path}')
+    side = match['actor']
+    if side != 'either' or match['fragment']:
+        match['guards'] = [
+            {
+                'slot': 'source',
+                'fragment': match['fragment'],
+                'snapshot': match['snapshot'],
+                'condition': None if side == 'either' else f'event.source_controller == "{side}"',
+            }
+        ]
+    return dict(match, actor='either', fragment='')
+
+
+def migrate_replacements(payload: dict, lines: list[str]) -> dict:
+    """Translate verified archive copies before migrate_evidence, never during live admission.
+
+    Only the owner's line supplies a missing property citation. A declaration
+    without a typed match cannot recover eligibility from that text.
+    """
+    from pipeline.transforms.strategy.corpus_rules import _printed
+
+    copy = deepcopy(payload)
+    groups = [
+        ('', copy['abilities'], lines),
+        *(
+            (f'/tokens/{i}/token', item['token']['abilities'], item['token']['lines'])
+            for i, item in enumerate(copy['tokens'])
+        ),
+    ]
+    for prefix, actions, source in groups:
+        for i, action in enumerate(actions):
+            for j, effect in enumerate(action.get('effects', [])):
+                path = f'{prefix}/abilities/{i}/effects/{j}'
+                claim = effect.get('replace', {})
+                if claim.get('kind') == 'local' and 'consequence' in claim:
+                    if 'displaced' in claim:
+                        raise ValueError(f'Ambiguous displaced result at {path}')
+                    claim['displaced'] = claim.pop('consequence')
+                elif claim.get('kind') == 'multiply-tokens':
+                    if (
+                        claim.keys() != {'kind', 'factor', 'match', 'clause'}
+                        or not isinstance(claim['match'], dict)
+                        or claim['match'].get('event') != 'token-created'
+                    ):
+                        raise ValueError(f'Expected one token multiplier at {path}')
+                    claim['kind'] = 'pending'
+                    claim['disposition'] = {'kind': 'multiply', 'factor': claim.pop('factor')}
+                if 'property' not in effect:
+                    continue
+                factor = {'double-damage': 2, 'triple-damage': 3}.get(effect['property'])
+                number = action['line']
+                if (
+                    not factor
+                    or 'replace' in effect
+                    or action['kind'] != 'static'
+                    or len(action['effects']) != 1
+                    or effect['guards']
+                    or effect['line'] not in (None, number)
+                    or not 1 <= number <= len(source)
+                    or not (clause := _printed(source[number - 1]))
+                    or '. ' in clause
+                ):
+                    raise ValueError(f'Expected one cited damage property at {path}')
+                effect['replace'] = {
+                    'kind': 'pending',
+                    'match': _damage_selector(action, path),
+                    'clause': clause,
+                    'disposition': {'kind': 'multiply', 'factor': factor},
+                }
+                del effect['property']
+                action['modifies'] = None
+    return copy

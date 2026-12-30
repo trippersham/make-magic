@@ -21,9 +21,9 @@ from pipeline.transforms.strategy.ability_events import (
     ControlledReturnToPlay,
     PendingReplacement,
     Prevent,
-    ProvisionResult,
     ReplacementResult,
     ResponseOnly,
+    RuleResult,
     ShuffleInto,
     Substitute,
     _OutcomeFields,
@@ -101,6 +101,9 @@ def _operands(value: BaseModel) -> Iterable[tuple[str, object]]:
     for field in type(value).model_fields:
         if isinstance(value, _OutcomeFields) and field == 'requirements':
             yield from _domains(value).items()
+        elif isinstance(value, RuleResult) and field in ('regulate', 'replace'):
+            # Keep the role local to the rule across authoring envelopes.
+            yield 'provision', value.rule
         elif CANONICAL and isinstance(value, ResponseOnly) and field == 'response':
             # Affected stack action and replacement target are stable roles
             # even when declared together in a single response variant.
@@ -302,7 +305,7 @@ def _selections(edge: Ability, labels: ReferenceLabels) -> dict:
         uses.append(('selection', edge.selection_id))
     required = {name for _, name in uses}
     # A provision can bind names directly without an intervening Ref.
-    if isinstance(edge.printed_result, ProvisionResult):
+    if isinstance(edge.printed_result, RuleResult):
         required.update(slots)
     payments = payment_labels(action)
     evidence, others = {}, {}
@@ -332,7 +335,7 @@ def _guard_labels(endpoint: dict | None, labels: ReferenceLabels) -> None:
             normalize(guard)
 
 
-def _provision(edge: Ability, result: ProvisionResult, abilities: tuple[Ability, ...], row: dict) -> None:
+def _provision(edge: Ability, result: RuleResult, abilities: tuple[Ability, ...], row: dict) -> None:
     """Resolve foreign names before discarding declarations. The supplying edge carries the proof."""
     from pipeline.transforms.strategy.linked_exile import binding_of, library_source
     from pipeline.transforms.strategy.provision_foundry import (
@@ -343,14 +346,14 @@ def _provision(edge: Ability, result: ProvisionResult, abilities: tuple[Ability,
     from pipeline.transforms.strategy.provision_prices import AlternativeManaPayment
 
     rule = row['provision']
-    if isinstance(result.provision, AlternativeManaPayment) and edge.declaration:
-        name = result.provision.payment
+    if isinstance(result.rule, AlternativeManaPayment) and edge.declaration:
+        name = result.rule.payment
         rule['payment'] = payment_labels(edge.declaration).names.get(name, name)
         return
-    if isinstance(result.provision, PaidSpellResolutionExile):
+    if isinstance(result.rule, PaidSpellResolutionExile):
         # Group names belong to the producer, even if one shadows a local
         # mana result. Preserve shared definitions through group alignment.
-        row['exile_group'] = result.provision.exile_group
+        row['exile_group'] = result.rule.exile_group
         del rule['exile_group']
         return
 
@@ -376,7 +379,7 @@ def _provision(edge: Ability, result: ProvisionResult, abilities: tuple[Ability,
             binding['library'] = link.library.model_dump()
             return
         del binding['library']
-    elif isinstance(offer := result.provision, LinkedPaidExileOffer):
+    elif isinstance(offer := result.rule, LinkedPaidExileOffer):
         sources = [source for source in peers if has_producer(offer, [source])]
         if len(sources) != 1:
             rule['producer']['from'] = offer.producer.origin
@@ -422,10 +425,18 @@ def snapshot(graph: ConditionalGraph) -> dict:
                 if selection := _selections(value, labels):
                     row['selections'] = selection
                     _guard_labels(row['output'], labels)
-                if isinstance(result, ProvisionResult):
-                    row['provision'] = result.provision.model_dump(
-                        mode='json', by_alias=True, exclude_defaults=True, context=labels
-                    )
+                if isinstance(result, RuleResult):
+                    facts = result.rule.model_dump(mode='json', by_alias=True, exclude_defaults=True, context=labels)
+                    # Preserve the stable observation vocabulary across author versions.
+                    if 'operation' in facts and 'disposition' in facts:
+                        facts['kind'] = 'regulate'
+                        facts['consequence'] = facts.pop('disposition')
+                    if CANONICAL:
+                        from pipeline.transforms.strategy.provision_prices import GenericPriceReduction
+
+                        if isinstance(result.rule, GenericPriceReduction):
+                            facts['scope'] = result.rule.scope
+                    row['provision'] = facts
                     _provision(value, result, graph.abilities, row)
                 if proof := _value_source(value):
                     row['value_source'] = encode(proof)

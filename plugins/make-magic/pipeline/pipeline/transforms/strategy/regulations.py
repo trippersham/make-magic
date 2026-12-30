@@ -86,6 +86,8 @@ class Source(Closed):
     controller: Text | None
     active: bool | None
     turn_player: Text | None = None
+    current_turn: Text | None = Field(default=None, description='Turn of the proposed action, when known.')
+    effect_turn: Text | None = Field(default=None, description='Turn in which this lasting effect resolved.')
     charge_counters: int | None = Field(
         default=None, ge=0, description='Optional evidence for a Station band on this holder.'
     )
@@ -134,7 +136,7 @@ class Regulation:
         """
         if (
             isinstance(self.rule, terms.CastRule)
-            and isinstance(self.rule.consequence, terms.AllowOrigin)
+            and isinstance(self.rule.disposition, terms.AllowOrigin)
             and self.edge.declaration
             and self.edge.declaration.kind == 'static'
             and self.edge.printed_result
@@ -150,7 +152,7 @@ class Regulation:
             self.edge.keyword_rule == 'flash'
             and not (self.edge.holder or self.edge.granted_by or self.edge.conditions or self.edge.requires)
             and isinstance(self.rule, terms.CastRule)
-            and isinstance(self.rule.consequence, terms.AllowTiming)
+            and isinstance(self.rule.disposition, terms.AllowTiming)
         )
 
     def bind(self, graph: CompiledGraph, action: Action, source: Source) -> Decision:
@@ -160,15 +162,20 @@ class Regulation:
             r.edge is self.edge and r.rule is self.rule for r in graph.regulations_for(action)
         ):
             raise ValueError('The proposal needs an admitted regulation on this exact holder')
-        if self.printed_flash and isinstance(action, Cast):
-            face = action.matches_face(graph._cards[self.edge.position])
-            return Decision(self, action, source, conjunction((face, action.priority)))
+        evidence: list[bool | None] = []
+        if (
+            isinstance(action, Cast)
+            and isinstance(self.rule, terms.CastRule)
+            and isinstance(self.rule.disposition, terms.AllowTiming)
+            and action.subject == self.edge.object_id
+        ):
+            evidence.append(action.matches_face(graph._cards[self.edge.position]))
         if any(rule.kind == 'charge-counters' for rule in self.edge.restrictions):
             from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
 
-            evidence = RestrictionFacts(self.edge.source_id, source.holder, charge_counters=source.charge_counters)
-            return Decision(self, action, source, graph.check_restrictions(self.edge, evidence).possible)
-        return Decision(self, action, source)
+            facts = RestrictionFacts(self.edge.source_id, source.holder, charge_counters=source.charge_counters)
+            evidence.append(graph.check_restrictions(self.edge, facts).possible)
+        return Decision(self, action, source, conjunction(evidence))
 
 
 def bound(graph: CompiledGraph) -> tuple[Regulation, ...]:
@@ -208,12 +215,24 @@ class Decision:
             facts['holder'] = self.action.subject
         facts['opponent'] = self.source.opponent(self.action.actor)
         scope = terms.Casting if isinstance(rule, terms.CastRule) else terms.Activating
+        if isinstance(self.action, Activate) and self.action.source_types is not None:
+            facts['source_types'] = list(self.action.source_types)
         match = _test(rule.eligibility, scope, facts)
         timing = _test(rule.timing, terms.Timing, facts)
         origin = True
-        if isinstance(rule.consequence, (terms.AllowOrigin, terms.AllowImmediate)):
-            origin = compare_values('eq', facts.get('origin'), rule.consequence.origin)
-        return conjunction((self.source.active, self.qualified, match, timing, origin))
+        if isinstance(rule.disposition, (terms.AllowOrigin, terms.AllowImmediate)):
+            origin = compare_values('eq', facts.get('origin'), rule.disposition.origin)
+        lifetime = None
+        if rule.duration == 'end-of-turn':
+            lifetime = compare_values('eq', self.source.effect_turn, self.source.current_turn)
+        else:
+            lifetime = True
+        priority = (
+            self.action.priority
+            if isinstance(self.action, Cast) and isinstance(rule.disposition, terms.AllowTiming)
+            else True
+        )
+        return conjunction((self.source.active, self.qualified, lifetime, match, timing, priority, origin))
 
     @property
     def limit(self) -> terms.Allowance | terms.ActivationLimit | None:
@@ -224,16 +243,16 @@ class Decision:
         """A limited prohibition forbids only excess uses. It cannot authorize an action."""
         rule = self.regulation.rule
         check = self.applicable
-        if isinstance(rule, terms.CastRule) and isinstance(rule.consequence, terms.AllowImmediate):
+        if isinstance(rule, terms.CastRule) and isinstance(rule.disposition, terms.AllowImmediate):
             # A duration and origin cannot establish which card this resolution offered.
             return conjunction((check, None))
-        if isinstance(rule, terms.CastRule) and isinstance(rule.consequence, terms.ProhibitMana):
+        if isinstance(rule, terms.CastRule) and isinstance(rule.disposition, terms.ProhibitMana):
             if mana_spent is not None and (type(mana_spent) is not int or mana_spent < 0):
                 raise ValueError('Expected a nonnegative total mana expenditure on this cast')
             return _unless_matched(check, compare_values('eq', mana_spent, 0, strict=True))
         limit = self.limit
         room = True if limit is None else terms.under_limit(prior, limit.maximum)
-        if not isinstance(rule, terms.ActivationLimit) and isinstance(rule.consequence, terms.Prohibit):
+        if not isinstance(rule, terms.ActivationLimit) and isinstance(rule.disposition, terms.Prohibit):
             return _unless_matched(check, False if limit is None else room)
         return conjunction((check, room))
 
@@ -278,7 +297,7 @@ def resolve(
     Omit a count to leave it unknown. A grant changes only origin or timing, but
     a player limit applies to matching actions through every route. Supply
     existing bans as (action, admitted edge, PermissionFacts) triples.
-    For printed flash, timing=False tests an instant window outside normal
+    For timing permissions, timing=False tests an instant window outside normal
     timing. Pass timing=None for an unknown window. The proposed caster
     still needs priority. An explicit source can suppress the printed ability.
     """
@@ -318,9 +337,15 @@ def resolve(
         pos = subject_position
         if pos is None and action.subject.isdecimal() and len(action.subject) <= len(str(len(graph._cards))):
             pos = int(action.subject)
-        if pos is not None and pos < len(graph._cards) and graph._cards[pos].get('aftermath'):
-            required.extend((action.matches_face(graph._cards[pos]), action.priority))
-            origins.append(aftermath_rules.permission(action))
+        if pos is not None and pos < len(graph._cards):
+            face = graph._cards[pos]
+            # A linked occurrence can have a fresh identity. Its proposed
+            # characteristics must still match the supplied casting face.
+            if subject_position is not None or face.get('aftermath'):
+                required.append(action.matches_face(face))
+            if face.get('aftermath'):
+                required.append(action.priority)
+                origins.append(aftermath_rules.permission(action))
     if origin_prices:
         origins = [False]  # Only this grant may authorize its paid route.
     for d in decisions:
@@ -333,20 +358,19 @@ def resolve(
         count = counts.get(id(d))
         allowed = result.permits(prior=count, mana_spent=mana_spent)
         if isinstance(rule, terms.ActivationLimit) or isinstance(
-            rule.consequence, (terms.Prohibit, terms.ProhibitMana)
+            rule.disposition, (terms.Prohibit, terms.ProhibitMana)
         ):
             required.append(allowed)
             continue
         if rule.limit and rule.limit.scope == 'player':
             required.append(_unless_matched(result.applicable, terms.under_limit(count, rule.limit.maximum)))
-        if isinstance(rule.consequence, terms.AllowOrigin):
+        if isinstance(rule.disposition, terms.AllowOrigin):
             price = d.regulation.origin_price
             if origin_prices is None or (not origin_prices and price is None) or price in origin_prices:
                 origins.append(allowed)
-        elif isinstance(rule.consequence, terms.AllowTiming):
-            if d.regulation.printed_flash and timing is None:
-                continue
-            windows.append(allowed)
+        elif isinstance(rule.disposition, terms.AllowTiming):
+            if timing is not None:
+                windows.append(allowed)
     return conjunction((*required, disjunction(origins), disjunction(windows)))
 
 
@@ -366,7 +390,7 @@ def _assignable(options: list[list[Decision]], *, include_unknown: bool) -> bool
     def assign(index: int, visited: set[Grant]) -> bool:
         for d in options[index]:
             rule = d.regulation.rule
-            immediate = isinstance(rule, terms.CastRule) and isinstance(rule.consequence, terms.AllowImmediate)
+            immediate = isinstance(rule, terms.CastRule) and isinstance(rule.disposition, terms.AllowImmediate)
             edge = (id(d.regulation.edge), _resolution(d) if immediate else None)
             if edge in visited:
                 continue
@@ -456,8 +480,8 @@ def _compatible_decisions(
         rule = d.regulation.rule
         if isinstance(rule, terms.ActivationLimit):
             checks.append(d.applicable)
-        elif isinstance(rule.consequence, (terms.AllowTiming, terms.AllowOrigin, terms.AllowImmediate)):
-            choices.setdefault((action, rule.consequence.kind), []).append(d)
+        elif isinstance(rule.disposition, (terms.AllowTiming, terms.AllowOrigin, terms.AllowImmediate)):
+            choices.setdefault((action, rule.disposition.kind), []).append(d)
 
     checks.append(_requirements(graph, tuple(actions.values()), decisions, bans))
     # Validate global restrictions even if only a different grant was proposed.
@@ -476,7 +500,7 @@ def _compatible_decisions(
             checks.append(terms.within_limit(uses, rule.maximum))
             continue
         if not (rule.limit and rule.limit.scope == 'player') and not isinstance(
-            rule.consequence, (terms.Prohibit, terms.ProhibitMana)
+            rule.disposition, (terms.Prohibit, terms.ProhibitMana)
         ):
             continue
         evidence = sources.get(id(regulation.edge), {})

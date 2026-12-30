@@ -15,10 +15,10 @@ from pydantic import PositiveInt, TypeAdapter, ValidationError
 
 from pipeline.transforms.strategy import benchmark_contract as contract
 from pipeline.transforms.strategy import casting_payments, regulations
-from pipeline.transforms.strategy.ability_events import PlayResult
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.cel_predicates import conjunction
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import (
     CompiledGraph,
     Interaction,
@@ -28,6 +28,8 @@ from pipeline.transforms.strategy.graph_observation import (
     observe,
 )
 from pipeline.transforms.strategy.mana_rules import Symbol
+from pipeline.transforms.strategy.participant_assignments import Member
+from pipeline.transforms.strategy.provision_permissions import PermissionFacts, ProposedAction
 from pipeline.transforms.strategy.provision_regulation import ActivationLimit
 from pipeline.transforms.strategy.regulation_discovery import LandRegulation
 from pipeline.transforms.strategy.token_rules import RuleId
@@ -378,22 +380,17 @@ _REGULATION_ROLES = {
         'allow-generic-contribution',
     },
     'activate': {'prohibit', 'activation-limit'},
-    'play-land': {'additional-plays', 'from-top'},
+    'play-land': {'additional-plays', 'from-top', 'allow-origin'} if CANONICAL else {'additional-plays', 'from-top'},
 }
 
 
 def _governs(route: regulations.Regulation | LandRegulation, ref: RegulationRef) -> bool:
     """An allowance and access to a zone answer different questions about a play."""
     if isinstance(route, LandRegulation):
-        play = route.edge.permission
-        return (
-            ref.operation == 'play-land'
-            and isinstance(play, PlayResult)
-            and (play.additional_plays is not None if ref.role == 'additional-plays' else play.from_top is True)
-        )
+        return ref.operation == route.operation and ref.role == route.role
     if isinstance(route.rule, ActivationLimit):
         return ref.role == 'activation-limit'
-    return route.rule.operation == ref.operation and route.rule.consequence.kind == ref.role
+    return route.rule.operation == ref.operation and route.rule.disposition.kind == ref.role
 
 
 def _regulation(
@@ -464,6 +461,29 @@ def discover_regulation(graph: CompiledGraph, ref: RegulationRef, *, price: Ref 
     """Witness an offer or restriction, optionally with its exact printed price component."""
     _, evidence = _regulation(graph, ref, price)
     return Decision('compatible', evidence)
+
+
+@_question
+def land_eligibility(
+    graph: CompiledGraph,
+    ref: RegulationRef,
+    action: ProposedAction,
+    card: Member,
+    facts: PermissionFacts,
+    *,
+    charge_counters: int | None = None,
+) -> Decision:
+    """Test the reviewed grant on the supplied occurrence. Preserve missing rules and missing facts separately."""
+    if ref.operation != 'play-land' or action.kind != ref.operation:
+        raise _Unresolved('invalid')
+    route, evidence = _regulation(graph, ref, None)
+    if not isinstance(route, LandRegulation) or route.bound is None:
+        raise _Unresolved('unsupported')
+    try:
+        result = route.evaluate(graph, action, card, facts, charge_counters=charge_counters)
+    except (ValueError, IndexError) as exc:
+        raise _Unresolved('invalid') from exc
+    return Decision('unknown' if result is None else 'conditional' if result else 'incompatible', evidence)
 
 
 def _bind(

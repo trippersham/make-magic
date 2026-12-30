@@ -574,12 +574,12 @@ def _checks(
         and {'returned', 'enters'}.intersection(c.casefold().split())
     ]
     for test in value.check:
-        if isinstance(value, ev.ProvisionResult):
+        if isinstance(value, ev.RuleResult):
             from pipeline.transforms.strategy.provision_permissions import BlockingProhibition
 
             if (
-                isinstance(value.provision, BlockingProhibition)
-                and test.participant == value.provision.subject
+                isinstance(value.rule, BlockingProhibition)
+                and test.participant == value.rule.subject
                 and test.guard.snapshot == 'resolution'
                 and test.guard.slot == 'object'
             ):
@@ -1489,7 +1489,7 @@ class Routes(ABC):
                     command = _printed(a.source_clause or self.lines[a.line - 1]).partition('"')[0].partition(', ')[2]
                     if len(value.symbol) == 1 and '{' + value.symbol + '}' not in command:
                         raise ValueError('Mana symbol absent from the scheduled command')
-                if isinstance(value, ev.ProvisionResult):
+                if isinstance(value, ev.RuleResult):
                     from pipeline.transforms.strategy.ability_provisions import admit
 
                     effect, links = admit(a, ordinal, self.lines, extras), ()
@@ -1568,7 +1568,7 @@ class Routes(ABC):
                         exile_route=exile_route,
                     )
                 output = effect.output
-                if after and not output and not isinstance(value, ev.ProvisionResult):
+                if after and not output and not isinstance(value, ev.RuleResult):
                     raise ValueError('An ordered prerequisite requires an executable output')
                 dealer = output.dealer_from if isinstance(output, DealerEndpoint) else ()
                 self.check(selection_base(a, value.mode, base), effect, number)
@@ -2130,7 +2130,7 @@ class _Compiler(Routes):
             raise ValueError('Static restrictions require direct graph construction')
         if any(isinstance(effect, ev.AttackingEntryResult) for effect in a.effects):
             raise ValueError('An entry tied to the attacked player requires direct graph construction')
-        if any(isinstance(effect, ev.ProvisionResult) for effect in a.effects):
+        if any(isinstance(effect, ev.RuleResult) for effect in a.effects):
             raise ValueError('A typed provision requires the direct graph builder')
         # The archived instruction reader cannot suppress a displaced result.
         # Do not present the original and replacement as independent actions.

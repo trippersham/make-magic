@@ -23,9 +23,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.event_evidence import Observation
 
 
-type PermanentType = Literal[
-    'artifact', 'creature', 'enchantment', 'land', 'planeswalker', 'battle', 'tribal', 'kindred'
-]
+PermanentType = Literal['artifact', 'creature', 'enchantment', 'land', 'planeswalker', 'battle', 'tribal', 'kindred']
 type RestrictedType = Literal['artifact', 'creature', 'enchantment']
 
 
@@ -256,9 +254,6 @@ def evaluate(
     if facts.position != bound.position:
         raise ValueError('Permission facts have the wrong source position')
     if not bound.authentic():
-        raise ValueError('Permission does not match its owning effect')
-    effect = bound.declaration.effects[bound.result_index]
-    if getattr(effect, 'provision', None) != bound.rule:
         raise ValueError('Permission does not match its owning effect')
     rule = cast(Rule, bound.rule)
     if not isinstance(

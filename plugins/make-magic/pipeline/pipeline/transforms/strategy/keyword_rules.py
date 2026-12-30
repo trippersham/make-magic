@@ -202,12 +202,12 @@ def property_regulation(citation: Keyword, name: str, occurrence: int) -> Static
 
     clause = citation.keyword.clause
     terms = {
-        'kind': 'regulate',
+        **({} if CANONICAL else {'kind': 'regulate'}),
         'clause': clause,
         'duration': 'while-source-applies' if name == 'flash' else 'while-on-stack',
         'timing': None,
         'limit': None,
-        'consequence': {'kind': consequence},
+        ('disposition' if CANONICAL else 'consequence'): {'kind': consequence},
     }
     return StaticAbility.model_validate(
         {
@@ -217,8 +217,7 @@ def property_regulation(citation: Keyword, name: str, occurrence: int) -> Static
             'kind': 'static',
             'payments': [],
             'choices': None,
-            **({} if CANONICAL else {'moves_library': None}),
-            'modifies': None,
+            **({} if CANONICAL else {'moves_library': None, 'modifies': None}),
             'effects': [
                 {
                     'conditions': [],
@@ -230,7 +229,7 @@ def property_regulation(citation: Keyword, name: str, occurrence: int) -> Static
                     'guards': [],
                     **legacy_dependency_fields(),
                     'optional': None,
-                    'provision': dict(terms, operation=operation, eligibility=guard),
+                    ('regulate' if CANONICAL else 'provision'): dict(terms, operation=operation, eligibility=guard),
                 }
                 for operation, guard in operations
             ],

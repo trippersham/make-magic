@@ -38,11 +38,11 @@ class LinkedExile(p.Closed):
 
 
 def binding_of(result: object) -> LinkedExile | None:
-    from pipeline.transforms.strategy.ability_events import ProvisionResult
+    from pipeline.transforms.strategy.ability_events import RuleResult
     from pipeline.transforms.strategy.provision_regulation import AllowImmediate, CastRule
 
-    if isinstance(result, ProvisionResult) and isinstance(result.provision, CastRule):
-        offer = result.provision.consequence
+    if isinstance(result, RuleResult) and isinstance(result.rule, CastRule):
+        offer = result.rule.disposition
         if isinstance(offer, AllowImmediate) and isinstance(offer.binding, LinkedExile):
             return offer.binding
     return None
@@ -179,6 +179,7 @@ def _paid(graph: CompiledGraph, price: Edge, payment: Payment) -> bool | None:
     trigger = move.trigger
     facts = trigger.facts if trigger else {}
     actor = _identity(facts.get('actor'))
+    owner = move.facts.get('object_owner')
     cast_id = move.facts.get('cast_id')
     receipts = [r for r in (trigger.cast_payment if trigger else None, move.cast_payment) if r is not None]
     if receipts:
@@ -196,6 +197,7 @@ def _paid(graph: CompiledGraph, price: Edge, payment: Payment) -> bool | None:
             compare_values('eq', payment.started, True),
             compare_values('eq', _identity(move.facts.get('object')), _identity(facts.get('object'))),
             compare_values('eq', _identity(move.facts.get('actor')), actor),
+            compare_values('eq', owner, facts.get('object_owner')) if owner is not None else True,
             compare_values('eq', _identity(facts.get('caster', actor)), actor),
             compare_values('eq', _identity(move.facts.get('caster', actor)), actor),
             compare_values('eq', _identity(hand), actor) if hand is not None else True,
@@ -224,7 +226,9 @@ def library_source(link: LibrarySource, grant: Edge, edge: Edge) -> tuple[str, i
     return slot, edge.result_index
 
 
-def _library(graph: CompiledGraph, link: LibrarySource, grant: Edge, deposit: LibraryDeposit) -> bool | None:
+def _library(
+    graph: CompiledGraph, link: LibrarySource, grant: Edge, deposit: LibraryDeposit, card: Member
+) -> bool | None:
     """One actual exile must belong to the named producer's checked library prefix."""
     edge = deposit.edge
     if not any(edge is e for e in graph.abilities):
@@ -250,6 +254,9 @@ def _library(graph: CompiledGraph, link: LibrarySource, grant: Edge, deposit: Li
             compare_values('eq', deposit.resolved, True),
             assignment.possible,
             compare_values('eq', selected.owner, facts.get('actor')) if selected else None,
+            compare_values('eq', selected.position, card.position, strict=True)
+            if selected and selected.position is not None
+            else True,
             compare_values('eq', selected.facts.get('library_rank'), facts.get('library_rank')) if selected else None,
         )
     )
@@ -280,7 +287,7 @@ def qualifies(
     if len(resolutions) > 1:
         return False
     if isinstance(deposit, LibraryDeposit):
-        member = _library(graph, binding.library, grant.edge, deposit)
+        member = _library(graph, binding.library, grant.edge, deposit, card)
     else:
         if deposit.resolution in resolutions or payment.same_trigger(deposit):
             return False

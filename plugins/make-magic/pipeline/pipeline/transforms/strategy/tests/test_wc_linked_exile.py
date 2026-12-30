@@ -513,3 +513,39 @@ def test_a_blank_resolution_is_not_an_independent_offer():
     for resolution, expected in [('later', True), (' ', False), (None, False), ('later', True)]:
         second = grant.bind(graph, cast(origin='exile'), source(grant, resolution=resolution))
         assert compatible_uses(graph, [first, second]) is expected
+
+
+def test_the_current_payment_cannot_change_the_triggering_card_owner():
+    graph = deck(issuer())
+    member = proposal(graph)
+    payment = member.payment
+    pending = payment.pending
+    assert check(graph, member) is True
+    conflict = replace(pending, facts=pending.facts | {'object_owner': 'a'})
+    assert check(graph, replace(member, payment=replace(payment, pending=conflict))) is False
+    missing = replace(graph, abilities=tuple(edge for edge in graph.abilities if edge is not payment.edge))
+    assert check(missing, member) is None
+    assert check(graph, member) is True
+
+
+@pytest.mark.parametrize('position,expected', [(2, False), (None, None)])
+def test_a_known_deposit_cannot_borrow_another_cards_casting_face(position, expected):
+    from pipeline.transforms.strategy.tests.test_ability_compiler import card as face
+
+    graph = deck(
+        issuer(),
+        (dict(face('First', 'Artifact', mana_cost='{3}'), cmc=3), packet()),
+        (dict(face('Second', 'Artifact', mana_cost='{3}'), cmc=3), packet()),
+    )
+    member = proposal(graph)
+    deposit = member.deposit
+    assert isinstance(deposit, LibraryDeposit) and deposit.pool
+    first, *others = deposit.members
+    members = (replace(first, position=1, resolution={'type_line': 'Artifact'}), *others)
+    deposit = replace(deposit, members=members, pool=replace(deposit.pool, members=members))
+    card = replace(member.card, position=1, resolution=None)
+    selected = replace(member, deposit=deposit, card=card)
+    assert check(graph, selected, mana_value=3) is True
+    changed = replace(selected, card=replace(card, position=position))
+    assert check(graph, changed, mana_value=3) is expected
+    assert check(graph, selected, mana_value=3) is True

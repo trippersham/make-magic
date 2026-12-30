@@ -158,7 +158,7 @@ class SplitSpell:
             and decision.action is action
             and any(d is decision for d in decisions)
             and isinstance(grant.rule, CastRule)
-            and isinstance(grant.rule.consequence, AllowImmediate)
+            and isinstance(grant.rule.disposition, AllowImmediate)
             and decision.source.holder == grant.edge.object_id
             and any(r.edge is grant.edge for r in self.graph.regulations_for(action))
             and card is not None

@@ -2,6 +2,7 @@
 
 import pytest
 
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.keyword_rules import KeywordUse
 from pipeline.transforms.strategy.provision_regulation import AllowTiming, CastRule
@@ -25,7 +26,7 @@ def direct(monkeypatch):
 
 
 def printed(name='Visitor', kind='Creature', text='Flash'):
-    citation = dict(BASE, keyword=KeywordUse(name='flash', clause='Flash').model_dump())
+    citation = dict(BASE, keyword=KeywordUse(name='flash', clause='Flash').model_dump(exclude_none=CANONICAL))
     face = dict(card(name, kind, text, mana_cost='{2}', keywords=['Flash']), cmc=2)
     return face, packet(keywords=[citation])
 
@@ -50,7 +51,7 @@ def test_flash_is_one_discoverable_regulation_without_an_extra_cast():
     action = cast(subject='0', origin='hand')
     (rule,) = graph.regulations_for(action)
     assert isinstance(rule, Regulation) and isinstance(rule.rule, CastRule)
-    assert isinstance(rule.rule.consequence, AllowTiming)
+    assert isinstance(rule.rule.disposition, AllowTiming)
     assert rule.rule.clause == 'Flash' and rule.edge.source_id == prop.source_id
     assert graph.discover_regulations(source=prop) == graph.discover_regulations(action) == (rule,)
     assert not graph.regulations_for(Activate(kind='activate', actor='a', subject='0', mana_ability=False))
@@ -130,3 +131,13 @@ def test_another_copy_cannot_supply_a_suppressed_ability_or_reuse_its_decision()
     with pytest.raises(ValueError):
         resolve(graph, action, [suppressed, suppressed], ordinary=True, timing=False)
     assert resolve(graph, action, [], ordinary=True, timing=False) is True
+
+
+def test_flash_on_a_linked_occurrence_keeps_the_selected_face_evidence():
+    graph = deck(printed())
+    (route,) = graph.regulations
+    for mana_value, permanent, expected in [(2, True, True), (3, True, False), (2, False, False)]:
+        action = cast(subject='linked', origin='exile', mana_value=mana_value, permanent_spell=permanent)
+        decision = route.bind(graph, action, source(route))
+        assert resolve(graph, action, [decision], ordinary=True, timing=False, subject_position=0) is expected
+        assert resolve(graph, action, [decision], ordinary=True, timing=False) is False

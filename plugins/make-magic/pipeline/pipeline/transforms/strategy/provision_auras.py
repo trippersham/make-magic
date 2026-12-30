@@ -102,7 +102,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     if not 0 <= index < len(ability.effects):
         raise ValueError('Aura provision result index is outside its ability')
     effect = ability.effects[index]
-    if getattr(effect, 'provision', None) != rule:
+    if getattr(effect, 'rule', None) != rule:
         raise ValueError('Aura rule does not belong to its claimed effect')
     if not 0 < ability.line <= len(lines):
         raise ValueError('Aura provision has no source line')
@@ -359,7 +359,7 @@ def entry_link(ability: Ability, lines: tuple[str, ...]) -> AuraLinkedEnchant | 
     links = [
         (n, rule)
         for n, e in enumerate(ability.effects)
-        if isinstance(rule := getattr(e, 'provision', None), AuraLinkedEnchant)
+        if isinstance(rule := getattr(e, 'rule', None), AuraLinkedEnchant)
     ]
     if not links:
         return None
@@ -368,7 +368,7 @@ def entry_link(ability: Ability, lines: tuple[str, ...]) -> AuraLinkedEnchant | 
     rechecks = [
         (n, rule)
         for n, e in enumerate(ability.effects)
-        if isinstance(rule := getattr(e, 'provision', None), AuraSourceRecheck)
+        if isinstance(rule := getattr(e, 'rule', None), AuraSourceRecheck)
     ]
     if len(rechecks) != 1:
         raise ValueError('An Aura entry needs its whole-action source recheck')
@@ -387,7 +387,7 @@ def initial_enchant(ability: Ability, lines: tuple[str, ...]) -> Supply | None:
     losses = [
         (n, rule)
         for n, e in enumerate(ability.effects)
-        if isinstance(rule := getattr(e, 'provision', None), AuraEnchantLoss)
+        if isinstance(rule := getattr(e, 'rule', None), AuraEnchantLoss)
     ]
     if not losses:
         return None
@@ -407,7 +407,7 @@ def cleanup_clause(ability: Ability, text: str) -> str | None:
     rules = [
         (n, rule)
         for n, e in enumerate(ability.effects)
-        if isinstance(rule := getattr(e, 'provision', None), AuraOffTimingCleanup)
+        if isinstance(rule := getattr(e, 'rule', None), AuraOffTimingCleanup)
     ]
     if not rules:
         return None

@@ -7,11 +7,12 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.regulations import Activate, resolve
 from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, DRAW, OBJ, card, packet, ref, trigger
-from pipeline.transforms.strategy.tests.test_ability_permissions import ALLOW, LINES
+from pipeline.transforms.strategy.tests.test_ability_permissions import LINES
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_direct_siblings import MISSING
 from pipeline.transforms.strategy.tests.test_pending_replacement import BATCH, MINUS, VIZIER
 from pipeline.transforms.strategy.tests.test_provision_windows import skip_doc
+from pipeline.transforms.strategy.tests.test_wc_land import rule as land_rule
 from pipeline.transforms.strategy.tests.test_wc_movement_evidence import GREEN, activation
 from pipeline.transforms.strategy.tests.test_wc_participant_contract import STATIC, effect
 from pipeline.transforms.strategy.tests.test_wc_regulate_routes import source
@@ -50,7 +51,7 @@ def test_a_count_adjustment_cannot_prove_the_origin_of_a_substitution() -> None:
 
 
 def test_extra_land_allowance_never_supplies_a_play() -> None:
-    doc = packet(dict(STATIC, effects=[effect(ALLOW)]))
+    doc = packet(dict(STATIC, effects=[effect(regulate=land_rule())]))
     graph = deck((card('Guide', 'Creature', LINES[0]), doc))
     assert not graph.gaps and not graph.select(Selector(0, 'card-played'))
     assert doc.abilities[0].moves_library is False
@@ -58,7 +59,7 @@ def test_extra_land_allowance_never_supplies_a_play() -> None:
 
 def test_an_explicit_nonlibrary_origin_differs_from_an_unknown_origin() -> None:
     for zone, expected in [('graveyard', False), (None, None), ('library', None), ('graveyard', False)]:
-        play = effect(ALLOW, subject=dict(OBJ, zone=zone), attribute=None, additional_plays=None)
+        play = effect(event='card-played', actor='you', subject=dict(OBJ, zone=zone))
         cast = effect(
             event='spell-cast',
             subject={'kind': 'spell', 'controller': 'you', 'zone': zone, 'fragment': '', 'guards': []},
@@ -102,7 +103,11 @@ def test_only_admitted_results_can_supply_the_missing_zone(zone: str, expected: 
 
 
 def test_only_a_verified_opening_hand_rule_supplies_the_entry_origin() -> None:
-    from pipeline.transforms.strategy.ability_migration import migrate_requirements
+    from pipeline.transforms.strategy.ability_migration import (
+        migrate_evidence,
+        migrate_operations,
+        migrate_requirements,
+    )
     from pipeline.transforms.strategy.movement_evidence import library_movement
     from pipeline.transforms.strategy.tests.test_ability_compiler import EMPTY
     from pipeline.transforms.strategy.tests.test_pregame_selection import OFFER, setup_action
@@ -110,12 +115,12 @@ def test_only_a_verified_opening_hand_rule_supplies_the_entry_origin() -> None:
 
     text = f'{pregame_doc()["clause"]}, {OFFER}. If you do, exile a card from your hand.'
     holder = card('Gate', 'Artifact', text)
-    action = migrate_requirements(dict(EMPTY, abilities=[setup_action()]))['abilities'][0]
-    del action['moves_library']
+    raw = migrate_requirements(dict(EMPTY, abilities=[setup_action()]))
+    action = migrate_evidence(migrate_operations(raw))[0]['abilities'][0]
     for valid in (True, False, True):
         enter, exile, option = action['effects']
         if not valid:
-            option = dict(option, provision=dict(option['provision'], entry=ref('missing', 'action')))
+            option = dict(option, setup=dict(option['setup'], entry=ref('missing', 'action')))
         doc = packet(dict(action, effects=[enter, exile, option]))
         report = compile_card(doc, [text], holder, 0)
         assert bool(report.gaps) is not valid
@@ -232,7 +237,7 @@ def _mana_replacement():
         replace={
             'kind': 'local',
             'pending': ref('ordinary', 'action'),
-            'consequence': 'result',
+            'displaced': 'result',
             'outcome': 'lucky',
             'optional': False,
             'clause': text.partition('. ')[2],

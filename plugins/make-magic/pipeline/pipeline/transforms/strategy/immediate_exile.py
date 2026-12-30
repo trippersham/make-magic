@@ -30,8 +30,8 @@ if TYPE_CHECKING:
 
 def binding_of(result: object) -> terms.ExiledCard | None:
     """Keep permission on the admitted regulation."""
-    if isinstance(result, ev.ProvisionResult) and isinstance(result.provision, terms.CastRule):
-        offer = result.provision.consequence
+    if isinstance(result, ev.RuleResult) and isinstance(result.rule, terms.CastRule):
+        offer = result.rule.disposition
         if isinstance(offer, terms.AllowImmediate) and isinstance(offer.binding, terms.ExiledCard):
             return offer.binding
     return None
@@ -96,8 +96,8 @@ def _cited(effect: ev.Effect, binding: terms.ExiledCard, source: str, citation: 
     before, _, after = source.partition(quote)
     if (before and not before.endswith(' ')) or (after and after[0] not in ',.'):
         return False
-    if isinstance(effect, ev.ProvisionResult) and isinstance(effect.provision, terms.CastRule):
-        return _offer_citation(effect.provision, binding, quote)
+    if isinstance(effect, ev.RuleResult) and isinstance(effect.rule, terms.CastRule):
+        return _offer_citation(effect.rule, binding, quote)
     if isinstance(effect, ev.ObjectResult) and effect.event == 'card-exiled':
         return binding.face_down and quote == 'exile it face down'
     if isinstance(effect, ev.ObjectResult) and effect.event == 'card-moved-from-exile':

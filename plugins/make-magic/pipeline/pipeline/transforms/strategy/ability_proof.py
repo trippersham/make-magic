@@ -456,12 +456,10 @@ def qualify_participants(edge: Ability, prior: list[Ability] | None = None) -> A
     _check_participants(body, edge, prior)
     for required in edge.requires:
         if fact := _selection_fact(required):
-            from pipeline.transforms.strategy.ability_events import ProvisionResult
+            from pipeline.transforms.strategy.ability_events import RuleResult
             from pipeline.transforms.strategy.provision_characteristics import ParticipantChange
 
-            if isinstance(change := edge.printed_result, ProvisionResult) and isinstance(
-                change.provision, ParticipantChange
-            ):
+            if isinstance(change := edge.printed_result, RuleResult) and isinstance(change.rule, ParticipantChange):
                 # A later setter qualifies through the actual guarded return. Never
                 # borrow a movement from a sibling action, even on the same line.
                 matches = [

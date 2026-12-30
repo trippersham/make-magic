@@ -6,7 +6,7 @@ from collections import Counter
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import ability_contract as ac
-from pipeline.transforms.strategy.ability_events import ProvisionResult
+from pipeline.transforms.strategy.ability_events import RuleResult
 from pipeline.transforms.strategy.provision_values import QuantityValue
 
 if TYPE_CHECKING:
@@ -93,13 +93,13 @@ def schedule_suppliers(
         if len(creators) != 1:
             continue
         counts = Counter(
-            e.provision.result_index
+            e.rule.result_index
             for e in spell.effects
-            if isinstance(e, ProvisionResult) and isinstance(e.provision, QuantityValue)
+            if isinstance(e, RuleResult) and isinstance(e.rule, QuantityValue)
         )
         for amount in results:
             effect = amount.printed_result
-            if not isinstance(effect, ProvisionResult) or not isinstance(rule := effect.provision, QuantityValue):
+            if not isinstance(effect, RuleResult) or not isinstance(rule := effect.rule, QuantityValue):
                 continue
             producer = results[rule.result_index]
             if (

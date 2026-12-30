@@ -19,7 +19,7 @@ from pipeline.transforms.strategy.ability_contract import (
     TriggeredAbility,
     participant_key,
 )
-from pipeline.transforms.strategy.ability_events import Effect, GrantResult, MissingResult, ProvisionResult, TokenResult
+from pipeline.transforms.strategy.ability_events import Effect, GrantResult, MissingResult, RuleResult, TokenResult
 from pipeline.transforms.strategy.compiler_diagnostics import GRAPH_LIMITATIONS, Diagnostic
 from pipeline.transforms.strategy.event_evidence import Ability, after_parent
 from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
@@ -151,8 +151,12 @@ def _result_roles(
             row['granted_ability'] = owner
     if isinstance(result, TokenResult) and result.definition:
         row['definition'] = holders.get(result.definition, result.definition)
-    if isinstance(result, ProvisionResult) and isinstance(result.provision, AlternativeManaPayment):
-        row['provision'] = result.provision.model_dump(mode='json', by_alias=True, context=payments)
+    if isinstance(result, RuleResult) and isinstance(result.rule, AlternativeManaPayment):
+        terms = result.rule.model_dump(mode='json', by_alias=True, context=payments)
+        if CANONICAL:
+            row['regulate']['disposition'] = terms
+        else:
+            row['provision'] = terms
 
 
 def _token_labels(packet: Extraction) -> dict[str, str]:
@@ -228,9 +232,9 @@ def _evidence(compilation: direct_graph.CardCompilation, packet: Extraction) -> 
             # The snapshot resolves foreign citations and keeps an unresolved
             # library literal. Its deposit is a local result, not a declared fee.
             if 'provision_source' in row or 'exile_group' in row:
-                exclude.add('provision')
+                exclude.update(('provision', 'regulate', 'replace'))
             if link := binding_of(result):
-                exclude.add('provision')
+                exclude.update(('provision', 'regulate'))
                 payment = row['provision']['consequence']['binding']['payment']
                 payments = ReferenceLabels(payments.names | {link.payment: payment})
             proof = result.model_dump(mode='json', by_alias=True, exclude=exclude, context=labels)
