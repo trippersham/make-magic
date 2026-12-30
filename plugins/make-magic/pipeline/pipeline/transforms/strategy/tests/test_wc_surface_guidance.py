@@ -41,10 +41,24 @@ def check_keyword_guidance(definitions):
     assert sum(all(name in line.casefold() for name in numbered) for line in prompt.splitlines()) == 1
 
 
+def check_rule_guidance(schema):
+    prompt = card_extraction.ability_prompt(card_extraction.card_input(SOURCE))
+    assert 'modifies null' not in prompt and 'The provision' not in prompt
+    assert 'effects[].change' in prompt and 'effects[].operation' in prompt
+    for retired in ('provision', 'consequence', 'modifies', 'after', 'check', 'moves_library', 'sacrifice_guards'):
+        bad = deepcopy(schema)
+        nested = bad['$defs']['TokenDefinition']
+        nested['properties'][retired] = {'type': 'string'}
+        nested['required'].append(retired)
+        with pytest.raises(ValueError, match=f'TokenDefinition.*{retired}'):
+            _validate(bad)
+
+
 def check_guidance():
     schema = ac.Extraction.model_json_schema()
     definitions = schema['$defs']
     check_keyword_guidance(definitions)
+    check_rule_guidance(schema)
     for name in (
         'ChangeTargets',
         'ProtectPermanent',

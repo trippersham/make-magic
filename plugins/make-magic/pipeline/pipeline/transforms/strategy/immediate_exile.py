@@ -18,6 +18,7 @@ from pipeline.transforms.strategy.event_evidence import Ability as Edge
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.participant_assignments import Member
+from pipeline.transforms.strategy.provision_regulation import BINDING_POINTER
 from pipeline.transforms.strategy.source_citations import citation_body
 
 if TYPE_CHECKING:
@@ -126,7 +127,6 @@ _SEARCH = 'Select one card from your library for this exile'
 _HAND = 'The fallback needs the very same exiled card'
 _ROUTE = 'Use mandatory movements on the same route as the offer'
 _CITATION = 'Each citation needs an unambiguous executable check on its own result'
-_BINDING = '/provision/consequence/binding'
 
 
 class MovementViolations(ValueError):
@@ -270,17 +270,17 @@ def validate(binding: terms.ExiledCard, ability: Ability, index: int, *, source:
             fail(
                 index,
                 'A fallback cannot account for two independent offers',
-                f'{_BINDING}/{field}',
+                f'{BINDING_POINTER}/{field}',
                 'Use a distinct result for each offer.',
                 name,
             )
     if binding_of(offer) != binding or ability.kind != 'spell':
-        fail(index, _OFFER, _BINDING, 'Bind the offer on this resolving spell.', ability.kind)
+        fail(index, _OFFER, BINDING_POINTER, 'Bind the offer on this resolving spell.', ability.kind)
     failures.extend((index, issue) for issue in _after(offer, binding.exiled, _OFFER))
     before = named(binding.exiled, range(index))
     search = None
     if before is None or not isinstance(exile := effects[before], ev.ObjectResult) or exile.event != 'card-exiled':
-        fail(index, _OFFER, _BINDING + '/exiled', 'Name one earlier card-exiled result.', binding.exiled)
+        fail(index, _OFFER, BINDING_POINTER + '/exiled', 'Name one earlier card-exiled result.', binding.exiled)
     else:
         positions.append(before)
         subject = exile.subject
@@ -310,7 +310,13 @@ def validate(binding: terms.ExiledCard, ability: Ability, index: int, *, source:
             or not isinstance(hand := effects[pos], ev.ObjectResult)
             or hand.event != 'card-moved-from-exile'
         ):
-            fail(index, _HAND, _BINDING + '/fallback', 'Name one later card-moved-from-exile result.', binding.fallback)
+            fail(
+                index,
+                _HAND,
+                BINDING_POINTER + '/fallback',
+                'Name one later card-moved-from-exile result.',
+                binding.fallback,
+            )
         else:
             positions.append(pos)
             ref = hand.subject

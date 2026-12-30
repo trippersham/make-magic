@@ -101,7 +101,7 @@ def _operands(value: BaseModel) -> Iterable[tuple[str, object]]:
     for field in type(value).model_fields:
         if isinstance(value, _OutcomeFields) and field == 'requirements':
             yield from _domains(value).items()
-        elif isinstance(value, RuleResult) and field in ('regulate', 'replace'):
+        elif isinstance(value, RuleResult) and field not in RuleResult.model_fields:
             # Keep the role local to the rule across authoring envelopes.
             yield 'provision', value.rule
         elif CANONICAL and isinstance(value, ResponseOnly) and field == 'response':

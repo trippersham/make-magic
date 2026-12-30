@@ -118,14 +118,16 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     else:
         if not isinstance(ability, ac.StaticAbility) or rule.grant.role is not None:
             field = 'grant.keyword' if CANONICAL else 'granted_keyword'
+            operand = 'regulate.disposition.grant' if CANONICAL else 'provision.grant'
             raise RuleViolation(
                 'Starting price must reference its granted keyword result',
                 code='granted-price-reference',
                 expected=(
-                    'kind=static. provision.grant.from names one earlier ability-granted result_id with '
-                    f'{field}=blitz on this declaration, provision.grant.role=null, provision.grant.via=null.'
+                    f'kind=static. {operand}.from names one earlier ability-granted result_id with '
+                    f'{field}=blitz on this declaration, {operand}.role=null, {operand}.via=null.'
                 ),
-                observed=f'kind={ability.kind}, provision.grant={rule.grant.model_dump_json()}',
+                observed=f'kind={ability.kind}, {operand}={rule.grant.model_dump_json()}',
+                suffix='/regulate/disposition/grant/role' if CANONICAL and rule.grant.role is not None else '',
             )
         grants = [result for result in ability.effects[:index] if result.result_id == rule.grant.origin]
         if len(grants) != 1 or not isinstance(grants[0], ev.GrantResult) or grants[0].granted_keyword != 'blitz':

@@ -30,8 +30,7 @@ from pipeline.transforms.strategy.graph_observation import (
 from pipeline.transforms.strategy.mana_rules import Symbol
 from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.provision_permissions import PermissionFacts, ProposedAction
-from pipeline.transforms.strategy.provision_regulation import ActivationLimit
-from pipeline.transforms.strategy.regulation_discovery import LandRegulation
+from pipeline.transforms.strategy.regulation_discovery import LandRegulation, Operation, ProvisionRegulation
 from pipeline.transforms.strategy.token_rules import RuleId
 
 type ReplacementRole = Literal['cause', 'original', 'replacement', 'modifier']
@@ -361,7 +360,7 @@ class RegulationRef:
     oracle_id: str
     face: str
     line: int
-    operation: Literal['cast', 'activate', 'play-land']
+    operation: Operation | Literal['play-land']
     role: str
     _: KW_ONLY
     clause: str | None = None
@@ -378,24 +377,23 @@ _REGULATION_ROLES = {
         'prohibit-mana',
         'allow-immediate',
         'allow-generic-contribution',
+        'alternative-mana-payment',
+        'granted-keyword-price',
+        'generic-price-reduction',
+        'cast-from-exile',
+        'linked-paid-exile-offer',
     },
-    'activate': {'prohibit', 'activation-limit'},
+    'activate': {'prohibit', 'activation-limit', 'activation-mana-any-color', 'generic-price-reduction'},
+    'attack': {'attack-alone'},
+    'block': {'blocking-prohibition'},
+    'assign-combat-damage': {'combat-assignment-prohibition'},
     'play-land': {'additional-plays', 'from-top', 'allow-origin'} if CANONICAL else {'additional-plays', 'from-top'},
 }
 
 
-def _governs(route: regulations.Regulation | LandRegulation, ref: RegulationRef) -> bool:
-    """An allowance and access to a zone answer different questions about a play."""
-    if isinstance(route, LandRegulation):
-        return ref.operation == route.operation and ref.role == route.role
-    if isinstance(route.rule, ActivationLimit):
-        return ref.role == 'activation-limit'
-    return route.rule.operation == ref.operation and route.rule.disposition.kind == ref.role
-
-
 def _regulation(
     graph: CompiledGraph, ref: RegulationRef, price: Ref | None, action: regulations.Action | None = None
-) -> tuple[regulations.Regulation | LandRegulation, tuple[Ability, ...]]:
+) -> tuple[regulations.Regulation | LandRegulation | ProvisionRegulation, tuple[Ability, ...]]:
     """Find the same issuer from both directions. An empty lookup cannot exclude a proposal."""
     if (
         ref.role not in _REGULATION_ROLES.get(ref.operation, ())
@@ -423,7 +421,10 @@ def _regulation(
     routes = [
         r
         for r in graph.discover_regulations(action)
-        if isinstance(r, (regulations.Regulation, LandRegulation)) and scope.matches(r.edge) and _governs(r, ref)
+        if isinstance(r, (regulations.Regulation, LandRegulation, ProvisionRegulation))
+        and r.operation == ref.operation
+        and r.role == ref.role
+        and scope.matches(r.edge)
     ]
     if not routes:
         if any(
@@ -458,7 +459,7 @@ def _regulation(
 
 @_question
 def discover_regulation(graph: CompiledGraph, ref: RegulationRef, *, price: Ref | None = None) -> Decision:
-    """Witness an offer or restriction, optionally with its exact printed price component."""
+    """Witness the issuer and optional origin price. Eligibility requires separate evidence."""
     _, evidence = _regulation(graph, ref, price)
     return Decision('compatible', evidence)
 

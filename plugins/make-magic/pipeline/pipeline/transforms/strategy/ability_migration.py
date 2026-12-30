@@ -500,16 +500,151 @@ def _entry_terms(action: dict, path: str) -> None:
         raise ValueError(f'Unresolved incoming selector at {path}/modifies')
 
 
+def _action_values(action: dict, path: str) -> None:
+    """Fold only unambiguous historical annotations into their original suppliers.
+
+    Resolve indices against the complete old list. An annotation with independent
+    evidence cannot disappear into a less restricted payment or result.
+    """
+    from pipeline.transforms.strategy import provision_values as values
+    from pipeline.transforms.strategy import provision_x
+
+    effects = action['effects']
+    sacrifices = [
+        op
+        for op in action.get('cost', {}).get('events', [])
+        if op['event'] == 'permanent-sacrificed' and op['subject'].get('kind') == 'object'
+    ]
+    kept = []
+    priced = False
+    for index, effect in enumerate(effects):
+        old = effect.get('provision', {})
+        kind = old.get('kind')
+        pointer = f'{path}/effects/{index}'
+        if kind == 'multiply-x':
+            if 'modify' in effect or 'target' in effect:
+                raise ValueError(f'Conflicting X modifier at {pointer}')
+            provision_x.Rule.model_validate(old)
+            effect['modify'] = effect.pop('provision')
+            effect['target'] = {'from': 'trigger', 'property': 'effective_x'}
+        if kind not in ('activation-sacrifice-count', 'signed-stat-value', 'event-quantity'):
+            kept.append(effect)
+            continue
+
+        if kind == 'activation-sacrifice-count':
+            value = values.SacrificeValue.model_validate(old)
+            if action['kind'] != 'activated' or len(sacrifices) != 1 or sacrifices[0]['quantity'] is not None:
+                raise ValueError(f'Expected one uncounted activation sacrifice at {pointer}')
+            owner = sacrifices[0]
+            priced = True
+            fields = {'clause': value.clause, 'quantity': value.amount.model_dump()}
+        else:
+            rule = (values.StatValue if kind == 'signed-stat-value' else values.QuantityValue).model_validate(old)
+            if rule.result_index >= index or action['kind'] not in ('spell', 'activated'):
+                raise ValueError(f'Expected an earlier result of this action at {pointer}')
+            owner = effects[rule.result_index]
+            if isinstance(rule, values.StatValue):
+                if owner.get('event') != 'power-toughness-changed' or 'delta' in owner:
+                    raise ValueError(f'Expected one unscaled stat change at {pointer}')
+                if sacrifices and not priced:
+                    raise ValueError(f'Missing earlier sacrifice price at {pointer}')
+                fields = {
+                    'delta': {
+                        # Preserve the raw signs for strict validation. True compares equal to 1.
+                        'power': old['power'],
+                        'toughness': old['toughness'],
+                        'per': rule.amount.model_dump(),
+                        'until': rule.until,
+                        'clause': rule.clause,
+                    }
+                }
+            else:
+                if owner.get('rule') != 'investigate' or owner['quantity'] is not None:
+                    raise ValueError(f'Expected one uncounted Investigate operation at {pointer}')
+                fields = {'clause': rule.clause, 'quantity': rule.amount.model_dump()}
+
+        evidence = {
+            'line': effect['line'],
+            'mode': owner.get('mode'),
+            'payment': owner.get('payment'),
+            'optional': None,
+            'result_id': None,
+            'conditions': [],
+            'requires': [],
+            'guards': [],
+            'provision': old,
+        }
+        if (
+            effect != evidence
+            or (effect['line'] or action['line']) != (owner.get('line') or action['line'])
+            or 'clause' in owner
+        ):
+            raise ValueError(f'Cannot merge independent value evidence at {pointer}')
+        owner.update(fields)
+    action['effects'] = kept
+
+
+def _aura_terms(action: dict, path: str) -> None:
+    """Move a complete source recheck to the trigger. Keep the other results in printed order."""
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy import provision_auras as aura
+    from pipeline.transforms.strategy.ability_contract import Trigger
+
+    recheck = None
+    for index, effect in enumerate(action.get('effects', [])):
+        kind = effect.get('provision', {}).get('kind')
+        if kind == 'aura-source-recheck':
+            try:
+                rule = aura.AuraSourceRecheck.model_validate(effect.pop('provision'))
+                scope = ev.RuleResult.model_validate(effect)
+                if (
+                    action['kind'] != 'triggered'
+                    or not aura.source_entry([Trigger.model_validate(t) for t in action['triggers']])
+                    or not aura._self(rule.source)
+                    or rule.boundaries != ['trigger', 'resolution']
+                    or scope.line not in (None, action['line'])
+                    or scope.result_id
+                    or scope.mode
+                    or scope.payment
+                    or scope.guards
+                    or scope.requirements
+                    or scope.conditions
+                    or any(r.get('kind') == 'source-presence' for r in action['requires'])
+                ):
+                    raise ValueError('Expected one unconditional recheck of this entering source at both windows')
+            except (KeyError, ValueError) as error:
+                raise ValueError(f'{path}/effects/{index}: {error}') from error
+            presence = {'kind': 'source-presence', 'clause': rule.clause, 'condition': 'source_zone == "battlefield"'}
+            action['requires'] = [*action['requires'], presence]
+            recheck = index
+    if recheck is not None:
+        del action['effects'][recheck]
+
+
 def _action_rule(effect: dict, path: str) -> None:
     """Only translate unambiguous historical terms on an offline copy."""
     rule = effect.get('provision')
     if not rule:
         return
     kind = rule['kind']
-    if kind == 'paid-spell-resolution-exile':
-        if 'replace' in effect:
-            raise ValueError(f'Duplicate resolution replacement at {path}')
-        effect['replace'] = effect.pop('provision')
+    if owner := {
+        'aura-linked-enchant': 'link_enchant',
+        'aura-enchant-loss': 'lose_enchant',
+        'aura-subtype-setting': 'set_enchantment_subtypes',
+        'aura-off-timing-cleanup': 'off_timing_cleanup',
+        'shared-name': 'shared_name',
+        'copy-targets': 'copy_targets',
+        'return-original': 'return_original',
+        'characteristics': 'change',
+        'exchange-control': 'operation',
+        'meld': 'operation',
+        'emblem': 'operation',
+        'next-turn-skip': 'operation',
+        'paid-spell-resolution-exile': 'replace',
+    }.get(kind):
+        if owner in effect:
+            raise ValueError(f'Duplicate {owner} at {path}')
+        effect[owner] = effect.pop('provision')
         return
     if kind == 'regulate':
         if 'disposition' in rule or 'consequence' not in rule:
@@ -611,12 +746,15 @@ def migrate_evidence(payload: dict, *, lines: list[str] | None = None) -> tuple[
     ]
     for owner, rows in groups:
         for i, row in enumerate(rows):
-            _entry_terms(row, f'{owner}/abilities/{i}')
+            path = f'{owner}/abilities/{i}'
+            _entry_terms(row, path)
+            # Old magnitude indices refer to the original list, including any Aura recheck.
+            _action_values(row, path)
+            _aura_terms(row, path)
             for j, effect in enumerate(row.get('effects', [])):
-                _action_rule(effect, f'{owner}/abilities/{i}/effects/{j}')
+                _action_rule(effect, f'{path}/effects/{j}')
             if 'moves_library' not in row:
                 continue
-            path = f'{owner}/abilities/{i}'
             pointer = f'{path}/moves_library'
             old = row.pop('moves_library')
             if not isinstance(old, bool) and (old is not None or row['kind'] == 'activated'):

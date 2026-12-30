@@ -1264,8 +1264,24 @@ class CompiledGraph:
     def provisions(self) -> tuple[BoundProvision, ...]:
         """Admitted changes to actions or objects with exact owning route and source."""
         from pipeline.transforms.strategy.ability_provisions import bound
+        from pipeline.transforms.strategy.provision_prices import GrantedKeywordPrice
+        from pipeline.transforms.strategy.provision_values import QuantityValue, StatValue
 
-        return bound(self.abilities)
+        items = bound(self.abilities)
+        if not CANONICAL:
+            return items
+
+        def supplied(item: BoundProvision) -> bool:
+            if isinstance(item.rule, GrantedKeywordPrice):
+                role = 'grant'
+            elif isinstance(item.rule, (StatValue, QuantityValue)):
+                role = 'quantity'
+            else:
+                return True
+            (supplier,) = self.dependency_roles(item.edge)[role]
+            return supplier is not None and self._available(item.edge) and self._available(supplier)
+
+        return tuple(item for item in items if supplied(item))
 
     @property
     def regulations(self) -> tuple[Regulation, ...]:
@@ -1379,9 +1395,17 @@ class CompiledGraph:
 
     def dependency_roles(self, result: Ability) -> dict[str, tuple[Ability | None, ...]]:
         """Each required role accepts any one of its suppliers. None marks an unresolved reference."""
+        from pipeline.transforms.strategy.ability_provisions import local_dependency
         from pipeline.transforms.strategy.provision_meld import suppliers
 
-        roles = suppliers(self.derived_from(result) or result, self.abilities)
+        owner = self.derived_from(result) or result
+        roles = suppliers(owner, self.abilities)
+        if dependency := local_dependency(owner, self.abilities):
+            # A copied edge can share every field with the original admitted operation.
+            role, supplier = dependency
+            if supplier is not None and not any(edge is supplier for edge, _ in self._ordinary):
+                supplier = None
+            roles[role] = (supplier,)
         if result.next_upkeep_from:
             roles['created-by'] = (self._results.get(_result_key(result, result.next_upkeep_from)),)
         if result.trigger_from:

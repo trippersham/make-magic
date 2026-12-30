@@ -330,26 +330,20 @@ def test_each_member_uses_only_its_own_supplied_controller(index, slot):
         _paid(graph, price, proposal, expected)
 
 
-@pytest.mark.parametrize('provision', [True, False])
+@pytest.mark.parametrize('explicit_count', [True, False])
 @pytest.mark.parametrize('scope', ['payment', 'result', 'both', 'partial'])
-def test_shared_x_binds_each_selected_sacrifice(provision, scope):
+def test_shared_x_binds_each_selected_sacrifice(explicit_count, scope):
     from pipeline.transforms.strategy.action_values import action_values
-    from pipeline.transforms.strategy.tests.test_wc_payment_contract import effect
     from pipeline.transforms.strategy.tests.test_wc_payment_occurrence import listener
 
     clause = 'Sacrifice X artifacts'
-    mana = '{R}' if provision else '{X}'
+    mana = '{R}' if explicit_count else '{X}'
     source = card('Device', 'Artifact', f'{mana}, {clause}: Draw a card.')
-    cost = dict(BASE, mana=mana, events=[sacrifice(quantity=None, fragment='t:artifact')])
-    row = activate(cost)
-    if provision:
-        rule = {
-            'kind': 'activation-sacrifice-count',
-            'clause': clause,
-            'amount': {'from': 'action', 'property': 'chosen_x'},
-        }
-        row['effects'].append(effect(provision=rule))
-    else:
+    selected = sacrifice(quantity=None, fragment='t:artifact')
+    if explicit_count:
+        selected.update(quantity={'from': 'action', 'property': 'chosen_x'}, clause=clause)
+    row = activate(dict(BASE, mana=mana, events=[selected]))
+    if not explicit_count:
         row['conditions'] = [clause]
     graph = deck((source, accept(row)), listener('sacrifice an artifact', SAC, fragment='t:artifact'))
     assert not graph.gaps

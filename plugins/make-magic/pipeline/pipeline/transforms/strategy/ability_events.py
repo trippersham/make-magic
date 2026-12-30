@@ -17,6 +17,7 @@ from pipeline.transforms.strategy.ability_participants import (
     DirectRole,
     DiscardDestination,
     DiscardOrigin,
+    EffectiveX,
     FalseFlag,
     Fragment,
     Guard,
@@ -1435,6 +1436,18 @@ class PendingReplacement(Closed):
     Keep the original subject and leave the exile result unconditional.
     """
 
+    if CANONICAL:
+        __doc__ = """Match a pending Event in effects[].replace before its listeners.
+
+        For a continuous rule use a static Ability. A temporary shield belongs
+        to the spell or trigger establishing it. Cite its duration. The actor
+        identifies the affected side, including the recipient's controller.
+        Use a source guard for the dealer and `!event.combat` for noncombat.
+        Choose subject other to exclude the holder. For prevent-next name one
+        unrestricted, non-targeted source with exact count one. For exile in
+        place of a move, substitute an unconditional exile of the same subject.
+        """
+
     kind: Literal['pending'] = Field(description='Modify one eligible occurrence supplied by another operation.')
     match: Endpoint = Field(description='Pending Event and affected participant, including any counter kind guard.')
     clause: Text = Field(description='Exact printed text covering the restriction and disposition.')
@@ -1546,6 +1559,32 @@ class RegulateResult(RuleResult):
         return self.regulate
 
 
+class ParticipantChangeResult(RuleResult):
+    """Set characteristics of a chosen object or a named result for one duration."""
+
+    change: provision_schema.provision_characteristics.ParticipantChange = Field(
+        description='Specify the subject once. For a returned object, require success of its return. '
+        'A base power and toughness setter is distinct from an additive change.'
+    )
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.change
+
+
+class OperationResult(RuleResult):
+    """Apply one shared rule to its own inputs, preserving the granting Ability."""
+
+    operation: provision_schema.Operation = Field(
+        description='Exchange a pair as a unit, meld two exiled cards, create an emblem with its own quoted '
+        'ability, or skip the next turn of the activator. Keep any required movements as separate Events.'
+    )
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.operation
+
+
 class DisplayResult(RuleResult):
     """Continuously show a library position without generating a reveal Event."""
 
@@ -1554,6 +1593,130 @@ class DisplayResult(RuleResult):
     @property
     def rule(self) -> provision_schema.Rule:
         return self.display
+
+
+class LinkedEnchantResult(RuleResult):
+    """Restrict the enchant grant to the creature this source successfully returned."""
+
+    link_enchant: provision_schema.provision_auras.AuraLinkedEnchant
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.link_enchant
+
+
+class EnchantLossResult(RuleResult):
+    """Remove the specified enchant restriction independently of a successful return."""
+
+    lose_enchant: provision_schema.provision_auras.AuraEnchantLoss
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.lose_enchant
+
+
+class AuraSubtypeResult(RuleResult):
+    """Set the source's enchantment subtypes to Aura, preserving its other subtypes."""
+
+    set_enchantment_subtypes: provision_schema.provision_auras.AuraSubtypeSetting
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.set_enchantment_subtypes
+
+
+class OffTimingCleanupResult(RuleResult):
+    """Link the next cleanup sacrifice to the actual cast and the permanent that spell became."""
+
+    off_timing_cleanup: provision_schema.provision_auras.AuraOffTimingCleanup
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.off_timing_cleanup
+
+
+class SharedNameResult(RuleResult):
+    """Restrict the named object result on the copied holder's active grant to other current namesakes."""
+
+    shared_name: provision_schema.provision_copies.SharedName
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.shared_name
+
+
+class CopyTargetsResult(RuleResult):
+    """Choose targets for a successful spell copy using the original declaration's slots and division."""
+
+    copy_targets: provision_schema.provision_copies.CopyTargets
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.copy_targets
+
+
+class ReturnOriginalResult(RuleResult):
+    """Move the selected original from the stack to its owner's hand independently of any target change."""
+
+    return_original: provision_schema.provision_copies.ReturnOriginal
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.return_original
+
+
+class SignedMagnitude(Closed):
+    """Scale both signed changes by effective X on this action until end of turn."""
+
+    power: Literal[-1, 1]
+    toughness: Literal[-1, 1]
+    per: EffectiveX
+    until: Literal['end-of-turn']
+    clause: Text = Field(description='Cite the printed change and its duration.')
+
+    @field_validator('power', 'toughness', mode='before')
+    @classmethod
+    def unit_sign(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError('A sign must be an integer')
+        return value
+
+
+class SignedStatResult(ObjectResult):
+    """Apply one signed magnitude to the named participant of this result."""
+
+    event: Literal['power-toughness-changed']  # pyright: ignore[reportIncompatibleVariableOverride]
+    subject: ObjectRef  # pyright: ignore[reportIncompatibleVariableOverride]
+    delta: SignedMagnitude
+
+
+class InvestigateResult(KeywordEffect):
+    """Use the resolving action's X for Investigate and the Clues it creates."""
+
+    rule: Literal['investigate']  # pyright: ignore[reportIncompatibleVariableOverride]
+    quantity: EffectiveX  # pyright: ignore[reportIncompatibleVariableOverride]
+    clause: Text = Field(description='Cite the printed Investigate count.')
+
+
+class ModifyXResult(RuleResult):
+    """Multiply effective X on the triggering spell after locking its price."""
+
+    target: ValueRef[Literal['trigger'], Literal['effective_x']]
+    modify: provision_schema.provision_x.Rule
+
+    @property
+    def rule(self) -> provision_schema.Rule:
+        return self.modify
+
+
+class DerivedValue(RuleResult):
+    """Internal graph evidence derived from a cost or result. Only the owner is authored."""
+
+    value: provision_schema.provision_values.Rule
+
+    @property
+    def rule(self) -> provision_schema.provision_values.Rule:
+        return self.value
 
 
 class LinkedCopyEntry(provision_schema.provision_copies.EntryCopyValues):
@@ -1613,10 +1776,7 @@ class PaymentReplacementResult(RuleResult):
 class ProvisionResult(RuleResult):
     """Change an eligible action or participant without declaring a new occurrence."""
 
-    if TYPE_CHECKING or not CANONICAL:
-        provision: provision_schema.Rule
-    else:
-        provision: provision_schema.OtherRules
+    provision: provision_schema.Rule
 
     @property
     def rule(self) -> provision_schema.Rule:
@@ -1632,11 +1792,22 @@ if TYPE_CHECKING or CANONICAL:
         | ReplacementResult
         | RegulateResult
         | DisplayResult
+        | ParticipantChangeResult
+        | OperationResult
+        | LinkedEnchantResult
+        | EnchantLossResult
+        | AuraSubtypeResult
+        | OffTimingCleanupResult
+        | SharedNameResult
+        | CopyTargetsResult
+        | ReturnOriginalResult
+        | SignedStatResult
+        | InvestigateResult
+        | ModifyXResult
         | EntryCopyResult
         | SetupResult
         | EntryQualification
         | PaymentReplacementResult
-        | ProvisionResult
     )
 else:
     type Effect = (

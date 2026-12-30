@@ -159,6 +159,13 @@ class SacrificeSelection(ev._Event[Literal['permanent-sacrificed']]):
             return self
 
 
+class ChosenSacrifice(SacrificeSelection):
+    """Lock the number of eligible permanents to the X chosen for this activation."""
+
+    quantity: p.ChosenX  # pyright: ignore[reportIncompatibleVariableOverride]
+    clause: p.Text = Field(description='Cite the sacrifice component of the activation price.')
+
+
 class DiscardCard(PaymentObject[Literal['hand'], None]):
     """The shared source checker verifies any narrower discard restriction."""
 
@@ -229,7 +236,10 @@ def _component(operation: CostEvent) -> tuple[str, object, dict[str, object]]:
             return (
                 'sacrifice',
                 operation.subject.fragment,
-                {'sacrifice_count': operation.quantity, 'sacrifice_token': operation.subject.token},
+                {
+                    'sacrifice_count': None if isinstance(operation, ChosenSacrifice) else operation.quantity,
+                    'sacrifice_token': operation.subject.token,
+                },
             )
         case Discard():
             count = True if operation.quantity is None else operation.quantity
@@ -383,3 +393,11 @@ class Cost(p.Closed):
     @property
     def exile_from_hand(self) -> str | None:
         return self.as_cost().exile_from_hand
+
+
+class ActivationCost(Cost):
+    """Only the activation's own price can bind a sacrifice selection to chosen X."""
+
+    events: Annotated[tuple[CostEvent | ChosenSacrifice, ...], BeforeValidator(_array)] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        description='Keep operations in printed order. Use chosen_x for an X sacrifice.'
+    )

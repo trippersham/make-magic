@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(not CANONICAL, reason='Requires the canonical di
 
 
 def test_turn_skip_does_not_hide_mana_or_a_sibling_move() -> None:
-    skip = effect(provision=skip_doc())
+    skip = effect(operation=skip_doc())
     for extra, expected in [([], True), ([DRAW], False), ([MISSING], None), ([], True)]:
         text = '{T}: Add {G}. Skip your next turn.' + (' Draw a card.' if extra else '')
         graph = deck((card('Clock', 'Artifact', text), packet(activation(GREEN, skip, *extra))))

@@ -648,7 +648,7 @@ def _keyword(value: ev.KeywordEffect, scope: Scope, extra: dict) -> Effect:
             token_type=definitions()['clue'].type_line,
         ),
         rule='clue',
-        quantity=value.quantity,
+        quantity=value.quantity if isinstance(value.quantity, int) else None,
         investigate=True,
         **extra,
     )

@@ -61,6 +61,62 @@ class QuantityValue(p.Closed):
 type Rule = SacrificeValue | StatValue | QuantityValue
 
 
+def project_values(action: Ability) -> Ability:
+    """Derive the existing graph rules once, leaving the authored operations and indices intact."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.ability_costs import ChosenSacrifice
+
+    if any(isinstance(effect, ev.DerivedValue) for effect in action.effects):
+        return action
+    derived = []
+
+    def bind(value: Rule, owner: ev.Outcome | None = None) -> None:
+        derived.append(
+            ev.DerivedValue.model_validate(
+                {
+                    'value': value,
+                    'line': owner.line if owner else None,
+                    'payment': owner.payment if owner else None,
+                    'mode': owner.mode if owner else None,
+                    'conditions': [],
+                    'requires': [],
+                    'guards': [],
+                    'result_id': None,
+                    'optional': None,
+                }
+            )
+        )
+
+    if isinstance(action, ac.ActivatedAbility):
+        for op in action.cost.events:
+            if isinstance(op, ChosenSacrifice):
+                bind(SacrificeValue(kind='activation-sacrifice-count', clause=op.clause, amount=op.quantity))
+    for index, result in enumerate(action.effects):
+        if isinstance(result, ev.SignedStatResult):
+            delta = result.delta
+            bind(
+                StatValue(
+                    kind='signed-stat-value',
+                    clause=delta.clause,
+                    result_index=index,
+                    amount=delta.per,
+                    power=delta.power,
+                    toughness=delta.toughness,
+                    until=delta.until,
+                ),
+                result,
+            )
+        elif isinstance(result, ev.InvestigateResult):
+            bind(
+                QuantityValue(kind='event-quantity', clause=result.clause, amount=result.quantity, result_index=index),
+                result,
+            )
+    if not derived:
+        return action
+    return action.model_copy(update={'effects': [*action.effects, *derived]})
+
+
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     """Require a compatible operation on this action and a backward local link."""
     from pipeline.transforms.strategy import ability_contract as ac
@@ -75,6 +131,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     if not 0 <= rule.result_index < index or rule.result_index >= len(ability.effects):
         raise ValueError('A value must reference an earlier result on this action')
     result = ability.effects[rule.result_index]
+    if isinstance(result, (ev.SignedStatResult, ev.InvestigateResult)) and ability.kind not in ('activated', 'spell'):
+        raise ValueError('An action value needs its owning spell or activation')
     if isinstance(rule, StatValue):
         if not isinstance(result, ev.ObjectResult) or result.event != 'power-toughness-changed':
             raise ValueError('A signed modifier needs its existing stat-change Event')
@@ -93,7 +151,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
                 raise ValueError('A shared variable sacrifice needs one earlier exact price annotation')
             validate(prices[0][1], ability, prices[0][0], lines)
     elif not (
-        (isinstance(result, ev.KeywordEffect) and result.rule == 'investigate' and result.quantity is None)
+        isinstance(result, ev.InvestigateResult)
+        or (isinstance(result, ev.KeywordEffect) and result.rule == 'investigate' and result.quantity is None)
         or (isinstance(result, ev.PlayerResult) and result.event == 'investigate')
     ):
         raise ValueError('An exact Investigate quantity needs its existing uncounted operation')

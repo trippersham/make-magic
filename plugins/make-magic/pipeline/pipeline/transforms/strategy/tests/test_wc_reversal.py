@@ -10,6 +10,7 @@ from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, OBJ, RESULT, SPELL, card, packet, ref
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+from pipeline.transforms.strategy.tests.test_wc_default_roles import declaration
 
 TEXT = (
     "Copy target instant or sorcery spell, then return it to its owner's hand. You may choose new targets for the copy."
@@ -22,7 +23,8 @@ def direct(monkeypatch):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
 
 
-def source():
+def reversal_action() -> dict:
+    """Supply the archived roles before the chosen author contract validates the spell."""
     slot = named('chosen', targeting=True, eligible=STACK)
     duplicate = dict(
         RESULT,
@@ -54,7 +56,11 @@ def source():
             'destination': 'hand',
         },
     )
-    return packet(dict(SPELL, targets=[slot], effects=[duplicate, change, move]))
+    return dict(SPELL, targets=[slot], effects=[duplicate, change, move])
+
+
+def source():
+    return declaration(reversal_action())
 
 
 def test_selected_spell_must_be_another_instant_or_sorcery_on_the_stack():
@@ -81,12 +87,12 @@ def test_selected_spell_must_be_another_instant_or_sorcery_on_the_stack():
 
 def scenario(*, untargeted=False, counter=False, document=None):
     if untargeted:
-        spell = packet(dict(SPELL, effects=[DRAW]))
+        spell = declaration(dict(SPELL, effects=[DRAW]))
         text, event = 'Draw a card.', 'draw-a-card'
     elif counter:
         slot = named('other', targeting=True, eligible=STACK)
         text, event = 'Counter target instant or sorcery spell.', 'spell-countered'
-        spell = packet(
+        spell = declaration(
             dict(
                 SPELL,
                 targets=[slot],
@@ -102,7 +108,7 @@ def scenario(*, untargeted=False, counter=False, document=None):
         )
         text = 'Selected deals 4 damage divided as you choose among up to three target creatures you control.'
         event = 'damage-dealt'
-        spell = packet(
+        spell = declaration(
             dict(
                 SPELL,
                 targets=[slot],
@@ -114,7 +120,7 @@ def scenario(*, untargeted=False, counter=False, document=None):
         (card('Selected', 'Instant', text), spell),
         (card('Bear', 'Creature'), packet()),
         (card('Decoy', 'Artifact'), packet()),
-        (card('Another', 'Sorcery', 'Draw a card.'), packet(dict(SPELL, effects=[DRAW]))),
+        (card('Another', 'Sorcery', 'Draw a card.'), declaration(dict(SPELL, effects=[DRAW]))),
     )
     assert not graph.gaps, graph.gaps
     (spell_edge,) = graph.select(Selector(1, event))
@@ -280,9 +286,9 @@ def test_foreign_spell_or_copy_cannot_prove_a_binding():
 
 @pytest.mark.parametrize('removed', [1, 2])
 def test_movement_and_target_changes_need_their_own_bound_provisions(removed):
-    raw = source().model_dump(by_alias=True)['abilities'][0]
+    raw = reversal_action()
     del raw['effects'][removed]
-    case = scenario(document=packet(raw))
+    case = scenario(document=declaration(raw))
     result = resolve(case)
     assert result.copy and result.targets_valid is (removed == 2)
     assert resolve(case, new=None).targets == OLD
@@ -299,9 +305,9 @@ def test_movement_and_target_changes_need_their_own_bound_provisions(removed):
     ],
 )
 def test_a_wrong_copy_port_cannot_supply_the_dependent_clause(index, field, wrong):
-    raw = source().model_dump(by_alias=True)['abilities'][0]
+    raw = reversal_action()
     raw['effects'][index]['provision'][field] = wrong
-    graph = deck((card('Redirect', 'Instant', TEXT), packet(raw)))
+    graph = deck((card('Redirect', 'Instant', TEXT), declaration(raw)))
     assert graph.gaps
     assert not any(bound.result_index == index for bound in graph.provisions)
     assert graph.select(Selector(0, 'spell-copied'))
@@ -316,7 +322,7 @@ def test_a_new_announcement_cannot_supply_the_copy():
         count={'kind': 'exact', 'amount': {'from': 'action', 'property': 'chosen_x'}},
         eligible=dict(OBJ, zone='battlefield', fragment='t:creature'),
     )
-    spell = packet(dict(SPELL, targets=[slot], effects=[dict(RESULT, event='untap', subject=ref('bodies'))]))
+    spell = declaration(dict(SPELL, targets=[slot], effects=[dict(RESULT, event='untap', subject=ref('bodies'))]))
     graph = deck(
         (card('Redirect', 'Instant', TEXT), source()),
         (card('Selected', 'Instant', 'Untap X target creatures.', mana_cost='{X}{U}'), spell),

@@ -339,6 +339,10 @@ class _Graph(Routes):
     def __init__(
         self, doc: ac.Extraction, lines: list[str], card: dict, position: int, token_definition: bool, opposing: bool
     ):
+        if CANONICAL:
+            from pipeline.transforms.strategy.provision_values import project_values
+
+            doc = doc.model_copy(update={'abilities': [project_values(a) for a in doc.abilities]})
         super().__init__(doc, lines, card['name'], token_definition=token_definition)
         self.card = card
         self.position = position
@@ -896,7 +900,7 @@ class _Graph(Routes):
             if ability.id and isinstance(self.grants.get(ability.id), ac.StaticAbility):
                 from pipeline.transforms.strategy.provision_copies import grant_origin
 
-                grant = grant_origin(self.doc, ability, self.edges)
+                grant = grant_origin(ability, self.edges)
                 edge = replace(edge, granted_by=grant.key, after=(*edge.after, grant.branch))
             if isinstance(ability, ac.ActivatedAbility) and ability.id and self.grants.get(ability.id) is ability:
                 from pipeline.transforms.strategy.chapter_grants import chapter_origin
@@ -1003,7 +1007,7 @@ class _Graph(Routes):
 
     def finish(self) -> tuple[list[Ability], set[int]]:
         """A surviving result can only refer to other surviving results, in source order."""
-        from pipeline.transforms.strategy import provision_meld
+        from pipeline.transforms.strategy import ability_provisions, provision_auras, provision_copies, provision_meld
 
         gaps = {g.line for g in self.gaps}
         ignored = set(self.doc.ignored)
@@ -1115,6 +1119,8 @@ class _Graph(Routes):
                     edge = bind_restrictions(edge, self.lines)
                     edge = bind_chapter(edge, self.lines, self.card)
                     edge = qualify_participants(edge, result)
+                    if CANONICAL:
+                        provision_copies.qualify_links(edge, result, kept)
                     if edge.counted_exile and not edge.after:
                         self._reject(
                             gaps,
@@ -1142,6 +1148,23 @@ class _Graph(Routes):
                     'Linked exile offer has no admitted producer',
                     expected='An earlier qualifying paid exile on the same source.',
                     observed='No qualified producer.',
+                )
+                continue
+            if CANONICAL and (supplier := provision_auras.missing_supplier(edge, result)):
+                self._reject(gaps, edge, 'aura-supplier', f'Missing admitted Aura result {supplier!r} on this route')
+                continue
+            dependency = ability_provisions.local_dependency(edge, result)
+            if dependency == ('quantity', None):
+                self._reject(gaps, edge, 'quantity-supplier', 'A result amount needs its admitted Event on this route')
+                continue
+            if dependency == ('grant', None):
+                self._reject(
+                    gaps,
+                    edge,
+                    'granted-price-supplier',
+                    'The starting price has no unique admitted keyword grant on this route',
+                    expected='regulate.disposition.grant.from must identify an earlier admitted grant on this route.',
+                    observed='No unique surviving grant.',
                 )
                 continue
             if roles := provision_meld.suppliers(edge, result):

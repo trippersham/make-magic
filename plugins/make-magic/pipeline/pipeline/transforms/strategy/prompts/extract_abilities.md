@@ -146,7 +146,7 @@ sibling. Never omit a restriction to make an operation representable.
   targeting false. For a mandatory hand choice after optional entry, name
   the entry, bind the later result via {{success}} and use count kind if-possible
   on the remaining hand. Preserve the choice independently of the count.
-- An additional land play uses actor you and subject.controller null.
+- {{land_guidance}}
   For a granted keyword price reference the grant with role null.
 - A limited draw uses quantity {"kind":"up-to","amount":N} for printed
   "up to N", with optional separately recording "may". Keep delayed draws

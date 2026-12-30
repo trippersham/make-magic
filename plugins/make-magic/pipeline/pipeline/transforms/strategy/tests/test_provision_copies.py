@@ -164,6 +164,7 @@ def candidate_graph(case, *, named_original=False, copy_role='action'):
     from pipeline.transforms.strategy.tests.test_ability_compiler import card
     from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
     from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+    from pipeline.transforms.strategy.tests.test_wc_default_roles import declaration
 
     if case == 'entry':
         text = (
@@ -238,10 +239,8 @@ def candidate_graph(case, *, named_original=False, copy_role='action'):
             modifies=None,
             effects=[goad, same],
         )
-        from pipeline.transforms.strategy.tests.test_wc_default_roles import declaration
-
         document = declaration(ability, definition)
-        source = card('Mirror', 'Creature — Shapeshifter', text)
+        source = card('Mocking Doppelganger', 'Creature — Shapeshifter', text)
     else:
         text = (
             'Return target permanent card with mana value 3 or less from your graveyard to the '
@@ -293,8 +292,8 @@ def candidate_graph(case, *, named_original=False, copy_role='action'):
                 'optional': True,
             },
         )
-        document = packet(dict(SPELL, targets=[target], effects=[returned, copied, choice]))
-        source = card('Recall', 'Sorcery', text)
+        document = declaration(dict(SPELL, targets=[target], effects=[returned, copied, choice]))
+        source = card("Sevinne's Reclamation", 'Sorcery', text)
     small = card('Small', 'Creature — Bear')
     small['cmc'] = 2
     large = card('Large', 'Creature — Bear')
@@ -626,9 +625,7 @@ def test_removing_a_copy_relationship_cannot_leave_an_unconditional_goad(missing
     abilities = []
     for ability in document.abilities:
         effects = [
-            effect
-            for effect in ability.effects
-            if not isinstance(effect, ev.ProvisionResult) or effect.provision.kind != missing
+            effect for effect in ability.effects if not isinstance(effect, ev.RuleResult) or effect.rule.kind != missing
         ]
         abilities.append(ability.model_copy(update={'effects': effects}))
     changed = ac.Extraction.model_validate(document.model_copy(update={'abilities': abilities}).model_dump())

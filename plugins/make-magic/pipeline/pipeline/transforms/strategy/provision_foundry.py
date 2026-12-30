@@ -150,15 +150,24 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         or subject.via is not None
     ):
         raise ValueError('The mana output must belong to this holder')
-    if rule.spell.controller != 'you' or rule.spell.zone != 'stack' or rule.spell.guards:
+    field = None
+    if rule.spell.controller != 'you':
+        field = 'controller'
+    elif rule.spell.zone != 'stack':
+        field = 'zone'
+    elif rule.spell.guards:
+        field = 'guards'
+    if field:
+        operand = 'replace.spell' if CANONICAL else 'provision.spell'
         raise RuleViolation(
             'The paid spell needs its caster and stack snapshot without unsupported guards',
             code='paid-spell-snapshot',
-            expected='provision.spell.controller=you, provision.spell.zone=stack, provision.spell.guards=[]',
+            expected=f'{operand}.controller=you, {operand}.zone=stack, {operand}.guards=[]',
             observed=(
-                f'provision.spell.controller={rule.spell.controller}, provision.spell.zone={rule.spell.zone}, '
-                f'provision.spell.guards count={len(rule.spell.guards)}'
+                f'{operand}.controller={rule.spell.controller}, {operand}.zone={rule.spell.zone}, '
+                f'{operand}.guards count={len(rule.spell.guards)}'
             ),
+            suffix=f'/replace/spell/{field}' if CANONICAL else '',
         )
     compile_fragment(rule.spell.fragment)
 

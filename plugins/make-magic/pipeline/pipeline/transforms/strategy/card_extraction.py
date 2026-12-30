@@ -240,6 +240,7 @@ def _operation_guidance() -> dict[str, str]:
     """Use the same examples and operand names as the issued schema."""
     if not CANONICAL:
         return {
+            'land_guidance': 'An additional land play uses actor you and subject.controller null.',
             'regulation_key': 'provision',
             'regulation_guidance': (
                 '- A cast or activation regulation belongs to the granting Ability as a\n'
@@ -276,10 +277,15 @@ def _operation_guidance() -> dict[str, str]:
         return f'{field.description} {examples}'
 
     from pipeline.transforms.strategy import ability_costs
+    from pipeline.transforms.strategy.provision_land import LandRule
 
+    land = LandRule.model_config.get('json_schema_extra')
+    assert isinstance(land, dict) and isinstance(land['examples'], list)
+    example = LandRule.model_validate(land['examples'][0])
     payment = ability_costs.SacrificeObject.model_fields['guards'].description
     assert payment
     return {
+        'land_guidance': f'An additional land play belongs on effects[].regulate. {example.model_dump_json()}',
         'regulation_key': 'regulate',
         'regulation_guidance': (
             f'- Use effects[].regulate on the granting Ability. {inspect.getdoc(ability_events.RegulateResult)} '
@@ -288,6 +294,10 @@ def _operation_guidance() -> dict[str, str]:
             'Use eligibility and timing for a proposed use. Duration governs the grant.'
         ),
         'action_guidance': (
+            '- Use effects[].change to set characteristics. '
+            f'{ability_events.ParticipantChangeResult.model_fields["change"].description}\n'
+            '- Use effects[].operation for shared rules. '
+            f'{ability_events.OperationResult.model_fields["operation"].description}\n'
             '- Use regulate.disposition for terms that change a price, a casting window, combat eligibility '
             'or an offer from exile. Bind a payment-dependent move to effects[].replace. '
             'Keep actual changes such as exile,'
@@ -420,15 +430,15 @@ def ability_prompt(data: dict[str, Any]) -> str:
     references = grounding(data)
     if CANONICAL:
         # The inventory also serves the historical reader. Only project the author-facing copies.
+        author_routes = {
+            'property:double-damage': 'replace.pending.multiply',
+            'property:triple-damage': 'replace.pending.multiply',
+            'provision.exchange-control': 'operation.exchange-control',
+        }
         for reference in references:
             for key in ('via', 'ports'):
                 if key in reference:
-                    reference[key] = [
-                        'replace.pending.multiply'
-                        if item in ('property:double-damage', 'property:triple-damage')
-                        else item
-                        for item in reference[key]
-                    ]
+                    reference[key] = [author_routes.get(item, item) for item in reference[key]]
     scope = json.dumps(references, ensure_ascii=False, separators=(',', ':'))
     tokens = ', '.join(sorted(definitions()))
     source = json.dumps(data, ensure_ascii=False)

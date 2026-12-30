@@ -12,6 +12,7 @@ from pydantic.json_schema import DEFAULT_REF_TEMPLATE, GenerateJsonSchema, JsonS
 
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import keyword_rules
+from pipeline.transforms.strategy.ability_costs import ActivationCost
 from pipeline.transforms.strategy.ability_costs import Cost as Cost
 from pipeline.transforms.strategy.ability_events import Color, Effect, Endpoint, Evidence
 from pipeline.transforms.strategy.ability_participants import (
@@ -477,10 +478,11 @@ class SpellAbility(Selecting[bool | None], _AbilityKind[Literal['spell']]):
 class ActivatedAbility(Selecting[bool], _AbilityKind[Literal['activated']]):
     """Keep the full price before the colon and every result of that activation together."""
 
-    cost: Cost
     if TYPE_CHECKING or not CANONICAL:
+        cost: Cost
         sacrifice_guards: Guards
     else:
+        cost: ActivationCost
 
         @property
         def sacrifice_guards(self) -> Guards:

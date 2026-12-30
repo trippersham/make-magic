@@ -128,6 +128,15 @@ class Regulation:
     verb: Literal['regulate'] = 'regulate'
 
     @property
+    def operation(self) -> Literal['cast', 'activate']:
+        return 'activate' if isinstance(self.rule, terms.ActivationLimit) else self.rule.operation
+
+    @property
+    def role(self) -> str:
+        """An intrinsic activation cap is its own restriction on the owning ability."""
+        return self.rule.kind if isinstance(self.rule, terms.ActivationLimit) else self.rule.disposition.kind
+
+    @property
     def origin_price(self) -> ActionId | None:
         """Only a static offer adds its own linked price to the proposed cast.
 

@@ -123,6 +123,8 @@ def _validate(schema: dict) -> dict:
     counts = {'objects': 0, 'fields': 0, 'definitions': len(definitions), 'examples': 0}
     forbidden = {'oneOf', 'allOf', 'discriminator', 'default', 'if', 'then', 'else', 'not', 'patternProperties'}
 
+    retired = {'provision', 'consequence', 'modifies', 'after', 'check', 'moves_library', 'sacrifice_guards'}
+
     def visit(node: dict, path: str) -> None:
         if invalid := node.keys() & forbidden:
             raise ValueError(f'{path} unsupported keywords {sorted(invalid)}')
@@ -139,6 +141,8 @@ def _validate(schema: dict) -> dict:
             examples.append((path, node))
         if node.get('type') == 'object' or 'properties' in node:
             fields = node['properties']
+            if CANONICAL and (obsolete := retired.intersection(fields)):
+                raise ValueError(f'{path} exposes retired author fields {sorted(obsolete)}')
             if CANONICAL and not node.get('description', '').strip():
                 raise ValueError(f'{path} lost its author guidance description')
             if node.get('additionalProperties') is not False or node.get('required') != list(fields):

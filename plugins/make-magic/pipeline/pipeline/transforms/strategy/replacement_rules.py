@@ -1337,6 +1337,20 @@ def bind_pending(
         checks.append(proof.possible)
         amount = proof.amount
     result = producer.printed_result
+    if isinstance(result, ev.InvestigateResult) and producer.investigate:
+        from pipeline.transforms.strategy.action_values import ActionValues
+        from pipeline.transforms.strategy.typed_guards import supply
+
+        # Clues share the Investigate count. An offered total cannot supply
+        # missing X or substitute the number of targets that actually moved.
+        use = occurrence.announcement
+        if not isinstance(use, ActionValues) or not use.owns(graph, producer):
+            return None, occurrence
+        key = f'{result.quantity.origin}.{result.quantity.property}'
+        count = supply(frozenset({key}), occurrence.context()).get(key)
+        if type(count) is not int:
+            return None, occurrence
+        amount = count
     if isinstance(result, ev.CountedResult) and ev.is_selected_value(result.quantity):
         if occurrence.participants is None:
             return None, occurrence

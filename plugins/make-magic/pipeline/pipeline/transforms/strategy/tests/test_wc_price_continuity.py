@@ -303,13 +303,10 @@ def check_linked_price() -> None:
     from pipeline.transforms.strategy.participant_assignments import Member
     from pipeline.transforms.strategy.tests.test_meld import catalog, instruction
     from pipeline.transforms.strategy.tests.test_trigger_links import record
+    from pipeline.transforms.strategy.tests.test_wc_default_roles import declaration
 
     first, second, face = catalog()
-    action = instruction()
-    action['participants'] = action.pop('targets')
-    del action['moves_library']
-    action['effects'] = [effect(item) for item in action['effects']]
-    graph = deck((first, packet(action)), (second, packet()))
+    graph = deck((first, declaration(instruction())), (second, packet()))
     (bound,) = graph.provisions
     left, right = graph.select(Selector(0, 'card-exiled'))
 

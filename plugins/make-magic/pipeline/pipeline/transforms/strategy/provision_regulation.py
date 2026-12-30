@@ -177,6 +177,10 @@ class ExiledCard(Closed):
     )
 
 
+# The same rooted JSON pointer locates immediate and linked exile diagnostics.
+BINDING_POINTER = '/regulate/disposition/binding' if CANONICAL else '/provision/consequence/binding'
+
+
 class AllowImmediate(Closed):
     """Offer one cast as this Ability resolves, without creating a spell-cast Event.
 

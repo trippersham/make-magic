@@ -58,25 +58,19 @@ type Regulation = (
     | Terms[Literal['assign-combat-damage'], provision_permissions.CombatAssignmentProhibition]
 )
 
-type OtherRules = (
-    provision_auras.Rule
-    | provision_characteristics.Rule
-    | provision_copies.SharedName
-    | provision_copies.CopyTargets
-    | provision_copies.ReturnOriginal
-    | provision_exchange.ExchangeControl
-    | provision_exile.Emblem
-    | provision_meld.Meld
-    | provision_values.Rule
-    | provision_windows.NextTurnSkip
-    | provision_x.Rule
+type Operation = (
+    provision_exchange.ExchangeControl | provision_exile.Emblem | provision_meld.Meld | provision_windows.NextTurnSkip
 )
 
 if TYPE_CHECKING or CANONICAL:
     type Rule = (
-        OtherRules
+        provision_auras.Rule
+        | Operation
+        | provision_values.Rule
+        | provision_x.Rule
+        | provision_characteristics.Rule
         | provision_windows.Rule
-        | provision_copies.EntryCopyValues
+        | provision_copies.Rule
         | provision_land.LandRule
         | provision_land.DisplayRule
         | provision_permissions.Rule

@@ -44,6 +44,11 @@ class ProvisionRegulation:
     def edge(self) -> Ability:
         return self.bound.edge
 
+    @property
+    def role(self) -> str:
+        """Identify the admitted term without evaluating its prerequisites."""
+        return self.bound.rule.kind
+
 
 @dataclass(frozen=True, slots=True)
 class LandRegulation:
@@ -150,12 +155,12 @@ def _candidates(graph: CompiledGraph, action: Proposal | None) -> Iterator[Route
         operation = _operation(item.rule)
         if not operation or (action and operation != action.kind):
             continue
-        if (
-            isinstance(action, Cast)
-            and isinstance(item.rule, (ExileCast, LinkedPaidExileOffer))
-            and action.origin not in (None, 'exile')
+        if isinstance(item.rule, (ExileCast, LinkedPaidExileOffer)) and isinstance(
+            action, (Cast, permissions.ProposedAction)
         ):
-            continue
+            origin = action.origin if isinstance(action, Cast) else action.source_zone
+            if origin not in (None, 'exile'):
+                continue
         if (
             isinstance(action, Activate)
             and isinstance(item.rule, prices.GenericPriceReduction)

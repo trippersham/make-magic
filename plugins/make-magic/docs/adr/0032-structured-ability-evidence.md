@@ -230,7 +230,7 @@ with the [combat controls](../../pipeline/pipeline/transforms/strategy/tests/tes
 ### One quantity has one supplier
 
 Keep a fixed amount on the producing relationship. When several results
-use an announced X, link them to the same announcement. For a derived
+use X, link them to the same cast or activation. For a derived
 amount, identify the exact supplying occurrence. Equal values from two
 actions cannot establish shared identity.
 
@@ -240,8 +240,15 @@ shared rule and the payment actually made. The action owns the choice.
 Keep the original choice available when the effective value changes.
 A repeated symbol can refer to the same choice. Neither a second use
 of the same ability nor a payment of the same amount supplies it.
-The existing `announcement.X` binding identifies a particular cast.
-Extending that binding to activations requires their own action identity.
+In the canonical author contract, bind each reference on the field
+that consumes it. Grim Hireling uses the chosen amount on the sacrifice
+component and the effective amount on the signed change. Disorder in the
+Court keeps the locked target bound separate from Investigate. The number
+of successful exiles cannot supply either value. An X multiplier on a
+spell-cast trigger modifies the triggering spell's effective value.
+The [quantity tests](../../pipeline/pipeline/transforms/strategy/tests/test_wc_quantity_binding.py)
+exercise zero, unavailable evidence, conflicting totals and other casts.
+Continue to read older declarations with their original contract.
 
 Declare a value with `ValueRef[Supplier, Property]`. Each consuming field
 restricts the pair in the generated schema. Keep the role and relationship
@@ -253,7 +260,8 @@ since the same number can have different consequences.
 |---|---|---|
 | That much damage, or that many cards after prevention | `{"from":"trigger","property":"amount"}` | The matched damage or prevention receipt. |
 | Mana spent to cast that spell | `{"from":"trigger","property":"mana-spent"}` | Payment on that cast by that caster. |
-| Announced X | `{"from":"announcement","property":"X"}` | The owning action's announcement. |
+| Chosen X | `{"from":"action","property":"chosen_x"}` | The same activation or cast, before modifiers. |
+| Effective X | `{"from":"action","property":"effective_x"}` | The same action and any applicable resolved modifier. |
 | One plus the number paid for | `{"from":"payment","property":"action","plus":1}` | The named payment on this action. |
 | Each creature in the selected group | `{"from":"group","property":"count"}` | Complete eligible membership at the requested snapshot. |
 | This creature's power | `{"from":{"from":"self","role":null,"via":null},"property":"power"}` | The holder and required characteristics. |
@@ -286,19 +294,20 @@ conclusion that depends on evaluating them.
 
 Use a participant reference when a later result selects the same object
 or player. Each player who shuffles and then draws must keep their own
-assignment. Use `after` when an earlier operation must succeed. A discard
+assignment. Use `requires[].succeeded` for an earlier success. A discard
 can depend on a draw without selecting the drawing player as the card
 to discard. A success dependency names one result in the same action,
 mode and payment scope. It accepts no owner or attachment transformation.
-Keep alternatives on the selection itself. In `after`, an omitted role
-and `role: action` both require the named operation to succeed. For example,
+Keep alternatives on the selection itself. A verified archive may use
+`after` with an omitted role or an explicit action role. Migrate either
+to the same named success on an offline copy. For example,
 a shuffle can require a search while the land entry selects its `found`
 object. Neither an unrelated action nor an unresolved selection can prove
 that the search occurred.
 
 Present both kinds of prerequisite through `CompiledGraph.requires(result)`.
-An Event requirement accepts a qualifying occurrence in its scope. An
-`after` requirement points to the exact supplier in this graph. A missing
+An Event requirement accepts a qualifying occurrence in its scope. A
+`succeeded` requirement points to the exact supplier in this graph. A missing
 supplier remains unresolved. Presenting a requirement never establishes
 success. Keep creator, participant identity and payment links distinct.
 
@@ -551,11 +560,28 @@ to cast it. Emitting a second spell-cast Event would let a downstream trigger
 fire on that permission alone. A cost reduction presents the same problem
 if represented as mana production.
 
-Use a [typed provision](../../pipeline/pipeline/transforms/strategy/provision_schema.py)
-in the owning ability's effects for these rules. Cite its own printed
-clause. Keep ordinary Events and payments on the same declaration. A rule
-may narrow an existing Event, describe a change to a selected object, or
-enable a proposed action. It supplies no occurrence on its own.
+The canonical author contract gives each rule one owner. Cite its printed
+clause. Keep ordinary Events, elections and payments on the same declaration.
+Reserve the historical `provision` and `consequence` envelopes for offline
+decoding. The [typed results](../../pipeline/pipeline/transforms/strategy/ability_events.py)
+expose the underlying rule to the compiler. Its identity comes from the
+issuing ability and the surviving route. A second copy of an identical
+grant on that route is an error. Preserve independent issuers, modes,
+costs, scopes and conditions.
+
+| Mechanical question | Canonical declaration |
+|---|---|
+| Which results depend on continued source presence? | Bind `source-presence` in the triggered ability's `requires`. Both boundaries apply to every dependent result. |
+| What changes on a selected or returned object? | Use `change` for typed changes on one participant. A successful return can supply a new enchant restriction. Losing the old restriction can be independent. |
+| What happens to the spell and its copy? | Bind `copy_targets` to the accepted copy. Bind `return_original` to the selected original. Success of the copy is a separate requirement only when printed. |
+| What does a shared operation supply? | Use `operation` for a reciprocal exchange, meld, emblem creation or a turn skip. The operation owns its participant links. No extra deck membership or standalone reverse requirement is implied. |
+
+See the [Aura](../../pipeline/pipeline/transforms/strategy/tests/test_wc_aura_links.py),
+[copy](../../pipeline/pipeline/transforms/strategy/tests/test_wc_copy_links.py)
+and [ownership](../../pipeline/pipeline/transforms/strategy/tests/test_wc_rule_ownership.py)
+controls. A comparison must challenge the same binding through the graph
+and compare the supplying evidence separately. A change to an authored
+field name alone cannot establish a new interaction or erase one.
 
 Use `regulate` for the terms that govern a proposed action or prohibit
 a proposed occurrence. Use `replace` for a change to a pending Event.
@@ -645,8 +671,8 @@ price is itself an offered Event, give it a result name and refer to that
 name from the consequence. Riddlesmith offers a draw. The discard depends
 on taking the offer even if a replacement changes the draw, under
 [CR 118.11 and 118.12](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.pdf#page=35).
-An `after` link instead requires the referenced operation to succeed.
-A `requires` predicate tests prior evidence in its own window. It cannot
+A named success in `requires` depends on the referenced operation.
+A prior Event predicate tests evidence in its own window. It cannot
 prove a particular price was accepted.
 
 A local choice must survive admission on the same route. Reject missing

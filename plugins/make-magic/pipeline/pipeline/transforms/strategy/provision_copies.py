@@ -6,6 +6,7 @@ copiable exceptions, current name relationships and optional target changes.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
@@ -191,18 +192,21 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     elif isinstance(rule, SharedName):
         if not isinstance(ability, ac.StaticAbility) or not _self(rule.relative_to):
             raise ValueError('Shared names require the active static holder')
+        if CANONICAL and not (ability.id and ability.source_clause):
+            raise ValueError('Shared names require the quoted definition of the granted ability')
         result = _result(ability, rule.result, index)
         if not isinstance(result, ev.ObjectResult) or not isinstance(result.subject, p.Object):
             subject = getattr(result, 'subject', None)
             shape = subject.model_dump_json() if isinstance(subject, p.Ref) else getattr(subject, 'kind', 'absent')
+            field = 'shared_name' if CANONICAL else 'provision'
             raise RuleViolation(
                 'Shared names must narrow an existing object result',
                 code='shared-name-object',
                 expected=(
-                    'provision.result names an earlier object Event result_id on this declaration. '
+                    f'{field}.result names an earlier object Event result_id on this declaration. '
                     'Its subject must be a direct selector with subject.kind=object.'
                 ),
-                observed=f'provision.result={rule.result}, event={getattr(result, "event", None)}, subject={shape}',
+                observed=f'{field}.result={rule.result}, event={getattr(result, "event", None)}, subject={shape}',
             )
     elif isinstance(rule, ReturnOriginal) or rule.targets == 'inherited':
         port = rule.original if isinstance(rule, ReturnOriginal) else rule.copied
@@ -233,12 +237,13 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         copied = _result(ability, rule.copied.origin, index)
         if not isinstance(copied, ev.SpellCopy) or not _self(copied.original):
             raise ValueError('Copy targets must copy this spell')
-        if rule.copied.role == 'copy':
-            # Naming the stack object alone does not establish success of its action.
+        if CANONICAL or rule.copied.role == 'copy':
+            # Neither role establishes that the copy actually succeeded.
             owner = ability.effects[index] if 0 <= index < len(ability.effects) else None
             if (
                 not isinstance(owner, ev.RuleResult)
                 or owner.rule != rule
+                or (CANONICAL and owner.mode != copied.mode)
                 or len(owner.after) != 1
                 or owner.after[0].origin != rule.copied.origin
                 or owner.after[0].role != 'action'
@@ -247,11 +252,14 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             ):
                 raise ValueError('Retargeting the copy requires its own copy action')
         targets = {
-            target.id: target
+            target.id
             for target in ability.targets
-            if isinstance(target, p.NamedParticipant) and target.targeting
+            if isinstance(target, p.NamedParticipant)
+            and target.targeting
+            and (not CANONICAL or target.mode in (None, copied.mode))
         }
-        if len(set(rule.targets)) != len(rule.targets) or any(name not in targets for name in rule.targets):
+        named = set(rule.targets)
+        if len(named) != len(rule.targets) or not named <= targets or (CANONICAL and named != targets):
             raise ValueError('Copy targets must reuse distinct original target declarations')
 
 
@@ -293,7 +301,51 @@ def _bound[T: Rule](bound: BoundProvision, graph: CompiledGraph, wanted: type[T]
     return cast(T, bound.rule)
 
 
-def _copy_grant(graph: CompiledGraph, bound: BoundProvision) -> Edge | None:
+def _same_route(owner: Edge, edge: Edge) -> bool:
+    """Local result names can repeat across declarations, granted holders and trigger routes."""
+    return (
+        edge.declaration is owner.declaration
+        and edge.source_id == owner.source_id
+        and edge.action_id == owner.action_id
+        and edge.route_index == owner.route_index
+        and edge.mode == owner.mode
+    )
+
+
+def qualify_links(edge: Edge, earlier: list[Edge], candidates: list[Edge]) -> None:
+    """A rejected qualifier cannot free its result. An attempted copy need not have succeeded."""
+    from pipeline.transforms.strategy import ability_events as ev
+
+    value = edge.printed_result
+    rule = value.rule if isinstance(value, ev.RuleResult) else None
+    if isinstance(rule, ReturnOriginal):
+        if not any(
+            _same_route(edge, source)
+            and isinstance(attempt := source.printed_result, ev.SpellCopy)
+            and attempt.result_id == rule.original.origin
+            for source in earlier
+        ):
+            raise ValueError('Returning the original needs the selected spell of an admitted copy attempt')
+    elif isinstance(rule, SharedName):
+        if not edge.granted_by or not any(
+            _same_route(edge, source)
+            and isinstance(result := source.printed_result, ev.ObjectResult)
+            and result.result_id == rule.result
+            for source in earlier
+        ):
+            raise ValueError('Shared names require the admitted object result on the same grant')
+    elif isinstance(value, ev.ObjectResult) and value.result_id and edge.declaration:
+        for term in edge.declaration.effects:
+            if not isinstance(term, ev.RuleResult) or not isinstance(term.rule, SharedName):
+                continue
+            if term.rule.result == value.result_id and not any(
+                edge.granted_by and _same_route(edge, candidate) and candidate.printed_result is term
+                for candidate in candidates
+            ):
+                raise ValueError('The named result requires its granted shared-name condition')
+
+
+def _copy_grant(edges: Sequence[Edge], bound: BoundProvision) -> Edge | None:
     """Bind the exact admitted exception. A quoted definition alone cannot grant an ability."""
     rule = bound.rule
     if not isinstance(rule, EntryCopyValues):
@@ -301,10 +353,8 @@ def _copy_grant(graph: CompiledGraph, bound: BoundProvision) -> Edge | None:
     grant = _result(bound.declaration, rule.grant, bound.result_index)
     matches = [
         edge
-        for edge in graph.abilities
-        if edge.source_id == bound.edge.source_id
-        and edge.declaration is bound.declaration
-        and edge.route_index == bound.edge.route_index
+        for edge in edges
+        if _same_route(bound.edge, edge)
         and edge.printed_result is grant
         and edge.output
         and edge.output.event == 'ability-granted'
@@ -353,7 +403,7 @@ def copy_values(
     result = _result(bound.declaration, rule.copied.origin, bound.result_index)
     if not isinstance(result, ev.CreatureCopy):
         raise ValueError('Entry values require a creature copy')
-    grant = _copy_grant(graph, bound)
+    grant = _copy_grant(graph.abilities, bound)
     possible: bool | None = True if identity else None
     if not accept:
         possible = conjunction((possible, rule.optional))
@@ -388,14 +438,18 @@ def namesake(
     from pipeline.transforms.strategy import ability_events as ev
 
     rule = _bound(bound, graph, SharedName)
-    _bound(copied.bound, graph, EntryCopyValues)
+    entry = _bound(copied.bound, graph, EntryCopyValues)
     if not any(edge is copied.copied for edge in graph.abilities):
         raise ValueError('Copy proof belongs to another graph')
     if copied.bound.position != bound.position or not copied.accepted or copied.possible is False or active is False:
         return False
-    grant = _copy_grant(graph, copied.bound)
+    grant = _copy_grant(graph.abilities, copied.bound)
     if grant is None:
         return None
+    if not _same_route(copied.bound.edge, copied.copied) or grant.after != (copied.copied.branch,):
+        raise ValueError('Copy proof does not supply the admitted grant')
+    if not copied.copied.printed_result or copied.copied.printed_result.result_id != entry.copied.origin:
+        raise ValueError('Expected the entry copy named by the grant')
     if grant.key != bound.edge.granted_by or copied.ability != bound.declaration.id:
         return False
     if not copied.identity or not candidate.identity or active is None or copied.possible is None:
@@ -404,17 +458,10 @@ def namesake(
         return False
     if not isinstance(rule, SharedName):
         raise ValueError('Wrong copy provision kind')
-    edges = [
-        edge
-        for edge in graph.abilities
-        if edge.position == bound.position
-        and edge.declaration == bound.declaration
-        and edge.printed_result
-        and edge.printed_result.result_id == rule.result
-    ]
-    if len(edges) != 1:
-        raise ValueError('Shared name result is not admitted on this holder')
     result = _result(bound.declaration, rule.result, bound.result_index)
+    edges = [edge for edge in graph.abilities if _same_route(bound.edge, edge) and edge.printed_result is result]
+    if len(edges) != 1:
+        return None
     if not isinstance(result, ev.ObjectResult):
         raise ValueError('Namesake requires an object result')
     if not isinstance(result.subject, p.Object):
@@ -766,12 +813,7 @@ def selected_copy(
     choice = None
     move = None
     for bound in graph.provisions:
-        if (
-            bound.declaration is not copied.declaration
-            or bound.position != copied.position
-            or bound.edge.source_id != copied.source_id
-            or bound.edge.route_index != copied.route_index
-        ):
+        if not _same_route(bound.edge, copied):
             continue
         # An ordinary sequence still names this attempt, even without a success receipt.
         if isinstance(bound.rule, ReturnOriginal) and bound.rule.original.origin == result.result_id:
@@ -780,6 +822,7 @@ def selected_copy(
         elif (
             isinstance(bound.rule, CopyTargets)
             and bound.rule.targets == 'inherited'
+            and bound.rule.copied.origin == result.result_id
             and bound.edge.after == (copied.branch,)
         ):
             choice = _bound(bound, graph, CopyTargets)
@@ -799,7 +842,7 @@ def selected_copy(
         old=old,
         new=new,
         actor=controller,
-        original_actor=original.controller,
+        original_actor=(selected or original).controller,
         known=(stack_member(copied, stack_identity),),
         division=division,
         new_division=new_division,
@@ -845,8 +888,8 @@ def retarget(
         raise ValueError('Use the selected spell to check inherited targets')
     if (
         not any(edge is copied for edge in graph.abilities)
-        or copied.position != bound.position
-        or copied.declaration != bound.declaration
+        or not _same_route(bound.edge, copied)
+        or (CANONICAL and bound.edge.after != (copied.branch,))
         or not copied.printed_result
         or copied.printed_result.result_id != rule.copied.origin
         or not copied.output
@@ -879,6 +922,23 @@ def retarget(
         verdict = conjunction((verdict, None))
     if new is None:
         verdict = conjunction((verdict, rule.optional))
+    elif CANONICAL and any(
+        before.identity == after.identity for name in old for before, after in zip(old[name], new[name], strict=False)
+    ):
+        # A partial proposal keeps the retained occurrences at their original selection window.
+        valid = check_retarget(
+            graph,
+            copied,
+            original_identity=original_identity,
+            stack_identity=copy_identity,
+            old=old,
+            new=new,
+            actor=actor,
+            original_actor=actor,
+            context=context,
+            original_context=context,
+        )
+        verdict = conjunction((verdict, valid))
     else:
         # Reuse the production participant evaluator. No selector is restated.
         selection = graph.participants(copied, new, actor=actor, context=context, stack_identity=copy_identity)
@@ -973,36 +1033,27 @@ def copy_supplies(value, scope, key):
     return [copied, original]
 
 
-def grant_origin(doc, definition, edges):
-    """Bind a quoted copied definition to one admitted grant on the same entrant."""
+def grant_origin(definition: Ability, edges: list[Edge]) -> Edge:
+    """Only a surviving copy exception can grant its quoted definition."""
     from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.ability_provisions import bound
 
     candidates = []
-    for ability in doc.abilities:
-        for index, value in enumerate(ability.effects):
-            if not isinstance(value, ev.RuleResult) or not isinstance(value.rule, EntryCopyValues):
-                continue
-            rule = cast(EntryCopyValues, value.rule)
-            validate(rule, ability, index, ())
-            grant = _result(ability, rule.grant, index)
-            if not isinstance(grant, ev.GrantResult):
-                raise ValueError('Copy exception requires a grant')
-            if grant.granted_ability != definition.id:
-                continue
-            if (
-                definition.line != ability.line
-                or not definition.source_clause
-                or '"' + definition.source_clause + '"' not in value.rule.clause
-            ):
-                raise ValueError('Copied definition must match the cited copiable exception')
-            candidates.extend(
-                edge
-                for edge in edges
-                if edge.declaration == ability
-                and edge.printed_result == grant
-                and edge.output
-                and edge.output.event == 'ability-granted'
-            )
+    for term in bound(tuple(edges)):
+        if not isinstance(term.rule, EntryCopyValues):
+            continue
+        edge = _copy_grant(edges, term)
+        if edge is None or not isinstance(grant := edge.printed_result, ev.GrantResult):
+            continue
+        if grant.granted_ability != definition.id:
+            continue
+        if (
+            definition.line != term.declaration.line
+            or not definition.source_clause
+            or '"' + definition.source_clause + '"' not in term.rule.clause
+        ):
+            raise ValueError('Copied definition must match the cited copiable exception')
+        candidates.append(edge)
     if len(candidates) != 1:
         raise ValueError('Copied static definition needs one admitted entry-copy grant')
     return candidates[0]

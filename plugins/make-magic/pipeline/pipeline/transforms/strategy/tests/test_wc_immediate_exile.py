@@ -23,7 +23,7 @@ def direct(monkeypatch):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
 
 
-def issuer():
+def search_action():
     text = (
         f'{BARGAIN}\nSearch your library for a card, exile it face down, then shuffle. {CLAUSE} '
         'Put the exiled card into your hand if it was not cast this way.'
@@ -68,7 +68,12 @@ def issuer():
         result_id='return',
     )
     action = dict(SPELL, line=2, moves_library=True, effects=[search, exile, shuffle, grant, hand])
-    return card('Study', 'Sorcery', text, mana_cost='{2}{U}'), packet(action, keywords=[KEYWORD])
+    return card('Study', 'Sorcery', text, mana_cost='{2}{U}'), action
+
+
+def issuer():
+    source, action = search_action()
+    return source, packet(action, keywords=[KEYWORD])
 
 
 def test_search_supplies_the_exact_exile_and_only_a_conditional_hand_move():

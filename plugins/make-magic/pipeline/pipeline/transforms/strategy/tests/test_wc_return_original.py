@@ -5,9 +5,17 @@ from dataclasses import replace
 import pytest
 
 from pipeline.transforms.strategy.graph_observation import Selector
-from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, SPELL, card, packet, ref
+from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, SPELL, card, ref
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
-from pipeline.transforms.strategy.tests.test_wc_reversal import CHANGE, ORIGINAL, TEXT, resolve, scenario, source
+from pipeline.transforms.strategy.tests.test_wc_default_roles import declaration
+from pipeline.transforms.strategy.tests.test_wc_reversal import (
+    CHANGE,
+    ORIGINAL,
+    TEXT,
+    resolve,
+    reversal_action,
+    scenario,
+)
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 BLOCKED = replace(ORIGINAL, facts={'copyable': False})
@@ -19,13 +27,13 @@ def direct(monkeypatch):
 
 
 def sequence():
-    raw = source().model_dump(by_alias=True)['abilities'][0]
+    raw = reversal_action()
     raw['effects'][2]['after'] = []
     return raw
 
 
 def test_return_follows_the_attempt_even_when_copying_is_prohibited():
-    case = scenario(document=packet(sequence()))
+    case = scenario(document=declaration(sequence()))
     normal = resolve(case)
     assert normal.copy and normal.targets == CHANGE
     assert normal.returned == 'selected' and normal.hand_owner == 'C'
@@ -83,7 +91,7 @@ def test_recheck_uses_the_actual_resolution_snapshot(snapshot, expected):
     ],
 )
 def test_independent_return_requires_the_same_legal_target(changes, expected):
-    case = scenario(document=packet(sequence()))
+    case = scenario(document=declaration(sequence()))
     changed = replace(BLOCKED, **changes)
     result = resolve(case, selected=ORIGINAL, original=changed, copy_identity=None)
     assert result.returned is result.hand_owner is result.card_in_hand is result.copy is None
@@ -95,7 +103,7 @@ def test_independent_return_requires_the_same_legal_target(changes, expected):
 
 
 def test_unproven_copy_identity_is_not_a_prohibition():
-    case = scenario(document=packet(sequence()))
+    case = scenario(document=declaration(sequence()))
     for changes in [
         {'copy_identity': None},
         {'copy_identity': 'selected'},
@@ -116,7 +124,7 @@ def test_ordinary_sequence_does_not_grant_a_choice():
     raw = sequence()
     effects = raw['effects']
     effects[1]['after'] = []
-    graph = deck((card('Redirect', 'Instant', TEXT), packet(raw)))
+    graph = deck((card('Redirect', 'Instant', TEXT), declaration(raw)))
     assert graph.gaps
     assert [bound.rule.kind for bound in graph.provisions] == ['return-original']
 
@@ -125,7 +133,7 @@ def test_return_requires_an_earlier_attempt():
     raw = sequence()
     effects = raw['effects']
     effects.insert(0, effects.pop())
-    graph = deck((card('Redirect', 'Instant', TEXT), packet(raw)))
+    graph = deck((card('Redirect', 'Instant', TEXT), declaration(raw)))
     assert graph.gaps
     assert [bound.rule.kind for bound in graph.provisions] == ['copy-targets']
 
@@ -135,8 +143,8 @@ def test_return_cannot_borrow_a_sibling_attempt():
     effects = raw['effects']
     effects.insert(1, dict(effects[0], result_id='sibling'))
     graph = deck(
-        (card('Redirect', 'Instant', TEXT), packet(raw)),
-        (card('Other', 'Instant', 'Draw a card.'), packet(dict(SPELL, effects=[DRAW]))),
+        (card('Redirect', 'Instant', TEXT), declaration(raw)),
+        (card('Other', 'Instant', 'Draw a card.'), declaration(dict(SPELL, effects=[DRAW]))),
     )
     assert not graph.gaps, graph.gaps
     first, second = graph.select(Selector(0, 'spell-copied'))
@@ -145,5 +153,5 @@ def test_return_cannot_borrow_a_sibling_attempt():
     assert result.copy and result.targets_valid is False and result.returned is None
     assert resolve((graph, first, spell), old={}, new=None, division=None).returned == 'selected'
     effects[-1]['after'] = [ref('sibling', 'action')]
-    graph = deck((card('Redirect', 'Instant', TEXT), packet(raw)))
+    graph = deck((card('Redirect', 'Instant', TEXT), declaration(raw)))
     assert graph.gaps and not any(bound.rule.kind == 'return-original' for bound in graph.provisions)

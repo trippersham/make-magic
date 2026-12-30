@@ -34,7 +34,7 @@ class Meld(p.Closed):
         Choose exactly one partner without targeting it, on the battlefield with
         snapshot resolution and controller you. Use the printed type and exact
         name in the fragment. Reference both named exile actions with role action.
-        The provision supplies both dependencies. Omit a separate success test.
+        The meld operation supplies both dependencies. Omit a separate success test.
         The catalog supplies the result. A reminder creates no action.
         """
 

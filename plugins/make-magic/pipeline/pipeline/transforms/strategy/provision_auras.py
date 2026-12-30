@@ -7,19 +7,21 @@ attachment or sacrifice, and their queries do not simulate a game.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, sorcery_timing
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from pipeline.transforms.strategy.ability_compiler import Receipt
-    from pipeline.transforms.strategy.ability_contract import Ability, Extraction
+    from pipeline.transforms.strategy.ability_contract import Ability, Extraction, Step, Trigger
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.ability_resolution import Supply
+    from pipeline.transforms.strategy.event_evidence import Ability as Edge
 
 
 class AuraSourceRecheck(p.Closed):
@@ -86,6 +88,16 @@ def _self(ref: p.Ref) -> bool:
     return ref.origin == 'self' and ref.role in (None, 'subject', 'source') and ref.via is None
 
 
+def source_entry(triggers: Sequence[Trigger | Step]) -> bool:
+    """Every alternative must observe the same source entering the battlefield."""
+    from pipeline.transforms.strategy.ability_contract import Trigger
+
+    return bool(triggers) and all(
+        isinstance(t, Trigger) and t.match.subject == 'self' and t.match.event.endswith('enters-battlefield')
+        for t in triggers
+    )
+
+
 def _result(ability: Ability, name: str):
     """Require exactly one executable named result in the owning declaration."""
     found = [e for e in ability.effects if e.result_id == name]
@@ -111,10 +123,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             raise ValueError('Source recheck belongs to a source-triggered ability')
         if rule.boundaries != ['trigger', 'resolution']:
             raise ValueError('Intervening source condition must check both boundaries')
-        if not all(
-            isinstance(t, ac.Trigger) and t.match.subject == 'self' and t.match.event.endswith('enters-battlefield')
-            for t in ability.triggers
-        ):
+        if not source_entry(ability.triggers):
             raise ValueError('Source recheck needs the source entry trigger')
     elif isinstance(rule, AuraLinkedEnchant):
         if not isinstance(ability, ac.TriggeredAbility) or not ability.id or not _self(rule.source):
@@ -131,6 +140,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             and _self(e.source)
             and isinstance(e.recipient, p.Ref)
             and e.recipient.origin == returned.result_id
+            and (not CANONICAL or (e.recipient.role in (None, 'subject') and e.recipient.via is None))
             for e in ability.effects
         ):
             raise ValueError('Linked enchant requires attachment to that same returned creature')
@@ -174,6 +184,34 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             or not _self(sacrifice.subject)
         ):
             raise ValueError('Cleanup must sacrifice the permanent this spell became')
+
+
+def missing_supplier(edge: Edge, earlier: Sequence[Edge]) -> str | None:
+    """A named grant, return or sacrifice can fail qualification independently of its modifier."""
+    from pipeline.transforms.strategy.ability_events import RuleResult
+
+    if not isinstance(result := edge.printed_result, RuleResult):
+        return None
+    rule = result.rule
+    if isinstance(rule, AuraLinkedEnchant):
+        names = (rule.grant.origin, rule.returned.origin)
+    elif isinstance(rule, AuraSubtypeSetting):
+        names = (rule.grant.origin,)
+    elif isinstance(rule, AuraOffTimingCleanup):
+        names = (rule.sacrifice.origin,)
+    else:
+        return None
+    admitted = {
+        e.printed_result.result_id
+        for e in earlier
+        if e.declaration is edge.declaration
+        and e.source_id == edge.source_id
+        and e.action_id == edge.action_id
+        and e.route_index == edge.route_index
+        and e.output
+        and e.printed_result
+    }
+    return next((name for name in names if name not in admitted), None)
 
 
 @dataclass(frozen=True)
@@ -365,14 +403,33 @@ def entry_link(ability: Ability, lines: tuple[str, ...]) -> AuraLinkedEnchant | 
         return None
     if len(links) != 1:
         raise ValueError('An Aura entry needs one linked enchant restriction')
-    rechecks = [
-        (n, rule)
-        for n, e in enumerate(ability.effects)
-        if isinstance(rule := getattr(e, 'rule', None), AuraSourceRecheck)
-    ]
-    if len(rechecks) != 1:
-        raise ValueError('An Aura entry needs its whole-action source recheck')
-    for n, rule in [*links, *rechecks]:
+    if CANONICAL:
+        from pipeline.transforms.strategy import ability_events as ev
+        from pipeline.transforms.strategy.ability_contract import TriggeredAbility
+
+        # This link requires battlefield presence. Other source predicates can allow more zones.
+        presence = [r for r in ability.requires if isinstance(r, ev.SourcePresence)]
+        zones = get_args(ev.PresenceFacts.model_fields['source_zone'].annotation)
+        if (
+            not isinstance(ability, TriggeredAbility)
+            or not source_entry(ability.triggers)
+            or len(presence) != 1
+            or not zones
+            or presence[0].matches(None) is not None
+            or any(presence[0].matches(zone) is not (zone == 'battlefield') for zone in zones)
+        ):
+            raise ValueError('A linked enchant requires battlefield presence on its source entry trigger')
+        relations = links
+    else:
+        rechecks = [
+            (n, rule)
+            for n, e in enumerate(ability.effects)
+            if isinstance(rule := getattr(e, 'rule', None), AuraSourceRecheck)
+        ]
+        if len(rechecks) != 1:
+            raise ValueError('An Aura entry needs its whole-action source recheck')
+        relations = [*links, *rechecks]
+    for n, rule in relations:
         validate(rule, ability, n, lines)
         source = ability.source_clause or lines[(ability.effects[n].line or ability.line) - 1]
         if rule.clause not in source:

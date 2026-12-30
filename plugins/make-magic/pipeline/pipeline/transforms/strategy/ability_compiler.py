@@ -74,6 +74,7 @@ from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instruction_recovery import review
 from pipeline.transforms.strategy.instructions import Action, Effect, derive_events
+from pipeline.transforms.strategy.provision_regulation import BINDING_POINTER
 from pipeline.transforms.strategy.result_table import mode_line, roll_ranges
 from pipeline.transforms.strategy.source_citations import cites_only
 from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
@@ -1330,6 +1331,8 @@ class Routes(ABC):
                 ):
                     raise ValueError('Invalid selection count or mode')
                 for bound in count_references(slot):
+                    if CANONICAL and is_targeting(slot) and (bound.origin, bound.property) == ('action', 'effective_x'):
+                        raise ValueError('A target count locks chosen_x before resolution')
                     if bound.origin == 'result':
                         prior = scope.names.get(bound.property)
                         if not prior or any(
@@ -1973,7 +1976,7 @@ class Routes(ABC):
                         self.gap(
                             n,
                             'Missing or ambiguous linked exile supplier',
-                            pointer=self.effect_pointer(index, i) + '/provision/consequence/binding/library',
+                            pointer=self.effect_pointer(index, i) + BINDING_POINTER + '/library',
                             code='linked-exile-source',
                             expected='Name one library exile on a different ability of this source.',
                             observed=f'{ref.ability}.{ref.result}',

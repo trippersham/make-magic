@@ -66,7 +66,7 @@ def payment_quantity(
         operation = price.events[index - 1]
         if operation.event != port.event:
             raise ValueError('Payment projection differs from its declared Event')
-        if quantity := getattr(operation, 'quantity', None):
+        if isinstance(quantity := getattr(operation, 'quantity', None), int):
             return quantity
     # Native instructions lack the ordered declaration. Retain only the
     # supplied count for the specific role, never the selected tap on {T}.

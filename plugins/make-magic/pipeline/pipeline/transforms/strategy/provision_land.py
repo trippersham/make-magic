@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar, Literal
 
-from pydantic import Field, PositiveInt
+from pydantic import ConfigDict, Field, PositiveInt
 
 from pipeline.transforms.strategy.ability_participants import Closed, Text
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
@@ -36,6 +36,20 @@ class LandOrigin(Closed):
 class LandRule(Closed):
     """Change one term of a proposed land play on the acting player's own turn."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'operation': 'play-land',
+                    'clause': 'You may play an additional land on each of your turns.',
+                    'actor': 'you',
+                    'fragment': 't:land',
+                    'duration': 'while-source-applies',
+                    'disposition': {'kind': 'additional-plays', 'count': 1},
+                }
+            ]
+        }
+    )
     kind: ClassVar[Literal['regulate']] = 'regulate'
     operation: Literal['play-land']
     clause: Text = Field(description='Cite the complete granting clause on its own line or embedded ability.')
@@ -66,7 +80,6 @@ class DisplayRule(Closed):
 def validate(rule: LandRule | DisplayRule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     """Verify the owner and citation without interpreting the words of the grant."""
     from pipeline.transforms.strategy.ability_contract import StaticAbility
-    from pipeline.transforms.strategy.ability_events import RuleResult
     from pipeline.transforms.strategy.corpus_rules import _printed
 
     result = ability.effects[index]
@@ -78,13 +91,6 @@ def validate(rule: LandRule | DisplayRule, ability: Ability, index: int, lines: 
         or (isinstance(ability, StaticAbility) and (line != ability.line or ability.modifies))
     ):
         raise ValueError('Cite the complete land rule on its owning ability')
-    for other in ability.effects[:index]:
-        if (
-            isinstance(other, RuleResult)
-            and other.rule == rule
-            and (other.line or ability.line, other.mode, other.payment) == (line, result.mode, result.payment)
-        ):
-            raise ValueError('Duplicate rule on the same ability, clause and route')
     if isinstance(rule, DisplayRule):
         if ability.kind != 'static':
             raise ValueError('A continuous library display needs a static ability')

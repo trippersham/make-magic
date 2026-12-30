@@ -111,6 +111,7 @@ def check_exchange() -> None:
     """Role Reversal needs two distinct targets and one reciprocal exchange at resolution."""
     pair = slots(SHARED_PERMANENT_TYPE, 't:permanent')
     result = effect(trade.exchange(trade.PAIR))
+    result['operation'] = result.pop('provision')
     doc = ac.Extraction.model_validate_json(json.dumps(dict(EMPTY, abilities=[spell(pair, result)])))
     source = card('Role Reversal', 'Sorcery', trade.PAIR)
     # The single-target projection must defer the exclusion to the joint assignment.
