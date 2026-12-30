@@ -13,6 +13,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.provision_exile import CastOffer
 from pipeline.transforms.strategy.result_references import ResultName
 
@@ -103,7 +104,11 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             expected=(
                 'provision.mana.from names one earlier mana-produced result_id in this activation, '
                 'provision.mana.role=null or subject, provision.mana.via=null. '
-                'after[0].from names the same result with after[0].role=action.'
+                + (
+                    'requires must name the same successful result in succeeded.'
+                    if CANONICAL
+                    else 'after[0].from names the same result with after[0].role=action.'
+                )
             ),
             observed=f'provision.mana={rule.mana.model_dump_json()}',
         )

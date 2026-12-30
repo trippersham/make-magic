@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.action_values import ActionValues
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
@@ -52,30 +53,19 @@ def qualify(edges: list[Ability], base_mana: str | None) -> list[Ability]:
 
 def matches_cast(occurrence: Observation, proposal: Observation) -> bool:
     """The same component can recur on different casts. Compare all supplied identities."""
-    from pipeline.transforms.strategy.event_evidence import CastPaymentTotal
+    return same_cast(occurrence.facts.get('object'), occurrence, (proposal,))
 
-    receipt = proposal.cast_payment
-    if receipt is not None:
-        if not isinstance(receipt, CastPaymentTotal):
-            return False
-        total = occurrence.cast_payment
-        if total and total.mana_spent is not None and receipt.mana_spent not in (None, total.mana_spent):
-            return False
-        for evidence in (occurrence, proposal):
-            if not receipt.matches(
-                spell=occurrence.facts.get('object'),
-                cast_id=evidence.facts.get('cast_id'),
-                caster=evidence.facts.get('caster'),
-            ):
-                return False
-    for field in ('cast_id', 'caster'):
-        expected = occurrence.facts.get(field)
-        actual = proposal.facts.get(field)
-        if any(not isinstance(v, str) or not v.strip() for v in (expected, actual) if v is not None):
-            return False
-        if actual is not None and expected is not None and actual != expected:
-            return False
-    return proposal.facts.get('controller') in (None, proposal.facts.get('actor'))
+
+def same_cast(
+    spell: str | None,
+    occurrence: Observation | None,
+    proposals: Sequence[Observation],
+    choices: Sequence[ActionValues] = (),
+) -> bool:
+    """An unnamed possibility is compatible unless the supplied facts disagree."""
+    from pipeline.transforms.strategy.payment_evidence import cast_identity
+
+    return cast_identity(spell, occurrence, proposals, choices) is not None
 
 
 def paid(

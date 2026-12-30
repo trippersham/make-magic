@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.casting_costs import SelectedCost, mana_symbols
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.tribes import _CREATURE_TYPES_BY_LOWER
 
 if TYPE_CHECKING:
@@ -131,7 +132,7 @@ def _price(term: str, suffix: str) -> dict:
         if m := re.fullmatch(r'—(\S+), Pay ([1-9][0-9]*) life\.', suffix):
             return {**_mana(m[1]), 'life': int(m[2])}
         if suffix == '—Sacrifice a creature.':
-            return {'sacrifice': 't:creature'}
+            return {'sacrifice': 't:creature', 'sacrifice_count': 1} if CANONICAL else {'sacrifice': 't:creature'}
         if (m := re.fullmatch(r'—Sacrifice (\w+) creatures\.', suffix)) and (n := _COUNTS.get(m[1], 0)) >= 2:
             return {'sacrifice': 't:creature', 'sacrifice_count': n}
     if (
@@ -139,7 +140,7 @@ def _price(term: str, suffix: str) -> dict:
         and (m := re.fullmatch(r'—Exile a (\w+) card from your hand\.', suffix))
         and (color := _COLORS.get(m[1]))
     ):
-        return {'exile_from_hand': f'c:{color}'}
+        return {'exile_from_hand': f'c:{color}', 'exile_count': 1} if CANONICAL else {'exile_from_hand': f'c:{color}'}
     if term == 'Replicate' and (m := re.fullmatch(r'—Tap an untapped ([A-Za-z]+) you control\.', suffix)):
         subtype = m[1].lower()
         if subtype in _CREATURE_TYPES_BY_LOWER:
@@ -344,7 +345,7 @@ def _priced(term: str, price: dict, line: int) -> dict | list[dict]:
         return _cast(
             line,
             "Return a tapped creature you control to its owner's hand and pay the web-slinging price.",
-            {**price, 'return_permanent': 't:creature'},
+            {**price, 'return_permanent': 't:creature', **({'return_count': 1} if CANONICAL else {})},
         )
     if term == 'Miracle':  # CR 702.94
         return [

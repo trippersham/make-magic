@@ -63,13 +63,15 @@ from pipeline.transforms.strategy.card_rules import (
     Endpoint,
     Extraction,
     PaymentBindings,
-    payment_bindings,
+    VerifiedPrice,
+    verify_payment,
 )
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, IncompleteToken, RuleViolation, describe
 from pipeline.transforms.strategy.contingent_payments import choice_source, verify_link, verify_price
 from pipeline.transforms.strategy.corpus_rules import _printed, check_trigger_action, printed_keyword_items
 from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instruction_recovery import review
 from pipeline.transforms.strategy.instructions import Action, Effect, derive_events
 from pipeline.transforms.strategy.result_table import mode_line, roll_ranges
@@ -284,14 +286,18 @@ def _reason(error: ValueError) -> str:
     return str(error)
 
 
-def _cost(row: ac.Payment | ac.ActivatedAbility) -> dict[str, Any]:
-    cost = row.cost.as_cost()
+def _project_price(cost: Cost) -> Cost:
     # The shared cost verifier represents one selected object with the
     # selector alone. Keep the explicit count in the typed declaration.
     if cost.sacrifice_count == 1:
         cost = cost.model_copy(update={'sacrifice_count': None})
     if cost.exile_count == 1:
         cost = cost.model_copy(update={'exile_count': None})
+    return cost
+
+
+def _cost(row: ac.Payment | ac.ActivatedAbility) -> dict[str, Any]:
+    cost = _project_price(row.cost.as_cost())
     guards = []
     for raw in row.sacrifice_guards:
         guard = raw.as_guard()
@@ -338,6 +344,17 @@ def _instruction_cost(fields: dict[str, Any], bindings: PaymentBindings | None =
     """Both projections carry token status and guard predicates beside the price."""
     cost: Cost = fields['cost']
     guards = fields['sacrifice_guards']
+    price: ac.Cost = fields['declared_price']
+    if (
+        CANONICAL
+        and bindings
+        and not bindings.variable_sacrifice
+        and cost.sacrifice is not None
+        and cost.sacrifice_count is None
+    ):
+        # The existing price proof admitted a singular selector. A missing
+        # wire count alone cannot supply a quantity, particularly for X.
+        price = price.bind_single_sacrifice()
     if bindings and bindings.discard_fragment:
         # The printed singular and the matching declaration establish one,
         # even when the author supplied only the boolean component flag.
@@ -356,14 +373,27 @@ def _instruction_cost(fields: dict[str, Any], bindings: PaymentBindings | None =
                     guard = guard.renamed({name: 'self'}, replacement='(event.object == event.source)')
             if guard.condition or guard.fragment or guard.any_of:
                 normalized.append(guard)
-        guards = normalized
         other = Guard(condition='event.object != event.source')
-        if other not in guards:
-            guards.append(other)
-        if cost.sacrifice_count == 2:
-            guards.append(Guard(slot='second', condition='event.second != event.source'))
+        if CANONICAL:
+            # The selector already constrains both members. Keep one copy
+            # of each proven exclusion, regardless of its author spelling.
+            exclusions = [other]
+            if cost.sacrifice_count == 2:
+                exclusions.append(Guard(slot='second', condition='event.second != event.source'))
+            guards = []
+            for guard in normalized:
+                candidate = guard.model_copy(update={'fragment': ''}) if guard.fragment == cost.sacrifice else guard
+                if not any(candidate.same_constraints(required) for required in exclusions):
+                    guards.append(guard)
+            guards.extend(exclusions)
+        else:
+            guards = normalized
+            if other not in guards:
+                guards.append(other)
+            if cost.sacrifice_count == 2:
+                guards.append(Guard(slot='second', condition='event.second != event.source'))
     return {
-        'declared_price': fields['declared_price'],
+        'declared_price': price,
         'cost': cost.model_copy(update={'sacrifice_token': None}),
         'sacrifice_token': cost.sacrifice_token,
         'sacrifice_guards': guards,
@@ -863,6 +893,13 @@ class Routes(ABC):
         owner, local = self.owners.get((index, ordinal), (index, ordinal))
         return f'/abilities/{owner}/effects/{local}'
 
+    def _success_path(self, index: int, ordinal: int) -> str:
+        # Normalization may fold an earlier participant test into a guard.
+        # Always locate the success test in the original submission.
+        owner, local = self.owners.get((index, ordinal), (index, ordinal))
+        effect = self.declarations[owner].effects[local]
+        return effect.requirement_path('after') if CANONICAL else '/after/0/from'
+
     def _route_pointer(self, index: int, a: ac.Ability, error: ValueError) -> str:
         """Attribute a failed shared price without moving an unrelated route failure."""
         owner = self.price_owners.get(index)
@@ -872,7 +909,10 @@ class Routes(ABC):
             try:
                 fields = self._additional(a.line, a.additional)
                 CastingCost(kind='additional', line=a.additional.line, cost=fields['cost']).validate_source(
-                    self.lines, self.casts
+                    self.lines,
+                    self.casts,
+                    sacrifice_guards=tuple(fields['sacrifice_guards']),
+                    conditions=tuple(a.conditions),
                 )
             except ValueError as price_error:
                 if _reason(price_error) == _reason(error):
@@ -941,17 +981,23 @@ class Routes(ABC):
         """Retain the declaration as evidence even when binding an equivalent participant spelling."""
         return a
 
-    def check_price(self, a: ac.Ability, paid: ac.Payment, cost: Cost) -> None:
+    def check_price(
+        self, a: ac.Ability, paid: ac.Payment, cost: Cost, guards: tuple[Guard, ...]
+    ) -> VerifiedPrice | None:
         from pipeline.transforms.strategy.provision_prices import owns_alternative_payment
 
         if owns_alternative_payment(a, paid):
             return
-        verify_price(a, paid, cost, self.lines[a.line - 1], self.name)
+        return verify_price(a, paid, cost, self.lines[a.line - 1], self.name, guards)
 
     def _additional(self, line: int, payment: ac.Payment) -> dict[str, Any]:
         if self.casts.get(line) != payment.line:
             raise ValueError('Additional payment outside this cast')
-        return _instruction_cost(_cost(payment))
+        fields = _cost(payment)
+        # Keep token status beside the full cost until the selected sacrifice is corroborated.
+        if CANONICAL and fields['cost'].sacrifice is not None:
+            return fields
+        return _instruction_cost(fields)
 
     def base(
         self, a: ac.Ability, entry: ac.Trigger | ac.Step | None, modes: dict[str, ac.Mode]
@@ -1005,7 +1051,7 @@ class Routes(ABC):
                 if colon:
                     from pipeline.transforms.strategy.provision_values import price_citations
 
-                    bindings = payment_bindings(
+                    proof = verify_payment(
                         price,
                         # Verify the declared count before projection folds
                         # a singleton into the implicit one-object port.
@@ -1014,16 +1060,26 @@ class Routes(ABC):
                         conditions=price_citations(a, price),
                         sacrifice_guards=tuple(fields['sacrifice_guards']),
                     )
+                    if proof:
+                        bindings = proof.bindings
+                        fields['cost'] = _project_price(proof.cost)
                 if bindings is None:
                     raise RuleViolation(
                         'Activation price does not match its source',
                         code='activation-price',
+                        suffix='/cost' if CANONICAL else '',
                         expected=(
-                            'Match cost and sacrifice_guards to every payment before the colon '
+                            'Match the complete cost, including events and any subject.guards, to the price '
+                            'before the colon in source_clause or the cited activation line.'
+                            if CANONICAL
+                            else 'Match cost and sacrifice_guards to every payment before the colon '
                             'in source_clause or the cited activation line.'
                         ),
                         observed=(
                             f'printed price={price if colon else None!r}, '
+                            f'cost={a.cost.model_dump(mode="json", by_alias=True)!r}, conditions={a.conditions!r}'
+                            if CANONICAL
+                            else f'printed price={price if colon else None!r}, '
                             f'cost={a.cost.as_cost().model_dump(exclude_defaults=True)!r}, '
                             f'sacrifice_guards={[g.model_dump(by_alias=True) for g in a.sacrifice_guards]!r}, '
                             f'conditions={a.conditions!r}'
@@ -1095,14 +1151,24 @@ class Routes(ABC):
     ) -> dict[str, list[Supply]]:
         modes = _modes(a, self.lines)
         base, bindings = self.base(a, entry, modes)
-        if isinstance(a, ac.SpellAbility) and a.additional and a.additional.optional:
+        if isinstance(a, ac.SpellAbility) and a.additional and (CANONICAL or a.additional.optional):
             try:
-                CastingCost(kind='optional', line=a.additional.line, cost=base['cost']).validate_source(
-                    self.lines, self.casts
-                )
-                if not any(e.payment == a.additional.id for _, e in values):
+                cast = CastingCost(kind=base['casting'], line=a.additional.line, cost=base['cost'])
+                guards = tuple(base['sacrifice_guards'])
+                conditions = tuple(a.conditions)
+                proof = cast.validate_source(self.lines, self.casts, sacrifice_guards=guards, conditions=conditions)
+                if proof is not None:
+                    # Only this route can reuse the fixed price, and only if projection
+                    # preserves every input to the source check.
+                    base['_verified_cast'] = (cast, self.lines[cast.line - 1], guards, conditions)
+                    base['cost'] = proof.cost
+                    base.update(_instruction_cost(base, proof.bindings))
+                    bindings = proof.restrictions
+                if a.additional.optional and not any(e.payment == a.additional.id for _, e in values):
                     raise ValueError('No result cites the optional cost')
             except ValueError as error:
+                if not a.additional.optional:
+                    raise
                 self.gap(
                     a.additional.line,
                     _reason(error),
@@ -1112,6 +1178,7 @@ class Routes(ABC):
                 )
                 # The shared verifier retains the unpriced evidence behind
                 # the disputed header, withholding the disputed choice.
+                bindings = None
                 values = [(i, e) for i, e in values if not e.payment]
                 for key in ('cost', 'casting', 'sacrifice_token', 'sacrifice_guards', 'declared_price'):
                     base.pop(key, None)
@@ -1130,6 +1197,7 @@ class Routes(ABC):
             if base.get('cost') or base.get('casting'):
                 raise ValueError('Cannot bind a second price to this action')
             base.update(paid)
+            bindings = base.pop('price_bindings', None)
         price = base.pop('declared_price', None)
         rolls = roll_ranges(self.lines, a.line)
         face = self.lines[a.line - 1].rpartition(' | ')[0]
@@ -1287,7 +1355,7 @@ class Routes(ABC):
                     scope,
                     n,
                     lambda line, error, target=target_index: self.gap(
-                        line, str(error), pointer=f'/abilities/{index}/targets/{target}', error=error
+                        line, str(error), pointer=f'/abilities/{index}/{ac.participant_key()}/{target}', error=error
                     ),
                 )
                 for supply in target_alternatives(slot, selected):
@@ -1403,9 +1471,9 @@ class Routes(ABC):
                         raise _CrossScope(
                             'Ordered prerequisite crosses action or payment scopes',
                             code='after-scope',
-                            suffix='/after/0/from',
-                            expected='Each after reference needs an earlier result in this action and payment scope.',
-                            observed=f'after={[ref.origin for ref in value.after]!r}, payment={value.payment!r}',
+                            suffix=self._success_path(index, ordinal),
+                            expected='Require the success of an earlier result in this action and payment scope.',
+                            observed=f'result={value.after[0].origin!r}, payment={value.payment!r}',
                         )
                     if not self._same_payment(prior, value):
                         raise ValueError('Ordered prerequisite needs its original payment')
@@ -1587,6 +1655,11 @@ class Routes(ABC):
                 # the first surviving result belongs to another paragraph.
                 key = next(iter(receipts))
                 receipts[key] = receipts[key].model_copy(update={'price': price})
+            if CANONICAL and base['moves_library'] is None:
+                from pipeline.transforms.strategy.movement_evidence import bound_library_move
+
+                if any(e.output and bound_library_move(e.output) for e in effects):
+                    base['moves_library'] = True
             self.commit(base, effects, receipts, bindings)
             self.evidence.update(receipts)
             self.number += 1
@@ -1625,7 +1698,7 @@ class Routes(ABC):
                     or row.targets
                     or row.requires
                     or row.source_clause
-                    or row.moves_library != a.moves_library
+                    or (not CANONICAL and row.moves_library != a.moves_library)
                     for _, row in group
                 )
             ):
@@ -1635,8 +1708,13 @@ class Routes(ABC):
                         'No unique compatible payment for the spell paragraphs',
                         pointer=f'/abilities/{owner}',
                         code='shared-price',
-                        expected='One shared mandatory cost. Paragraphs must agree on moves_library and have no '
-                        'independent choices, payments, targets, requires or source_clause.',
+                        expected=(
+                            'One shared mandatory cost. Paragraphs must have no independent choices, payments, '
+                            'participants, requires or source_clause.'
+                            if CANONICAL
+                            else 'One shared mandatory cost. Paragraphs must agree on moves_library and have no '
+                            'independent choices, payments, targets, requires or source_clause.'
+                        ),
                         observed=f'Lines {[r.line for _, r in group]}, prices {[(p.id, p.optional) for p in prices]}',
                     )
                 continue
@@ -1973,8 +2051,12 @@ class Routes(ABC):
                                 observed=f'Payment ids and lines: {[(p.id, p.line) for p in a.payments]!r}',
                             )
                         fields = _cost(options[0])
-                        self.check_price(a, options[0], fields['cost'])
-                        payment = _instruction_cost(fields)
+                        proof = self.check_price(a, options[0], fields['cost'], tuple(fields['sacrifice_guards']))
+                        if proof:
+                            fields['cost'] = proof.cost
+                        payment = _instruction_cost(fields, proof.bindings if proof else None)
+                        if CANONICAL and proof:
+                            payment['price_bindings'] = proof.restrictions
                     except ValueError as error:
                         # Distinct prices can fail the same check. If the
                         # named price is absent, cite the references to it.
@@ -2087,6 +2169,7 @@ class _Compiler(Routes):
             # The owner also identifies derived payment branches in compile().
             key = next(iter(receipts))
             receipts[key] = receipts[key].model_copy(update={'bindings': bindings})
+        base.pop('_verified_cast', None)
         self.admit(Action(effects=[self._project(e) for e in effects], **base), receipts)
 
     def snapshot(self) -> ResolvedCard:
@@ -2179,6 +2262,8 @@ def resolve_card(
     extraction: ac.Extraction, lines: list[str], *, source_name: str, token_definition: bool = False
 ) -> ResolvedCard:
     """Compile a structurally valid response against its exact numbered face lines."""
+    if CANONICAL:
+        raise ValueError('Canonical declarations require the direct graph builder')
     validate_citations(extraction, lines)
     return _Compiler(extraction, lines, source_name, token_definition=token_definition).run()
 

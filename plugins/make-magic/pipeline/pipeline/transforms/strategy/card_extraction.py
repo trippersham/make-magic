@@ -14,7 +14,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import BaseModel, ConfigDict
 
@@ -23,7 +23,7 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Extraction, return_filters
 from pipeline.transforms.strategy.corpus_rules import event_kinds
 from pipeline.transforms.strategy.engine_synthesis import SynthBackend, _canonical_card_name
-from pipeline.transforms.strategy.graph_builder import direct_enabled
+from pipeline.transforms.strategy.graph_builder import CANONICAL, check_author, direct_enabled
 from pipeline.transforms.strategy.instruction_recovery import Envelope, recover, review
 from pipeline.transforms.strategy.instruction_schema import validate_response, validator
 from pipeline.transforms.strategy.instructions import CardRecord, Instructions
@@ -142,8 +142,7 @@ def _whole_card_example(condition: str) -> str:
         'mode': None,
         'payment': None,
         'guards': [],
-        'after': [],
-        'check': [],
+        **ability_events.legacy_dependency_fields(),
         'optional': False,
         'subject': {'from': 'you', 'role': None, 'via': None},
         'quantity': 1,
@@ -158,8 +157,8 @@ def _whole_card_example(condition: str) -> str:
         'id': None,
         'payments': [],
         'choices': None,
-        'moves_library': True,
-        'targets': [],
+        **({} if CANONICAL else {'moves_library': True}),
+        ability_contract.participant_key(): [],
         'triggers': [{'match': match, 'role': None, 'same_as': None}],
         'missing_trigger': None,
         'created_by': None,
@@ -199,8 +198,91 @@ def _action_examples() -> str:
     return '\n'.join(guidance)
 
 
+def _dependency_guidance() -> dict[str, str]:
+    """Describe the selected model, keeping the historical author's bytes reproducible."""
+    fields = {'selections': ability_contract.participant_key()}
+    if not CANONICAL:
+        return fields | {
+            'participant_test': 'check',
+            'success': 'after',
+            'success_guidance': 'Use role action and via null.',
+            'exile_success': 'after with\n  role action',
+        }
+    model = ability_events.Succeeded
+    meta = model.model_config.get('json_schema_extra')
+    assert isinstance(meta, dict) and isinstance(meta['examples'], list)
+    sample = model.model_validate(meta['examples'][0])
+    example = sample.model_dump_json(by_alias=True)
+    (key,) = model.model_fields
+    success = f'requires[].{key}'
+    return fields | {
+        'participant_test': 'a participant and guard pair in requires',
+        'success': success,
+        'success_guidance': f'{inspect.getdoc(model)} For example, include {example} in requires.',
+        'exile_success': success,
+    }
+
+
+def _keyword_parameters() -> str:
+    """Show the exact fields on each alternative of the printed keyword declaration."""
+    lines = ['For standalone keywords supply exactly these fields.']
+    for model in get_args(ability_contract.KeywordUse.__value__):
+        fields = model.model_fields
+        names = get_args(fields['name'].annotation)
+        group = 'other keywords' if model is ability_contract.PrintedKeyword else ', '.join(names)
+        if not group:
+            raise ValueError(f'{model.__name__} must declare the keywords it represents')
+        lines.append(f'  * {group} → {", ".join(fields)}')
+    return '\n'.join(lines)
+
+
+def _operation_guidance() -> dict[str, str]:
+    """Use the same examples and operand names as the issued schema."""
+    if not CANONICAL:
+        return {
+            # The archived v34 request must still reproduce its original fingerprint.
+            'keyword_parameters': (
+                'Use numbered keyword values only for crew, fabricate and firebending.\n'
+                '  Cycling takes its mana and optional land type. Populate takes no argument.\n'
+                '  For Companion give the printed restriction and its starting_deck condition.'
+            ),
+            'standalone_keyword': 'Label only supported standalone rules as keywords.',
+            'payment_guidance': (
+                'Set moves_library to true for movement to\n'
+                '  or from the library in the cost or result and false when there is none.'
+            ),
+            'stack_response': (
+                'A spell or ability that changes a target to this card references self in\n  replacement.'
+            ),
+        }
+
+    def describe(model: type[BaseModel], name: str) -> str:
+        field = model.model_fields[name]
+        assert field.description and field.examples
+        examples = ' '.join(json.dumps(sample, separators=(',', ':')) for sample in field.examples)
+        return f'{field.description} {examples}'
+
+    from pipeline.transforms.strategy import ability_costs
+
+    payment = ability_costs.SacrificeObject.model_fields['guards'].description
+    assert payment
+    return {
+        'keyword_parameters': _keyword_parameters(),
+        'payment_guidance': payment,
+        'standalone_keyword': (
+            f'{ability_contract.PrintedKeyword.model_fields["name"].description} '
+            f'Keep unfamiliar standalone keywords. {describe(ability_events.GrantResult, "grant")}'
+        ),
+        'stack_response': (
+            'response.action references the chosen stack action. response.destination is exclusive to redirect. '
+            f'{describe(ability_events.RedirectTargets, "destination")}'
+        ),
+    }
+
+
 def ability_prompt(data: dict[str, Any]) -> str:
     """Supply grounding separately from the provider-enforced response shape."""
+    check_author()
     CardSource.model_validate(data)
     from pipeline.transforms.strategy.ability_participants import GUARD_EXAMPLES, BoundedCount, Guard, Object
     from pipeline.transforms.strategy.cel_program import compile_condition
@@ -208,6 +290,10 @@ def ability_prompt(data: dict[str, Any]) -> str:
     from pipeline.transforms.strategy.provision_meld import Meld
 
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
+    if CANONICAL:
+        rules = f'{ability_contract.Extraction.__doc__}\n{rules}'
+    for marker, text in (_dependency_guidance() | _operation_guidance()).items():
+        rules = rules.replace('{{' + marker + '}}', text)
     rules = rules.replace('{{action_examples}}', _action_examples())
     keyword = ability_contract.PrintedKeyword.model_fields['clause'].description
     assert keyword
@@ -270,7 +356,13 @@ def ability_prompt(data: dict[str, Any]) -> str:
         Guard(fragment='', slot='object', snapshot='objects', condition=condition)
         rules = rules.replace('{{' + marker + '}}', condition)
     rules = rules.replace('{{whole_card_example}}', _whole_card_example(conditions['nonmana']))
-    rules = rules.replace('{{cel_fields}}', typed_guards.guidance())
+    # In the canonical contract the complete operand list comes from Guard.condition above.
+    cel = (
+        f'For a specific activated keyword, filter the activation with `{conditions["keyword_activation"]}`.'
+        if CANONICAL
+        else typed_guards.guidance()
+    )
+    rules = rules.replace('{{cel_fields}}', cel)
     examples_by_event = ability_contract.Trigger.model_config.get('json_schema_extra')
     assert isinstance(examples_by_event, dict)
     triggers = examples_by_event['examples']
@@ -406,6 +498,8 @@ def _materialize(
     incompatible = False
     try:
         record = machine_vocab.read_card(path) if path.exists() else None
+    except machine_vocab.ForeignRecord:
+        raise
     except machine_vocab.IncompatibleRecord as exc:
         if direct:
             raise machine_vocab.IncompatibleRecord(
@@ -576,6 +670,9 @@ def _load_cards(
     """
     import fcntl
 
+    check_author()
+    if CANONICAL and (archived or not store_dir):
+        raise ValueError('The canonical author requires an isolated store and cannot replay archived instructions')
     if replay_branches and store_dir is None:
         raise ValueError('Use an isolated store for archived branches')
     pending = {}

@@ -9,6 +9,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy import immediate_exile
 from pipeline.transforms.strategy.ability_selection import is_targeting, single_target
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 
 def _local_checks(effect: ev.Effect, targets: set[str]) -> ev.Effect:
@@ -25,6 +26,7 @@ def _local_checks(effect: ev.Effect, targets: set[str]) -> ev.Effect:
     if not isinstance(effect.subject, p.Ref) or not effect.check:
         return effect
     recipient = effect.subject
+    references = [recipient]
     if isinstance(effect, ev.SpellResult):
         # A restriction on the very card being cast belongs on that cast.
         # The named move must still be independently admitted by the route.
@@ -35,15 +37,14 @@ def _local_checks(effect: ev.Effect, targets: set[str]) -> ev.Effect:
         target = isinstance(recipient.origin, str) and recipient.origin in targets and recipient.via is None
         if not attached and not target:
             return effect
-    local = [test for test in effect.check if test.participant == recipient and test.guard.slot == 'object']
+        # Both a battlefield target and self supply subject. Keep the exact
+        # origin and relationship, and let normal resolution verify the supply.
+        if CANONICAL and recipient.role in (None, 'subject'):
+            references.append(recipient.model_copy(update={'role': 'subject' if recipient.role is None else None}))
+    local = [test for test in effect.check if test.participant in references and test.guard.slot == 'object']
     if not local:
         return effect
-    return effect.model_copy(
-        update={
-            'check': [test for test in effect.check if test not in local],
-            'guards': [*effect.guards, *(test.guard for test in local)],
-        }
-    )
+    return effect.without_checks(local).model_copy(update={'guards': [*effect.guards, *(test.guard for test in local)]})
 
 
 def _selected_creator(effect: ev.Effect, ability: ac.Ability, text: str) -> ev.Effect:

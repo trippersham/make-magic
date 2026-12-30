@@ -203,6 +203,11 @@ def _attach(
         graph,
         abilities=(*graph.abilities, entry, *mapped.values()),
         payments=(*graph.payments, *(mapped[a.key] for a in linked.payments if a.key in mapped)),
+        # Keep the linked price on the same bound edges even if a later view drops its ports.
+        _admitted_payments=(
+            *graph._admitted_payments,
+            *(mapped[a.key] for a in linked._admitted_payments if a.key in mapped),
+        ),
         gaps=(*graph.gaps, *(replace(g, position=entry.position, holder=entry.key) for g in linked.gaps)),
         _ordinary=(
             *graph._ordinary,

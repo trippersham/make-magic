@@ -10,6 +10,7 @@ from typing import ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 
 class _Fact(BaseModel):
@@ -23,6 +24,9 @@ class _Use(_Fact):
 
 
 class StatChange(_Use):
+    if CANONICAL:
+        __doc__ = 'Cite the affected line and creature filter. Apply the same X to both signed changes.'
+
     fragment: str = Field(pattern=r'^t:[a-z]+$')
     modifier: Literal['-X/-X', '+X/+X', '-X/+X', '+X/-X']
 
@@ -43,6 +47,9 @@ class DestroyTargets(_Use):
 
 
 class ExileLimit(_Use):
+    if CANONICAL:
+        __doc__ = 'Name the exile line whose target is bounded by the value of X.'
+
     events: ClassVar[tuple[str, ...]] = ('card-exiled',)
     max_mana_value: Literal['X']
 
@@ -58,17 +65,26 @@ class _Payment(_Fact):
 
 
 class VariableLife(_Payment):
+    if CANONICAL:
+        __doc__ = 'Use the same X for life paid and the linked result.'
+
     life: Literal['X']
     effect: StatChange | DestroyTargets
 
 
 class VariableSacrifice(_Payment):
+    if CANONICAL:
+        __doc__ = 'Select the sacrifices with the fragment. Use the same X for their number and the linked result.'
+
     sacrifice: str = Field(pattern=r'^t:[a-z]+$')
     count: Literal['X']
     effect: StatChange | DestroyTargets
 
 
 class RepeatedExile(_Payment):
+    if CANONICAL:
+        __doc__ = 'N cards exiled from hand reduce the generic cost. X independently limits the target.'
+
     condition: ClassVar[str] = 'N > 0'
     exile_from_hand: Literal['c:w', 'c:u', 'c:b', 'c:r', 'c:g']
     count: Literal['N']
@@ -77,6 +93,9 @@ class RepeatedExile(_Payment):
 
 
 class _Prices(_Fact):
+    if CANONICAL:
+        __doc__ = 'The payer chooses either this life payment or the stated mana payment.'
+
     life: int = Field(gt=0)
     mana: str
 

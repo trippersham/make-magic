@@ -142,9 +142,9 @@ sibling. Never omit a restriction to make an operation representable.
   Results use {"from":"selected","role":null,"via":null}. Preserve that
   result's identity for later uses. Keep casting permissions, restrictions
   and costs on their own results. Selection alone grants no permission.
-- A static instruction with a selection uses nonempty targets, all with
+- A static instruction with a selection uses nonempty {{selections}}, all with
   targeting false. For a mandatory hand choice after optional entry, name
-  the entry, bind the later result via after and use count kind if-possible
+  the entry, bind the later result via {{success}} and use count kind if-possible
   on the remaining hand. Preserve the choice independently of the count.
 - An additional land play uses actor you and subject.controller null.
   For a granted keyword price reference the grant with role null.
@@ -174,12 +174,12 @@ sibling. Never omit a restriction to make an operation representable.
   result_id before referencing a result. A collection of references in one
   role means alternatives. Use role to select one participant of a compound
   result. Use via only for an actual relationship such as the owner.
-  Give a result a name only when another operation uses it. Use after only
+  Give a result a name only when another operation uses it. Use {{success}} only
   when a prior result must succeed, never for ordinary printed order.
-  Use role action and via null. Select the affected participant separately.
-  If the amount is "that many" of an earlier result, use after to point
+  {{success_guidance}} Select the affected participant separately.
+  If the amount is "that many" of an earlier result, use {{success}} to point
   to that result even when its quantity is unknown. For a shuffle inside
-  an optional search use after with that search's result_id, even when
+  an optional search use {{success}} with that search's result_id, even when
   nothing is found. Distinct searches have separate IDs and dependencies.
 - "When you do" can create a separate trigger. Give the creating ability
   an id and the observed result its own result_id. Use created_by on the
@@ -191,7 +191,7 @@ sibling. Never omit a restriction to make an operation representable.
   Use this only when that very result is observed. A scheduled upkeep
   uses upkeep-begins and the printed schedule, without a reflexive link.
 - Restrict an incoming Event at the trigger. For a result conditional on one
-  of its participants use check on that participant. Keep the directed source
+  of its participants use {{participant_test}} on that participant. Keep the directed source
   and recipient of damage or attachment. A grant and use are distinct.
 - An ordinary trigger observes the Event subject (role null). For damage,
   prefer the recipient as subject, with restrictions on the dealer in a
@@ -224,7 +224,7 @@ sibling. Never omit a restriction to make an operation representable.
   the amount and the printed combat restriction if any.
 - Cite the entire printed command verbatim in response.clause, including
   the operation, target and limiting phrase. Keep the target slot.
-- Label only supported standalone rules as keywords. Use the full printed
+- {{standalone_keyword}} Use the full printed
   keyword command in keyword.clause for enchant and equip. Preserve supported
   standalone combat and timing keywords on each face, including combined lines.
   A grant of that property is a distinct ability-granted operation.
@@ -251,7 +251,7 @@ sibling. Never omit a restriction to make an operation representable.
 - For a library search use maximum for the printed upper bound and found for
   the selection. A resulting entry uses the found role of that result.
   When exiling the found card for an immediate offer, bind its subject
-  to the found role and reference the search action in after. Keep the printed
+  to the found role and reference the search action in {{success}}. Keep the printed
   offer on its provision. Include a separate shuffle when printed.
 - A move out of a graveyard uses recursion-from-graveyard. State the
   destination on the result itself, even for self or a named participant.
@@ -279,11 +279,10 @@ sibling. Never omit a restriction to make an operation representable.
   not prevent recording a result. For an amount based on a payment such
   as the sacrificed creature’s power, preserve the expression verbatim in
   conditions and use null quantity. Never invent a result ID for a cost.
-  Set moves_library to true for movement to
-  or from the library in the cost or result and false when there is none.
+  {{payment_guidance}}
 - An Event prerequisite in requires describes a separate occurrence
   explicitly required earlier this turn or on the holder. For the
-  success of a specific earlier result of this action use after.
+  success of a specific earlier result of this action use {{success}}.
   A scale ("for each"), quantity
   already on a holder, or casting origin is not that prerequisite. Keep
   unsupported scales in conditions.
@@ -411,8 +410,7 @@ The guard qualifies the incoming activation. The draw is mandatory.
   permission can both apply. Specify the action, controller, duration
   and source scope independently. Paying mana as any color does not
   remove other restrictions. For cast-from-exile, name the earlier
-  exile of the selected group and require its success via after with
-  role action. Use card_filter at resolution, spell_filter
+  exile of the selected group and require its success via {{exile_success}}. Use card_filter at resolution, spell_filter
   when casting and the empty string for an unrestricted face. Set
   mana_cost to waived only when printed. Additional costs still apply.
 - For an emblem give the creating ability an id and the emblem result
@@ -425,10 +423,10 @@ The guard qualifies the incoming activation. The draw is mandatory.
   Use action.effective_x for a signed change or result quantity. A target upper bound is independent
   of how many targets are chosen. Result indices count from zero.
 - For a paid-spell resolution replacement, identify the mana production
-  by name and with after. Link the later offer to the same producer
+  by name and with {{success}}. Link the later offer to the same producer
   and exile group. Preserve the resolution condition and optionality.
 - Apply a characteristics change to one selected group or an earlier
-  returned object. For the latter cite the return in after. Use one
+  returned object. For the latter cite the return in {{success}}. Use one
   named one_of for alternatives that feed the same downstream effects.
   On a graveyard return to the battlefield under your control, set
   entry_controller to you on the return. Keep lasting characteristics
@@ -447,9 +445,7 @@ The guard qualifies the incoming activation. The draw is mandatory.
 
 ## Source shapes
 
-- Use numbered keyword values only for crew, fabricate and firebending.
-  Cycling takes its mana and optional land type. Populate takes no argument.
-  For Companion give the printed restriction and its starting_deck condition.
+- {{keyword_parameters}}
   {{printed_keyword}}
   Preserve named keyword members of comma-separated lists. Keep source_clause
   null on those declarations.
@@ -476,6 +472,5 @@ The guard qualifies the incoming activation. The draw is mandatory.
   Use an array for other unions such as a spell or ability on the stack,
   or different whole sets of conditions on one selected object.
   Do not duplicate one option. Preserve the narrower set for "any target" above.
-- A spell or ability that changes a target to this card references self in
-  replacement. Give the selected stack action its own slot. Preserve the
+- {{stack_response}} Give the selected stack action its own slot. Preserve the
   literal response clause even when target eligibility is conditional.

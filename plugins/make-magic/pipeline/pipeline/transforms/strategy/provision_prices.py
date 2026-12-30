@@ -14,6 +14,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.casting_costs import mana_symbols
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.result_references import ResultName
 
 if TYPE_CHECKING:
@@ -109,12 +110,13 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             raise ValueError('The blitz modifier uses the payer commander-cast history')
     else:
         if not isinstance(ability, ac.StaticAbility) or rule.grant.role is not None:
+            field = 'grant.keyword' if CANONICAL else 'granted_keyword'
             raise RuleViolation(
                 'Starting price must reference its granted keyword result',
                 code='granted-price-reference',
                 expected=(
                     'kind=static. provision.grant.from names one earlier ability-granted result_id with '
-                    'granted_keyword=blitz on this declaration, provision.grant.role=null, provision.grant.via=null.'
+                    f'{field}=blitz on this declaration, provision.grant.role=null, provision.grant.via=null.'
                 ),
                 observed=f'kind={ability.kind}, provision.grant={rule.grant.model_dump_json()}',
             )
@@ -331,9 +333,7 @@ def quote(bound: BoundProvision, action: PriceAction, *, count: PriceCountSnapsh
             )
             mana = (action.card or {}).get('mana_cost')
             if isinstance(mana, str) and mana:
-                from pipeline.transforms.strategy.token_rules import Cost as StoredCost
-
-                cost = ac.Cost.model_validate(StoredCost(mana=mana).model_dump())
+                cost = ac.Cost(mana=mana, events=(), loyalty=None, crew_power=None, additional=None)
             else:
                 possible = conjunction((possible, None))
     return PriceQuote(possible, cost, mandatory, bound)

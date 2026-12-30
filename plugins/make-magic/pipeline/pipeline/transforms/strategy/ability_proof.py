@@ -22,9 +22,10 @@ from pipeline.transforms.strategy.casting_costs import CastingKind
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, _tokens, covers_all_permanents
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.mana_rules import SourceKind
 from pipeline.transforms.strategy.source_citations import citation_body
-from pipeline.transforms.strategy.token_rules import Cost
+from pipeline.transforms.strategy.token_rules import Cost, SelectedDiscardCost
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Cost as CostDeclaration
@@ -78,6 +79,16 @@ def payment_quantity(
             return cost.tap_count
         if port.event == 'permanent-returned' and cost.return_count is not None:
             return cost.return_count
+    if CANONICAL and cost:
+        if port.event == 'life-loss-drain':
+            return cost.life
+        if port.subject == 'deck':
+            if port.event == 'discard' and type(cost.discard) is int:
+                return cost.discard
+            if port.event == 'card-exiled':
+                return cost.exile_count
+            if port.event == 'permanent-sacrificed':
+                return cost.sacrifice_count
     if port.event == 'permanent-returned' and bindings:
         return bindings.return_count
     return None
@@ -235,6 +246,12 @@ def payment_events(
             origin='battlefield',
             guards=[other] if keyword_rule or bindings.returned == 'other' else [],
         )
+        if CANONICAL and keyword_rule == 'web-slinging':
+            # CR 702.188. The returned creature must be tapped before payment.
+            permanent = ports['return_permanent']
+            ports['return_permanent'] = permanent.model_copy(
+                update={'guards': [*permanent.guards, Guard(condition='event.tapped')], 'destination': 'hand'}
+            )
     if cost.exile_self_from_hand:
         ports['exile_self_from_hand'] = Endpoint(
             event='card-exiled', subject='self', actor='you', fragment='', origin='hand'
@@ -245,7 +262,7 @@ def payment_events(
             event='discard',
             subject=subject,
             actor='you',
-            fragment='',
+            fragment=cost.discard_fragment if isinstance(cost, SelectedDiscardCost) else '',
             origin='hand',
             guards=[other] if (keyword_rule or cost.sacrifice_self) and subject == 'deck' else [],
         )

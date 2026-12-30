@@ -120,6 +120,19 @@ class Cost(_Fact):
         return value
 
 
+class SelectedDiscardCost(Cost):
+    """Carry the declared filter into price verification without changing the flat archive shape."""
+
+    discard_fragment: str = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def selection(self) -> Self:
+        if not self.discard:
+            raise ValueError('A discard filter requires a discard payment')
+        compile_fragment(self.discard_fragment)
+        return self
+
+
 class Mana(_Fact):
     """One activation. A restriction on spells never limits payment for abilities."""
 

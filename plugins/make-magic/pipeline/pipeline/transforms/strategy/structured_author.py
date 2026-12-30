@@ -40,10 +40,15 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _invalid_constant(value: str) -> None:
+    """Python's decoder accepts NaN and infinities unless explicitly disabled."""
+    raise GenerationError('Invalid JSON number in structured response')
+
+
 def decode_document(raw: bytes) -> Any:
     """Reject ambiguous fields at every level, including on a cache hit."""
     try:
-        return json.loads(raw.decode(), object_pairs_hook=_unique)
+        return json.loads(raw.decode(), object_pairs_hook=_unique, parse_constant=_invalid_constant)
     except (ValueError, RecursionError) as exc:
         raise GenerationError('Malformed structured response') from exc
 
@@ -174,9 +179,18 @@ class ClaudeAuthor:
                     timeout=self.timeout,
                     check=True,
                 )
-            envelope = json.loads(result.stdout, object_pairs_hook=_unique)
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            envelope = json.loads(result.stdout, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+        except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as exc:
             raise GenerationError('Claude structured output failed') from exc
-        if not isinstance(envelope, dict) or envelope.get('is_error') or 'structured_output' not in envelope:
+        # A complete-looking object can accompany a failed or truncated turn.
+        # Some CLI responses supply only structured_output.
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get('type', 'result') != 'result'
+            or envelope.get('subtype', 'success') != 'success'
+            or envelope.get('is_error', False) is not False
+            or envelope.get('stop_reason') in ('max_tokens', 'refusal', 'model_context_window_exceeded')
+            or 'structured_output' not in envelope
+        ):
             raise GenerationError('Claude did not supply a structured card response')
         return checked_document(json.dumps(envelope['structured_output']).encode(), schema)

@@ -12,11 +12,17 @@ from dataclasses import asdict, dataclass
 
 from pipeline.transforms.strategy import direct_graph, machine_vocab
 from pipeline.transforms.strategy.ability_contract import Ability as Declaration
-from pipeline.transforms.strategy.ability_contract import Extraction, Selecting, SpellAbility, TriggeredAbility
+from pipeline.transforms.strategy.ability_contract import (
+    Extraction,
+    Selecting,
+    SpellAbility,
+    TriggeredAbility,
+    participant_key,
+)
 from pipeline.transforms.strategy.ability_events import Effect, GrantResult, MissingResult, ProvisionResult, TokenResult
 from pipeline.transforms.strategy.compiler_diagnostics import GRAPH_LIMITATIONS, Diagnostic
 from pipeline.transforms.strategy.event_evidence import Ability, after_parent
-from pipeline.transforms.strategy.graph_builder import direct_enabled
+from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.result_references import ReferenceLabels
 from pipeline.transforms.strategy.structured_author import GenerationError, StructuredAuthor, checked_document
@@ -138,7 +144,11 @@ def _result_roles(
         row['payment'] = payments.names.get(result.payment, result.payment)
     if isinstance(result, GrantResult) and result.granted_ability:
         name = result.granted_ability
-        row['granted_ability'] = references.actions.names.get(name, name)
+        owner = references.actions.names.get(name, name)
+        if CANONICAL:
+            row['grant']['ability'] = owner
+        else:
+            row['granted_ability'] = owner
     if isinstance(result, TokenResult) and result.definition:
         row['definition'] = holders.get(result.definition, result.definition)
     if isinstance(result, ProvisionResult) and isinstance(result.provision, AlternativeManaPayment):
@@ -184,11 +194,12 @@ def _token_action(action: Declaration, references: _References) -> str:
         name = action.additional.id
         row['additional']['id'] = payments.names.get(name, name)
     if isinstance(action, Selecting):
-        for target, raw in zip(action.targets, row['targets'], strict=True):
+        participants = row[participant_key()]
+        for target, raw in zip(action.targets, participants, strict=True):
             if isinstance(target, NamedSlot):
                 raw.update(slot_proof(target, labels, payments))
         if all(labels.names.get(t.id, t.id) != t.id for t in action.targets):
-            row['targets'].sort(key=lambda target: target['id'])
+            participants.sort(key=lambda target: target['id'])
     for effect, raw in zip(action.effects, row['effects'], strict=True):
         if effect.result_id:
             raw['result_id'] = references.results.names.get(effect.result_id, effect.result_id)

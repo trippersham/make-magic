@@ -5,7 +5,7 @@ for intake. The caller owns card identity and numbered lines across faces. The
 compiler resolves references, checks citations and derives the qualified results.
 """
 
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import ConfigDict, Field, RootModel, model_validator
 from pydantic.json_schema import DEFAULT_REF_TEMPLATE, GenerateJsonSchema, JsonSchemaMode, JsonSchemaValue
@@ -28,8 +28,11 @@ from pipeline.transforms.strategy.ability_participants import (
     Side,
     Text,
 )
+from pipeline.transforms.strategy.casting_costs import _SYMBOL
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.joint_selection import JointParticipant, validate_pairs
+from pipeline.transforms.strategy.keyword_names import NumberedName, PlainPrintedName
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
 
@@ -44,44 +47,80 @@ class _Keyword(Closed):
 class PrintedKeyword(_Keyword):
     """Cite a standalone rule once for each printed occurrence, even on a second face."""
 
-    name: RuleId = Field(
-        description='Lowercase keyword slug with hyphens. Keep commander-ninjutsu distinct from ninjutsu.'
-    )
+    if TYPE_CHECKING or not CANONICAL:
+        name: RuleId = Field(
+            description='Lowercase keyword slug with hyphens. Keep commander-ninjutsu distinct from ninjutsu.'
+        )
+    else:
+        name: PlainPrintedName = Field(
+            description=(
+                'Lowercase keyword slug with hyphens. Keep commander-ninjutsu distinct from ninjutsu. '
+                'Use this form only when the keyword has no dedicated declaration.'
+            )
+        )
     clause: Text = Field(
         description=(
             'For a plain printed keyword copy the full clause including its fee, excluding reminder text. '
-            'Leave mana, land_type and value null. Keep Assist, Bargain, Cleave, Fuse, Ninjutsu and Splice '
+            + ('' if CANONICAL else 'Leave mana, land_type and value null. ')
+            + 'Keep Assist, Bargain, Cleave, Fuse, Ninjutsu and Splice '
             'on the source. Shared rules supply their prices and consequences. Author the independent spell '
             'instructions separately, keeping bracketed Cleave text on its affected results.'
         )
     )
-    mana: None
-    land_type: None
-    value: None
+    if TYPE_CHECKING or not CANONICAL:
+        mana: None
+        land_type: None
+        value: None
 
 
 class NumberedKeyword(_Keyword):
-    name: Literal['crew', 'fabricate', 'firebending']
+    if CANONICAL:
+        __doc__ = 'Record the positive printed parameter as value. A granted parameter belongs on the grant.'
+        model_config = ConfigDict(json_schema_extra={'examples': [{'name': 'fabricate', 'value': 2}]})
+
+    name: NumberedName
     value: Line
-    clause: None
-    mana: None
-    land_type: None
+    if TYPE_CHECKING or not CANONICAL:
+        clause: None
+        mana: None
+        land_type: None
 
 
 class Cycling(_Keyword):
+    if CANONICAL:
+        __doc__ = 'Keep the cost. Ordinary cycling has land_type null. Landcycling specifies what to find.'
+        model_config = ConfigDict(
+            json_schema_extra={
+                'examples': [
+                    {'name': 'cycling', 'mana': '{2}', 'land_type': None},
+                    {'name': 'cycling', 'mana': '{1}', 'land_type': 'basic land'},
+                ]
+            }
+        )
+
     name: Literal['cycling']
-    mana: Text
-    land_type: Text | None
-    clause: None
-    value: None
+    if TYPE_CHECKING or not CANONICAL:
+        mana: Text
+        land_type: Text | None
+        clause: None
+        value: None
+    else:
+        # Match the shared cycling receipt's mana alphabet and supported searches.
+        mana: Annotated[str, Field(pattern=rf'^(\{{(?:{_SYMBOL.pattern})\}})+$')]
+        land_type: Literal['basic land', 'land', 'desert', 'forest', 'island', 'mountain', 'plains', 'swamp'] | None
 
 
 class Populate(_Keyword):
+    if CANONICAL:
+        __doc__ = 'The shared rule copies a creature token. Cite this form for a standalone instruction.'
+        model_config = ConfigDict(json_schema_extra={'examples': [{'name': 'populate'}]})
+
     name: Literal['populate']
-    value: None
-    clause: None
-    mana: None
-    land_type: None
+    if TYPE_CHECKING or not CANONICAL:
+        value: None
+        clause: None
+        mana: None
+        land_type: None
 
 
 class StartingDeckCondition(Closed):
@@ -105,9 +144,7 @@ class CompanionKeyword(_Keyword):
                 {
                     'name': 'companion',
                     'clause': 'Companion — Each creature card in your starting deck has mana value 3 or greater.',
-                    'mana': None,
-                    'land_type': None,
-                    'value': None,
+                    **({} if CANONICAL else {'mana': None, 'land_type': None, 'value': None}),
                     'starting_deck': {'kind': 'each', 'fragment': 't:creature', 'condition': 'mana_value >= 3'},
                 }
             ]
@@ -115,9 +152,10 @@ class CompanionKeyword(_Keyword):
     )
     name: Literal['companion']
     clause: Text
-    mana: None
-    land_type: None
-    value: None
+    if TYPE_CHECKING or not CANONICAL:
+        mana: None
+        land_type: None
+        value: None
     starting_deck: StartingDeckCondition
 
     def as_keyword(self) -> keyword_rules.KeywordUse:
@@ -141,7 +179,14 @@ class _NamedTrigger[Match: Endpoint, Name: Role](Closed):
     """Observe a particular participant of a compound Event."""
 
     match: Match = Field(description='Apply the selector to the named role of this Event.')
-    role: Name = Field(description='Choose the participant the trigger observes, such as the damage source.')
+    role: Name = Field(
+        description=(
+            'Bind the observed role, such as the damage source. Report an independent blocker or counter '
+            'placer as unsupported. Never substitute the attacker or counter holder.'
+            if CANONICAL
+            else 'Choose the participant the trigger observes, such as the damage source.'
+        )
+    )
     same_as: ObjectRef | None = Field(description='Link that role to the required object, or null if independent.')
 
 
@@ -254,7 +299,14 @@ class Payment(Closed):
     id: ResultName = Field(description='Local name used by results that depend on accepting this price.')
     line: Line = Field(description='One-based line printing the price, even when the result is on another line.')
     cost: Cost
-    sacrifice_guards: Guards = Field(description='Restrictions on what may be sacrificed for this price.')
+    if TYPE_CHECKING or not CANONICAL:
+        sacrifice_guards: Guards = Field(description='Restrictions on what may be sacrificed for this price.')
+    else:
+
+        @property
+        def sacrifice_guards(self) -> Guards:
+            return self.cost.sacrifice_guards
+
     optional: bool = Field(description='True when the payer may decline. Do not predict the decision.')
 
 
@@ -287,6 +339,11 @@ class Citation(Evidence):
 
 
 class Keyword(Citation):
+    if CANONICAL:
+        __doc__ = (
+            'Cite a printed keyword on its own line or in a list. Use a grant for abilities conferred by an effect.'
+        )
+
     keyword: KeywordUse
 
     def declaration(self) -> keyword_rules.KeywordUse:
@@ -325,14 +382,27 @@ type Results = Annotated[
 class Shared[LibraryMove: bool | None](Citation):
     payments: list[Payment] = Field(description='Contingent prices shared by dependent results.')
     choices: Choices | None = Field(description='Printed mode choices, or null for a nonmodal ability.')
-    moves_library: LibraryMove = Field(
-        description='True for movement to or from a library in costs or results. Use false for none.'
-    )
+    if TYPE_CHECKING or not CANONICAL:
+        moves_library: LibraryMove = Field(
+            description='True for movement to or from a library in costs or results. Use false for none.'
+        )
+    else:
+
+        @property
+        def moves_library(self) -> bool | None:
+            from pipeline.transforms.strategy.movement_evidence import library_movement
+
+            return library_movement(self)
 
 
 class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
     targets: list[JointParticipant | Declaration] = Field(
-        description='In targets declare each selection once. Reuse its id for results affecting that selection.',
+        alias='participants' if CANONICAL else None,
+        description=(
+            'In participants declare each selection once. Reuse its id for results affecting that selection.'
+            if CANONICAL
+            else 'In targets declare each selection once. Reuse its id for results affecting that selection.'
+        ),
         examples=[
             [
                 {
@@ -375,6 +445,16 @@ class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
         ],
     )
 
+    if CANONICAL:
+        # Pydantic's JSON decoder can discard the Python field name as a
+        # duplicate when the alias is also present. Reject both key orders.
+        @model_validator(mode='before')
+        @classmethod
+        def reject_duplicate_selection(cls, data: object) -> object:
+            if isinstance(data, dict) and 'targets' in data and 'participants' in data:
+                raise ValueError('Declare selections only in participants')
+            return data
+
     @model_validator(mode='after')
     def joint_references(self) -> Self:
         validate_pairs(self.targets)
@@ -397,10 +477,15 @@ class SpellAbility(Selecting[bool | None], _AbilityKind[Literal['spell']]):
 class ActivatedAbility(Selecting[bool], _AbilityKind[Literal['activated']]):
     """Keep the full price before the colon and every result of that activation together."""
 
-    # Activation classification (CR 605.1a) cannot use an unknown library
-    # movement flag as evidence that no such movement occurs.
     cost: Cost
-    sacrifice_guards: Guards
+    if TYPE_CHECKING or not CANONICAL:
+        sacrifice_guards: Guards
+    else:
+
+        @property
+        def sacrifice_guards(self) -> Guards:
+            return self.cost.sacrifice_guards
+
     effects: Results
 
 
@@ -455,14 +540,24 @@ class StaticSelection(StaticAbility, Selecting[bool | None]):
     """Continuous effects can refer to a non-targeting collection on their own holder."""
 
     targets: list[StaticParticipant] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
-        min_length=1, description='Declare each non-targeted selection once for this static rule.'
+        alias='participants' if CANONICAL else None,
+        min_length=1,
+        description='Declare each non-targeted selection once for this static rule.',
     )
 
 
 type Ability = SpellAbility | ActivatedAbility | TriggeredAbility | StaticAbility | StaticSelection
 
 
+def participant_key() -> str:
+    """The submitted selection field, including inside generated holder declarations."""
+    return Selecting.model_fields['targets'].alias or 'targets'
+
+
 class Capture(Closed):
+    if CANONICAL:
+        __doc__ = 'Name a Participant from the creating action for reuse inside its token abilities.'
+
     id: ResultName
     binding: Ref
 
@@ -482,6 +577,9 @@ class TokenDefinition(Closed):
 
 
 class TokenCreation(Closed):
+    if CANONICAL:
+        __doc__ = 'Define each noncopy custom token once. Name this definition in every matching creation result.'
+
     definition: ResultName
     token: TokenDefinition
 
@@ -506,6 +604,12 @@ class _AuthorSchema(GenerateJsonSchema):
 
 class Extraction(Closed):
     """Account for every supplied line of one card. Keep supported results alongside specific gaps."""
+
+    if CANONICAL:
+        __doc__ = (
+            'Account for every source line. Declare each selection with its own identity and count. '
+            'Declare payment operations on their action. Report gaps alongside independent results.'
+        )
 
     abilities: list[Ability] = Field(description='Declare each ability once, before anything that references it.')
     keywords: list[Keyword] = Field(description='Standalone printed keywords with shared rule definitions.')

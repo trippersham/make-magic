@@ -19,8 +19,14 @@ from pipeline.transforms.strategy.ability_contract import Ability as Declaration
 from pipeline.transforms.strategy.ability_contract import Selecting, SpellAbility
 from pipeline.transforms.strategy.ability_events import (
     ControlledReturnToPlay,
+    PendingReplacement,
+    Prevent,
     ProvisionResult,
+    ReplacementResult,
+    ResponseOnly,
     ShuffleInto,
+    Substitute,
+    _OutcomeFields,
     is_population,
     is_selected_value,
 )
@@ -30,6 +36,7 @@ from pipeline.transforms.strategy.card_rules import PaymentBindings
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path
 from pipeline.transforms.strategy.direct_tokens import DirectSpec
 from pipeline.transforms.strategy.event_evidence import Ability, ability_key, after_parent
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.participant_assignments import named_participant
 from pipeline.transforms.strategy.provision_copies import CopyTargets
 from pipeline.transforms.strategy.provision_exchange import ExchangeControl
@@ -84,6 +91,25 @@ def _value_source(edge: Ability) -> tuple:
     return terms
 
 
+def _domains(result: _OutcomeFields) -> dict[str, object]:
+    """Number each kind of prerequisite within its own domain in the saved proof format."""
+    return {'requires': result.requires, 'after': result.after, 'check': result.check}
+
+
+def _operands(value: BaseModel) -> Iterable[tuple[str, object]]:
+    """Keep participant roles independent of unrelated entries in a mixed requirement list."""
+    for field in type(value).model_fields:
+        if isinstance(value, _OutcomeFields) and field == 'requirements':
+            yield from _domains(value).items()
+        elif CANONICAL and isinstance(value, ResponseOnly) and field == 'response':
+            # Affected stack action and replacement target are stable roles
+            # even when declared together in a single response variant.
+            yield 'action', value.action
+            yield 'replacement', value.replacement
+        else:
+            yield field, getattr(value, field)
+
+
 def participant_uses(value: object) -> Iterable[tuple[str, str]]:
     """Trace selection operands through typed roles, including nested measures and controllers."""
     if isinstance(value, Ref):
@@ -105,8 +131,8 @@ def participant_uses(value: object) -> Iterable[tuple[str, str]]:
         elif isinstance(value, ShuffleInto):
             for name in value.groups:
                 yield ('groups', name)
-        for field in type(value).model_fields:
-            for role, name in participant_uses(getattr(value, field)):
+        for field, operand in _operands(value):
+            for role, name in participant_uses(operand):
                 yield (f'{field}/{role}', name)
     elif isinstance(value, list):
         # The same role in two alternatives can bind different suppliers.
@@ -363,6 +389,19 @@ def _provision(edge: Ability, result: ProvisionResult, abilities: tuple[Ability,
     row['provision_source'] = list(sources[0].key)
 
 
+def _embedded_fields(value: BaseModel) -> dict[str, object]:
+    """Follow the typed path to a pending result so it keeps its own prerequisite scope."""
+    if isinstance(value, ReplacementResult):
+        return {**_domains(value), 'replace': value.replace}
+    if isinstance(value, _OutcomeFields):
+        return _domains(value)
+    if isinstance(value, PendingReplacement):
+        return {'disposition': value.disposition}
+    if isinstance(value, Prevent | Substitute):
+        return {'result': value.result}
+    return {}
+
+
 def snapshot(graph: ConditionalGraph) -> dict:
     """Capture just the evidence needed for comparison. Share references across paths."""
     refs: list[dict] = []
@@ -393,6 +432,15 @@ def snapshot(graph: ConditionalGraph) -> dict:
                 refs.append(dict(row, source_id=encode(value.source_id)))
             return indexes[id(value)]
         if isinstance(value, BaseModel):
+            if CANONICAL and (embedded := _embedded_fields(value)):
+                other = value.model_dump(
+                    mode='json',
+                    by_alias=True,
+                    exclude_defaults=True,
+                    context=labels,
+                    exclude={'requirements', *embedded},
+                )
+                return {**other, **{k: encode(v, labels) for k, v in embedded.items()}}
             return value.model_dump(mode='json', by_alias=True, exclude_defaults=True, context=labels)
         if isinstance(value, tuple | list):
             return [encode(v, labels) for v in value]

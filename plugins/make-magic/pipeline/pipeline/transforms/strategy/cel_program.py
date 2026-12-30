@@ -160,6 +160,20 @@ def _scope(model: type[BaseModel]) -> _Bindings:
     return _Bindings(cel.NewEnv(variables=variables), domains, choices, identities, adapters)
 
 
+def guard_guidance() -> str:
+    """Keep the native byte and parse limits beside the allowed Guard inputs."""
+    return (
+        f'Boolean CEL up to {_MAX_BYTES} bytes in UTF-8 and {_MAX_NODES} expression nodes. '
+        'Use comparisons, membership, Boolean logic or conditionals. Quote strings. '
+        'Use null for a filter alone.\n' + fields.guidance()
+    )
+
+
+def scoped_operands(model: type[BaseModel]) -> str:
+    """List only names accepted by the same environment that checks this local condition."""
+    return ', '.join(_scope(model).domains)
+
+
 def _alternatives(node: Any) -> list[Any]:
     """Check every possible literal in a scoped comparison, including skipped arms."""
     if node.call_expr.function == '_?_:_':

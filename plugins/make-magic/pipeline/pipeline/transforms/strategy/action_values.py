@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy.casting_costs import SelectedCost, mana_symbols
 from pipeline.transforms.strategy.event_evidence import Ability, CastPaymentTotal, Observation, SourceAbilityId
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.typed_guards import AnnouncedValue, PredicateContext
 
 if TYPE_CHECKING:
@@ -52,7 +53,7 @@ def _cast(graph: CompiledGraph, edge: Ability) -> Ability:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class ActionValues:
-    """One occurrence. Only a selected price with an X component can bind a choice."""
+    """One occurrence and its chosen price. Only a variable component supplies X."""
 
     graph: CompiledGraph = field(repr=False)
     edge: Ability
@@ -120,6 +121,8 @@ class ActionValues:
                     if terms is not None and terms != port.casting:
                         raise ValueError('Select the spell route before binding its price')
                     terms = port.casting
+            if CANONICAL and self.pay_optional is not None and type(self.pay_optional) is not bool:
+                raise ValueError('Expected a Boolean election for an optional payment')
             if terms is not None:
                 price = terms.select(mana, self.modes, pay_optional=self.pay_optional, choice=self.choice)
             else:
@@ -135,7 +138,11 @@ class ActionValues:
                 ):
                     raise ValueError('Expected an exact additional cost with X')
             elif not _has_x(mana) or price.base_mana != mana:
-                raise ValueError('No printed X on this selected price')
+                # Selection above authenticates the alternative or optional
+                # payment. A fixed price has no X to choose or later modify.
+                fixed = CANONICAL and (self.choice is not None or self.pay_optional is not None)
+                if not fixed or self.chosen_x is not None or self.resolved:
+                    raise ValueError('No printed X on this selected price')
             elif self.resolved:
                 from pipeline.transforms.strategy.provision_x import apply
 
@@ -269,10 +276,18 @@ def bind_selection(
 ) -> tuple[bool | None, Observation]:
     """Keep a named X search attached to this object and use. Independent operations need no receipt."""
     evidence = occurrence.announcement
-    if isinstance(evidence, ActionValues) and (
-        not evidence.owns(graph, edge) or occurrence.cast_payment not in (None, evidence.payment)
-    ):
-        return (False if valid is False else None), replace(occurrence, selection=None)
+    if isinstance(evidence, ActionValues):
+        if not evidence.owns(graph, edge):
+            return (False if valid is False else None), replace(occurrence, selection=None)
+        if CANONICAL and evidence.identity_field == 'cast_id':
+            from pipeline.transforms.strategy.bargain_rules import same_cast
+
+            # A missing spend on one receipt cannot cancel a known total
+            # from the same cast. Different casts never complete together.
+            if not same_cast(edge.object_id, occurrence, (), (evidence,)):
+                return False, replace(occurrence, selection=None)
+        elif occurrence.cast_payment not in (None, evidence.payment):
+            return (False if valid is False else None), replace(occurrence, selection=None)
     if valid is not True:
         return valid, replace(occurrence, selection=None)
     facts = occurrence.facts

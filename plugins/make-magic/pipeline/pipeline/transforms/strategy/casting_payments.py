@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from pipeline.transforms.strategy import regulations
+from pipeline.transforms.strategy import payment_evidence, payment_selection, regulations
 from pipeline.transforms.strategy.ability_contract import SpellAbility
 from pipeline.transforms.strategy.ability_costs import Cost
 from pipeline.transforms.strategy.ability_events import Color
@@ -14,8 +14,10 @@ from pipeline.transforms.strategy.action_values import ActionValues
 from pipeline.transforms.strategy.bargain_rules import matches_cast
 from pipeline.transforms.strategy.casting_costs import mana_symbols
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
-from pipeline.transforms.strategy.event_evidence import Ability, CastPaymentTotal, Observation
+from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, CastPaymentTotal, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
+from pipeline.transforms.strategy.payment_expressions import PaymentChoice
 from pipeline.transforms.strategy.provision_prices import reduce_price
 
 if TYPE_CHECKING:
@@ -46,7 +48,12 @@ class Assessment:
 
 
 def _price(
-    graph: CompiledGraph, cast: Ability, increase: int | None, reduction: int | None, chosen_x: int | None
+    graph: CompiledGraph,
+    cast: Ability,
+    increase: int | None,
+    reduction: int | None,
+    chosen_x: int | None,
+    election: ActionValues | None,
 ) -> str | None:
     """Apply the generic reduction after adding all mandatory mana, including taxes."""
     printed = graph._cards[cast.position].get('mana_cost')
@@ -54,7 +61,7 @@ def _price(
         return None
     if type(increase) is not int or increase < 0:
         raise ValueError('Expected a nonnegative generic increase')
-    extra = additional_mana(graph, cast.object_id)
+    extra = additional_mana(graph, cast.object_id, election=election)
     if extra is None:
         return None
     # Only the printed cost shares this choice. A later trigger can change X on
@@ -66,7 +73,9 @@ def _price(
     return locked.mana if locked else None
 
 
-def additional_mana(graph: CompiledGraph, holder: str, *, selected: bool = False) -> str | None:
+def additional_mana(
+    graph: CompiledGraph, holder: str, *, selected: bool = False, election: ActionValues | None = None
+) -> str | None:
     """Count each mandatory price once, including when the base mana cost is waived."""
     prices = {}
     for edge in graph.abilities:
@@ -75,10 +84,17 @@ def additional_mana(graph: CompiledGraph, holder: str, *, selected: bool = False
         if selected and edge.casting.kind == 'optional':
             # The optional component is accounted for separately on the selected route.
             continue
-        if edge.casting.kind != 'additional' or not edge.casting.cost or edge.casting.cost.additional:
-            # No election, mode or symbolic price selection was supplied.
+        cost = edge.casting.cost
+        if edge.casting.kind != 'additional' or not cost:
             return None
-        prices[edge.payment_id] = edge.casting.cost.mana or ''
+        if cost.additional:
+            # The selected price already represents exactly one payment.
+            if not isinstance(cost.additional, PaymentChoice) or not election or not election.choice:
+                return None
+            if election.edge.object_id != holder or election.graph is not graph:
+                return None
+            (cost,) = election.price.additional
+        prices[edge.payment_id] = cost.mana or ''
     return ''.join(prices.values())
 
 
@@ -94,7 +110,9 @@ def _tappable(proposal: Observation) -> bool | None:
 
 
 def _eligible(component: Ability, proposal: Observation, symbol: str | None, caster: str) -> bool | None:
-    """The payment port checks the selector and self exclusion. Check the prepayment snapshot too."""
+    """Check the offered mana slot. The candidate binds the participant and count on its payment edge."""
+    if CANONICAL and component.keyword_rule in ('delve', 'improvise'):
+        return symbol is None
     facts = proposal.facts
     actor = facts.get('actor')
     if component.keyword_rule == 'delve':
@@ -111,14 +129,14 @@ def _eligible(component: Ability, proposal: Observation, symbol: str | None, cas
         return conjunction((symbol is None, _tappable(proposal)))
     if component.keyword_rule != 'convoke':
         return False
-    obj = facts.get('object')
+    obj = payment_selection.unit_object(component, proposal)
     creature = proposal.objects.get(obj, {}) if isinstance(obj, str) else {}
     color = (
         True
         if symbol is None
         else disjunction(compile_fragment('c:' + option)(creature) for option in symbol.split('/') if option != 'C')
     )
-    return conjunction((color, _tappable(proposal)))
+    return color if payment_selection.selected(component) else conjunction((color, _tappable(proposal)))
 
 
 def _component(
@@ -127,26 +145,84 @@ def _component(
     spell: Observation,
     proposal: Observation,
     modifiers: Sequence[Ability],
+    roles: payment_selection.PaymentRoles | None,
 ) -> bool | None:
     """Use actual pending Events, including prohibitions on the proposed payment."""
-    if not matches_cast(spell, proposal):
+    if not CANONICAL and not matches_cast(spell, proposal):
         return False
-    facts = proposal.facts
-    total = spell.cast_payment
-    if total and not total.matches(
-        spell=spell.facts.get('object'), cast_id=facts.get('cast_id'), caster=facts.get('caster')
-    ):
-        return False
-    if (
-        total
-        and proposal.cast_payment
-        and not proposal.cast_payment.matches(spell=total.spell, cast_id=total.cast_id, caster=total.caster)
-    ):
-        return False
-    cast_id = total.cast_id if total else spell.facts.get('cast_id')
-    supplied = proposal.cast_payment.cast_id if proposal.cast_payment else facts.get('cast_id')
-    outcome = graph.replace_pending(component, proposal, modifiers)
-    return conjunction((compare_values('eq', supplied, cast_id), outcome.permitted))
+    if CANONICAL:
+        from pipeline.transforms.strategy.payment_evidence import with_payer
+
+        proposal = with_payer(proposal, spell.facts.get('caster'))
+    outcome = graph._replace_pending(component, proposal, modifiers, roles)
+    if component.cost and component.cost.life and proposal.event == 'life-loss-drain':
+        # Bind the printed amount before any replacement changes the loss.
+        receipt = outcome.proposed if CANONICAL else proposal
+        amount = compare_values('eq', receipt.facts.get('amount'), component.cost.life, strict=True)
+        return conjunction((outcome.permitted, amount))
+    return outcome.permitted
+
+
+@dataclass(frozen=True)
+class _Receipts:
+    """One view of the cast for price allocation and spending restrictions."""
+
+    compatible: bool | None
+    materials: tuple[tuple[Ability, Observation], ...]
+    election: ActionValues | None
+    mana_spent: int | None
+
+
+def _receipts(
+    graph: CompiledGraph,
+    cast: Ability,
+    spell: Observation,
+    choice: ActionValues | None,
+    components: dict[AbilityKey, Ability],
+    units: Sequence[Unit],
+    extras: Sequence[Observation],
+) -> _Receipts:
+    """Reconcile the same whole-cast evidence wherever the caller supplies it."""
+    proposals = [unit for unit in units if isinstance(unit, Observation)]
+    proposals.extend(extras)
+    complete = True
+    choices = []
+    if choice is not None:
+        choices.append(choice)
+    # Compatibility alone cannot prove that this particular cast paid.
+    if proposals and not (spell.cast_payment or spell.facts.get('cast_id')):
+        complete = False
+    materials: list[tuple[Ability, Observation]] = []
+    for item in proposals:
+        use = item.announcement
+        edge = components.get(item.producer_key) if item.producer_key else None
+        if edge is not None:
+            materials.append((edge, item))
+        if (
+            CANONICAL
+            and edge
+            and isinstance(use, ActionValues)
+            and use.identity_field == 'cast_id'
+            and use.owns(graph, edge)
+        ):
+            choices.append(use)
+        elif not (item.cast_payment or item.facts.get('cast_id')):
+            complete = False
+    if CANONICAL:
+        identity = payment_evidence.cast_identity(cast.object_id, spell, proposals, choices)
+        if identity is None or len(materials) != len(proposals):
+            return _Receipts(False, (), None, None)
+        spent = identity.mana_spent
+    else:
+        # The reader contract accepts unnamed components independently.
+        receipts = [item.cast_payment for item in (spell, *proposals)]
+        receipts.extend(use.payment for use in choices)
+        totals = {r.mana_spent for r in receipts if isinstance(r, CastPaymentTotal) and type(r.mana_spent) is int}
+        if len(totals) > 1:
+            return _Receipts(False, (), None, None)
+        spent = next(iter(totals), None)
+    election = choices[0] if CANONICAL and choices else None
+    return _Receipts(True if complete else None, tuple(materials), election, spent)
 
 
 def _paid(
@@ -158,19 +234,11 @@ def _paid(
     units: Sequence[Unit],
     extras: Sequence[Observation],
     modifiers: Sequence[Ability],
+    components: dict[AbilityKey, Ability],
     grant_costs: Sequence[Ability],
+    evidence: _Receipts,
 ) -> bool | None:
     """Verify the proposed allocation. Each method consumes a distinct object for exactly one unit."""
-    if price is None:
-        return None
-    symbols = mana_symbols(price)
-    generic = sum(int(s) for s in symbols if s.isdecimal())
-    colored = [s for s in symbols if not s.isdecimal()]
-    if any(any(c not in ('W', 'U', 'B', 'R', 'G', 'C') for c in s.split('/')) for s in colored):
-        return None
-    if generic + len(colored) != len(units):
-        return False
-    components = {p.key: p for p in graph.payment_components if p.object_id == cast.object_id}
     required = {key for key, p in components.items() if p.casting}
     # A missing component cannot turn a declared mandatory Event into a free price.
     declared = {
@@ -182,16 +250,47 @@ def _paid(
         and edge.declaration.additional
         for index, payment in enumerate(edge.declaration.additional.cost.events, 1)
     }
+    # A partial view can lose both the payment and every result citing it.
+    # Keep the admitted spell's mandatory Events, never optional contributions.
+    declared.update(
+        (p.payment_id, p.payment_component, p.output.event)
+        for p in graph._admitted_payments
+        if p.object_id == cast.object_id
+        and p.casting
+        and p.casting.kind == 'additional'
+        and p.output
+        and p.payment_component
+    )
     present = {
         (p.payment_id, p.payment_component, p.output.event) for p in components.values() if p.casting and p.output
     }
     checks: list[bool | None] = [True if declared == present else None]
     for charge in grant_costs:
-        components[charge.key] = charge
         required.add(charge.key)
-    # A component can identify its caster even when the pending spell only
-    # carries a cast ID. Compare it to the payer on the proposed action.
-    spell = replace(spell, facts=dict(spell.facts, caster=caster))
+    if evidence.compatible is False:
+        return False
+    checks.append(evidence.compatible)
+    materials = evidence.materials
+    election = evidence.election
+    if election and election.choice == 'mana':
+        required = {key for key in required if not payment_evidence.excluded_by_choice(components[key], election)}
+    # An unresolved mana allocation cannot authorize an explicitly
+    # declined payment, even if the base price contains no X.
+    if election and any(payment_evidence.excluded_by_choice(edge, election) for edge, _ in materials):
+        return False
+    bound = payment_selection.bind_materials(materials, payer=caster)
+    if bound is None:
+        return False
+    roles = payment_selection.payment_roles(bound, caster, casting=True) if CANONICAL else None
+    if price is None:
+        return None
+    symbols = mana_symbols(price)
+    generic = sum(int(s) for s in symbols if s.isdecimal())
+    colored = [s for s in symbols if not s.isdecimal()]
+    if any(any(c not in ('W', 'U', 'B', 'R', 'G', 'C') for c in s.split('/')) for s in colored):
+        return None
+    if generic + len(colored) != len(units):
+        return False
     spent = 0
     used = set()
     for index, unit in enumerate(units):
@@ -206,16 +305,21 @@ def _paid(
             component = components.get(unit.producer_key) if unit.producer_key else None
             if not component or component.casting:
                 return False
-            obj = unit.facts.get('object')
+            unit = payment_selection.with_materials(component, unit, bound)
+            obj = payment_selection.unit_object(component, unit)
             if isinstance(obj, str):
                 if obj in used:
                     return False
                 used.add(obj)
-            for field in ('amount', 'quantity'):
-                if field in unit.facts:
-                    checks.append(compare_values('eq', unit.facts[field], 1, strict=True))
+            if not CANONICAL:
+                for field in ('amount', 'quantity'):
+                    if field in unit.facts:
+                        checks.append(compare_values('eq', unit.facts[field], 1, strict=True))
             checks.extend(
-                (_eligible(component, unit, symbol, caster), _component(graph, component, spell, unit, modifiers))
+                (
+                    _eligible(component, unit, symbol, caster),
+                    _component(graph, component, spell, unit, modifiers, roles),
+                )
             )
     # The spell is already on the stack. A permanent can be tapped and
     # sacrificed, but cannot be sacrificed to two independent components.
@@ -227,9 +331,7 @@ def _paid(
         component = components[key]
         if extra.event in ('became-tapped', 'card-exiled', 'permanent-sacrificed'):
             # Only the declared selection may supply additional payment identities.
-            identities = [extra.facts.get('object')]
-            if component.output and any(g.slot == 'second' for g in component.output.guards):
-                identities.append(extra.facts.get('second'))
+            identities = payment_selection.identities(component, extra)
             consumed = sacrificed if extra.event == 'permanent-sacrificed' else used
             for obj in identities:
                 if not isinstance(obj, str) or not obj.strip():
@@ -238,24 +340,20 @@ def _paid(
                     return False
                 else:
                     consumed.add(obj)
-        if extra.event == 'permanent-sacrificed':
+        if extra.event == 'permanent-sacrificed' and not payment_selection.selected(component):
             checks.append(compare_values('eq', extra.facts.get('actor'), extra.facts.get('object_controller')))
-        if extra.event == 'became-tapped':
+        if extra.event == 'became-tapped' and not payment_selection.selected(component):
             checks.append(_tappable(extra))
+        if election and election.choice and component.casting and extra.announcement is None:
+            extra = replace(extra, announcement=replace(election, edge=component))
+        extra = payment_selection.with_materials(component, extra, bound)
         required.remove(key)
-        checks.append(_component(graph, component, spell, extra, modifiers))
-        if component.cost and component.cost.life and extra.event == 'life-loss-drain':
-            checks.append(compare_values('eq', extra.facts.get('amount'), component.cost.life, strict=True))
+        checks.append(_component(graph, component, spell, extra, modifiers, roles))
     if required:
         return False
-    # Each supplied total describes the entire cast, never just its own unit.
-    # A hidden amount on the spell cannot erase a known amount on a tap.
-    receipts = [spell.cast_payment, *(u.cast_payment for u in units if isinstance(u, Observation))]
-    receipts.extend(extra.cast_payment for extra in extras)
-    if isinstance(spell.announcement, ActionValues) and '{X}' in (graph._cards[cast.position].get('mana_cost') or ''):
-        receipts.append(spell.announcement.payment)
-    known = {r.mana_spent for r in receipts if isinstance(r, CastPaymentTotal) and type(r.mana_spent) is int}
-    if len(known) > 1 or any(not spent <= amount <= spent + units.count(None) for amount in known):
+    if evidence.mana_spent is not None and not spent <= evidence.mana_spent <= spent + sum(
+        unit is None for unit in units
+    ):
         return False
     return conjunction(checks)
 
@@ -327,8 +425,17 @@ def assess(
     # An explicit expenditure proves a spend even if the total is hidden.
     # An allocation without visible mana cannot by itself certify a zero total.
     spent = total.mana_spent if total else None
-    if spent is None:
-        spent = sum(isinstance(unit, str) for unit in units) or None
+    use = spell.announcement
+    identity = total.cast_id if total else facts.get('cast_id')
+    printed_x = '{X}' in (card.get('mana_cost') or '')
+    choice = use if isinstance(use, ActionValues) and (CANONICAL or printed_x) else None
+    compatible = choice is None or (
+        choice.graph is graph
+        and choice.identity_field == 'cast_id'
+        and choice.edge.object_id == cast.object_id
+        and choice.actor == action.actor
+        and identity in (None, choice.identity)
+    )
     # A static permission may add a nonmana price on a different card.
     # Only the proposed components choose a route. Never charge every
     # available grant or use a free grant to authorize an unrelated cost.
@@ -338,6 +445,17 @@ def assess(
         p.payment_id for p in graph.payment_components if p.key in keys and p.payment_id and p.payment_id in offered
     )
     grant_costs = [p for p in graph.payment_components if p.payment_id in prices]
+    components = {p.key: p for p in graph.payment_components if p.object_id == cast.object_id}
+    components.update((p.key, p) for p in grant_costs)
+    named_spell = replace(spell, facts=dict(spell.facts, caster=action.actor))
+    evidence = _receipts(graph, cast, named_spell, choice, components, units, extras)
+    # An allocation is a lower bound even if the price is unknown. An
+    # inconsistent zero must never bypass a prohibition on spending mana.
+    visible = sum(isinstance(unit, str) for unit in units)
+    if CANONICAL and compatible and identity and evidence.compatible:
+        spent = evidence.mana_spent
+    if visible and (spent is None or CANONICAL):
+        spent = max(visible, spent or 0)
     route = regulations.resolve(
         graph,
         action,
@@ -350,20 +468,13 @@ def assess(
         bans=bans,
     )
     route = conjunction((route, face))
-    use = spell.announcement
+    if not compatible:
+        return Assessment(spell, False, route)
     chosen_x = None
-    if isinstance(use, ActionValues) and '{X}' in (card.get('mana_cost') or ''):
-        identity = total.cast_id if total else facts.get('cast_id')
-        if (
-            use.graph is not graph
-            or use.identity_field != 'cast_id'
-            or use.edge.object_id != cast.object_id
-            or use.actor != action.actor
-            or (identity is not None and use.identity != identity)
-        ):
-            return Assessment(spell, False, route)
-        if identity is not None and use.additional_index is None:
-            chosen_x = use.chosen_x
-    price = _price(graph, cast, increase, reduction, chosen_x)
-    paid = _paid(graph, cast, action.actor, spell, price, units, extras, modifiers, grant_costs)
+    if choice and identity is not None and choice.additional_index is None and printed_x:
+        chosen_x = choice.chosen_x
+    price = _price(graph, cast, increase, reduction, chosen_x, evidence.election)
+    paid = _paid(
+        graph, cast, action.actor, named_spell, price, units, extras, modifiers, components, grant_costs, evidence
+    )
     return Assessment(spell, paid, route, price)

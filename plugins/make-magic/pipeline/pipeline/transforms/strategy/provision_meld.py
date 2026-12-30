@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field
 
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
@@ -25,6 +26,17 @@ class Meld(p.Closed):
     role action. The provision supplies both dependencies, so leave after
     empty. The catalog supplies the result. A reminder creates no action.
     """
+
+    if CANONICAL:
+        __doc__ = """Meld two exiled cards. Keep both card-exiled results on the owning ability.
+
+        Cite the entire ownership and control condition in the ability's conditions.
+        Choose exactly one partner without targeting it, on the battlefield with
+        snapshot resolution and controller you. Use the printed type and exact
+        name in the fragment. Reference both named exile actions with role action.
+        The provision supplies both dependencies. Omit a separate success test.
+        The catalog supplies the result. A reminder creates no action.
+        """
 
     kind: Literal['meld'] = Field(description='Combine the genuine pair after both exiles succeed.')
     clause: p.Text = Field(description='Cite the printed “meld them into …” command including the result name.')

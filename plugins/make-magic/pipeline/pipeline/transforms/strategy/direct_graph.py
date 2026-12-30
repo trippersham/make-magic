@@ -37,8 +37,9 @@ from pipeline.transforms.strategy.ability_proof import (
     validate_effects,
 )
 from pipeline.transforms.strategy.ability_selection import independent_mode, selection_base
+from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import qualify_branch, review_edges
-from pipeline.transforms.strategy.card_rules import Endpoint, PaymentBindings
+from pipeline.transforms.strategy.card_rules import Endpoint, PaymentBindings, VerifiedPrice
 from pipeline.transforms.strategy.casting_costs import (
     CastingCost,
     ModeCost,
@@ -48,6 +49,7 @@ from pipeline.transforms.strategy.casting_costs import (
 )
 from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, describe
 from pipeline.transforms.strategy.event_evidence import Ability, ActionId
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword, property_regulation
 from pipeline.transforms.strategy.library_evidence import qualify_library
@@ -87,6 +89,8 @@ def _price(
     keyword: str | None,
     bindings: PaymentBindings | None,
     price: ac.Cost | None,
+    declaration: ac.Ability | None,
+    receipts: dict[str, Receipt] | None,
 ):
     """Project the verified activation or check the complete set of casting modes."""
     cost: Cost | None = base.get('cost')
@@ -94,7 +98,7 @@ def _price(
     if cost and cost.mana:
         mana_symbols(cost.mana)
     if cost and cost.additional and base.get('sacrifice_token') is None and not base.get('sacrifice_guards'):
-        ports = [symbolic_payment(cost, base.get('casting'), effects, base.get('targets'))]
+        ports = [symbolic_payment(cost, base.get('casting'), effects, base.get('targets'), declaration, receipts)]
     else:
         ports = payment_events(
             cost,
@@ -119,7 +123,10 @@ def _price(
             )
         )
         casting = CastingCost(kind=kind, line=header, cost=cost, modes=modes)
-        casting.validate_source(lines, scope)
+        guards = tuple(base.get('sacrifice_guards', ()))
+        conditions = tuple(base.get('conditions', ()))
+        if base.get('_verified_cast') != (casting, lines[header - 1], guards, conditions):
+            casting.validate_source(lines, scope, sacrifice_guards=guards, conditions=conditions)
     return cost, casting, ports
 
 
@@ -154,6 +161,7 @@ def _emit(
     keyword: str | None = None,
     occurrence: int = 1,
     declaration: ac.Ability | None = None,
+    receipts: dict[str, Receipt] | None = None,
     price: ac.Cost | None = None,
     bindings: PaymentBindings | None = None,
 ) -> list[Ability]:
@@ -163,7 +171,7 @@ def _emit(
     line = base['line']
     kind = base.get('kind')
     trigger = base.get('trigger')
-    cost, casting, ports = _price(base, effects, lines, keyword, bindings, price)
+    cost, casting, ports = _price(base, effects, lines, keyword, bindings, price, declaration, receipts)
     prefix = f'instruction-{number}'
     rows = roll_ranges(lines, line)
     conditions = tuple(base.get('conditions', ()))
@@ -286,12 +294,24 @@ def rule_edges(
 ) -> list[Ability]:
     """Shared, source-verified rule templates provide literal ports and prices."""
     base = dict(row)
+    base.pop('_verified_cast', None)
     effects = [Effect.model_validate(e) for e in base.pop('effects')]
     if base.get('cost'):
         base['cost'] = Cost.model_validate(base['cost'])
     if base.get('trigger'):
         base['trigger'] = Endpoint.model_validate(base['trigger'])
-    edges = _emit(base, effects, lines, card, position, number, keyword=keyword, occurrence=occurrence)
+    # Carry the same participant evidence as an authored price. Only the
+    # keyword definition supplies restrictions specific to that mechanic.
+    bindings = None
+    cost = base.get('cost')
+    if CANONICAL and keyword and cost:
+        if cost.exile_count:
+            bindings = PaymentBindings()
+        elif cost.return_count and keyword == 'web-slinging':
+            bindings = PaymentBindings(returned='other', return_count=cost.return_count)
+    edges = _emit(
+        base, effects, lines, card, position, number, keyword=keyword, occurrence=occurrence, bindings=bindings
+    )
     if keyword == 'bargain':
         from pipeline.transforms.strategy import bargain_rules
 
@@ -325,6 +345,7 @@ class _Graph(Routes):
         self.opposing = opposing
         self.edges: list[Ability] = []
         self.actions: dict[tuple[int, int], int] = {}
+        self.mana_checks: dict[ActionId, tuple[dict, list[Effect]]] = {}
         self.verified_offer: ac.StaticAbility | None = None
         self.headers: set[int] = set()
         self.commands: dict[int, list[Endpoint | None]] = {}
@@ -521,10 +542,12 @@ class _Graph(Routes):
         self.verified_offer = direct_cost.validate(a, self.lines[a.line - 1])
         return self.verified_offer or participants(a, self.lines[a.line - 1])
 
-    def check_price(self, a: ac.Ability, paid: ac.Payment, cost: Cost) -> None:
+    def check_price(
+        self, a: ac.Ability, paid: ac.Payment, cost: Cost, guards: tuple[Guard, ...]
+    ) -> VerifiedPrice | None:
         # Only the exact offer that supplied this selector owns its verified price.
         if a is not self.verified_offer:
-            super().check_price(a, paid, cost)
+            return super().check_price(a, paid, cost, guards)
 
     def custom(self, token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
         from pipeline.transforms.strategy.direct_tokens import custom
@@ -799,6 +822,7 @@ class _Graph(Routes):
             self.position,
             number,
             declaration=source,
+            receipts=receipts,
             bindings=bindings,
             price=owner.price,
         )
@@ -904,6 +928,9 @@ class _Graph(Routes):
             self.headers.add(base['line'])
         for n in commands:
             self.commands.setdefault(n, []).append(base.get('trigger'))
+        if CANONICAL and kind == 'activated' and any(e.production and e.is_mana_ability is not False for e in pending):
+            # Keep the whole instruction's targeting and production facts, including other modes.
+            self.mana_checks[self.position, action] = base, effects
         self.actions[key] = action
         self.edges.extend(pending)
 
@@ -1200,7 +1227,27 @@ class _Graph(Routes):
                         expected='A surviving exile activation for this grant.',
                         observed='No qualifying activation.',
                     )
+        if self.mana_checks:
+            resolved = self._classify_activations(resolved, gaps)
         return resolved, gaps
+
+    def _classify_activations(self, edges: list[Ability], gaps: set[int]) -> list[Ability]:
+        """Wait for final qualification before using absence of movement on every port."""
+        from pipeline.transforms.strategy.movement_evidence import activation_movement
+
+        decisions: dict[ActionId, bool | None] = {}
+        disputed = gaps | {issue.line for issue in self.diagnostics}
+        for action, (base, effects) in self.mana_checks.items():
+            admitted = [e for e in edges if e.action_id == action]
+            if not admitted or not isinstance(owner := admitted[0].declaration, ac.ActivatedAbility):
+                continue
+            branches = {e.branch for e in admitted}
+            if any(e.action_id == action and e.branch not in branches for e in self.edges):
+                decisions[action] = None
+                continue
+            moves = activation_movement(owner, admitted, self.lines, disputed)
+            decisions[action] = _mana(dict(base, moves_library=moves), effects)
+        return [replace(e, is_mana_ability=decisions[e.action_id]) if e.action_id in decisions else e for e in edges]
 
 
 def exhaust_payment(edge: Ability) -> ActionId | None:

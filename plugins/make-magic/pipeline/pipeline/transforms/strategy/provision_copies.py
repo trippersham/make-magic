@@ -14,6 +14,7 @@ from pydantic import ConfigDict, Field
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
@@ -63,7 +64,11 @@ class CopyTargets(p.Closed):
     kind: Literal['copy-targets']
     clause: p.Text
     copied: p.DirectRole[Literal['copy', 'action']] = Field(
-        description='Name the copy role of spell-copied. Use the same result with role action in after.'
+        description=(
+            'Name the copy role of spell-copied. Require success of that result in requires.'
+            if CANONICAL
+            else 'Name the copy role of spell-copied. Use the same result with role action in after.'
+        )
     )
     targets: Annotated[list[p.ResultName], Field(min_length=1)] | Literal['inherited'] = Field(
         description="Use inherited for a selected spell. For a self-copy list the original spell's own target ids."
@@ -91,7 +96,10 @@ class ReturnOriginal(p.Closed):
     clause: p.Text
     original: p.DirectRole[Literal['original']] = Field(
         description=(
-            'Name the original role of the earlier spell-copied result. Leave after empty for ordinary sequence. '
+            'Name the original role of the earlier spell-copied result. Only add a succeeded requirement '
+            'when returning depends on successful copying.'
+            if CANONICAL
+            else 'Name the original role of the earlier spell-copied result. Leave after empty for ordinary sequence. '
             'Require that result with role action in after only if returning depends on successful copying.'
         )
     )

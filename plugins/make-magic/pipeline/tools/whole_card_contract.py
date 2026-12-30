@@ -54,8 +54,14 @@ def _capture(root: Path) -> dict:
 
 def _probe(root: Path) -> dict:
     """Ignore PYTHONPATH and editable .pth files. Share only installed dependencies."""
+    from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
+
+    # Validate the process selection before probing either installation.
+    env = {'MAKE_MAGIC_GRAPH_BUILDER': 'direct'} if direct_enabled() else {}
+    if CANONICAL:
+        env['MAKE_MAGIC_AUTHOR_CONTRACT'] = 'canonical'
     command = [sys.executable, '-I', '-S', '-B', __file__, sysconfig.get_path('purelib')]
-    result = subprocess.run(command, cwd=root, env={'MAKE_MAGIC_GRAPH_BUILDER': 'direct'}, capture_output=True)
+    result = subprocess.run(command, cwd=root, env=env, capture_output=True)
     if result.returncode:
         raise ValueError(f'pipeline contract probe failed in {root}\n{result.stderr.decode()}')
     return json.loads(result.stdout)
@@ -65,8 +71,11 @@ def _validate(schema: dict) -> dict:
     """Follow each local definition once. Example dictionaries are data, never subschemas."""
     from jsonschema import Draft202012Validator
 
+    from pipeline.transforms.strategy.ability_contract import participant_key
+    from pipeline.transforms.strategy.graph_builder import CANONICAL
+
     definitions = schema['$defs']
-    for name in (
+    required_examples = (
         'Cost',
         'ActionRestriction',
         'SourcePresence',
@@ -76,19 +85,30 @@ def _validate(schema: dict) -> dict:
         'CopyTargets',
         'ReturnOriginal',
         'ExchangeControl',
-    ):
+    )
+    if CANONICAL:
+        required_examples += ('Cycling', 'NumberedKeyword', 'Populate')
+    for name in required_examples:
         if not definitions.get(name, {}).get('examples'):
             raise ValueError(f'{name} lost its author guidance examples')
-    for name, field in (
-        ('SpellAbility', 'targets'),
-        ('TriggeredAbility', 'targets'),
-        ('ActivatedAbility', 'targets'),
+    selection = participant_key()
+    field_examples = (
+        ('SpellAbility', selection),
+        ('TriggeredAbility', selection),
+        ('ActivatedAbility', selection),
         ('TriggeredAbility', 'triggers'),
         ('JointParticipant', 'joint_condition'),
         ('PendingReplacement', 'disposition'),
-    ):
+    )
+    if CANONICAL:
+        field_examples += (('ResponseOnly', 'response'), ('Guard', 'condition'))
+    for name, field in field_examples:
         declaration = definitions.get(name, {}).get('properties', {}).get(field, {})
-        if not declaration.get('examples'):
+        guidance = declaration.get('examples')
+        # An empty selection can be legal without showing how to declare a participant.
+        if not isinstance(guidance, list) or not any(
+            value.strip() if isinstance(value, str) else value for value in guidance
+        ):
             raise ValueError(f'{name}.{field} lost its author guidance examples')
     # Pydantic may qualify a definition name to disambiguate modules. Use its wire discriminator.
     multipliers = [
@@ -119,6 +139,8 @@ def _validate(schema: dict) -> dict:
             examples.append((path, node))
         if node.get('type') == 'object' or 'properties' in node:
             fields = node['properties']
+            if CANONICAL and not node.get('description', '').strip():
+                raise ValueError(f'{path} lost its author guidance description')
             if node.get('additionalProperties') is not False or node.get('required') != list(fields):
                 raise ValueError(f'{path} must be closed with every field required in declaration order')
             first = next(iter(fields), None)
@@ -133,6 +155,8 @@ def _validate(schema: dict) -> dict:
             counts['fields'] += len(fields)
             for key, child in fields.items():
                 visit(child, f'{path}.{key}')
+        if node.get('type') == 'array' and (not isinstance(node.get('items'), dict) or not node['items']):
+            raise ValueError(f'{path} must constrain its array items')
         if 'items' in node:
             visit(node['items'], path + '[]')
         for i, arm in enumerate(node.get('anyOf', [])):
@@ -149,6 +173,19 @@ def _validate(schema: dict) -> dict:
             if error := next(local.iter_errors(value), None):
                 raise ValueError(f'{path}.examples[{i}] fails {error.validator} at {error.json_path}')
             counts['examples'] += 1
+    if CANONICAL:
+        # The provider schema only establishes shape. Exercise the payment projection
+        # too, since a model-valid operation can still be missing from the consumer.
+        from pipeline.transforms.strategy.ability_contract import Cost
+
+        for i, price in enumerate(definitions['Cost']['examples']):
+            try:
+                declared = Cost.model_validate_json(json.dumps(price))
+                ports = declared.payment_order()
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f'Cost.examples[{i}] failed payment projection') from exc
+            if len(ports) != len(price['events']):
+                raise ValueError(f'Cost.examples[{i}] lost a payment component')
     return counts
 
 

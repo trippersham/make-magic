@@ -26,12 +26,14 @@ from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, FACE_DOWN_ENTRIES, RESULT_ZONE, Endpoint
 from pipeline.transforms.strategy.cel_predicates import compare_values
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.source_citations import citation_body, cites_only
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
+    from pipeline.transforms.strategy.payment_selection import PaymentRoles
 
 
 @dataclass(frozen=True)
@@ -252,9 +254,10 @@ def _citation(value: ReplacementResult, text: str) -> None:
         guard.as_guard()
 
 
-def qualify_local(edges: list[Ability], value: ReplacementResult, index: int, text: str) -> list[Ability]:
-    """Bind both sides to unique admitted results in this action and route."""
-    _citation(value, text)
+def _local_pair(
+    edges: list[Ability], value: ReplacementResult, index: int
+) -> tuple[Ability, Ability, ReplacementEvidence]:
+    """Resolve a local replacement from its suppliers, independently of existing proofs."""
     claim = value.replace
     if not isinstance(claim, LocalReplacement):
         raise ValueError('An external replacement needs its own modifier')
@@ -285,8 +288,6 @@ def qualify_local(edges: list[Ability], value: ReplacementResult, index: int, te
             raise ValueError('Continuation replacement must cite the same participant on its outcome line')
     if source.action_id != outcome.action_id or source.route_index != outcome.route_index:
         raise ValueError('Replacement crosses action or route scopes')
-    if source.replacement or outcome.replacement:
-        raise ValueError('Ambiguous overlapping local replacements')
     if claim.consequence == 'counter-graveyard':
         result = outcome.printed_result
         subject = getattr(result, 'subject', None)
@@ -307,6 +308,31 @@ def qualify_local(edges: list[Ability], value: ReplacementResult, index: int, te
         pending = source.output
         role = 'original'
     evidence = ReplacementEvidence(value, pending, source.key, (source.key, index), role)
+    return source, outcome, evidence
+
+
+def has_local_pair(edges: list[Ability], value: ReplacementResult, index: int) -> bool:
+    """Verify both roles on the exact edges to which the compiler attached them."""
+    try:
+        source, outcome, expected = _local_pair(edges, value, index)
+    except ValueError:
+        return False
+    return (
+        source.replacement is not None
+        and outcome.replacement is not None
+        and source.replacement == expected
+        and outcome.replacement == replace(expected, role='replacement')
+        and source.replacement.declaration is value
+        and outcome.replacement.declaration is value
+    )
+
+
+def qualify_local(edges: list[Ability], value: ReplacementResult, index: int, text: str) -> list[Ability]:
+    """Bind both sides to unique admitted results in this action and route."""
+    _citation(value, text)
+    source, outcome, evidence = _local_pair(edges, value, index)
+    if source.replacement or outcome.replacement:
+        raise ValueError('Ambiguous overlapping local replacements')
     alternate = replace(evidence, role='replacement')
     return [
         replace(edge, replacement=evidence if edge is source else alternate) if edge in (source, outcome) else edge
@@ -731,14 +757,14 @@ def enabled(edge: Ability, observation: Observation) -> bool | None:
         if (participant == edge.object_id) != (pending.subject == 'self'):
             return False
     result = evidence.declaration
+    facts = observation.guard_facts()
     context = replace(
         observation.context(),
-        facts={**observation.facts, 'source': edge.object_id, 'listener': edge.object_id},
+        facts={**facts, 'source': edge.object_id, 'listener': edge.object_id},
         action=edge.source_id,
     )
     verdict = conjunction(
-        g.as_guard().check(observation.facts, observation.objects, observation.resolution, context=context)
-        for g in result.guards
+        g.as_guard().check(facts, observation.objects, observation.resolution, context=context) for g in result.guards
     )
     if verdict is True and result.conditions and not result.guards:
         verdict = None
@@ -830,6 +856,11 @@ def match_modifier(
         observation = replace(observation, event=port.event, facts={**observation.facts, 'combat': True})
     if observation.event != port.event:
         return False
+    if port.granted_keyword:
+        if producer is None:
+            return None
+        if not port.accepts_grant(producer):
+            return False
     if observation.facts.get('amount') == 0 and port.event in (
         'counter-placed',
         'token-created',
@@ -1111,7 +1142,9 @@ def _implicit_original(producer: Ability, pending: Observation) -> bool | None:
     return conjunction(checks)
 
 
-def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
+def bind_pending(
+    graph: CompiledGraph, producer: Ability, pending: Observation, *, payment: PaymentRoles | None = None
+) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
     from pipeline.transforms.strategy import aftermath_rules
     from pipeline.transforms.strategy.named_counters import placement_alias
@@ -1147,9 +1180,52 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         or facts.get('source', source_id) != source_id
     ):
         return False, pending
+    from pipeline.transforms.strategy import payment_evidence, payment_selection
+
+    if CANONICAL and producer.casting:
+        from pipeline.transforms.strategy.action_values import ActionValues
+
+        use = pending.announcement
+        if (
+            isinstance(use, ActionValues)
+            and use.owns(graph, producer)
+            and payment_evidence.excluded_by_choice(producer, use)
+        ):
+            return False, pending
+
+    if CANONICAL and producer.payment_component and payment is None:
+        # Standalone proposals need the same identity checks as a joint price.
+        # Only the internal binding path supplies reconciled roles.
+        compatible, payer = payment_evidence.bind_payer(graph, producer, pending)
+        if not compatible:
+            return False, pending
+        materials = payment_selection.bind_materials([(producer, pending)], payer=payer)
+        if materials is None:
+            return False, pending
+        payment = payment_selection.payment_roles(materials, payer, casting=payment_evidence.cast_bound(producer))
+    payer = payment.payer if payment else None
+    if payment or pending.payment_roles:
+        pending = replace(pending, payment_roles=payment)
     facts['source'] = source_id
+    selected_price = payment_selection.selected(producer, pending)
+    if selected_price:
+        if payment_selection.sacrifice_x(producer):
+            # The count is a constraint, not evidence of payment. The
+            # complete selection must independently supply that many objects.
+            expected = payment_selection.quantity(producer, pending)
+            if expected is not None:
+                if facts.get('x') is not None and compare_values('eq', facts['x'], expected, strict=True) is not True:
+                    return False, pending
+                facts['x'] = expected
+        valid, bound = payment_selection.bind(producer, replace(pending, facts=facts))
+        if valid is False:
+            return False, pending
+        facts = bound.facts
+    else:
+        valid = True
     obj = facts.get('object')
     checks: list[bool | None] = [
+        valid,
         stack,
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
         None if producer.unresolved_actor else True,
@@ -1189,9 +1265,19 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         ):
             return False, pending
         facts.update(cast_id=paid.cast_id, caster=paid.caster)
+    if producer.payment_component:
+        checks.extend(
+            payment_evidence.eligible(graph, producer, view, payer=payer)
+            for view in payment_selection.views(producer, replace(pending, facts=facts))
+        )
     if port.subject == 'player' and obj in ('you', 'opponent'):
         checks.append(compare_values('eq', obj, facts.get('actor')))
-    if port.event == 'permanent-sacrificed' and producer.payment_component and 'object_controller' in facts:
+    if (
+        port.event == 'permanent-sacrificed'
+        and producer.payment_component
+        and not selected_price
+        and 'object_controller' in facts
+    ):
         # A sacrifice needs control. Ownership alone neither grants nor precludes it.
         checks.append(compare_values('eq', facts.get('actor'), facts['object_controller']))
     improvise = _improvise_tap(producer)
@@ -1202,8 +1288,8 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         if facts.get('controller') is not None:
             checks.append(compare_values('eq', facts.get('actor'), facts['controller']))
         checks.append(compare_values('eq', facts.get('tapped'), False, strict=True))
-        if facts.get('origin') is not None:
-            checks.append(compare_values('eq', facts['origin'], 'battlefield'))
+        if CANONICAL or facts.get('origin') is not None:
+            checks.append(compare_values('eq', facts.get('origin'), 'battlefield'))
     if port.event == 'counter-placed' or producer.counter_kind is not None:
         if port.subject != 'player' and facts.get('object_controller') is not None:
             checks.append(compare_values('eq', facts.get('actor'), facts['object_controller']))
@@ -1216,6 +1302,13 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         pending, cause=producer.source_id, action=producer.source_id, producer_key=producer.key, facts=facts
     )
     amount = port.amount if port.amount is not None else producer.quantity
+    if CANONICAL and producer.payment_component and producer.cost and producer.cost.additional:
+        possible, amount = payment_evidence.symbolic_price(graph, producer, pending)
+        checks.append(possible)
+    if selected_price:
+        amount = payment_selection.quantity(producer, pending)
+    elif amount is None and payment_evidence.fixed_unit(producer):
+        amount = 1
     if producer.trigger_amount:
         proof = graph.trigger_quantity(producer, pending.trigger, occurrence)
         checks.append(proof.possible)
@@ -1227,11 +1320,14 @@ def bind_pending(graph: CompiledGraph, producer: Ability, pending: Observation) 
         valid, amount = occurrence.participants.amount(graph, producer, occurrence)
         if valid is not True:
             return valid, occurrence
+    # Check the offered price before replacements. A replacement
+    # may still reduce the resulting occurrence to zero.
+    minimum = payment_selection.minimum_discards(producer, pending)
     for field in ('amount', 'quantity'):
         supplied = facts.get(field)
         if supplied is None:
             continue
-        if type(supplied) is not int or supplied < 0:
+        if type(supplied) is not int or supplied < minimum:
             return False, pending
         if improvise and supplied != 1:
             return False, pending
@@ -1270,6 +1366,13 @@ def _disposition(modifier: Ability):
 
 
 def matches_pending(modifier: Ability, producer: Ability | None, occurrence: Observation) -> bool | None:
+    """Match at least one paid member, with all restrictions on the same witness."""
+    from pipeline.transforms.strategy.payment_selection import views
+
+    return cel.disjunction(_matches_member(modifier, producer, member) for member in views(producer, occurrence))
+
+
+def _matches_member(modifier: Ability, producer: Ability | None, occurrence: Observation) -> bool | None:
     """An alternative resource name and its placement identify a single proposal."""
     from pipeline.transforms.strategy.named_counters import placement_alias
 
@@ -1324,6 +1427,7 @@ def payment_permission(
     proposal names its exact graph component. Distinct Improvise taps
     can share one component, but cannot span casts. Do not assume affordability.
     """
+    from pipeline.transforms.strategy import payment_evidence, payment_selection
     from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.named_counters import placement_alias
 
@@ -1332,27 +1436,12 @@ def payment_permission(
     components = {p.key: p for p in graph.payment_components if p.payment_id == effect.payment_id}
     supplied: dict[AbilityKey, list[Observation]] = {key: [] for key in components}
     tapped: set[str] = set()
-    identities = {name: occurrence.facts.get(name) for name in ('cast_id', 'caster')}
     for proposal in proposals:
         key = proposal.producer_key
         if key is None or key not in components:
             return False, ()
-        if components[key].keyword_rule == 'bargain' or _improvise_tap(components[key]):
-            from pipeline.transforms.strategy import bargain_rules
-
-            if not bargain_rules.matches_cast(occurrence, proposal):
-                return False, ()
         if _improvise_tap(components[key]):
-            # A possibility query need not name a particular cast. When
-            # supplied, all occurrence identities must agree.
-            for field, expected in identities.items():
-                receipt = proposal.cast_payment
-                identity = getattr(receipt, field) if receipt else proposal.facts.get(field)
-                if identity is not None:
-                    if expected is not None and identity != expected:
-                        return False, ()
-                    identities[field] = identity
-            obj = proposal.facts.get('object')
+            obj = payment_selection.unit_object(components[key], proposal)
             if isinstance(obj, str) and obj.strip():
                 if obj in tapped:
                     return False, ()
@@ -1360,6 +1449,56 @@ def payment_permission(
         elif supplied[key]:
             return False, ()
         supplied[key].append(proposal)
+
+    payer = None
+    if CANONICAL and effect.kind == 'activated':
+        uses = [(effect, occurrence)]
+        uses.extend((edge, item) for key, edge in components.items() for item in supplied[key])
+        compatible, payer, choice = payment_evidence.bind_activation(graph, uses)
+        if not compatible:
+            return False, ()
+        if choice is not None:
+            # The choice can be attached to the result or a sibling price.
+            # Bind it before projecting named slots or counting any members.
+            for key, edge in components.items():
+                if payment_selection.sacrifice_x(edge):
+                    supplied[key] = [
+                        payment_evidence.with_activation_choice(graph, edge, item, choice) for item in supplied[key]
+                    ]
+    casting = (
+        payment_evidence.cast_bound(effect) or any(map(payment_evidence.cast_bound, components.values()))
+        if CANONICAL
+        else effect.casting or any(p.keyword_rule == 'bargain' or _improvise_tap(p) for p in components.values())
+    )
+    if casting:
+        from pipeline.transforms.strategy.action_values import ActionValues
+
+        # Only an announcement bound to this result or its own component
+        # can supply a cast identity. A sibling result cannot pay the price.
+        choices = []
+        for edge in (effect, *components.values()):
+            for item in (occurrence,) if edge is effect else supplied[edge.key]:
+                use = item.announcement
+                if isinstance(use, ActionValues) and use.identity_field == 'cast_id' and use.owns(graph, edge):
+                    choices.append(use)
+        spell = occurrence.facts.get('object') if occurrence.event == 'spell-cast' else effect.object_id
+        identity = payment_evidence.cast_identity(spell, occurrence, proposals, choices)
+        if identity is None:
+            return False, ()
+        payer = identity.caster if CANONICAL else None
+    elif CANONICAL and effect.kind != 'activated':
+        # A resolution offer can identify a payer independently of a cast.
+        compatible, payer = payment_evidence.payment_seat(proposals)
+        if not compatible:
+            return False, ()
+    if not graph.complete_payment(effect.payment_id, tuple(components.values())):
+        return None, ()
+    materials = payment_selection.bind_materials(
+        [(edge, item) for key, edge in components.items() for item in supplied[key]], payer=payer
+    )
+    if materials is None:
+        return False, ()
+    roles = payment_selection.payment_roles(materials, payer, casting=bool(casting)) if CANONICAL else None
     possible = True
     for key, component in components.items():
         port = component.output
@@ -1378,6 +1517,11 @@ def payment_permission(
         if not contributions:
             if not bans:
                 continue
+            # A ban cannot require a payment Event the announced route excludes.
+            if CANONICAL and component.cost and component.cost.additional:
+                selected, _ = payment_evidence.symbolic_price(graph, effect, occurrence)
+                if selected is False:
+                    continue
             if port.subject not in ('self', 'player') or port.actor == 'either':
                 possible = None
                 continue
@@ -1391,7 +1535,10 @@ def payment_permission(
                     objects = {**objects, recipient: graph._cards[component.position]}
             contributions = [Observation(port.event, facts, objects)]
         for proposal in contributions:
-            valid, receipt = graph.bind_pending(component, proposal)
+            if CANONICAL and component.cost and component.cost.additional:
+                proposal = payment_evidence.with_choice(graph, effect, occurrence, component, proposal)
+            proposal = payment_selection.with_materials(component, proposal, materials)
+            valid, receipt = graph._bind_pending(component, proposal, payment=roles)
             if valid is False:
                 return False, ()
             if valid is None:
@@ -1514,8 +1661,9 @@ def _same_stack_occurrence(proposed: Observation, seen: Observation) -> bool:
 
 def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: ReplacementOutcome) -> bool | None:
     """Bind listener guards to the changed facts without rechecking a displaced amount."""
-    from pipeline.transforms.strategy.conditional_edges import candidate_events, event_accepts
+    from pipeline.transforms.strategy.conditional_edges import candidate_events
     from pipeline.transforms.strategy.named_counters import placement_alias
+    from pipeline.transforms.strategy.payment_selection import views
     from pipeline.transforms.strategy.trigger_links import matches_trigger
 
     if outcome.proposed.event in ('damage-dealt', 'combat-damage-dealt'):
@@ -1545,6 +1693,17 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         or (port.origin == 'stack' and not _same_stack_occurrence(outcome.proposed, seen))
     ):
         return False
+    if CANONICAL and source.payment_component and seen is not None:
+        # A valid receipt for the same ability can describe a different
+        # payment. Derive the permitted changes from the exact proposal.
+        modifiers = {edge.key: edge for edge in graph.modifiers} if outcome.applied else {}
+        if any(key not in modifiers for key in outcome.applied):
+            return False
+        proven = apply_pending(source, outcome.proposed, [modifiers[key] for key in outcome.applied])
+        from pipeline.transforms.strategy.payment_receipts import same_evidence
+
+        if proven != outcome or not same_evidence(proven.observed, seen):
+            return False
     if not matches_trigger(source, listener, port, listener.trigger_from):
         return False
     if (port.subject == 'player') != (need.subject == 'player'):
@@ -1561,23 +1720,38 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         if need.event == outcome.unresolved_result:
             return None
         return False
+    # Authenticate the complete receipt before projecting it. A view may
+    # only witness the listener, never stand in for the original payment.
+    return cel.disjunction(
+        _matches_survivor(graph, source, listener, outcome.proposed, member) for member in views(source, seen)
+    )
+
+
+def _matches_survivor(
+    graph: CompiledGraph, source: Ability, listener: Ability, proposed: Observation, seen: Observation
+) -> bool | None:
+    from pipeline.transforms.strategy.conditional_edges import candidate_events, event_accepts
+    from pipeline.transforms.strategy.named_counters import placement_alias
+
+    port, need = source.output, listener.trigger
+    assert port and need
     eligible = True
     original = True
     if seen.event == port.event == 'token-created':
         # Replacements currently change the number of these tokens, never the
         # verified creator or entry state. A listener may ask for their side.
-        if any(seen.facts.get(k) != outcome.proposed.facts.get(k) for k in ('actor', 'object_controller', 'tapped')):
+        if any(seen.facts.get(k) != proposed.facts.get(k) for k in ('actor', 'object_controller', 'tapped')):
             return False
         if source.template and (
-            seen.participants is not outcome.proposed.participants
-            or any(seen.facts.get(k) != outcome.proposed.facts.get(k) for k in ('original', 'token'))
+            seen.participants is not proposed.participants
+            or any(seen.facts.get(k) != proposed.facts.get(k) for k in ('original', 'token'))
         ):
             return False
         if source.template:
-            for receipt in (outcome.proposed, seen):
+            for receipt in (proposed, seen):
                 if receipt.action != source.source_id or receipt.facts.get('source') != source.object_id:
                     return False
-            original = _copy_original(graph, source, outcome.proposed)
+            original = _copy_original(graph, source, proposed)
         actor = seen.facts.get('actor')
         if (
             actor in ('you', 'opponent')

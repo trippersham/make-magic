@@ -10,11 +10,13 @@ from collections.abc import Iterator
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy.ability_participants import BoundedCount, Object, Operation, Ref
+from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.branch_coverage import _EFFECTS
-from pipeline.transforms.strategy.card_rules import payment_bindings
+from pipeline.transforms.strategy.card_rules import VerifiedPrice, verify_payment
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.payment_selectors import cards_match, sacrifice_matches
 from pipeline.transforms.strategy.token_rules import Cost
 
@@ -158,22 +160,42 @@ def choice_source(
     return branch
 
 
-def _component(part: str, cost: Cost, name: str) -> str:
+def _component(part: str, cost: Cost, name: str, *, allow_other: bool = False) -> str:
     """Adapt one printed requirement to the shared activation price notation."""
     clause = part.casefold()
     if clause.startswith('pay {') and part[4:] == cost.mana:
         return part[4:]
     if name and clause == f'sacrifice {name.casefold()}':
         return 'Sacrifice this permanent'
-    if clause.startswith('sacrifice another '):
+    if clause.startswith('sacrifice another ') and not allow_other:
         # The static permission consumer has no exclusion guard for the caster.
         raise ValueError('A selected sacrifice must exclude the source')
-    if clause.startswith(('pay ', 'discard ', 'sacrifice ')):
+    if clause.startswith(('pay ', 'discard ', 'sacrifice ')) or (CANONICAL and clause.startswith('tap ')):
         return clause.capitalize()
     raise ValueError('Unverified contingent payment component or restriction')
 
 
-def verify_price(ability: ac.Ability, payment: ac.Payment, cost: Cost, line: str, name: str) -> None:
+def offer_bindings(
+    price: str, cost: Cost, name: str, guards: tuple[Guard, ...], *, conditions: tuple[str, ...] = ()
+) -> VerifiedPrice:
+    """Corroborate every component. One chosen-type fact cannot qualify a group."""
+    parts = [_component(part, cost, name, allow_other=CANONICAL) for part in re.split(r', (?:and )?| and ', price)]
+    if len(set(parts)) != len(parts):
+        raise ValueError('Incomplete or conflicting contingent payment')
+    # Match the same component citation as an activation, including a
+    # lowercase cost inside a sentence. Never turn prose into a new price.
+    citations = tuple(c.capitalize() for c in conditions) if CANONICAL else ()
+    proof = verify_payment(', '.join(parts), cost, source_name=name, sacrifice_guards=guards, conditions=citations)
+    if proof is None:
+        raise ValueError(
+            'Incomplete or conflicting payment' if CANONICAL else 'Incomplete or conflicting contingent payment'
+        )
+    return proof
+
+
+def verify_price(
+    ability: ac.Ability, payment: ac.Payment, cost: Cost, line: str, name: str, guards: tuple[Guard, ...]
+) -> VerifiedPrice | None:
     """Check one complete price. Never join alternatives or reuse a printed offer.
 
     Preserve selectors, counts and token status through the same check as an activation.
@@ -184,13 +206,14 @@ def verify_price(ability: ac.Ability, payment: ac.Payment, cost: Cost, line: str
         len(ability.payments) != 1
         or len(offers) != 1
         or bool(offers[0]['optional']) != payment.optional
-        or payment.sacrifice_guards
+        or (not CANONICAL and payment.sacrifice_guards)
         or (ability.source_clause and ability.source_clause != text)
     ):
         raise ValueError('Missing or ambiguous contingent payment citation')
-    parts = [_component(part, cost, name) for part in re.split(r', (?:and )?| and ', offers[0]['price'])]
-    if len(set(parts)) != len(parts) or not payment_bindings(', '.join(parts), cost, source_name=name):
-        raise ValueError('Incomplete or conflicting contingent payment')
+    proof = offer_bindings(
+        offers[0]['price'], cost, name, guards if CANONICAL else (), conditions=tuple(ability.conditions)
+    )
+    return proof if CANONICAL else None
 
 
 def cites_quantity(effect: ev.CountedResult, text: str, *, third_person: bool = False) -> bool:
@@ -379,7 +402,8 @@ def verify_link(ability: ac.Ability, index: int, line: str, *, local_index: int 
             expected = (
                 f'{field} must link the price unless a single permanent-sacrificed result supplies it. '
                 'That result needs subject.kind=object, subject.controller=you, subject.zone=battlefield '
-                'and subject.destination=null. A later benefit in the same mode cites its result_id in after[0].from.'
+                'and subject.destination=null. A later benefit in the same mode cites its result_id in '
+                + ('requires[].succeeded.' if CANONICAL else 'after[0].from.')
             )
             sacrifices = [
                 (e.result_id, e.subject.model_dump(by_alias=True, exclude={'guards', 'snapshot'}))
@@ -392,13 +416,14 @@ def verify_link(ability: ac.Ability, index: int, line: str, *, local_index: int 
             offers = [e.result_id for e in ability.effects if e.optional is True and e.result_id]
             expected = f'{field} must link the printed price via payments[].id or the offered result_id.'
             supply = f', declared payment ids={ids}, optional result ids={offers}'
+        required = 'requires[].succeeded' if CANONICAL else 'after[].from'
         raise RuleViolation(
             'Result conflicts with the printed payment scope',
             code='printed-payment-scope',
             expected=expected,
             observed=(
                 f'event={getattr(effect, "event", None)!r}, payment={effect.payment!r}, '
-                f'after[].from={[ref.origin for ref in effect.after]}, independent={independent}, '
+                f'{required}={[ref.origin for ref in effect.after]}, independent={independent}, '
                 f'printed offer={marker.group().strip()!r}{supply}'
             ),
         )

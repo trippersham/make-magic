@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_restrictions import ChapterCrossing, OnceOwnTurn
     from pipeline.transforms.strategy.action_values import ActionValues, SearchWitness
     from pipeline.transforms.strategy.participant_assignments import ParticipantEvidence
+    from pipeline.transforms.strategy.payment_selection import PaymentRoles
     from pipeline.transforms.strategy.typed_guards import AnnouncedValue
 from pipeline.transforms.strategy.replacement_rules import ReplacementEvidence
 
@@ -346,13 +347,18 @@ class Observation:
     announcement: AnnouncedValue | ActionValues | None = None
     selection: SearchWitness | None = None
     participants: ParticipantEvidence | None = None
+    payment_roles: PaymentRoles | None = None
+
+    def guard_facts(self) -> dict:
+        """Use the payment's participant frame only for predicate evaluation."""
+        return self.payment_roles.project(self.facts) if self.payment_roles else self.facts
 
     def context(self):
         """Keep the incoming occurrence and both snapshots together."""
         from pipeline.transforms.strategy.typed_guards import PredicateContext
 
         return PredicateContext(
-            self.facts,
+            self.guard_facts(),
             self.objects,
             self.resolution,
             self.cause,
@@ -389,6 +395,8 @@ class Observation:
                 return False
             eligible, supplied = member_evidence(port, self)
             results.append(eligible)
+        if self.payment_roles:
+            supplied = self.payment_roles.project(supplied)
         facts = {**supplied, 'listener': holder}
         if self.event == 'card-enters-graveyard' and port.subject == 'self' and not port.origin and not producer:
             # A from-anywhere observation names the graveyard's owner. A

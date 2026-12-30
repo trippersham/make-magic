@@ -17,6 +17,7 @@ from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.mana_rules import ManaProduction
 from pipeline.transforms.strategy.token_card import TokenCard
 from pipeline.transforms.strategy.token_rules import Definition, Life, Mana, TokenSpec, definitions
@@ -280,6 +281,7 @@ def _granted_fabricate(refs: list[Ability], cards: list[dict], gaps: set[int]) -
                         output=counters,
                         relation='same',
                         counter_kind=rule.counter_kind,
+                        quantity=port.grant_amount if CANONICAL else None,
                     ),
                 )
             )

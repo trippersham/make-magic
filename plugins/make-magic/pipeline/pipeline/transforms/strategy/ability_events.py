@@ -4,9 +4,9 @@ The same name can be observed, required or produced. Each position has its
 own evidence. In particular, a prior observation never declares a quantity.
 """
 
-from typing import Literal, Self, TypeGuard
+from typing import TYPE_CHECKING, Literal, Self, TypeGuard
 
-from pydantic import ConfigDict, Field, NegativeInt, PositiveInt, model_validator
+from pydantic import ConfigDict, Field, NegativeInt, PositiveInt, field_validator, model_validator
 
 from pipeline.transforms.strategy import card_rules, provision_schema
 from pipeline.transforms.strategy.ability_participants import (
@@ -40,6 +40,7 @@ from pipeline.transforms.strategy.ability_participants import (
 )
 from pipeline.transforms.strategy.cel_program import Condition, compile_scoped, evaluate_scoped
 from pipeline.transforms.strategy.fragments import object_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.mana_rules import Symbol
 from pipeline.transforms.strategy.provision_regulation import ActivationLimit
 from pipeline.transforms.strategy.result_references import ResultName
@@ -174,6 +175,12 @@ class PriorEndpoint(
 ):
     """A prerequisite points to one earlier participant, without a count or output fields."""
 
+    if CANONICAL:
+        __doc__ = (
+            'Require a prior occurrence on an object. Prior type grants and moves from exile cannot '
+            'retain the required subtype or destination here. Report those dependencies as unsupported.'
+        )
+
     subject: Literal['self', 'other', 'any'] = Field(
         description='Self identifies the holder, even if its types change. Other excludes it. Any allows either.'
     )
@@ -259,8 +266,11 @@ class _Observation(Closed):
     guards: Guards = Field(description='Tests on the same incoming occurrence.')
     ordinal: Line | None = Field(description='Printed occurrence number such as the second draw, otherwise null.')
 
+    def _endpoint_fields(self) -> dict:
+        return self.model_dump(exclude={'guards'})
+
     def as_endpoint(self) -> card_rules.Endpoint:
-        fields = self.model_dump(exclude={'guards'})
+        fields = self._endpoint_fields()
         if 'fragment' in fields:
             fields['fragment'] = object_fragment(fields['fragment'])
         return card_rules.Endpoint.model_validate({**fields, 'guards': [g.as_guard() for g in self.guards]})
@@ -339,11 +349,39 @@ class DamageMatch(_FlexibleMatch, _Event[Literal['damage-dealt', 'damage-prevent
     )
 
 
+if TYPE_CHECKING or CANONICAL:
+    from pipeline.transforms.strategy.keyword_names import NumberedName, PlainGrantName
+
+    class KeywordGrant(Closed):
+        """Keep the exact slug even when the shared rules cannot expand the keyword."""
+
+        keyword: PlainGrantName
+
+    class NumberedGrant(Closed):
+        """Supply the printed number, including a generic mana cost for ward."""
+
+        keyword: Literal[NumberedName, 'ward']
+        amount: PositiveInt
+
+
 class AbilityGrantMatch(_FlexibleMatch, _Event[Literal['ability-granted']]):
     """Observe the grant independently of any later activation."""
 
-    granted_keyword: RuleId | None = Field(description='Shared keyword granted, if specified.')
-    grant_amount: Line | None = Field(description='Printed keyword value, if specified.')
+    if TYPE_CHECKING or not CANONICAL:
+        granted_keyword: RuleId | None = Field(description='Shared keyword granted, if specified.')
+        grant_amount: Line | None = Field(description='Printed keyword value, if specified.')
+    else:
+        grant: KeywordGrant | NumberedGrant | None = Field(
+            description='Require this grant on the incoming Event. Null observes any grant.',
+            examples=[None, {'keyword': 'flying'}, {'keyword': 'ward', 'amount': 2}],
+        )
+
+        def _endpoint_fields(self) -> dict:
+            fields = super()._endpoint_fields()
+            grant = fields.pop('grant')
+            if grant:
+                fields.update(granted_keyword=grant['keyword'], grant_amount=grant.get('amount'))
+            return fields
 
 
 class TypeGrantMatch(_FlexibleMatch, _Event[Literal['type-granted']]):
@@ -449,19 +487,26 @@ class SourcePresence(Closed):
 type Restriction = ActionRestriction | DurationRestriction | ActivationLimit | SourcePresence
 
 
-class Evidence(Closed):
-    """Cite restrictions where they apply, on the ability or on an individual result."""
+class _Cited(Closed):
+    """A citation carries only prior events and restrictions into ordinary condition lowering."""
 
     conditions: list[Text] = Field(
         max_length=16, description='Quote Oracle conditions verbatim. Prose cannot establish eligibility.'
     )
-    requires: list[RequiredEvent | Restriction] = Field(
-        description='Prior Events, CEL action restrictions or result durations at this scope.'
-    )
+    if TYPE_CHECKING:
+        requires: list[RequiredEvent | Restriction]
 
     @property
     def restrictions(self) -> tuple[Restriction, ...]:
         return tuple(r for r in self.requires if not isinstance(r, RequiredEvent))
+
+
+class Evidence(_Cited):
+    """Cite restrictions where they apply, on the ability or on an individual result."""
+
+    requires: list[RequiredEvent | Restriction] = Field(
+        description='Prior Events, CEL action restrictions or result durations at this scope.'
+    )
 
 
 class Test(Closed):
@@ -481,12 +526,81 @@ class Test(Closed):
     )
 
 
+def legacy_dependency_fields() -> dict:
+    """Only v34 requires extra empty arrays on an unconditional synthesized result."""
+    return {} if CANONICAL else {'after': [], 'check': []}
+
+
+class Succeeded(Closed):
+    """Require success of one earlier result in this action, mode and payment scope."""
+
+    model_config = ConfigDict(json_schema_extra={'examples': [{'succeeded': 'searched'}]})
+
+    succeeded: ResultName = Field(description='Name the exact result_id. Omit this test for ordinary sequence.')
+
+
+type ResultRequirement = RequiredEvent | Restriction | Test | Succeeded
+type _View = Literal['after', 'check', 'requires']
+
+
+def _action(name: ResultName) -> Operation[Role]:
+    return Operation[Role].model_validate({'from': name, 'role': 'action', 'via': None})
+
+
+if TYPE_CHECKING or not CANONICAL:
+    _ResultEvidence = Evidence
+else:
+
+    class _ResultEvidence(_Cited):
+        """Keep the authored order and project each operand to its own consumer."""
+
+        requirements: list[ResultRequirement] = Field(
+            alias='requires',
+            description='Prior Events, restrictions, participant tests and at most one exact result success.',
+        )
+
+        @model_validator(mode='before')
+        @classmethod
+        def wire_name_only(cls, data: object) -> object:
+            # JSON mode can silently ignore the internal name beside its alias.
+            if isinstance(data, dict) and 'requirements' in data:
+                raise ValueError('Use only requires for result prerequisites')
+            return data
+
+        @field_validator('requirements')
+        @classmethod
+        def single_success(cls, items: list[ResultRequirement]) -> list[ResultRequirement]:
+            # The limit applies to one variant within a heterogeneous array.
+            first = None
+            for index, item in enumerate(items):
+                if isinstance(item, Succeeded):
+                    if first is not None:
+                        raise ValueError(
+                            f'requires[{index}].succeeded conflicts with requires[{first}].succeeded. '
+                            'Only one earlier success can be required.'
+                        )
+                    first = index
+            return items
+
+        @property
+        def requires(self) -> list[RequiredEvent | Restriction]:
+            return [item for item in self.requirements if not isinstance(item, (Test, Succeeded))]
+
+        @property
+        def check(self) -> list[Test]:
+            return [item for item in self.requirements if isinstance(item, Test)]
+
+        @property
+        def after(self) -> list[Operation[Role]]:
+            return [_action(item.succeeded) for item in self.requirements if isinstance(item, Succeeded)]
+
+
 # A named choice shares an election, not a prerequisite on the first
 # result succeeding. Null leaves older or uncertain evidence unclassified.
 Optionality = bool | Operation[Literal['action']] | None
 
 
-class _OutcomeFields(Evidence):
+class _OutcomeFields(_ResultEvidence):
     """A result may cite a mode or depend on an earlier payment, result or participant."""
 
     line: Line | None = Field(description='Cite a separate result line or null to use the header.')
@@ -494,11 +608,42 @@ class _OutcomeFields(Evidence):
     mode: RuleId | None = Field(description='Owning mode or null if shared.')
     payment: ResultName | None = Field(description='Name the price or offered result that must be accepted.')
     guards: Guards = Field(description='Tests on participants of this result.')
-    after: list[Operation[Role]] = Field(
-        max_length=1,
-        description='Require one named result of this action to succeed. Use [] for ordinary sequence.',
-    )
-    check: list[Test] = Field(description='Test a referenced participant for this result only.')
+    if TYPE_CHECKING:
+        requirements: list[ResultRequirement]
+    if TYPE_CHECKING or not CANONICAL:
+        after: list[Operation[Role]] = Field(
+            max_length=1,
+            description='Require one named result of this action to succeed. Use [] for ordinary sequence.',
+        )
+        check: list[Test] = Field(description='Test a referenced participant for this result only.')
+
+    def with_success(self, name: ResultName) -> Self:
+        """Attach a proven operation dependency without replacing an authored success or election."""
+        if self.after:
+            raise ValueError('Only one earlier success can be required')
+        if CANONICAL:
+            return self.model_copy(update={'requirements': [*self.requirements, Succeeded(succeeded=name)]})
+        return self.model_copy(update={'after': [_action(name)]})
+
+    def without_checks(self, tests: list[Test]) -> Self:
+        """Remove just the participant tests folded into local guards."""
+        if CANONICAL:
+            kept = [item for item in self.requirements if item not in tests]
+            return self.model_copy(update={'requirements': kept})
+        return self.model_copy(update={'check': [test for test in self.check if test not in tests]})
+
+    def requirement_path(self, field: _View, index: int = 0) -> str:
+        """Locate a filtered operand in the authored result, or its collection if absent."""
+        if not CANONICAL:
+            return f'/{field}/{index}' if 0 <= index < len(getattr(self, field)) else f'/{field}'
+        for position, item in enumerate(self.requirements):
+            view = 'after' if isinstance(item, Succeeded) else 'check' if isinstance(item, Test) else 'requires'
+            if view == field:
+                if index == 0:
+                    suffix = '/succeeded' if field == 'after' else ''
+                    return f'/requires/{position}{suffix}'
+                index -= 1
+        return '/requires'
 
 
 class Outcome(_OutcomeFields):
@@ -531,6 +676,9 @@ def is_population(value: object) -> TypeGuard[Population]:
 
 
 class InheritedGrant(Closed):
+    if CANONICAL:
+        __doc__ = 'Gain abilities from linked objects. Only their activated abilities are executable here.'
+
     source: Ref
     eligible: Object
     kind: Literal['activated', 'triggered', 'static']
@@ -705,6 +853,9 @@ class SearchResult(Outcome, _Event[Literal['search-library']]):
 class VoteResult(Outcome, _Event[Literal['vote']]):
     """Keep the voter distinct from the option they can choose."""
 
+    if CANONICAL:
+        __doc__ = 'Use null for an unspecified vote. Report restrictions on eligible options as unsupported.'
+
     subject: Player | PlayerRef = Field(description='Player voting.')
     choice: Object | Player | Ref | Text | None = Field(description='Eligible choice without predicting a vote.')
 
@@ -750,14 +901,52 @@ class TypeGrantResult(Outcome, _Event[Literal['type-granted']]):
     granted_type: Text | None
 
 
+if TYPE_CHECKING or CANONICAL:
+
+    class DefinedGrant(Closed):
+        """Reference the declared ability whose price and effects belong to the recipient."""
+
+        ability: ResultName
+
+    class LinkedGrant(Closed):
+        """Inherit only the specified abilities of eligible objects linked to this source."""
+
+        inherit: InheritedGrant
+
+
 class GrantResult(Outcome, _Event[Literal['ability-granted']]):
     """Name the recipient and the ability it gains. Using that ability is a separate operation."""
 
     subject: Object | Player | Spell | Ref = Field(description='Participant gaining the ability.')
-    granted_keyword: RuleId | None
-    grant_amount: Line | None
-    granted_ability: ResultName | None = Field(description='Name of the declared ability being granted, if applicable.')
-    inherit: InheritedGrant | None
+    if TYPE_CHECKING or not CANONICAL:
+        granted_keyword: RuleId | None
+        grant_amount: Line | None
+        granted_ability: ResultName | None = Field(
+            description='Name of the declared ability being granted, if applicable.'
+        )
+        inherit: InheritedGrant | None
+    else:
+        grant: KeywordGrant | NumberedGrant | DefinedGrant | LinkedGrant = Field(
+            description='Use a keyword with its parameters, a declared ability ID, or an inheritance rule.',
+            examples=[{'keyword': 'haste'}, {'keyword': 'fabricate', 'amount': 1}, {'ability': 'produce'}],
+        )
+
+        @property
+        def granted_keyword(self) -> RuleId | None:
+            return self.grant.keyword if isinstance(self.grant, (KeywordGrant, NumberedGrant)) else None
+
+        @property
+        def grant_amount(self) -> Line | None:
+            return self.grant.amount if isinstance(self.grant, NumberedGrant) else None
+
+        @property
+        def granted_ability(self) -> ResultName | None:
+            return self.grant.ability if isinstance(self.grant, DefinedGrant) else None
+
+        @property
+        def inherit(self) -> InheritedGrant | None:
+            return self.grant.inherit if isinstance(self.grant, LinkedGrant) else None
+
     until: Duration | None
 
 
@@ -789,12 +978,18 @@ class AttachmentResult(Outcome, _Event[Literal['permanent-attached']]):
 class DetachmentResult(Outcome, _Event[Literal['equipment-unattached']]):
     """Identify the specific attachment that ends."""
 
+    if CANONICAL:
+        __doc__ = 'Joint detachment effects are unsupported. Keep unattach costs on the price.'
+
     recipient: Object | ObjectRef = Field(description='Object losing the Equipment.')
     source: Object | ObjectRef = Field(description='Equipment being detached.')
 
 
 class CombatDamageResult(Outcome, _Event[Literal['combat-damage-dealt']]):
     """Use only when the damage is combat damage."""
+
+    if CANONICAL:
+        __doc__ = 'Combat supplies this occurrence. Use damage-dealt for damage an effect deals during resolution.'
 
     recipient: Object | Player | Ref = Field(description='Object or player dealt damage.')
     amount: Line | Power | None = Field(description='Damage from this hit, or null if unresolved.')
@@ -836,12 +1031,18 @@ class SpellCopy(Outcome, _Event[Literal['spell-copied']]):
 class Fight(Outcome, _Event[Literal['creature-fought']]):
     """Bind both creatures participating in one fight."""
 
+    if CANONICAL:
+        __doc__ = 'Preserve both fighters. Report unsupported joint fight effects rather than inventing separate hits.'
+
     first: Object | ObjectRef = Field(description='First fighter.')
     second: Object | ObjectRef = Field(description='Other fighter in that same fight.')
 
 
 class Exploit(Outcome, _Event[Literal['creature-exploited']]):
     """Bind the creature using exploit and the sacrifice it requires."""
+
+    if CANONICAL:
+        __doc__ = 'Use the shared exploit keyword. The resulting occurrence cannot be produced as a standalone effect.'
 
     exploiter: Object | ObjectRef = Field(description='Creature with exploit.')
     sacrificed: Object | ObjectRef = Field(description='Creature sacrificed for that exploit.')
@@ -892,46 +1093,131 @@ class _NonEvent(_OutcomeFields):
 
 
 class StaticProperty(_NonEvent):
+    if CANONICAL:
+        __doc__ = 'Apply the printed multiplier to damage dealt while this property applies.'
+
     property: Literal['double-damage', 'triple-damage']
 
 
 class _Response(Closed):
     kind: Literal['spell', 'ability', 'either']
     clause: Text
+    if CANONICAL:
+        action: DirectRef = Field(description='Reference the selected spell or ability on the stack.')
 
     def as_response(self) -> card_rules.StackResponse:
-        return card_rules.StackResponse.model_validate(self.model_dump())
+        return card_rules.StackResponse.model_validate(self.model_dump(exclude={'action'}))
 
 
 class ChangeTargets(_Response):
+    if CANONICAL:
+        __doc__ = 'Choose new legal targets for the selected action. No particular new target is required.'
+
     operation: Literal['change']
     single_only: bool
-    controlled: None
-    protects_you: FalseFlag
+    if TYPE_CHECKING or not CANONICAL:
+        controlled: None
+        protects_you: FalseFlag
+
+
+class RedirectTargets(_Response):
+    """A specified new target must also be legal for the original action."""
+
+    operation: Literal['redirect']
+    single_only: bool
+    destination: DirectRef = Field(
+        description='For redirect, reference the required new target. Only self with role and via null is supported.',
+        examples=[{'from': 'self', 'role': None, 'via': None}],
+    )
+
+    def as_response(self) -> card_rules.StackResponse:
+        # Lowering checks the destination separately before authorizing a redirect.
+        return card_rules.StackResponse(
+            operation='change', kind=self.kind, clause=self.clause, single_only=self.single_only
+        )
 
 
 class _Counter(_Response):
     operation: Literal['counter']
-    single_only: FalseFlag
+    if TYPE_CHECKING or not CANONICAL:
+        single_only: FalseFlag
 
 
 class ProtectPermanent(_Counter):
+    if CANONICAL:
+        __doc__ = 'The action must target a permanent you control matching controlled, or you if protects_you is true.'
+
     controlled: Fragment
     protects_you: bool
 
 
 class ProtectPlayer(_Counter):
-    controlled: None
+    if CANONICAL:
+        __doc__ = 'The selected action must target you. This form cannot also protect a permanent.'
+
+    if TYPE_CHECKING or not CANONICAL:
+        controlled: None
     protects_you: TrueFlag
 
 
 class ResponseOnly(_NonEvent):
-    response: ChangeTargets | ProtectPermanent | ProtectPlayer
-    action: DirectRef
-    replacement: DirectRef | None
+    if CANONICAL:
+        __doc__ = 'Bind the original stack action before applying a target change or a restricted counter.'
+
+    if TYPE_CHECKING or not CANONICAL:
+        response: ChangeTargets | ProtectPermanent | ProtectPlayer
+        action: DirectRef
+        replacement: DirectRef | None
+    else:
+        response: ChangeTargets | RedirectTargets | ProtectPermanent | ProtectPlayer = Field(
+            description='Cite the complete command. Use unrestricted only on a plain counter Event.',
+            examples=[
+                {
+                    'kind': 'either',
+                    'clause': 'You may choose new targets for target spell or ability.',
+                    'action': {'from': 'selected', 'role': None, 'via': None},
+                    'operation': 'change',
+                    'single_only': False,
+                },
+                {
+                    'kind': 'either',
+                    'clause': 'Change a target of target spell or ability to this creature.',
+                    'action': {'from': 'selected', 'role': None, 'via': None},
+                    'operation': 'redirect',
+                    'single_only': False,
+                    'destination': {'from': 'self', 'role': None, 'via': None},
+                },
+                {
+                    'kind': 'spell',
+                    'clause': 'Counter target spell that targets a permanent you control.',
+                    'action': {'from': 'selected', 'role': None, 'via': None},
+                    'operation': 'counter',
+                    'controlled': '',
+                    'protects_you': False,
+                },
+                {
+                    'kind': 'ability',
+                    'clause': 'Counter target ability that targets you.',
+                    'action': {'from': 'selected', 'role': None, 'via': None},
+                    'operation': 'counter',
+                    'protects_you': True,
+                },
+            ],
+        )
+
+        @property
+        def action(self) -> DirectRef:
+            return self.response.action
+
+        @property
+        def replacement(self) -> DirectRef | None:
+            return self.response.destination if isinstance(self.response, RedirectTargets) else None
 
 
 class KeywordEffect(Outcome):
+    if CANONICAL:
+        __doc__ = 'Use a keyword as a result of this action. Keep its Participant and any printed count.'
+
     rule: Literal['investigate', 'earthbend']
     participant: Participant | Ref
     quantity: Line | None
@@ -1030,6 +1316,13 @@ class ReplacementPlacement(Outcome, _Event[Literal['counter-placed']]):
     after, check and guards empty. The placement itself is mandatory.
     """
 
+    if CANONICAL:
+        __doc__ = (
+            'The original recipient gets one counter per point replaced or actually prevented. '
+            'Inherit all conditions from the pending rule. Leave conditions, requires and guards empty. '
+            'The placement itself is mandatory.'
+        )
+
     conditions: list[Text] = Field(max_length=0, description='The pending rule already supplies the scope.')
     subject: MatchedRecipient = Field(description='The original damage recipient, even across a change of Event.')
     counter_kind: Text = Field(description='Printed kind of counter.')
@@ -1116,8 +1409,7 @@ class PendingReplacement(Closed):
                     'mode': None,
                     'payment': None,
                     'guards': [],
-                    'after': [],
-                    'check': [],
+                    **legacy_dependency_fields(),
                     'optional': False,
                     'subject': {'from': 'trigger', 'role': 'subject', 'via': None},
                 },

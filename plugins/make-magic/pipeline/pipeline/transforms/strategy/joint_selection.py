@@ -7,8 +7,9 @@ from pydantic import Field, create_model, field_validator
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_events import Color
-from pipeline.transforms.strategy.cel_program import compile_scoped, evaluate_scoped, membership_pair
+from pipeline.transforms.strategy.cel_program import compile_scoped, evaluate_scoped, membership_pair, scoped_operands
 from pipeline.transforms.strategy.fragments import _has_type
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.result_references import ResultName
 
 # CR 110.4. Kindred and supertypes do not qualify even on a permanent.
@@ -51,9 +52,21 @@ def operands(source: str) -> tuple[str, str]:
 class JointParticipant(p.NamedParticipant):
     """The right selection names its distinct earlier left selection on this action."""
 
-    joint_with: ResultName = Field(description='Earlier exact-one object selection also named in distinct_from.')
+    joint_with: ResultName = Field(
+        description=(
+            'Name the earlier selection here and in distinct_from. Both select one ungrouped object. '
+            'The earlier selection must be shared or in this mode.'
+            if CANONICAL
+            else 'Earlier exact-one object selection also named in distinct_from.'
+        )
+    )
     joint_condition: str = Field(
-        description='Use the shared type or color disjunction. Use resolution on both sides for a resolution test.',
+        description=(
+            'Pair left (earlier) and right (this selection) with && on the same literal, snapshot and field. '
+            'Use || between qualifying pairs. CEL operands — ' + scoped_operands(_Scope)
+            if CANONICAL
+            else 'Use the shared type or color disjunction. Use resolution on both sides for a resolution test.'
+        ),
         examples=[SHARED_PERMANENT_TYPE, SHARED_COLOR],
     )
 

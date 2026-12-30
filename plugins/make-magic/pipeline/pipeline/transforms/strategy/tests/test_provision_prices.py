@@ -6,8 +6,14 @@ import pytest
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_participants as p
+from pipeline.transforms.strategy.ability_migration import cost_declaration
 from pipeline.transforms.strategy.tests.test_ability_compiler import ACT, ACTION, RESULT, ref
 from pipeline.transforms.strategy.token_rules import Cost
+
+
+def price(**fields):
+    """Supply the same native costs to either author through the explicit converter."""
+    return ac.Cost.model_validate(cost_declaration(Cost(**fields).model_dump()))
 
 
 def api():
@@ -67,7 +73,7 @@ def reduction(scope: Literal['activation', 'blitz'] = 'activation'):
 def test_generic_reduction_retains_red_and_discard_and_floors_at_zero():
     m = api()
     rule = reduction()
-    declaration = ability(rule, 'activated', cost=Cost(mana='{3}{R}', discard=True))
+    declaration = ability(rule, 'activated', cost=price(mana='{3}{R}', discard=True))
     assert isinstance(declaration, ac.ActivatedAbility)
     m.validate(rule, declaration, 0, ('costs {1} less',))
     for amount, want in [(0, '{3}{R}'), (1, '{2}{R}'), (3, '{R}'), (8, '{R}')]:
@@ -88,7 +94,7 @@ def test_alternative_links_only_existing_optional_payment():
     payment = {
         'id': 'pitch',
         'line': 1,
-        'cost': Cost(exile_from_hand='c:u', exile_count=1).model_dump(),
+        'cost': price(exile_from_hand='c:u', exile_count=1).model_dump(),
         'optional': True,
         'sacrifice_guards': [],
     }
@@ -155,8 +161,8 @@ def test_modifiers_reject_cross_scope_and_unsupported_counts():
     with pytest.raises(ValueError):
         m.validate(rule, ability(rule), 0, ('costs {1} less',))
     with pytest.raises(ValueError):
-        m.reduce_price(ac.Cost.model_validate(Cost(mana='{3}{R}').model_dump()), -1)
-    cost = ac.Cost.model_validate(Cost(mana='{X}{3}{R}').model_dump())
+        m.reduce_price(price(mana='{3}{R}'), -1)
+    cost = price(mana='{X}{3}{R}')
     reduced = m.reduce_price(cost, 2)
     assert reduced is not None and reduced.mana == '{1}{X}{R}'
 
@@ -176,7 +182,7 @@ def test_bound_quote_keeps_the_exact_source_and_activation_price(monkeypatch):
     )
     effect = dict(RESULT, provision=rule.model_dump())
     graph = deck(
-        (source, packet(dict(ACT, cost=Cost(mana='{3}{R}', discard=True).model_dump(), effects=[DRAW, effect])))
+        (source, packet(dict(ACT, cost=price(mana='{3}{R}', discard=True).model_dump(), effects=[DRAW, effect])))
     )
     assert not graph.gaps, graph.gaps
     (bound,) = graph.provisions
@@ -215,7 +221,7 @@ def alternative_graph(monkeypatch, *, payment_name='pitch', optional=True):
     paid = {
         'id': 'pitch',
         'line': 1,
-        'cost': Cost(exile_from_hand='c:u', exile_count=1).model_dump(),
+        'cost': price(exile_from_hand='c:u', exile_count=1).model_dump(),
         'optional': optional,
         'sacrifice_guards': [],
     }
@@ -257,7 +263,7 @@ def test_bound_alternative_retains_payment_and_does_not_prohibit_normal_cast(mon
     assert m.quote(bound, replace(action, actor='p1')).possible is False
     assert m.quote(bound, replace(action, route='mana')).possible is False
     assert any(edge.output and edge.output.event == 'draw-a-card' for edge in graph.abilities)
-    added = ac.Cost.model_validate(Cost(life=2).model_dump())
+    added = price(life=2)
     assert m.quote(bound, replace(action, additional=(added,))).mandatory == (added,)
 
 
@@ -270,12 +276,12 @@ def test_compiler_rejects_an_alternative_with_the_wrong_payment(monkeypatch, pay
 
 def test_generic_discount_preserves_non_generic_symbols_and_other_prices():
     m = api()
-    base = ac.Cost.model_validate(Cost(mana='{3}{2/W}{U/P}{S}{C}{X}', tap=True, life=2).model_dump())
+    base = price(mana='{3}{2/W}{U/P}{S}{C}{X}', tap=True, life=2)
     result = m.reduce_price(base, 99)
     assert result is not None
     assert result.mana == '{2/W}{U/P}{S}{C}{X}'
     assert result.tap is True and result.life == 2
-    zero = ac.Cost.model_validate(Cost(mana='{2}').model_dump())
+    zero = price(mana='{2}')
     reduced = m.reduce_price(zero, 3)
     assert reduced is not None and reduced.mana == '{0}'
 
@@ -364,7 +370,7 @@ def test_bound_blitz_prices_use_each_spell_and_discount_native_blitz_below_thres
         is False
     )
     assert m.quote(grant, replace(action, card={'type_line': 'Creature — Bird', 'cmc': 5})).possible is None
-    base = ac.Cost.model_validate(Cost(mana='{2}{R}').model_dump())
+    base = price(mana='{2}{R}')
     native = m.PriceAction(discount.edge.source_id, 'native-1', 'p0', 'p0', 'native-blitz', base_price=base)
     discount_rule = discount.rule
     assert isinstance(discount_rule, m.GenericPriceReduction)

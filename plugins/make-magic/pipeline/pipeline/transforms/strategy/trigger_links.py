@@ -16,6 +16,7 @@ from pipeline.transforms.strategy.ability_resolution import Scope, Supply
 from pipeline.transforms.strategy.attachment_roles import attached_role
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.source_citations import citation_body, cites_only
 
 UPKEEP_WINDOW = "at the beginning of the next turn's upkeep"
@@ -73,9 +74,9 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
         raise _upkeep_error('effects/0/line', f'Use null or the schedule line {action.line}.', result.line)
     if result.after:
         raise _upkeep_error(
-            'effects/0/after',
-            'Use created_by for the creating spell. An after link requires a successful result in this same action.',
-            [link.model_dump(by_alias=True) for link in result.after],
+            'effects/0' + (result.requirement_path('after') if CANONICAL else '/after'),
+            'Use created_by for the creating spell. A result can require success only in its own action.',
+            result.after[0].origin if CANONICAL else [link.model_dump(by_alias=True) for link in result.after],
         )
     if result.guards or result.payment or result.check or result.mode or result.requires:
         return False
@@ -431,6 +432,8 @@ def result_key(source: Ability, branch: str) -> ResultKey:
 
 def matches_trigger(source: Ability, target: Ability, producer: Endpoint, branches: tuple[str, ...]) -> bool:
     """Only the original output can witness the link. The graph still checks both ports."""
+    if target.trigger and not target.trigger.accepts_grant(producer):
+        return False
     if not branches:
         return True
     return (

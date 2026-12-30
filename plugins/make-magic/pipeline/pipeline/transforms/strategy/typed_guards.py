@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args
 from cel_expr_python import cel
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError
 
+from pipeline.transforms.strategy.graph_builder import CANONICAL
+
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.action_values import ActionValues
     from pipeline.transforms.strategy.event_evidence import SourceAbilityId
@@ -26,6 +28,14 @@ class Closed(BaseModel):
     """Every wire field is required and extra fields are invalid."""
 
     model_config = ConfigDict(extra='forbid', strict=True, frozen=True, serialize_by_alias=True, allow_inf_nan=False)
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        """Specialized generic models otherwise lose their declaration's author guidance."""
+        super().__pydantic_init_subclass__(**kwargs)
+        origin = cls.__pydantic_generic_metadata__['origin']
+        if CANONICAL and origin is not None and not cls.__doc__:
+            cls.__doc__ = origin.__doc__
 
 
 class ValueRef[Supplier, Property](Closed):
@@ -103,10 +113,15 @@ type Zone = Literal['battlefield', 'hand', 'library', 'graveyard', 'exile', 'sta
 type TargetingKind = Literal['spell', 'ability']
 
 
+# These fields describe the subject, even when the Event carries a group.
+# A payment member can supply its own state, never the action or another role.
+_PER_OBJECT = object()
+
+
 class _Event(Closed):
     """Flat facts on one occurrence. Only requested fields need evidence."""
 
-    object: _Object
+    object: Annotated[_Object, _PER_OBJECT]
     source: _Object = Field(description='Original Event source, independent of the checked holder.')
     listener: _Object
     dealer: _Object
@@ -125,18 +140,18 @@ class _Event(Closed):
     selected_object: _Object
     other: _Object
     # Either a player or a permanent can occupy these roles.
-    attached_to: _ParticipantId
-    attack_target: _ParticipantId
+    attached_to: Annotated[_ParticipantId, _PER_OBJECT]
+    attack_target: Annotated[_ParticipantId, _PER_OBJECT]
     actor: _Player
     subject_player: _Player = Field(description='Primary participant of a player Event.')
     player: _Player
     caster: _Player
     beneficiary: _Player
-    owner: _Player
-    controller: _Player = Field(description='Controller of the subject scoped by the guard.')
-    object_owner: _Player
-    object_controller: _Player
-    object_controller_before_move: _Player
+    owner: Annotated[_Player, _PER_OBJECT]
+    controller: Annotated[_Player, _PER_OBJECT] = Field(description='Controller of the subject scoped by the guard.')
+    object_owner: Annotated[_Player, _PER_OBJECT]
+    object_controller: Annotated[_Player, _PER_OBJECT]
+    object_controller_before_move: Annotated[_Player, _PER_OBJECT]
     source_controller: _Player
     attachment_controller: _Player
     counter_source_controller: _Player
@@ -144,41 +159,41 @@ class _Event(Closed):
     second_controller: _Player
     targeting_controller: _Player
     selected_controller: _Player
-    attack_target_actor: _Player
+    attack_target_actor: Annotated[_Player, _PER_OBJECT]
     attacked_player: _Player
     attacking_player: _Player
     trigger_destination: _Player = Field(description='Player attacked in the incoming combat.')
     source_ability: _Ability = Field(description='Immediate cause of this Event, including grant and occurrence.')
 
     ability_kind: str
-    attack_target_kind: str
+    attack_target_kind: Annotated[str, _PER_OBJECT]
     cast_origin: str
     choice: str
-    combat_role: str
-    counter_kind: str
+    combat_role: Annotated[str, _PER_OBJECT]
+    counter_kind: Annotated[str, _PER_OBJECT]
     destination: Zone
-    kind: str
+    kind: Annotated[str, _PER_OBJECT]
     keyword: str
     mana_symbol: str
-    object_name: str
-    origin: Zone
-    shares_creature_type_with: str
+    object_name: Annotated[str, _PER_OBJECT]
+    origin: Annotated[Zone, _PER_OBJECT]
+    shares_creature_type_with: Annotated[str, _PER_OBJECT]
     source_cast_origin: str
     targeting_kind: TargetingKind
     trigger_event: str
     victim_type: str
-    zone: str
+    zone: Annotated[str, _PER_OBJECT]
 
     amount: _Count
     attackers_attacking_you: _Count
     cost: _Count
     count: _Count
-    counter_count: _Count
+    counter_count: Annotated[_Count, _PER_OBJECT]
     # The graph's counter threshold accepts only counts with at most twelve digits.
-    counters: _Count = Field(lt=10**12)
+    counters: Annotated[_Count, _PER_OBJECT] = Field(lt=10**12)
     excess_damage: _Count
     lands_controlled: _Count
-    luck_counter: _Count
+    luck_counter: Annotated[_Count, _PER_OBJECT]
     mana_spent: _Count
     players_lost: _Count = Field(description='Players who have lost at the supplied check window.')
     unspent_mana: _Count = Field(description='Units in the verified mana pool of the controller.')
@@ -188,57 +203,60 @@ class _Event(Closed):
     target_count: _Count
     x: _Count = Field(description='Variable sacrifice payment count. Use action.chosen_x for a choice.')
 
-    another_aura: bool
-    attacking: bool
-    attacking_opponent: bool
-    attacks_alone: bool
-    attacks_you: bool
-    blocked: bool
-    blocking: bool
+    another_aura: Annotated[bool, _PER_OBJECT]
+    attacking: Annotated[bool, _PER_OBJECT]
+    attacking_opponent: Annotated[bool, _PER_OBJECT]
+    attacks_alone: Annotated[bool, _PER_OBJECT]
+    attacks_you: Annotated[bool, _PER_OBJECT]
+    blocked: Annotated[bool, _PER_OBJECT]
+    blocking: Annotated[bool, _PER_OBJECT]
     cast: bool
-    chosen_type: bool
+    chosen_type: Annotated[bool, _PER_OBJECT]
     combat: bool
-    commander: bool
-    controlled_by_defending_player: bool
-    counterable: bool
-    damaged_this_turn: bool
+    commander: Annotated[bool, _PER_OBJECT]
+    controlled_by_defending_player: Annotated[bool, _PER_OBJECT]
+    counterable: Annotated[bool, _PER_OBJECT]
+    damaged_this_turn: Annotated[bool, _PER_OBJECT]
     dealer_commander: bool
     declared: bool
     discard_hand: bool
-    enchanted: bool
-    entered_this_turn: bool
-    escaped: bool
-    face_up: bool
+    enchanted: Annotated[bool, _PER_OBJECT]
+    entered_this_turn: Annotated[bool, _PER_OBJECT]
+    escaped: Annotated[bool, _PER_OBJECT]
+    face_up: Annotated[bool, _PER_OBJECT]
     first_in_own_draw_step: bool
     first_draw_in_own_draw_step: bool
-    goaded: bool
-    greater_power_or_toughness: bool
-    has_chosen_type: bool
-    has_counter: bool
-    has_counters: bool
-    is_self: bool
-    lower_mana_value: bool
-    lower_power: bool
+    goaded: Annotated[bool, _PER_OBJECT]
+    greater_power_or_toughness: Annotated[bool, _PER_OBJECT]
+    has_chosen_type: Annotated[bool, _PER_OBJECT]
+    has_counter: Annotated[bool, _PER_OBJECT]
+    has_counters: Annotated[bool, _PER_OBJECT]
+    is_self: Annotated[bool, _PER_OBJECT]
+    lower_mana_value: Annotated[bool, _PER_OBJECT]
+    lower_power: Annotated[bool, _PER_OBJECT]
     mana_ability: bool
-    milled_this_turn: bool
-    modified: bool
-    of_chosen_type: bool
+    milled_this_turn: Annotated[bool, _PER_OBJECT]
+    modified: Annotated[bool, _PER_OBJECT]
+    of_chosen_type: Annotated[bool, _PER_OBJECT]
     priority: bool = Field(description='The controller has priority.')
     own_main_phase: bool = Field(description="A main phase of the controller's own turn.")
     empty_stack: bool = Field(description='The stack is empty at the check.')
     paid: bool
     played: bool
     redirected: bool
-    self: bool
-    shares_creature_type_with_source: bool
+    self: Annotated[bool, _PER_OBJECT]
+    shares_creature_type_with_source: Annotated[bool, _PER_OBJECT]
     source_cast: bool
-    suspected: bool
-    tapped: bool
-    tapped_for_mana: bool
+    suspected: Annotated[bool, _PER_OBJECT]
+    tapped: Annotated[bool, _PER_OBJECT]
+    tapped_for_mana: Annotated[bool, _PER_OBJECT]
     targeting_cast: bool
     targets_self: bool
     this_turn: bool
-    token: bool
+    token: Annotated[bool, _PER_OBJECT]
+
+
+OBJECT_FIELDS = frozenset(name for name, field in _Event.model_fields.items() if _PER_OBJECT in field.metadata)
 
 
 class _History(Closed):
@@ -393,6 +411,8 @@ def guidance() -> str:
         'action.chosen_x is the original choice on this cast or activation. event.x counts sacrifices paid.',
         'action.effective_x includes the applicable rules. Use it for X at resolution.',
     ]
+    if CANONICAL:
+        lines.append('event.keyword identifies the activated rule on ability-activated. Its results do not inherit it.')
     grouped: dict[str, list[str]] = {}
     for name, label in domains().items():
         if name not in SELECTION_FIELDS:

@@ -35,6 +35,12 @@ class RuleViolation(ValueError):
         self.observed = observed
         self.suffix = suffix
 
+    def nested(self, prefix: str) -> 'RuleViolation':
+        """Retain the failed predicate when a validated operand has its own object."""
+        return RuleViolation(
+            str(self), code=self.code, expected=self.expected, observed=self.observed, suffix=prefix + self.suffix
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class Diagnostic:

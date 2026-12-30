@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.payment_expressions import (
+    DestroyTargets,
     PaymentChoice,
     RepeatedExile,
     StatChange,
@@ -21,7 +23,9 @@ from pipeline.transforms.strategy.payment_expressions import (
 from pipeline.transforms.strategy.token_rules import Cost, RuleId
 
 if TYPE_CHECKING:
-    from pipeline.transforms.strategy.card_rules import Endpoint
+    from pipeline.transforms.strategy.ability_compiler import Receipt
+    from pipeline.transforms.strategy.ability_contract import Ability
+    from pipeline.transforms.strategy.card_rules import Endpoint, VerifiedPrice
     from pipeline.transforms.strategy.instructions import Action, Effect
 
 type CastingKind = Literal['additional', 'optional', 'spree']
@@ -43,8 +47,42 @@ def additional_payment(instruction: 'Action') -> 'Endpoint':
     return symbolic_payment(instruction.cost, instruction.casting, instruction.effects, instruction.targets)
 
 
+def _destruction_target(
+    use: DestroyTargets, effects: list['Effect'], declaration: 'Ability | None', receipts: dict[str, 'Receipt']
+) -> 'Effect':
+    """Only the targeting Event supplying this destruction can share its X."""
+    from pipeline.transforms.strategy.ability_contract import SpellAbility
+    from pipeline.transforms.strategy.ability_participants import BoundedCount, NamedParticipant
+
+    by_key = dict(zip(receipts, effects, strict=True))
+    count = BoundedCount.model_validate({'kind': 'exact', 'amount': {'from': 'action', 'property': 'chosen_x'}})
+    for key, effect in by_key.items():
+        if effect.line != use.line or not effect.output or effect.output.event not in use.events:
+            continue
+        result = receipts[key]
+        if len(result.created_from) != 1 or not isinstance(declaration, SpellAbility):
+            break
+        origin = result.created_from[0]
+        target = receipts.get(origin)
+        if (
+            target
+            and target.ability == result.ability
+            and any(
+                isinstance(slot, NamedParticipant) and slot.id == target.slot and slot.targeting and slot.count == count
+                for slot in declaration.targets
+            )
+        ):
+            return by_key[origin]
+    raise ValueError('The destroyed group must be the targets chosen with X on this cast')
+
+
 def symbolic_payment(
-    cost: Cost | None, casting: CastingKind | None, effects: list['Effect'], targets: bool | None
+    cost: Cost | None,
+    casting: CastingKind | None,
+    effects: list['Effect'],
+    targets: bool | None,
+    declaration: 'Ability | None' = None,
+    receipts: dict[str, 'Receipt'] | None = None,
 ) -> 'Endpoint':
     """The cited outcome must consume the variable established by this particular cast."""
     from pipeline.transforms.strategy.card_rules import Endpoint
@@ -55,6 +93,9 @@ def symbolic_payment(
     if not isinstance(payment, PaymentChoice):
         use = payment.effect
         linked = [e for e in effects if e.line == use.line]
+        if CANONICAL and isinstance(use, DestroyTargets) and receipts is not None:
+            target = _destruction_target(use, effects, declaration, receipts)
+            linked = [e for e in linked if e is not target]
         if len(linked) != 1 or linked[0].quantity is not None:
             raise ValueError('Cite one symbolic result on this cast without a fixed quantity')
         out = linked[0].output
@@ -155,7 +196,14 @@ class CastingCost(_Receipt):
                 raise ValueError('The mana alternative requires a fixed price')
         return self
 
-    def validate_source(self, lines: list[str], scope: dict[int, int]) -> None:
+    def validate_source(
+        self,
+        lines: list[str],
+        scope: dict[int, int],
+        *,
+        sacrifice_guards: tuple[Guard, ...] = (),
+        conditions: tuple[str, ...] = (),
+    ) -> 'VerifiedPrice | None':
         """Veto contradictory citations. Only the author supplies payments and participants."""
         header = lines[self.line - 1].rpartition(' | ')[2]
         if self.kind == 'spree':
@@ -179,6 +227,10 @@ class CastingCost(_Receipt):
                 raise ValueError('The linked result must belong to this cast')
             validate_expression(cost.additional, text, lines)
             return
+        if CANONICAL:
+            from pipeline.transforms.strategy.contingent_payments import offer_bindings
+
+            return offer_bindings(clause.removeprefix('you may '), cost, '', sacrifice_guards, conditions=conditions)
         if re.search(r'\b(or|X|any number)\b', clause):
             raise ValueError('Unsupported choice or variable additional payment')
         # Check fixed payment citations. These vetoes cannot establish a

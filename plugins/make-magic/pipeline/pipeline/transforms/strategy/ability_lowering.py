@@ -16,6 +16,7 @@ from pipeline.transforms.strategy.compiler_diagnostics import AuthorOmission, Ru
 from pipeline.transforms.strategy.corpus_actions import discover_limit
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import compile_fragment, covers_all_permanents, object_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.payment_selectors import cards_match
 from pipeline.transforms.strategy.token_rules import Definition, Mana, TokenSpec, definitions
@@ -656,7 +657,12 @@ def _keyword(value: ev.KeywordEffect, scope: Scope, extra: dict) -> Effect:
 def _response(value: ev.ResponseOnly, scope: Scope, extra: dict) -> Effect:
     response = value.response.as_response()
     kinds = {'spell', 'ability'} if response.kind == 'either' else {response.kind}
-    slots = scope.resolve(value.action, kinds)
+    try:
+        slots = scope.resolve(value.action, kinds)
+    except RuleViolation as exc:
+        if not CANONICAL:
+            raise
+        raise exc.nested('/response/action') from exc
     if (
         value.guards
         or value.result_id
@@ -674,6 +680,14 @@ def _response(value: ev.ResponseOnly, scope: Scope, extra: dict) -> Effect:
     if value.replacement:
         ref = value.replacement
         if response.operation != 'change' or ref.origin != 'self' or ref.via or ref.role:
+            if CANONICAL:
+                raise RuleViolation(
+                    'Unresolved replacement participant',
+                    code='invalid-effect',
+                    suffix='/response/destination',
+                    expected='Only the source is supported. Use destination.from=self, role and via null.',
+                    observed=ref.model_dump_json(),
+                )
             raise ValueError('Unresolved replacement participant')
         directed = RedirectToSource.model_validate(response.model_dump())
         return Effect(response=directed, output=directed.target(), **extra)
@@ -1053,11 +1067,13 @@ def lower(
                 raise ValueError('Grant needs one supported definition and holder')
             if value.granted_ability:
                 if value.granted_ability not in grants:
+                    operand = 'grant.ability' if CANONICAL else 'granted_ability'
                     raise RuleViolation(
                         'Unverified granted activation',
                         code='grant-reference',
-                        expected='granted_ability must identify a unique verified grant definition.',
-                        observed=f'granted_ability={value.granted_ability!r}, available ids={sorted(grants)}',
+                        suffix='/grant/ability' if CANONICAL else '',
+                        expected=f'{operand} must identify a unique verified grant definition.',
+                        observed=f'{operand}={value.granted_ability!r}, available ids={sorted(grants)}',
                     )
                 definition = grants[value.granted_ability]
                 if isinstance(definition, (ac.StaticAbility, ac.ActivatedAbility)):

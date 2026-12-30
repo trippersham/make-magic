@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Set
+from collections.abc import Callable, Iterable, Set
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
@@ -14,10 +14,11 @@ from pipeline.transforms.strategy.ability_participants import DiscardDestination
 from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.guard_migration import StoredGuard
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.result_table import mode_line
-from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, TokenSpec, definitions
+from pipeline.transforms.strategy.token_rules import Cost, Mana, RuleId, SelectedDiscardCost, TokenSpec, definitions
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
@@ -98,6 +99,13 @@ class Endpoint(_Record):
     def is_battlefield_entry(self) -> bool:
         """Recognize an entry Event or a return to the battlefield."""
         return self.event in (*BATTLEFIELD_ENTRY_EVENTS, *FACE_DOWN_ENTRIES) or self.destination == 'battlefield'
+
+    def accepts_grant(self, producer: Self) -> bool:
+        """Keyword and number must describe the same grant on this occurrence."""
+        return not self.granted_keyword or (
+            self.granted_keyword == producer.granted_keyword
+            and (self.grant_amount is None or self.grant_amount == producer.grant_amount)
+        )
 
     def for_trigger_holder(self, *, dealer: bool = False) -> Self:
         """Bind an ordinary self trigger relative to the permanent that has it.
@@ -426,7 +434,7 @@ def _check_instruction(edge: Branch | Ability) -> None:
         raise ValueError('Investigate requires the predefined Clue')
     if (edge.cost and edge.cost.additional and not edge.casting) or (edge.mana and edge.mana.cost.additional):
         raise ValueError('A symbolic additional payment requires a cast')
-    if edge.trigger and edge.trigger.granted_keyword:
+    if not CANONICAL and edge.trigger and edge.trigger.granted_keyword:
         raise ValueError('Keyword grants describe outputs')
     if edge.trigger and edge.trigger.destination and edge.trigger.event != 'card-moved-from-exile':
         raise ValueError('Only a move from exile can specify a trigger destination')
@@ -712,6 +720,18 @@ def _price_corroborated(price: str, cost: Cost | None) -> bool:
     return payment_bindings(price, cost) is not None
 
 
+class VerifiedPrice(NamedTuple):
+    """One corroborated cost and the participant restrictions it supplies."""
+
+    cost: Cost
+    bindings: PaymentBindings
+
+    @property
+    def restrictions(self) -> PaymentBindings | None:
+        """A plain payment does not add a participant restriction to its result."""
+        return self.bindings if self.bindings != PaymentBindings() else None
+
+
 def payment_bindings(
     price: str,
     cost: Cost | None,
@@ -720,6 +740,30 @@ def payment_bindings(
     conditions: tuple[str, ...] = (),
     sacrifice_guards: tuple[Guard, ...] = (),
 ) -> PaymentBindings | None:
+    """Binding-only view for historical instruction consumers."""
+    proof = verify_payment(
+        price, cost, source_name=source_name, conditions=conditions, sacrifice_guards=sacrifice_guards
+    )
+    return proof.bindings if proof else None
+
+
+def requires_chosen_type(guards: Iterable[Guard]) -> bool:
+    """Only a mandatory object predicate establishes the chosen-type restriction."""
+    return any(
+        g.slot == 'object'
+        and (g.requirements.get('chosen_type') is True or g.requirements.get('has_chosen_type') is True)
+        for g in guards
+    )
+
+
+def verify_payment(
+    price: str,
+    cost: Cost | None,
+    *,
+    source_name: str | None = None,
+    conditions: tuple[str, ...] = (),
+    sacrifice_guards: tuple[Guard, ...] = (),
+) -> VerifiedPrice | None:
     """Check the supplied activation cost against its citation. Never derive a cost here.
 
     Check each printed requirement once (CR 602.1a). An extra payment
@@ -729,6 +773,7 @@ def payment_bindings(
     from pipeline.transforms.strategy.branch_coverage import self_discard_price
     from pipeline.transforms.strategy.mechanic_grounding import activation_price
     from pipeline.transforms.strategy.payment_selectors import (
+        card_count,
         cards_match,
         discard_selector,
         price_clauses,
@@ -742,7 +787,7 @@ def payment_bindings(
     price = activation_price(price)
     conditions = tuple(c.removesuffix('.') for c in conditions)
     if price.startswith('Channel — ') or 'Discard this card' in price:
-        return PaymentBindings() if self_discard_price(price, cost) else None
+        return VerifiedPrice(cost, PaymentBindings()) if self_discard_price(price, cost) else None
     if source_name and 'Sacrifice ' in price:
         # Names can include commas. Resolve the complete self reference
         # before splitting the price into independently consumed clauses.
@@ -807,11 +852,10 @@ def payment_bindings(
                 bindings = bindings._replace(sacrifice_other=True)
                 noun = f'{pair[1]} {pair[2]}'
             if noun.endswith(' of the chosen type'):
-                if not any(
-                    g.slot == 'object'
-                    and (g.requirements.get('chosen_type') is True or g.requirements.get('has_chosen_type') is True)
-                    for g in sacrifice_guards
-                ):
+                # The scalar chosen-type fact describes only the first selected permanent.
+                if CANONICAL and cost.sacrifice_count not in (None, 1):
+                    return None
+                if not requires_chosen_type(sacrifice_guards):
                     return None
                 noun = noun.removesuffix(' of the chosen type')
             if noun.startswith('X '):
@@ -826,18 +870,31 @@ def payment_bindings(
             remaining.discard('sacrifice_count')
             field = 'sacrifice'
         elif part.startswith('Discard '):
-            if not cards_match(part.removeprefix('Discard '), cost.discard, ''):
-                # The wire discard flag has no selector. Require both a
-                # component and its exact declaration on this action. The
-                # port must enforce the restriction even without the prose.
-                if part not in conditions:
-                    return None
-                if part == 'Discard your hand' and cost.discard is True:
+            noun = part.removeprefix('Discard ')
+            count = card_count(noun) if CANONICAL and cost.discard is True else cost.discard
+            if not count or not cards_match(noun, count, ''):
+                # An empty selector needs the exact payment citation. A typed
+                # selector must match even when the citation also appears.
+                cited = part in conditions
+                if CANONICAL:
+                    claims = {c.casefold() for c in conditions if c.casefold().startswith('discard ')}
+                    if claims and claims != {part.casefold()}:
+                        return None
+                    cited = bool(claims)
+                if part == 'Discard your hand' and cost.discard is True and cited:
                     bindings = bindings._replace(discard_hand=True)
-                elif cost.discard == 1 and (fragment := discard_selector(part)):
+                elif count == 1 and (fragment := discard_selector(part)):
+                    if CANONICAL and isinstance(cost, SelectedDiscardCost):
+                        if cost.discard_fragment.casefold() != fragment:
+                            return None
+                        remaining.discard('discard_fragment')
+                    elif not cited:
+                        return None
                     bindings = bindings._replace(discard_fragment=fragment)
                 else:
                     return None
+            if CANONICAL and cost.discard is True and not bindings.discard_hand:
+                cost = cost.model_copy(update={'discard': count})
             field = 'discard'
         elif part == f'Pay {cost.life} life':
             field = 'life'
@@ -889,7 +946,7 @@ def payment_bindings(
         if field not in remaining:
             return None
         remaining.remove(field)
-    return None if remaining else bindings
+    return None if remaining else VerifiedPrice(cost, bindings)
 
 
 def _independent_result(

@@ -1,6 +1,8 @@
 """Exercise the offline gate against the complete production author request."""
 
 import json
+import subprocess
+import sys
 from hashlib import sha256
 
 import pytest
@@ -8,8 +10,66 @@ import pytest
 from pipeline.transforms.strategy import machine_vocab
 from pipeline.transforms.strategy.ability_contract import Extraction
 from pipeline.transforms.strategy.card_extraction import ability_prompt, card_input
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.tests.test_ability_author import SOURCE
 from tools import whole_card_contract as gate
+
+SELECTION = 'participants' if CANONICAL else 'targets'
+
+
+def test_isolated_probe_preserves_the_canonical_author() -> None:
+    """Exercise the candidate from the default suite, including the second, isolated interpreter."""
+    script = (
+        'import json\n'
+        'from tools.whole_card_contract import check_contract\n'
+        'print(json.dumps(check_contract(wheel=False)))'
+    )
+    raw = subprocess.check_output(
+        [sys.executable, '-B', '-c', script],
+        cwd=gate.ROOT,
+        env={'MAKE_MAGIC_AUTHOR_CONTRACT': 'canonical', 'MAKE_MAGIC_GRAPH_BUILDER': 'direct'},
+        timeout=60,
+    )
+    report = json.loads(raw)
+    assert (report['extraction'], report['derivation']) == (35, 54)
+
+
+def test_probe_rejects_an_author_switch_after_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    if CANONICAL:
+        monkeypatch.delenv('MAKE_MAGIC_AUTHOR_CONTRACT')
+    else:
+        monkeypatch.setenv('MAKE_MAGIC_AUTHOR_CONTRACT', 'canonical')
+    with pytest.raises(ValueError, match='MAKE_MAGIC_AUTHOR_CONTRACT'):
+        gate._probe(gate.ROOT)
+
+
+@pytest.mark.parametrize('shape', ['SpellAbility', 'TriggeredAbility', 'ActivatedAbility'])
+def test_selection_guidance_must_demonstrate_a_selection(shape: str) -> None:
+    """A legal empty collection alone teaches the author nothing about a selection."""
+    schema = Extraction.model_json_schema()
+    field = schema['$defs'][shape]['properties'][SELECTION]
+    original = field['examples']
+    field['examples'] = [[]]
+    with pytest.raises(ValueError, match=rf'{shape}\.{SELECTION}.*guidance'):
+        gate._validate(schema)
+    field['examples'] = original
+    assert gate._validate(schema)['examples'] > 0
+
+
+def test_an_unconstrained_selection_cannot_validate_its_own_examples() -> None:
+    schema = Extraction.model_json_schema()
+    field = schema['$defs']['SpellAbility']['properties'][SELECTION]
+    field['items'] = {}
+    field['examples'][0][-1]['extra'] = True
+    with pytest.raises(ValueError, match=rf'SpellAbility\.{SELECTION}'):
+        gate._validate(schema)
+
+
+def test_blank_joint_condition_is_not_guidance() -> None:
+    schema = Extraction.model_json_schema()
+    schema['$defs']['JointParticipant']['properties']['joint_condition']['examples'] = ['  ']
+    with pytest.raises(ValueError, match=r'JointParticipant\.joint_condition'):
+        gate._validate(schema)
 
 
 def test_report_covers_the_real_ordered_contract_and_rendered_prompt():
@@ -53,7 +113,7 @@ def test_rejects_broken_nested_declarations_and_examples(shape):
     elif shape == 'Cost':
         node['examples'][-1]['extra'] = True
     else:
-        fields['targets']['examples'][0][-1]['extra'] = True
+        fields[SELECTION]['examples'][0][-1]['extra'] = True
     with pytest.raises(ValueError, match=shape):
         gate._validate(schema)
 
@@ -114,7 +174,9 @@ def test_an_arm_cannot_silently_drop_its_guidance():
 @pytest.mark.parametrize(
     'shape, field',
     [
-        ('SpellAbility', 'targets'),
+        ('SpellAbility', SELECTION),
+        ('TriggeredAbility', SELECTION),
+        ('ActivatedAbility', SELECTION),
         ('JointParticipant', 'joint_condition'),
         ('TriggeredAbility', 'triggers'),
         ('PendingReplacement', 'disposition'),

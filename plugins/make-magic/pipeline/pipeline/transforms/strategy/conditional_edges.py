@@ -46,7 +46,7 @@ from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId, af
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import PERMANENT as _PERMANENT
 from pipeline.transforms.strategy.fragments import compile_fragment
-from pipeline.transforms.strategy.graph_builder import direct_enabled
+from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.named_counters import PLAYER_COUNTERS, declared_counter_kind, placement_alias
 from pipeline.transforms.strategy.selected_face import select_face
@@ -79,6 +79,7 @@ if TYPE_CHECKING:
         Population,
         PopulationValue,
     )
+    from pipeline.transforms.strategy.payment_selection import PaymentRoles
     from pipeline.transforms.strategy.regulation_discovery import Proposal, Route
     from pipeline.transforms.strategy.regulations import Action, Regulation
     from pipeline.transforms.strategy.target_responses import ResponseResult
@@ -1230,6 +1231,19 @@ class CompiledGraph:
     _movements: Mapping[AbilityKey, tuple[bool | None, Member | None]] = field(default_factory=dict, repr=False)
     _movement_offers: Mapping[AbilityKey, AbilityKey] = field(default_factory=dict, repr=False)
 
+    # Preserve the admitted component edges even when a later view withholds
+    # an operation. The payment ID alone does not establish a complete price.
+    _admitted_payments: tuple[Ability, ...] = field(default=(), repr=False)
+
+    def complete_payment(self, price: ActionId, components: Sequence[Ability]) -> bool:
+        if not CANONICAL:
+            return True
+        expected = tuple(p for p in self._admitted_payments if p.payment_id == price)
+        return len(expected) == len(components) and all(
+            actual is verified and actual.key not in self._withheld and any(actual is edge for edge in self.abilities)
+            for actual, verified in zip(components, expected, strict=True)
+        )
+
     def card_at_rest(self, position: int) -> dict:
         """The casting choice must not change the same card in a library or hand."""
         if type(position) is not int or not 0 <= position < len(self._cards):
@@ -1503,6 +1517,16 @@ class CompiledGraph:
         """
         if edge.key in self._withheld:
             return False
+        # Cast assessment proposes a payment directly. It needs the same
+        # admitted price as a dependent effect, including this exact port.
+        if CANONICAL and edge.payment_component is not None:
+            parts = tuple(p for p in self.payment_components if p.payment_id == edge.payment_id)
+            if (
+                not edge.payment_id
+                or not any(edge is p for p in parts)
+                or not self.complete_payment(edge.payment_id, parts)
+            ):
+                return False
         if not edge.output or edge.output.event != 'token-created':
             return True
         rule = definitions().get(edge.rule or '')
@@ -1524,7 +1548,16 @@ class CompiledGraph:
 
     def bind_pending(self, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
         """Check one graph occurrence and bind its original producer before any change."""
+        return self._bind_pending(producer, pending, payment=None)
+
+    def _bind_pending(
+        self, producer: Ability, pending: Observation, *, payment: PaymentRoles | None
+    ) -> tuple[bool | None, Observation]:
+        """Only a joint price can supply the payer and owners of sibling components."""
         if not any(producer is a for a in self.abilities):
+            # A payment still listed on this graph can lose its producer in a partial view.
+            if CANONICAL and producer.payment_component is not None and any(producer is p for p in self.payments):
+                return None, pending
             raise ValueError('Producer must belong to this graph')
         if not self._available(producer):
             return None, pending
@@ -1579,7 +1612,7 @@ class CompiledGraph:
             eligible = aftermath_rules.target_evidence(self, producer, pending)
             if eligible is not True:
                 return eligible, pending
-        valid, occurrence = replacement_rules.bind_pending(self, producer, pending)
+        valid, occurrence = replacement_rules.bind_pending(self, producer, pending, payment=payment)
         if producer.keyword_rule == 'battle-cry' and producer.output.event == 'power-toughness-changed':
             from pipeline.transforms.strategy.battle_cry import bound_change
 
@@ -1621,9 +1654,31 @@ class CompiledGraph:
         Pass selected price objects as pending observations keyed by the
         corresponding graph payment. Do not supply completed receipts.
         """
+        outcome = self._replace_pending(producer, pending, modifiers, None, payments, preventions)
+        if CANONICAL and producer.payment_component and outcome.permitted:
+            from pipeline.transforms.strategy.payment_receipts import snapshot
+
+            # The caller can reuse its buffers. Only escaping receipts need a copy.
+            return replace(
+                outcome,
+                proposed=snapshot(outcome.proposed),
+                observed=snapshot(outcome.observed) if outcome.observed else None,
+            )
+        return outcome
+
+    def _replace_pending(
+        self,
+        producer: Ability,
+        pending: Observation,
+        modifiers: Sequence[Ability],
+        payment: PaymentRoles | None,
+        payments: Sequence[Observation] = (),
+        preventions: Sequence[NextPrevention] = (),
+    ) -> replacement_rules.ReplacementOutcome:
+        """Use the same evidence and modifier checks for allocation and retained observations."""
         if any(not any(m is member for member in self.modifiers) for m in modifiers):
             raise ValueError('Each modifier must belong to this graph')
-        valid, occurrence = self.bind_pending(producer, pending)
+        valid, occurrence = self._bind_pending(producer, pending, payment=payment)
         if valid is False or len({m.key for m in modifiers}) != len(modifiers):
             return replacement_rules.ReplacementOutcome(producer, occurrence, None, False, (), 'rejected')
         allowed, blocked = replacement_rules.payment_permission(self, producer, occurrence, modifiers, payments)
@@ -2019,7 +2074,9 @@ def compile_graph(
         if a
     }
     movements.update((a.key, (None, None)) for a in abilities if immediate_exile.gated(a))
+    payments = tuple(a for a in abilities if causes.get(a.key, a).payment_component is not None)
     graph = CompiledGraph(
+        _admitted_payments=tuple(_payment_events(payments)) if CANONICAL else (),
         _movements=movements,
         _withheld=frozenset(e.key for e in withheld),
         _outside_stack=outside_stack,
@@ -2028,7 +2085,7 @@ def compile_graph(
         abilities=(*abilities, *withheld),
         _ordinary=tuple(supplies),
         _causes=causes,
-        payments=tuple(a for a in abilities if causes.get(a.key, a).payment_component is not None),
+        payments=payments,
         tokens=tuple(derived),
         token_cards=definitions_with_attributes,
         _crew=tuple(_crew_attacks(abilities, cards)),

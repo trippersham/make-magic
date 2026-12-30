@@ -4,15 +4,16 @@ A selection introduces an identity. A reference carries that identity to another
 role, possibly through a relationship such as the controller before a move.
 """
 
-from typing import Annotated, Generic, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Generic, Literal, Self
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BeforeValidator, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypeVar
 
-from pipeline.transforms.strategy import bindings
-from pipeline.transforms.strategy.cel_program import Condition, compile_condition
+from pipeline.transforms.strategy import bindings, typed_guards
+from pipeline.transforms.strategy.cel_program import Condition, compile_condition, guard_guidance
 from pipeline.transforms.strategy.fragments import object_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
 from pipeline.transforms.strategy.typed_guards import SELECTION_FIELDS, ValueRef
@@ -46,10 +47,8 @@ type Role = Literal[
 ]
 
 
-class Closed(BaseModel):
+class Closed(typed_guards.Closed):
     """All keys appear on the wire. An explicit null preserves unknown evidence."""
-
-    model_config = ConfigDict(extra='forbid', strict=True, frozen=True, serialize_by_alias=True, allow_inf_nan=False)
 
 
 # The set of executable Scryfall predicates belongs to the graph consumer.
@@ -70,7 +69,13 @@ class Ref[Via: Relationship | None](Closed):
         alias='from', description='Name the supplier. A list permits any one of the distinct earlier suppliers.'
     )
     role: Role | None = Field(description='Select a role the supplier provides. Null uses its subject.')
-    via: Via = Field(description='Follow a printed relationship such as ownership, or null to keep the participant.')
+    via: Via = Field(
+        description=(
+            'Keep the same participant with null. Follow a relationship only where permitted and printed.'
+            if CANONICAL
+            else 'Follow a printed relationship such as ownership, or null to keep the participant.'
+        )
+    )
 
     @model_validator(mode='after')
     def distinct_suppliers(self) -> Self:
@@ -92,7 +97,13 @@ class DirectRole[Name: Role | None](Closed):
     """Select the indicated role of exactly one earlier result, without changing participants."""
 
     origin: ResultName = Field(alias='from', description='Name one earlier ability or result in scope.')
-    role: Name = Field(description='Use action for the operation itself. Otherwise name the supplied participant.')
+    role: Name = Field(
+        description=(
+            'Choose the permitted role on this supplier. Null uses the default where allowed.'
+            if CANONICAL
+            else 'Use action for the operation itself. Otherwise name the supplied participant.'
+        )
+    )
     via: None = Field(description='A direct reference cannot follow a relationship.')
 
 
@@ -110,6 +121,7 @@ GUARD_EXAMPLES = {
     'other_object': 'event.object != event.source',
     'already_attacking': 'event.attacking && !event.declared',
     'player_destination': 'event.attack_target_kind == "player"',
+    **({'keyword_activation': 'event.keyword == "cycling"'} if CANONICAL else {}),
 }
 
 
@@ -125,7 +137,9 @@ class Guard(Closed):
     )
     condition: Condition | None = Field(
         description=(
-            'Write one Boolean CEL expression using only the listed fields on this occurrence. '
+            guard_guidance()
+            if CANONICAL
+            else 'Write one Boolean CEL expression using only the listed fields on this occurrence. '
             'Use null when the filter alone suffices. Never put Oracle prose here.'
         ),
         examples=list(GUARD_EXAMPLES.values()),
@@ -154,12 +168,21 @@ class Filter[K](Closed):
 
     kind: K = Field(description='Choose the participant kind before its restrictions.')
     fragment: Fragment = Field(
-        description='Additional Scryfall filter. Leave empty for a permanent. Use -t:land for nonland.'
+        description=(
+            'Scryfall filter on this participant. Empty adds no restriction.'
+            if CANONICAL
+            else 'Additional Scryfall filter. Leave empty for a permanent. Use -t:land for nonland.'
+        ),
     )
     guards: Guards = Field(description='Additional tests on the same binding.')
 
 
 class _Object[Origin: Zone | None, Destination: Zone | None](Filter[Literal['object']]):
+    if CANONICAL:
+        fragment: Fragment = Field(
+            description='Scryfall filter on this object. Empty adds no restriction.',
+            examples=['t:permanent', '-t:land'],
+        )
     zone: Origin = Field(description='Zone of the selected object before a move, if specified.')
     destination: Destination = Field(description='Zone it moves to, if specified.')
     token: bool | None = Field(description='True for tokens, false for nontokens, null if unrestricted.')
@@ -275,8 +298,8 @@ class AbilitySelection(_ControlledSelection, Filter[Literal['ability']]):
 class MixedTarget(Closed):
     """Both branches of a player-or-permanent selection must be supplied."""
 
-    player: Player
-    permanent: Object
+    player: Player = Field(description='Eligible player branch.' if CANONICAL else None)
+    permanent: Object = Field(description='Eligible permanent branch.' if CANONICAL else None)
 
 
 class Alternatives(Selection):
@@ -321,7 +344,10 @@ class BoundedCount(Closed):
     kind: Literal['exact', 'up-to'] = Field(description='Use up-to when zero through the bound are legal.')
     amount: CountOperand = Field(
         description=(
-            'Use action.chosen_x for targets locked on the stack and action.effective_x for X at resolution. '
+            'For X use from action with property chosen_x at announcement or effective_x at resolution. '
+            'For a named supplier use its id as property.'
+            if CANONICAL
+            else 'Use action.chosen_x for targets locked on the stack and action.effective_x for X at resolution. '
             'Other counts name their own supplier.'
         ),
         examples=[1, {'from': 'action', 'property': 'chosen_x'}, {'from': 'payment', 'property': 'action', 'plus': 1}],
@@ -358,7 +384,9 @@ class PossibleCount(Closed):
 class ManaValueBudget(Closed):
     """Choose a group whose summed characteristic does not exceed one supplied limit."""
 
-    kind: Literal['total-mana-value']
+    kind: Literal['total-mana-value'] = Field(
+        description='Limit the sum, regardless of group size.' if CANONICAL else None
+    )
     maximum: CountOperand = Field(description='Upper bound shared by the whole selection.')
     snapshot: Snapshot = Field(description='When to read mana values for the group.')
 
@@ -380,23 +408,36 @@ class LibraryOwner(PlayerRef):
     Closed freezes these fields, so their narrower relationship is immutable.
     """
 
-    origin: ResultName = Field(alias='from')  # pyright: ignore[reportIncompatibleVariableOverride]
-    role: None  # pyright: ignore[reportIncompatibleVariableOverride]
-    via: Literal['controller-before-move']  # pyright: ignore[reportIncompatibleVariableOverride]
+    origin: ResultName = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        alias='from', description='Earlier battlefield object.' if CANONICAL else None
+    )
+    role: None = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        description='Use the supplied subject.' if CANONICAL else None
+    )
+    via: Literal['controller-before-move'] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        description='Read control immediately before the move.' if CANONICAL else None
+    )
 
 
 class LibraryThrough(Closed):
     """Select the prefix through the first matching card, including that card."""
 
-    through: Text
+    through: Text = Field(
+        description='Scryfall filter on the stopping card. Include all preceding cards.' if CANONICAL else None,
+        examples=['-t:land'] if CANONICAL else None,
+    )
 
 
 class LibraryCount(Closed):
     """An ordered prefix per library owner, bounded by available library evidence."""
 
-    kind: Literal['library']
-    owner: Literal['you', 'each-player'] | LibraryOwner
-    top: Annotated[int, Field(ge=1, strict=True)] | LibraryThrough
+    kind: Literal['library'] = Field(description='Take cards in library order.' if CANONICAL else None)
+    owner: Literal['you', 'each-player'] | LibraryOwner = Field(
+        description='Apply the prefix separately to each indicated library.' if CANONICAL else None
+    )
+    top: Annotated[int, Field(ge=1, strict=True)] | LibraryThrough = Field(
+        description='Read from the top to this many cards or through a first match.' if CANONICAL else None
+    )
 
 
 type ChoiceCount = BoundedCount | CountRange | UnboundedCount | PossibleCount | ManaValueBudget
@@ -406,7 +447,10 @@ type Count = ChoiceCount | LibraryCount
 type EligibleObject = Object[Zone | None, Zone | None, Side | PlayerRef | None]
 type EligibleSpell = Spell[Side | PlayerRef | None]
 type EligibleAbility = AbilityParticipant[Side | PlayerRef | None]
-type Eligible = EligibleObject | Player | EligibleSpell | EligibleAbility
+type Eligible = Annotated[
+    EligibleObject | Player | EligibleSpell | EligibleAbility,
+    Field(description='Use one participant kind and apply all its restrictions together.' if CANONICAL else None),
+]
 
 
 class EligibleAlternatives(Closed):
@@ -450,26 +494,30 @@ class NamedParticipant(Closed):
 class LibraryCard(Closed):
     """A stopping predicate limits the prefix, never which preceding cards are taken."""
 
-    kind: Literal['object']
-    fragment: Literal['']
-    guards: list[Guard] = Field(max_length=0)
-    zone: Literal['library']
-    destination: Zone | None
-    token: FalseFlag
-    snapshot: Literal['objects']
-    controller: None
+    kind: Literal['object'] = Field(description='Take the actual card.' if CANONICAL else None)
+    fragment: Literal[''] = Field(description='Leave empty to keep every card in the prefix.' if CANONICAL else None)
+    guards: list[Guard] = Field(
+        max_length=0, description='Put the stopping test on top.through.' if CANONICAL else None
+    )
+    zone: Literal['library'] = Field(description='Read cards in the indicated library.' if CANONICAL else None)
+    destination: Zone | None = Field(description='Where these cards move, if specified.' if CANONICAL else None)
+    token: FalseFlag = Field(description='Library cards are nontokens.' if CANONICAL else None)
+    snapshot: Literal['objects'] = Field(description='Read the ordered library cards.' if CANONICAL else None)
+    controller: None = Field(description='The library owner determines the source.' if CANONICAL else None)
 
 
 class LibraryParticipant(Closed):
     """An ordered prefix cannot also be targeted, filtered or independently grouped."""
 
-    id: ResultName
-    eligible: LibraryCard
-    count: LibraryCount
-    targeting: FalseFlag
-    mode: RuleId | None
-    distinct_from: list[ResultName] = Field(max_length=0)
-    group_by: None
+    id: ResultName = Field(description='Refer to this ordered selection by name.' if CANONICAL else None)
+    eligible: LibraryCard = Field(description='Keep the whole prefix.' if CANONICAL else None)
+    count: LibraryCount = Field(description='Identify the library and stopping point.' if CANONICAL else None)
+    targeting: FalseFlag = Field(description='Taking a prefix does not target its cards.' if CANONICAL else None)
+    mode: RuleId | None = Field(description='Owning mode, or null if shared.' if CANONICAL else None)
+    distinct_from: list[ResultName] = Field(
+        max_length=0, description='No exclusions within the prefix.' if CANONICAL else None
+    )
+    group_by: None = Field(description='Library ownership already partitions the cards.' if CANONICAL else None)
 
     @property
     def options(self) -> list[Eligible]:
@@ -481,4 +529,7 @@ NamedSlot = NamedParticipant | LibraryParticipant
 
 # Archived slots retain their exact wire form for replay. Schema generation
 # exposes only named declarations to prevent new replies from losing count semantics.
-type Declaration = NamedSlot | SkipJsonSchema[Slot]
+if TYPE_CHECKING or not CANONICAL:
+    type Declaration = NamedSlot | SkipJsonSchema[Slot]
+else:
+    type Declaration = NamedSlot

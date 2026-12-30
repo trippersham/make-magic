@@ -32,13 +32,17 @@ _V26_COST = {
 }
 
 
+def _archived_shape(data: dict) -> bool:
+    return data.keys() in (_V26_COST, Price.model_fields.keys())
+
+
 def cost_declaration(data: dict) -> dict:
     """Recover operations from a complete v26 declaration or native Python price.
 
     A flat archive cannot establish the written order. Use the native projection
     order consistently and leave every absent amount unspecified.
     """
-    if data.keys() != _V26_COST and data.keys() != Price.model_fields.keys():
+    if not _archived_shape(data):
         raise ValueError('Expected a complete archived payment')
     cost = Price.model_validate(data)
     events: list[dict] = []
@@ -140,7 +144,10 @@ def migrate_costs(payload: dict) -> dict:
                 slots.extend(action['choices']['options'])
             for slot in slots:
                 if slot.get('cost') is not None:
-                    slot['cost'] = Cost.model_validate(slot['cost']).model_dump(mode='json')
+                    value = slot['cost']
+                    if isinstance(value, dict) and _archived_shape(value):
+                        value = cost_declaration(value)
+                    slot['cost'] = Cost.model_validate(value).model_dump(mode='json')
     return copy
 
 
@@ -305,3 +312,197 @@ def migrate_values(payload: dict) -> dict:
     copy = deepcopy(payload)
     visit(copy)
     return migrate_guards(copy, pre_v25=True)
+
+
+def migrate_requirements(payload: dict) -> dict:
+    """Move decoded v34 action and result evidence into v35 for offline replay.
+
+    First authenticate the source and validate the complete archived response
+    under its own contract. Never change the author profile to accept old replies.
+    A participant projection cannot become a claim that an operation succeeded.
+    """
+
+    def upgrade(result: dict) -> None:
+        if 'after' in result or 'check' in result:
+            if not {'after', 'check', 'requires'} <= result.keys():
+                raise ValueError('Cannot migrate incomplete result dependencies')
+            # A Python fixture can reuse an empty list across unrelated siblings.
+            result['requires'] = list(result['requires'])
+            for ref in result.pop('after'):
+                if (
+                    ref.keys() != {'from', 'role', 'via'}
+                    or ref['role'] not in (None, 'action')
+                    or ref['via'] is not None
+                ):
+                    raise ValueError('Expected an unqualified operation success')
+                result['requires'].append({'succeeded': ref['from']})
+            result['requires'].extend(result.pop('check'))
+        # A pending replacement may carry an ordinary result of its own.
+        pending = result.get('replace')
+        if isinstance(pending, dict) and pending.get('kind') == 'pending':
+            nested = pending['disposition'].get('result')
+            if isinstance(nested, dict):
+                upgrade(nested)
+
+    copy = deepcopy(payload)
+    for actions in (copy['abilities'], *(item['token']['abilities'] for item in copy['tokens'])):
+        for action in actions:
+            if 'targets' in action:
+                if 'participants' in action:
+                    raise ValueError('Cannot merge targets and participants')
+                action['participants'] = action.pop('targets')
+            for effect in action['effects']:
+                upgrade(effect)
+    return copy
+
+
+def _grant(effect: dict) -> None:
+    keys = {'granted_keyword', 'grant_amount', 'granted_ability', 'inherit'}
+    if keys.isdisjoint(effect):
+        return
+    if not keys <= effect.keys() or 'grant' in effect:
+        raise ValueError('Ambiguous grant fields')
+    name, amount = effect.pop('granted_keyword'), effect.pop('grant_amount')
+    ability, inherit = effect.pop('granted_ability'), effect.pop('inherit')
+    if sum(item is not None for item in (name, ability, inherit)) != 1 or (amount is not None and name is None):
+        raise ValueError('Only one evidenced grant can be migrated')
+    if name is not None:
+        effect['grant'] = {'keyword': name} if amount is None else {'keyword': name, 'amount': amount}
+    else:
+        effect['grant'] = {'ability': ability} if ability is not None else {'inherit': inherit}
+
+
+def _response(effect: dict) -> None:
+    if 'action' not in effect and 'replacement' not in effect:
+        return
+    terms = dict(effect['response'])
+    if not {'action', 'replacement'} <= effect.keys() or not {'action', 'destination'}.isdisjoint(terms):
+        raise ValueError('Ambiguous response participants')
+    terms['action'] = effect.pop('action')
+    destination = effect.pop('replacement')
+    if terms['operation'] == 'change':
+        if terms.pop('controlled') is not None or terms.pop('protects_you') is not False:
+            raise ValueError('A target change cannot claim counterspell restrictions')
+        if destination is not None:
+            terms.update(operation='redirect', destination=destination)
+    elif terms['operation'] == 'counter':
+        if destination is not None or terms.pop('single_only') is not False:
+            raise ValueError('A counter cannot redirect a selected spell')
+        # The empty Scryfall fragment selects any controlled permanent.
+        if terms['controlled'] is None:
+            del terms['controlled']
+    else:
+        raise ValueError('Unknown archived response')
+    effect['response'] = terms
+
+
+def _grant_filter(match: dict) -> None:
+    if match.get('event') != 'ability-granted' or not {'granted_keyword', 'grant_amount'}.intersection(match):
+        return
+    if 'grant' in match or not {'granted_keyword', 'grant_amount'} <= match.keys():
+        raise ValueError('Ambiguous grant filter')
+    name, amount = match.pop('granted_keyword'), match.pop('grant_amount')
+    if amount is not None and name is None:
+        raise ValueError('An amount needs a keyword filter')
+    if name is None:
+        match['grant'] = None
+    else:
+        match['grant'] = {'keyword': name} if amount is None else {'keyword': name, 'amount': amount}
+
+
+def migrate_operations(payload: dict) -> dict:
+    """Upgrade verified v34 keyword, grant and response evidence offline.
+
+    Explicitly validate the returned packet with the destination contract.
+    Retain every supplied parameter, including one the new author forbids.
+    A contradictory historical assertion must fail instead of turning into
+    a weaker, valid declaration. A cycling land type is genuinely nullable.
+    """
+    copy = deepcopy(payload)
+    for declaration in copy['keywords']:
+        keyword = declaration['keyword']
+        for key in ('mana', 'value', 'clause', 'land_type'):
+            if key == 'land_type' and keyword['name'] == 'cycling':
+                continue
+            if key in keyword and keyword[key] is None:
+                del keyword[key]
+    for actions in (copy['abilities'], *(item['token']['abilities'] for item in copy['tokens'])):
+        for action in actions:
+            for trigger in action.get('triggers', []):
+                _grant_filter(trigger.get('match', {}))
+            for effect in action['effects']:
+                _grant_filter(effect.get('replace', {}).get('match', {}))
+                if effect.get('event') == 'ability-granted':
+                    _grant(effect)
+                if 'response' in effect:
+                    _response(effect)
+    return copy
+
+
+type MovementEvidence = tuple[str, bool | None, bool | None]
+
+
+def _price_guards(price: dict, path: str) -> None:
+    guards = price.pop('sacrifice_guards', None)
+    if not isinstance(guards, list):
+        raise ValueError(f'Missing historical sacrifice guards at {path}')
+    candidates = [
+        event['subject']
+        for event in price['cost']['events']
+        if event['event'] == 'permanent-sacrificed' and event['subject'].get('kind') == 'object'
+    ]
+    if len(candidates) > 1 or (guards and not candidates):
+        raise ValueError(f'No unique selected sacrifice at {path}')
+    if candidates:
+        (participant,) = candidates
+        if participant.get('guards') != []:
+            raise ValueError(f'Conflicting sacrifice evidence at {path}')
+        participant['guards'] = guards
+
+
+def migrate_evidence(payload: dict) -> tuple[dict, tuple[MovementEvidence, ...]]:
+    """Reconcile authenticated archive prices and movement after migrate_operations.
+
+    Return a new document and (source pointer, supplied, derived) comparisons.
+    Keep the source and review unknowns separately. A known contradiction never
+    disappears into a migrated declaration. The live author cannot call this
+    to repair a rejected delivery.
+    """
+    from pipeline.transforms.strategy.graph_builder import CANONICAL
+
+    if not CANONICAL:
+        raise ValueError('Evidence migration requires a fresh canonical process')
+    copy = deepcopy(payload)
+    supplied: dict[str, bool | None] = {}
+    groups = [
+        ('', copy['abilities']),
+        *((f'/tokens/{i}/token', t['token']['abilities']) for i, t in enumerate(copy['tokens'])),
+    ]
+    for owner, rows in groups:
+        for i, row in enumerate(rows):
+            if 'moves_library' not in row:
+                continue
+            path = f'{owner}/abilities/{i}'
+            pointer = f'{path}/moves_library'
+            old = row.pop('moves_library')
+            if not isinstance(old, bool) and (old is not None or row['kind'] == 'activated'):
+                raise ValueError(f'Invalid historical assertion at {pointer}')
+            supplied[pointer] = old
+            if row['kind'] == 'activated':
+                _price_guards(row, path)
+            if row.get('additional') is not None:
+                _price_guards(row['additional'], f'{path}/additional')
+            for j, price in enumerate(row['payments']):
+                _price_guards(price, f'{path}/payments/{j}')
+    document = Extraction.model_validate(copy)
+    actions = [*document.abilities, *(a for t in document.tokens for a in t.token.abilities)]
+    if supplied and len(supplied) != len(actions):
+        raise ValueError('Mixed movement contract versions')
+    review: list[MovementEvidence] = []
+    if supplied:
+        for (pointer, old), action in zip(supplied.items(), actions, strict=True):
+            derived = action.moves_library
+            if old is not None and derived is not None and old is not derived:
+                raise ValueError(f'Conflicting library movement at {pointer}')
+            review.append((pointer, old, derived))
+    return copy, tuple(review)

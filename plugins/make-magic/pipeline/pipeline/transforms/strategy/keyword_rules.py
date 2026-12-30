@@ -197,6 +197,8 @@ def property_regulation(citation: Keyword, name: str, occurrence: int) -> Static
     else:
         return None
     from pipeline.transforms.strategy.ability_contract import StaticAbility
+    from pipeline.transforms.strategy.ability_events import legacy_dependency_fields
+    from pipeline.transforms.strategy.graph_builder import CANONICAL
 
     clause = citation.keyword.clause
     terms = {
@@ -215,7 +217,7 @@ def property_regulation(citation: Keyword, name: str, occurrence: int) -> Static
             'kind': 'static',
             'payments': [],
             'choices': None,
-            'moves_library': None,
+            **({} if CANONICAL else {'moves_library': None}),
             'modifies': None,
             'effects': [
                 {
@@ -226,8 +228,7 @@ def property_regulation(citation: Keyword, name: str, occurrence: int) -> Static
                     'mode': None,
                     'payment': None,
                     'guards': [],
-                    'after': [],
-                    'check': [],
+                    **legacy_dependency_fields(),
                     'optional': None,
                     'provision': dict(terms, operation=operation, eligibility=guard),
                 }

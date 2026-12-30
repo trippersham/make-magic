@@ -110,6 +110,12 @@ def sacrifice_matches(phrase: str, cost: Cost) -> bool:
     return _types(words, cost.sacrifice)
 
 
+def card_count(phrase: str) -> int | None:
+    """Supply a candidate count for a declared payment. Check the entire phrase before use."""
+    word = phrase.partition(' ')[0].casefold()
+    return 1 if word in ('a', 'an', 'one') else _number(word)
+
+
 def cards_match(phrase: str, count: int | None, fragment: str | None) -> bool:
     """A bare card can pay only an unrestricted discard or exile price."""
     noun = _quantity(phrase, count)

@@ -62,7 +62,7 @@ from functools import cache
 from hashlib import sha256
 from pathlib import Path
 
-from pipeline.transforms.strategy import ability_contract
+from pipeline.transforms.strategy import ability_contract, graph_builder
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.structured_author import GenerationError, decode_document
 
@@ -73,11 +73,13 @@ from pipeline.transforms.strategy.structured_author import GenerationError, deco
 #: Bump when text-to-features extraction logic or prompt changes.
 #: This is the only layer that can trigger a haiku re-run (and then only for
 #: candidate cards whose text could carry a newly-added concept).
-EXTRACTION_VERSION: int = 34
+EXTRACTION_VERSION: int = 35 if graph_builder.CANONICAL else 34
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 53
+DERIVATION_VERSION: int = 54 if graph_builder.CANONICAL else 53
+
+_CARD_DIRECTORY = f'cards-v{EXTRACTION_VERSION}' if graph_builder.CANONICAL else 'cards'
 
 
 @dataclass(frozen=True)
@@ -351,7 +353,8 @@ def empty_store() -> ProvisionalAttributeStore:
 
 def card_record_path(store_dir: Path | str | None, oracle_id: str) -> Path:
     """Safe filenames even for opaque third-party identifiers."""
-    directory = Path(store_dir or _DEFAULT_STORE_DIR) / 'cards'
+    graph_builder.check_author()
+    directory = Path(store_dir or _DEFAULT_STORE_DIR) / _CARD_DIRECTORY
     return directory / (sha256(oracle_id.encode()).hexdigest() + '.json')
 
 
@@ -364,6 +367,10 @@ def author_contract() -> str:
 
 class IncompatibleRecord(ValueError):
     """A different author contract cannot be decoded as the current version."""
+
+
+class ForeignRecord(IncompatibleRecord):
+    """Even an explicit refresh must leave records from another contract intact."""
 
 
 def read_card(path: Path) -> CardRecord:
@@ -379,6 +386,11 @@ def read_card(path: Path) -> CardRecord:
         or card_record_path(path.parent.parent, data['oracle_id']) != path
     ):
         raise ValueError(f'Card record identity mismatch in {path}')
+    version = data.get('extraction_version')
+    if type(version) is int and (
+        version > EXTRACTION_VERSION or (graph_builder.CANONICAL and version != EXTRACTION_VERSION)
+    ):
+        raise ForeignRecord(f'Card {path.stem} belongs to another extraction version. Use an isolated store.')
     payload = data.get('extraction')
     typed = isinstance(payload, dict) and 'abilities' in payload
     stamp = data.get('author_contract')
@@ -411,7 +423,8 @@ def load_store(
     if store_dir is not None:
         store_dir = Path(store_dir)
     store_path = (store_dir or _DEFAULT_STORE_DIR) / _STORE_FILENAME
-    directory = store_path.parent / 'cards'
+    graph_builder.check_author()
+    directory = store_path.parent / _CARD_DIRECTORY
     files = (
         sorted(directory.glob('*.json'))
         if card_ids is None

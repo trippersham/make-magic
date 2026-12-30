@@ -6,6 +6,7 @@ from pydantic import ConfigDict, Field, PositiveInt, model_validator
 
 from pipeline.transforms.strategy import cel_program
 from pipeline.transforms.strategy.ability_participants import Closed, Text
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.linked_exile import LinkedExile
 from pipeline.transforms.strategy.result_references import ResultName
 
@@ -156,7 +157,13 @@ class ExiledCard(Closed):
     """Reuse one named card exiled by this action. A fallback is a separate movement."""
 
     kind: Literal['exiled-card']
-    exiled: ResultName = Field(description='Earlier card-exiled result on this same action. Cite it in after.')
+    exiled: ResultName = Field(
+        description=(
+            'Name the earlier card-exiled result on this same action. Require its success in requires.'
+            if CANONICAL
+            else 'Earlier card-exiled result on this same action. Cite it in after.'
+        )
+    )
     payment: Literal['bargain'] | None = Field(description='Printed keyword price enabling only this offer, if any.')
     face_down: bool = Field(description='Keep the card private when the exile is face down.')
     fallback: ResultName | None = Field(
@@ -180,6 +187,20 @@ class AllowImmediate(Closed):
     the result that exiles the triggering spell. Leave after empty.
     Exclude the current payment from the offered cards.
     """
+
+    if CANONICAL:
+        __doc__ = """Offer one cast as this Ability resolves, without creating a spell-cast Event.
+
+        Use duration during-resolution and limit null. The permission represents
+        the option. Leave optional null on the provision and cite the granting
+        clause on the resolving Ability. Preserve additional costs and prohibitions.
+        For exiled-card, exile the single search result with role found. Require
+        that exile to succeed for both the offer and any fallback. Put any keyword
+        price on the binding and leave the effect's payment null.
+        For linked-exile, library identifies an Ability and its exile on this holder.
+        Set payment on the binding and effect to the result exiling the triggering
+        spell. Omit a separate success requirement. Exclude that card from the offer.
+        """
 
     model_config = ConfigDict(
         json_schema_extra={

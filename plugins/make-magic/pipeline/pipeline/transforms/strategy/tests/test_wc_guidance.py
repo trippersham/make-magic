@@ -10,6 +10,7 @@ from pipeline.transforms.strategy import card_extraction as author
 from pipeline.transforms.strategy import typed_guards
 from pipeline.transforms.strategy.ability_contract import Extraction
 from pipeline.transforms.strategy.ability_participants import Guard
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector, observe
 from pipeline.transforms.strategy.structured_author import checked_document
 from pipeline.transforms.strategy.tests.test_ability_author import SOURCE
@@ -21,7 +22,7 @@ from pipeline.transforms.strategy.tests.test_direct_siblings import ACTIVATE, AD
 def test_guard_operands_match_live_admission_even_in_unreachable_arms():
     prompt = author.ability_prompt(author.card_input(SOURCE))
     fields = typed_guards.guidance()
-    assert fields in prompt
+    assert prompt.count(fields) == 1
     admitted = {}
     for name, domain in typed_guards.domains(replay=True).items():
         try:
@@ -75,8 +76,17 @@ def test_whole_example_distinguishes_two_activations_on_the_same_holder(monkeypa
     assert text in prompt
     listener = card('Listener', 'Enchantment', text)
     supplier = card('Supplier', 'Artifact', '{T}: Draw a card.\n' + ADD)
-    draw = dict(ACTIVATE, moves_library=True, effects=[DRAW])
-    mana = dict(ACTIVATE, line=2, effects=[MANA])
+    if CANONICAL:
+        from pipeline.transforms.strategy.tests.test_cost_events import BASE, TAP
+        from pipeline.transforms.strategy.tests.test_wc_participant_contract import effect
+        from pipeline.transforms.strategy.tests.test_wc_payment_contract import activate
+
+        price = dict(BASE, events=[TAP])
+        draw = activate(price)
+        mana = dict(activate(price, effect(MANA)), line=2)
+    else:
+        draw = dict(ACTIVATE, moves_library=True, effects=[DRAW])
+        mana = dict(ACTIVATE, line=2, effects=[MANA])
     graph = deck((listener, doc), (supplier, packet(draw, mana)))
     assert not graph.gaps
     target = Selector(0, 'draw-a-card', line=1, trigger='ability-activated')

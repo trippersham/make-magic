@@ -16,6 +16,7 @@ from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.event_evidence import Ability as Edge
 from pipeline.transforms.strategy.event_evidence import Observation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.source_citations import citation_body
 
@@ -65,8 +66,7 @@ def require_search(ability: Ability, exile: ev.ObjectResult) -> ev.ObjectResult:
     search = _single_search(ability)
     if not search or search.result_id != ref.origin or not search.found or search.found.snapshot != 'resolution':
         return exile
-    after = p.Operation[p.Role].model_validate({'from': ref.origin, 'role': 'action', 'via': None})
-    return exile.model_copy(update={'after': [after]})
+    return exile.with_success(ref.origin)
 
 
 def _offer_citation(rule: terms.CastRule, binding: terms.ExiledCard, quote: str) -> bool:
@@ -151,6 +151,15 @@ def _issue(reason: str, suffix: str, expected: str, observed: object) -> RuleVio
 
 def _after(effect: ev.Effect, name: str, reason: str) -> Iterator[RuleViolation]:
     """Each movement depends on exactly one earlier operation, never a selected participant."""
+    if CANONICAL:
+        if not effect.after or effect.after[0].origin != name:
+            yield _issue(
+                reason,
+                effect.requirement_path('after'),
+                f'Require successful result {name!r} on this action.',
+                effect.after[0].origin if effect.after else None,
+            )
+        return
     if not effect.after:
         if isinstance(effect, ev.ObjectResult) and effect.event == 'card-exiled':
             # With no authored dependency the existing offer diagnostic names
@@ -206,7 +215,12 @@ def _search_failures(search: ev.SearchResult) -> Iterator[RuleViolation]:
     if search.maximum != 1:
         yield _issue(_SEARCH, '/maximum', 'Select at most 1 card.', search.maximum)
     if search.after:
-        yield _issue(_SEARCH, '/after/0', 'The search must have no prerequisite.', search.after[0])
+        yield _issue(
+            _SEARCH,
+            search.requirement_path('after'),
+            'The search must have no prerequisite.',
+            search.after[0].origin if CANONICAL else search.after[0],
+        )
 
 
 def _guard_failures(effect: ev.Effect) -> Iterator[RuleViolation]:
@@ -324,7 +338,13 @@ def validate(binding: terms.ExiledCard, ability: Ability, index: int, *, source:
         failures.extend((pos, issue) for issue in _guard_failures(effect))
         for field in ('check', 'requires'):
             for i, value in enumerate(getattr(effect, field)):
-                fail(pos, _ROUTE, f'/{field}/{i}', f'No separate {field} on this route.', value)
+                fail(
+                    pos,
+                    _ROUTE,
+                    effect.requirement_path(field, i),
+                    'No separate requirement on this route.' if CANONICAL else f'No separate {field} on this route.',
+                    value,
+                )
 
     if search and any(effects[pos].conditions for pos in positions):
         body = _printed(source).partition('"')[0]

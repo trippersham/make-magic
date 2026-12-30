@@ -17,6 +17,7 @@ from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instructions import InheritedGrantEffect
 from pipeline.transforms.strategy.source_citations import citation_body
 
@@ -95,6 +96,7 @@ def _counter_clause(label: str) -> str:
 
 def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> InheritedGrantEffect:
     rule = value.inherit
+    path = 'grant.inherit' if CANONICAL else 'inherit'
     if (
         not isinstance(action, ac.StaticAbility)
         or action.modifies
@@ -129,19 +131,26 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
             'payment',
         )
         active = [key for key in fields if getattr(value, key)]
+        if CANONICAL:
+            active = ['requires' if name in ('after', 'check') else name for name in active]
         source = rule.source.model_dump_json() if rule else 'absent'
         raise RuleViolation(
             'Require a continuous grant of linked activated abilities',
             code='inherited-grant-source',
             expected=(
-                'kind=static with no declaration modifies, requires or conditions. inherit.kind=activated, '
+                'kind=static with no declaration modifies, requires or conditions. grant.inherit.kind=activated, '
+                'grant.inherit.source.from=self (the exiling holder), role and via null. '
+                'until=while-source-applies. result_id and payment are null, optional is false or null. '
+                'Keep guards empty. Omit success and scoped tests from requires.'
+                if CANONICAL
+                else 'kind=static with no declaration modifies, requires or conditions. inherit.kind=activated, '
                 'inherit.source.from=self (the exiling holder), inherit.source.role=null, inherit.source.via=null, '
                 'until=while-source-applies. granted_ability, granted_keyword, grant_amount, result_id and payment '
                 'are null, optional is false or null, guards, after and check are empty.'
             ),
             observed=(
-                f'kind={action.kind}, declaration fields={declaration}, inherit.kind={rule.kind if rule else None}, '
-                f'inherit.source={source}, until={value.until}, active effect fields={active}'
+                f'kind={action.kind}, declaration fields={declaration}, {path}.kind={rule.kind if rule else None}, '
+                f'{path}.source={source}, until={value.until}, active effect fields={active}'
             ),
         )
     eligible = rule.eligible
@@ -175,17 +184,17 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
             'Require an exiled card and a counter on the recipient',
             code='inherited-grant-recipient',
             expected=(
-                'inherit.eligible.zone=exile, inherit.eligible.token=false, inherit.eligible.controller=either. '
+                f'{path}.eligible.zone=exile, {path}.eligible.token=false, {path}.eligible.controller=either. '
                 'The recipient has subject.kind=object, subject.zone=battlefield, subject.token=null, '
-                'subject.controller=you. Both selectors use snapshot=objects. Keep inherit.eligible.guards empty. '
+                f'subject.controller=you. Both selectors use snapshot=objects. Keep {path}.eligible.guards empty. '
                 'Use an unguarded recipient and one requires entry with requires[0].window=on-holder, '
                 'requires[0].endpoint.event=counter-placed and requires[0].endpoint.subject=self. '
                 'Alternatively, use one object guard on the recipient testing '
                 'event.counter_kind and either event.has_counter or event.counter_count > 0, with requires=[].'
             ),
             observed=(
-                f'inherit.eligible={eligible.model_dump_json(include=fields)}, '
-                f'inherit.eligible.guards count={len(eligible.guards)}, '
+                f'{path}.eligible={eligible.model_dump_json(include=fields)}, '
+                f'{path}.eligible.guards count={len(eligible.guards)}, '
                 f'subject={holder.model_dump_json(include=fields)}, '
                 f'subject.guards count={len(holder.guards) if isinstance(holder, p.Object) else "n/a"}, '
                 f'{requires}'
