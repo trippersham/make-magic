@@ -10,9 +10,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from pydantic import PositiveInt
+
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.casting_costs import mana_symbols
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjoint
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjoint, population_size
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.result_references import ResultName
@@ -46,20 +48,55 @@ class CommanderPriceCount(p.Closed):
     period: Literal['game']
 
 
-class GenericPriceReduction[Count: ControlledPriceCount | CommanderPriceCount](p.Closed):
+type OwnSpell = p.Spell[Literal['you']]
+
+
+class PriceThreshold(p.CountCondition):
+    """Reduce once when the qualifying count satisfies the condition at cost determination."""
+
+    kind: Literal['threshold']
+    spell: Literal['self'] | OwnSpell
+    eligible: p.Object[Literal['battlefield', 'graveyard'], None, Literal['you', 'either']]
+    amount: PositiveInt
+
+
+type CastPriceCount = (
+    CommanderPriceCount | OwnSpell | p.Object[Literal['battlefield'], None, Literal['you', 'either']] | PriceThreshold
+)
+
+
+class GenericPriceReduction[Count: ControlledPriceCount | CastPriceCount](p.Closed):
     """Reduce by one generic mana per witness, with a floor of zero generic."""
+
+    if CANONICAL:
+        __doc__ = """Reduce generic mana only. For this spell, use an object per battlefield match.
+        For a static cast discount use regulate.operation cast, disposition generic-price-reduction.
+        Put the qualifying spell selector in per for a fixed one-mana discount on your spells.
+        Use controller you, zone stack, guards [] and a Scryfall color or type fragment.
+        For a fixed discount conditional on a count, use threshold with amount and a CEL condition on count.
+        Cost determination reads eligible objects at snapshot objects."""
 
     kind: Literal['generic-price-reduction']
     clause: p.Text
-    if TYPE_CHECKING or not CANONICAL:
+    if TYPE_CHECKING:
+        per: Count
+        scope: Literal['activation', 'blitz', 'cast']
+    elif not CANONICAL:
         scope: Literal['activation', 'blitz']
         per: ControlledPriceCount | CommanderPriceCount
     else:
         per: Count
 
         @property
-        def scope(self) -> Literal['activation', 'blitz']:
+        def scope(self) -> Literal['activation', 'blitz', 'cast']:
+            if isinstance(self.per, (p.Spell, p.Object, PriceThreshold)):
+                return 'cast'
             return 'activation' if isinstance(self.per, ControlledPriceCount) else 'blitz'
+
+    @property
+    def self_cast(self) -> bool:
+        """The issuer is on the stack while determining its own price."""
+        return isinstance(self.per, p.Object) or (isinstance(self.per, PriceThreshold) and self.per.spell == 'self')
 
 
 class GrantedKeywordPrice(p.Closed):
@@ -82,7 +119,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     """
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy import ability_events as ev
-    from pipeline.transforms.strategy.fragments import compile_fragment
+    from pipeline.transforms.strategy.bindings import Guard
+    from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
 
     if not 0 <= index < len(ability.effects):
         raise ValueError('Price result must belong to its owning ability')
@@ -113,6 +151,31 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             if eligible.snapshot != 'objects' or eligible.guards:
                 raise ValueError('Count at price determination with an executable selector')
             compile_fragment(eligible.fragment)
+        elif rule.scope == 'cast':
+            if not isinstance(ability, ac.StaticAbility):
+                raise ValueError('A spell discount needs a static ability')
+            per = rule.per
+            spell = per.spell if isinstance(per, PriceThreshold) else per
+            if isinstance(spell, p.Spell):
+                if spell.controller != 'you' or spell.zone not in (None, 'stack') or spell.guards:
+                    raise ValueError('Select your proposed spell with a stack fragment')
+                compile_fragment(spell.fragment)
+            if isinstance(per, (p.Object, PriceThreshold)):
+                eligible = per.eligible if isinstance(per, PriceThreshold) else per
+                if eligible.snapshot != 'objects':
+                    raise ValueError('Count objects at cost determination')
+                if eligible.zone == 'graveyard':
+                    owner = Guard(condition='event.object_owner == event.actor')
+                    if not (
+                        eligible.controller == 'either'
+                        and eligible.token is False
+                        and len(eligible.guards) == 1
+                        and eligible.guards[0].as_guard().same_constraints(owner)
+                    ):
+                        raise ValueError('Count cards in your graveyard by ownership')
+                elif eligible.guards:
+                    raise ValueError('Select battlefield objects with a price-time fragment')
+                compile_fragment(object_fragment(eligible.fragment))
         elif not isinstance(ability, ac.StaticAbility) or not isinstance(rule.per, CommanderPriceCount):
             raise ValueError('The blitz modifier uses the payer commander-cast history')
     else:
@@ -144,16 +207,27 @@ def alternative_eligible(rule: AlternativeManaPayment, *, payer: str | None, tur
 
 
 def _player_equal(left: str | None, right: str | None) -> bool | None:
-    """Side placeholders and blank strings do not establish player identity."""
-    if not left or not right or not left.strip() or not right.strip() or 'either' in (left, right):
-        return None
-    return compare_values('eq', left, right)
+    from pipeline.transforms.strategy.ability_restrictions import _same_seat
+
+    return _same_seat(left, right)
 
 
 def discount_eligible(
-    rule: GenericPriceReduction, *, route: str, payer: str | None, controller: str | None
+    rule: GenericPriceReduction,
+    *,
+    route: str,
+    payer: str | None,
+    controller: str | None,
+    card: Mapping[str, Any] | None = None,
 ) -> bool | None:
-    """Native and granted blitz share the discount, without the grant's MV test."""
+    """A spell filter follows the proposed cast across starting prices. Blitz only matches its own routes."""
+    if rule.scope == 'cast':
+        from pipeline.transforms.strategy.fragments import compile_fragment
+
+        casting = route in ('mana', 'alternative', 'native-blitz', 'granted-blitz', 'other-alternative')
+        spell = rule.per.spell if isinstance(rule.per, PriceThreshold) else rule.per
+        matches_spell = compile_fragment(spell.fragment)(card or {}) if isinstance(spell, p.Spell) else True
+        return conjunction((casting, _player_equal(payer, controller), matches_spell))
     matches = route == 'activation' if rule.scope == 'activation' else route in ('native-blitz', 'granted-blitz')
     return conjunction((matches, _player_equal(payer, controller)))
 
@@ -180,7 +254,9 @@ def reduce_price(cost: Cost, count: int | None) -> Cost | None:
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import SourceAbilityId
+    from pipeline.transforms.strategy.participant_assignments import CandidatePool
 
 
 @dataclass(frozen=True)
@@ -188,8 +264,9 @@ class PriceAction:
     """Host-supplied proposal; a source citation never establishes an occurrence.
 
     The action identity and actor refer to one proposed cast or activation. The
-    optional spell snapshot belongs to that identity; native blitz supplies its
-    selected printed base price separately from the spell's mana cost.
+    spell snapshot belongs to that identity. For a cast discount, supply the
+    selected base price separately from the spell's printed mana cost.
+    For a self discount, identity is the proposed Cast.subject on the bound holder.
     """
 
     source: SourceAbilityId
@@ -227,11 +304,46 @@ class PriceQuote:
     bound: BoundProvision
 
 
+def _price_count(
+    graph: CompiledGraph | None,
+    bound: BoundProvision,
+    eligible: p.Object,
+    action: PriceAction,
+    pool: CandidatePool | None,
+) -> int | None:
+    """Count a complete current snapshot. A printed face cannot supply a missing current characteristic."""
+    from pipeline.transforms.strategy.participant_assignments import _eligible
+
+    if graph is None or pool is None or pool.complete is not True:
+        return None
+    if not bound.belongs_to(graph):
+        raise ValueError('Price must belong to the supplied graph')
+    seen: set[str] = set()
+    matches: list[str] = []
+    for member in pool.members:
+        if not member.identity or not member.identity.strip():
+            return None
+        if member.identity in seen:
+            raise ValueError('Price pool repeats an occurrence identity')
+        seen.add(member.identity)
+        # Read Member.resolution as the supplied current view, including changed power.
+        match = _eligible(graph, bound.edge, eligible, member, {}, action.actor, None, at_resolution=True)
+        if match is None:
+            return None
+        if match:
+            if member.identity == action.identity:
+                raise ValueError('The proposed spell cannot also count as an object in another zone')
+            matches.append(member.identity)
+    return population_size(tuple(matches))
+
+
 def quote(
     bound: BoundProvision,
     action: PriceAction,
     *,
     count: PriceCountSnapshot | None = None,
+    graph: CompiledGraph | None = None,
+    pool: CandidatePool | None = None,
     other_elections: tuple[PriceAction, ...] = (),
 ) -> PriceQuote:
     """Evaluate one source-bound price without paying or simulating an action.
@@ -240,6 +352,8 @@ def quote(
     Outcome requirements stay unknown and remain attached through bound.
     For a starting price, supply other elected prices only, never unselected
     offers. Each identity names one proposed cast (CR 118.9a, 702.152b).
+    For cast-time objects, supply the owning graph and a complete pool with
+    current characteristics in Member.resolution. A scalar cannot prove membership.
     """
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy import ability_events as ev
@@ -290,14 +404,33 @@ def quote(
             (
                 identity,
                 proof,
-                discount_eligible(rule, route=action.route, payer=action.actor, controller=action.controller),
+                discount_eligible(
+                    rule, route=action.route, payer=action.actor, controller=action.controller, card=action.card
+                ),
             )
         )
-        count_matches = count is not None and count.per == rule.per
-        if not count_matches:
+        if isinstance(rule.per, p.Spell):
+            amount = 1 if possible else None
+        elif isinstance(rule.per, (p.Object, PriceThreshold)):
+            per = rule.per
+            if rule.self_cast:
+                possible = conjunction(
+                    (
+                        possible,
+                        compare_values('eq', action.identity, bound.edge.object_id),
+                        compare_values('eq', (action.card or {}).get('oracle_id'), bound.edge.oracle_id),
+                    )
+                )
+            eligible = per.eligible if isinstance(per, PriceThreshold) else per
+            amount = _price_count(graph, bound, eligible, action, pool) if possible is not False else None
+            if isinstance(per, PriceThreshold):
+                possible = conjunction((possible, per.matches(amount)))
+                amount = per.amount
+            if not possible:
+                amount = None
+        elif count is None or count.per != rule.per:
             amount = None
         else:
-            assert count is not None
             player = _player_equal(count.player, action.actor)
             possible = conjunction((possible, player))
             amount = count.amount

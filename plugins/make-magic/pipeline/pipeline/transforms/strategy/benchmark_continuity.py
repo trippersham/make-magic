@@ -86,6 +86,8 @@ def _value_source(edge: Ability) -> tuple:
     if isinstance(result, ev.StatChangeResult):
         terms = (result.delta.power, result.delta.toughness)
     if size := collection(result):
+        if isinstance(result, ev.EntryResult) and isinstance(result.tapped, ev.TappedWhen):
+            terms = (result.tapped.condition,)
         slot = population_slot(edge.declaration, size)
         terms += (slot.eligible, slot.count, slot.mode)
     return terms

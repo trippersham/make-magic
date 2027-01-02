@@ -77,6 +77,7 @@ class ParticipantEvidence:
     assignments: Mapping[str, tuple[Member, ...]]
     pools: Mapping[str, CandidatePool]
     actor: str
+    affiliations: Source | None = None
     # Only an accepted assignment can bind an occurrence. Replacing the group loses that binding.
     _action: ActionValues | None = field(init=False, default=None, repr=False, compare=False)
 
@@ -115,24 +116,29 @@ class ParticipantEvidence:
                 eligible = incoming.check(edge.trigger, holder=edge.object_id)
             if eligible is not True:
                 return eligible, None
+        from pipeline.transforms.strategy.ability_selection import collection, population_test
+
         result = edge.printed_result
-        if isinstance(result, ev.TokenResult) and ev.is_population(result.quantity):
-            origin = result.quantity.origin
+        if result and (origin := collection(result)):
             pool = self.pools.get(origin)
             if pool is None or origin not in self.assignments:
                 return None, None
             chooser = self.chooser(pending)
             if chooser is not True:
                 return chooser, None
-            proposal = graph.participants(edge, self.assignments, pools=self.pools, actor=self.actor)
+            proposal = graph.participants(
+                edge, self.assignments, pools=self.pools, actor=self.actor, affiliations=self.affiliations
+            )
             if proposal.possible is not True:
                 return proposal.possible, None
-            population = Population(edge, origin, self.actor, 'resolution', pool, pending.trigger)
+            population = Population(edge, origin, self.actor, 'resolution', pool, pending.trigger, self.affiliations)
             try:
-                amount = graph.population_value(edge, population, actor=self.actor, trigger=pending.trigger).amount
+                proof = graph.population_value(edge, population, actor=self.actor, trigger=pending.trigger)
             except ValueError:
                 return False, None
-            return (None if amount is None else True), amount
+            if population_test(result):
+                return proof.applies, edge.quantity
+            return (None if proof.amount is None else True), proof.amount
         recipient = _identity(pending.facts.get('object'))
         if not recipient:
             return None, None
@@ -311,6 +317,12 @@ def _eligible(
             facts.pop(key, None)
     # Exact identities belong to the occurrence, independent of printed card position.
     facts.update(object_controller=member.controller, object_owner=member.owner)
+    if CANONICAL and member.kind == 'object':
+        # CEL aliases and structural filters must read the same member. The
+        # enclosing Event and sibling candidates cannot lend it an identity.
+        facts.update(controller=member.controller, owner=member.owner, token=member.token, zone=member.zone)
+        if getattr(option, 'destination', None) == 'battlefield' or context is None:
+            facts['origin'] = member.zone
     objects = dict(context.objects) if context else {}
     holder, candidate = _member_face(graph, member)
     if at_selection and member.identity in objects:
@@ -715,7 +727,10 @@ def selected_target(graph: CompiledGraph, edge: Ability, pending: Observation) -
             return _chapter_actor(edge, pending.context(), evidence.actor, evidence=evidence)
     elif not targeted and not (
         (
-            isinstance(result, (ev.EntryResult, ev.ObjectResult, ev.GrantResult, ev.StatChangeResult))
+            (
+                isinstance(result, (ev.EntryResult, ev.ObjectResult, ev.GrantResult, ev.StatChangeResult))
+                or (CANONICAL and isinstance(result, ev.ReturnToPlay))
+            )
             and object_choice(ref)
         )
         # A draw may use one member of an assigned group. A matching name
@@ -759,6 +774,10 @@ def selected_target(graph: CompiledGraph, edge: Ability, pending: Observation) -
         uses=uses,
     ).possible
     if not targeted:
+        if CANONICAL and targets and isinstance(result, (ev.EntryResult, ev.ReturnToPlay)):
+            # CR 608.2b. A land selected for entry is not a target, but
+            # losing every chosen target prevents the whole spell from resolving.
+            return _all((possible, _surviving_target(graph, edge, pending, evidence, targets)))
         return possible
     member = next((m for m in evidence.assignments.get(ref.origin, ()) if m.identity == identity), None)
     if member and member.kind == 'spell' and edge.output and edge.output.origin == 'stack':
@@ -879,7 +898,7 @@ def exile_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> b
 
 
 def returned_tapped(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
-    """CR 110.5b. Apply the selected card's own unconditional entry state before replacements."""
+    """CR 110.5b. Apply the selected card's own entry state before replacements."""
     result, proof = edge.printed_result, pending.participants
     if (
         not isinstance(result, ev.ReturnToPlay)
@@ -899,6 +918,10 @@ def returned_tapped(graph: CompiledGraph, edge: Ability, pending: Observation) -
             continue
         entry = rule.printed_result
         if isinstance(entry, ev.EntryResult) and ev.own_tapped_entry(entry):
+            if isinstance(entry.tapped, ev.TappedWhen):
+                from pipeline.transforms.strategy.replacement_rules import conditional_tapped
+
+                return conditional_tapped(graph, rule, pending, entry.tapped)
             if (
                 rule.optional
                 or rule.conditions
@@ -1409,8 +1432,9 @@ def _found_subject(
     graph: CompiledGraph,
     edge: Ability,
     uses: Mapping[tuple[int, str], tuple[str, ...]],
+    context: PredicateContext | None,
 ) -> bool | None:
-    """Compare the named search group with its direct use, independently of eligibility.
+    """Compare the named search group with its direct use.
 
     The compiler exports the search's found role. A single receipt cannot
     establish the group. Only an explicit empty list establishes zero members.
@@ -1442,6 +1466,13 @@ def _found_subject(
     for group in (selected, entrants):
         known = [item for item in group if item is not None]
         checks.append(len(known) == len(set(known)))
+    if isinstance(result, ev.JointSearchResult):
+        resolution = context.resolution if context else None
+        cards = [(resolution or {}).get(key, {}) if key else {} for key in selected]
+        eligible = compile_fragment(object_fragment(result.found.fragment))
+        checks.extend(eligible(card) for card in cards)
+        if len(cards) == 2:
+            checks.append(evaluate_joint(result.joint_condition, cards[0], cards[1]))
     return _all((*checks, covers(selected, entrants), covers(entrants, selected)))
 
 
@@ -1584,7 +1615,7 @@ def evaluate_participants(
     index, role) -> occurrence identities. A supplied use must preserve the named
     binding; it may select members of a declared group but cannot replace them.
     For a direct placement, supply both the search's found identities and the
-    entry's subject identities. This checks identity and count only. Bind each
+    entry's subject identities. Joint searches also check resolution cards. Bind each
     proposed member separately for library eligibility and a receipt.
     Attackers are proposed occurrences at resolution. One attacker must
     supply both the selected controller and the triggering player destination.
@@ -1657,6 +1688,18 @@ def evaluate_participants(
             )
             for o in slot.options
         )
+        if (
+            affiliations is None
+            and isinstance(slot.eligible, p.Object)
+            and slot.eligible.controller == 'opponent'
+            and printed
+            and allowed is True
+        ):
+            from pipeline.transforms.strategy.ability_selection import collection
+
+            # A different controller may be a teammate. Do not require this member without a roster.
+            if collection(printed) == slot.id:
+                return None
         if edge.response and context and slot.targeting:
             from pipeline.transforms.strategy.target_responses import protected_target
 
@@ -1783,7 +1826,7 @@ def evaluate_participants(
             pool = replace(
                 pool,
                 members=tuple(m for m, ok in statuses if ok is True),
-                complete=pool.complete and all(ok is not None for _, ok in statuses),
+                complete=pool.complete is True and all(ok is not None for _, ok in statuses),
             )
             if len({m.identity for m in pool.members}) != len(pool.members):
                 raise ValueError('Candidate pool repeats an occurrence identity')
@@ -1900,7 +1943,7 @@ def evaluate_participants(
             continue
         name = ref.origin
         if CANONICAL and ordinal == edge.result_index and role == 'subject' and ref.role == 'found':
-            role_tests.append(_found_subject(graph, edge, pair_uses))
+            role_tests.append(_found_subject(graph, edge, pair_uses, context))
             continue
         if (
             name == 'trigger'
@@ -1938,11 +1981,14 @@ def evaluate_participants(
             role_tests.append(None)
         else:
             role_tests.append(covers((m.identity for m in selected), proposed))
-            if CANONICAL and isinstance(result, ev.ReturnToZone):
-                # The operation itself establishes where this selected card starts.
-                role_tests.extend(
-                    compare_values('eq', member.zone, 'graveyard') for member in selected if member.identity in proposed
-                )
+            if CANONICAL and role == 'subject':
+                origin = 'graveyard' if isinstance(result, ev.ReturnToZone) else None
+                if isinstance(result, (ev.EntryResult, ev.ReturnToPlay)):
+                    origin = ev.entry_origin(result)
+                if origin:
+                    role_tests.extend(
+                        compare_values('eq', member.zone, origin) for member in selected if member.identity in proposed
+                    )
             if isinstance(result, ev.CounterResult):
                 # Protection does not remove a member from an exhaustive selection.
                 pool = pools.get(name)
@@ -2015,12 +2061,12 @@ def evaluate_participants(
             matches = graph.combat_triggers(edge, [witness])
             if matches.triggers:
                 selected_groups = MappingProxyType({name: tuple(group) for name, group in assignments.items()})
-                receipt = ParticipantEvidence(edge, selected_groups, MappingProxyType(dict(pools)), actor)
+                receipt = ParticipantEvidence(edge, selected_groups, MappingProxyType(dict(pools)), actor, affiliations)
                 object.__setattr__(receipt, '_attack', (matches.triggers[0].key, deepcopy(attackers)))
     elif use is not None and not uses and prior is None:
         # Keep the original group when the caller reuses its assignment mapping.
         selected_groups = MappingProxyType({name: tuple(group) for name, group in assignments.items()})
-        receipt = ParticipantEvidence(edge, selected_groups, MappingProxyType(dict(pools)), use.actor)
+        receipt = ParticipantEvidence(edge, selected_groups, MappingProxyType(dict(pools)), use.actor, affiliations)
         object.__setattr__(receipt, '_action', use)
     return AssignmentResult(
         possible, results, tuple(reasons), library_groups, quantity, shuffled, draw_order, evidence=receipt
@@ -2037,6 +2083,7 @@ class Population:
     snapshot: p.Snapshot
     pool: CandidatePool
     trigger: Observation | None = None
+    affiliations: Source | None = None
 
 
 @dataclass(frozen=True)
@@ -2049,6 +2096,7 @@ class PopulationValue:
     amount: int | None
     power: int | None = None
     toughness: int | None = None
+    applies: bool | None = None
 
 
 def population_value(
@@ -2059,16 +2107,19 @@ def population_value(
     trigger: Observation | None,
 ) -> PopulationValue:
     """Count only an exhaustive assignment on the cited action, never a deck or token definition."""
-    from pipeline.transforms.strategy.ability_selection import collection, population_slot
+    from pipeline.transforms.strategy.ability_selection import collection, population_slot, population_test
 
     if not any(edge is owned for owned in graph.abilities) or not edge.output:
         raise ValueError('The result must belong to this graph')
     result = edge.printed_result
-    if not isinstance(result, (ev.StatChangeResult, ev.TokenResult)) or edge.output.event != result.event:
-        raise ValueError('Expected a signed modifier or token creation')
+    if (
+        not isinstance(result, (ev.StatChangeResult, ev.TokenResult, ev.CountedResult, ev.ManaResult, ev.EntryResult))
+        or edge.output.event != result.event
+    ):
+        raise ValueError('Expected a population result')
     size = collection(result)
     if not size:
-        if population is not None:
+        if population is not None or isinstance(result, (ev.CountedResult, ev.ManaResult, ev.EntryResult)):
             raise ValueError('This result does not read a collection')
         if isinstance(result, ev.StatChangeResult):
             return PopulationValue(edge, None, (), None, result.delta.power, result.delta.toughness)
@@ -2078,6 +2129,7 @@ def population_value(
     if not edge.declaration:
         raise ValueError('A population requires a declared selection')
     slot = population_slot(edge.declaration, size)
+    entry = isinstance(result, ev.EntryResult)
     if population is None:
         return PopulationValue(edge, None, (), None)
     same_actor = compare_values('eq', population.actor, actor)
@@ -2091,7 +2143,13 @@ def population_value(
         raise ValueError('Population belongs to another result, controller or snapshot')
     if same_actor is None or actor == 'either':
         return PopulationValue(edge, population, (), None)
-    if edge.trigger:
+    if entry:
+        # The static selector describes this pending entry, not a completed triggering event.
+        if trigger is not None:
+            raise ValueError('A static entry has no prior trigger')
+        if not _identity(actor) or population.pool.complete is not True:
+            return PopulationValue(edge, population, (), None)
+    elif edge.trigger:
         if trigger is None:
             return PopulationValue(edge, population, (), None)
         from pipeline.transforms.strategy.ability_resolution import _DAMAGE
@@ -2101,6 +2159,13 @@ def population_value(
             if edge.trigger.event in _DAMAGE
             else trigger.check(edge.trigger, holder=edge.object_id)
         )
+        if edge.trigger.subject == 'self' and edge.trigger.event == 'became-tapped':
+            # The tapped holder's controller supplies the graveyard, even when the result targets another player.
+            controller = trigger.facts.get('object_controller')
+            if controller in ('you', 'opponent'):
+                matches = _all((matches, compare_values('eq', controller, trigger.facts.get('actor'))))
+            else:
+                matches = _all((matches, _side(trigger.facts.get('actor'), controller, actor)))
         if not _compatible_sides(trigger.context(), actor):
             raise ValueError('Trigger contradicts the participant actor')
         if matches is False or (trigger.action is not None and trigger.action != edge.source_id):
@@ -2113,6 +2178,29 @@ def population_value(
     ids = [m.identity for m in pool.members if m.identity]
     if len(ids) != len(set(ids)):
         raise ValueError('Candidate pool repeats an occurrence identity')
+    affiliations = population.affiliations
+    if entry and any(m.kind != slot.options[0].kind for m in pool.members):
+        raise ValueError('The population must match the entry selection')
+    if entry and isinstance(slot.eligible, p.Object) and edge.object_id in ids:
+        raise ValueError('The entrant is not on the battlefield yet')
+    players = isinstance(slot.eligible, p.Player)
+    if players or (isinstance(slot.eligible, p.Object) and slot.eligible.controller == 'opponent'):
+        # A roster identifies opponents even when some control no qualifying objects.
+        opponents = affiliations.opponents if affiliations else None
+        if (
+            not affiliations
+            or affiliations.holder != edge.object_id
+            or not _identity(actor)
+            or affiliations.controller != actor
+            or opponents is None
+            or actor in opponents
+            or any(not _identity(player) for player in opponents)
+            or len(set(opponents)) != len(opponents)
+            or (players and covers(ids, opponents) is not True)
+        ):
+            return PopulationValue(edge, population, (), None)
+    elif affiliations is not None:
+        raise ValueError('Only opposing populations use opponent affiliations')
     if isinstance(result, ev.StatChangeResult) and (
         edge.output.subject == 'self' or (isinstance(result.subject, p.Ref) and result.subject.via)
     ):
@@ -2142,10 +2230,31 @@ def population_value(
             printed = _eligible(graph, edge, slot.eligible, member, {}, actor, None)
             if printed is None or printed is not _eligible(graph, edge, current, member, {}, actor, None):
                 return PopulationValue(edge, population, (), None)
-    selected = tuple(m for m in pool.members if _eligible(graph, edge, slot.eligible, m, {}, actor, None) is True)
-    checked = graph.participants(edge, {slot.id: selected}, pools={slot.id: pool}, actor=actor)
+    selected = tuple(
+        m
+        for m in pool.members
+        if _eligible(graph, edge, slot.eligible, m, {}, actor, None, affiliations=affiliations) is True
+    )
+    checked = graph.participants(
+        edge, {slot.id: selected}, pools={slot.id: pool}, actor=actor, affiliations=affiliations
+    )
     members = tuple(m.identity for m in selected if m.identity)
-    amount = cel.population_size(members) if checked.participants[slot.id] is True else None
+    valid = checked.possible if entry else checked.participants[slot.id]
+    amount = cel.population_size(members) if valid is True else None
+    if amount is not None and (test := population_test(result)):
+        # Only the validated pool supplies count. Never borrow an offered event scalar.
+        applies = test.guard.as_guard().check({'count': amount}, {})
+        if isinstance(result, ev.StatChangeResult) and applies is not None:
+            return PopulationValue(
+                edge,
+                population,
+                members,
+                amount,
+                result.delta.power if applies else 0,
+                result.delta.toughness if applies else 0,
+                applies,
+            )
+        return PopulationValue(edge, population, members, amount, applies=applies)
     if isinstance(result, ev.StatChangeResult) and amount is not None:
         return PopulationValue(
             edge,

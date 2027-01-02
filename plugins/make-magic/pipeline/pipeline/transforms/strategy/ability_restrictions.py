@@ -14,7 +14,7 @@ from pipeline.transforms.strategy.cel_program import compile_condition
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
-from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
+from pipeline.transforms.strategy.event_evidence import Ability, Observation, SourceAbilityId
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.provision_characteristics import CharacteristicsBase
 from pipeline.transforms.strategy.provision_land import LandRule
@@ -322,14 +322,69 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
     action = edge.declaration
     body = _body(lines[action.line - 1], action.source_clause)
     declared = action.restrictions
+    # Validate declared windows by source, role and available operands. Whether the
+    # chosen predicate captures the printed meaning is an extraction review question.
+    windows = tuple(
+        r
+        for r in declared
+        if isinstance(r, ev.ActionRestriction)
+        and r.kind in ('own-turn', 'opponent-turn', 'actor-off-turn', 'trigger-limit')
+    )
+    if windows:
+        if len({r.kind for r in windows}) != len(windows):
+            raise ValueError('Duplicate turn restriction on one action')
+        for window in windows:
+            if window.clause not in body or (
+                window.kind == 'trigger-limit' and not isinstance(action, ac.TriggeredAbility)
+            ):
+                raise ValueError('A turn restriction must cite its owning action and apply in its window')
+            if window.kind == 'actor-off-turn':
+                port = edge.trigger
+                program = compile_condition(window.condition)
+                if (
+                    not isinstance(action, ac.TriggeredAbility)
+                    or window.clause != _intervening_clause(body)
+                    or not port
+                    or not (port.tapped_for_mana or port.event == 'spell-cast')
+                    or not program.exact
+                    or len(program.mandatory) != 1
+                    or not program.requires_same('event.actor', 'event.turn_player', different=True)
+                ):
+                    raise ValueError('An intervening off-turn check needs the tapper or caster and active player')
+                continue
+            operand = 'prior_triggers' if window.kind == 'trigger-limit' else window.kind.replace('-', '_')
+            program = compile_condition(window.condition)
+            if program.names != {f'event.{operand}'}:
+                raise ValueError('Use only the bound operand of the declared turn restriction')
+            # The declared Boolean window must be necessary and sufficient.
+            # Check the CEL meaning, including missing evidence, independent of spelling.
+            if window.kind != 'trigger-limit' and any(
+                _check(window, **{operand: value}) is not value for value in (True, False, None)
+            ):
+                raise ValueError('A turn restriction must enforce its declared window')
+        declared = tuple(rule for rule in declared if rule not in windows)
     limits = tuple(r for r in declared if isinstance(r, ev.ActivationLimit))
-    if limits and (not isinstance(action, ac.ActivatedAbility) or len(limits) != 1 or limits[0].clause not in body):
+    if limits and (
+        not isinstance(action, ac.ActivatedAbility)
+        or len(limits) != 1
+        or limits[0].clause not in body
+        or any(limit.clause == limits[0].clause for limit in windows)
+    ):
         raise RuleViolation(
             'An activation cap must cite its owning activation',
             code='action-restriction',
             expected='One limit on the activated Ability',
             observed=str(limits),
         )
+    if CANONICAL and isinstance(action, ac.ActivatedAbility):
+        from pipeline.transforms.strategy.direct_graph import exhaust_payment
+
+        # CR 702.177a. Use the same verified activation as the Event supplier.
+        # A turn cap cannot replace this ability's single allowance on its holder.
+        if exhaust_payment(edge):
+            if limits and (limits[0].reset != 'holder' or limits[0].maximum != 1):
+                raise ValueError('Exhaust permits one activation per holder, independent of turn')
+            limits = (ev.ActivationLimit(kind='activation-limit', clause='Exhaust', maximum=1, reset='holder'),)
     presence = tuple(r for r in declared if isinstance(r, ev.SourcePresence))
     if presence and (
         not isinstance(action, ac.TriggeredAbility)
@@ -352,8 +407,10 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
             raise ValueError('A static ability cannot cite a different Station band')
         if not action.payments and not any(r.kind == band.kind for r in declared):
             declared += (_shared_limit(band),)
-        # Multiple conjuncts are independent of the order on the wire.
-        declared = tuple(sorted(declared, key=lambda r: r.kind == band.kind))
+    # Multiple conjuncts are independent of the order on the wire.
+    if expected:
+        order: dict[str, int] = {r.kind: i for i, r in enumerate(expected)}
+        declared = tuple(sorted(declared, key=lambda r: order.get(r.kind, len(order))))
     if (
         len(declared) == len(expected) == 1
         and isinstance(declared[0], ev.ActionRestriction)
@@ -370,7 +427,7 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
             expected=f'Printed action restrictions {[(r.kind, r.clause) for r in expected]}',
             observed=f'Declared action restrictions {[r.model_dump() for r in declared]}',
         )
-    rules: tuple[ev.Restriction | OnceOwnTurn | ChapterCrossing, ...] = (*declared, *limits, *presence)
+    rules: tuple[ev.Restriction | OnceOwnTurn | ChapterCrossing, ...] = (*declared, *windows, *limits, *presence)
     if isinstance(action, ac.TriggeredAbility) and isinstance(edge.printed_result, ev.GrantResult):
         from pipeline.transforms.strategy.chapter_grants import chapter_line, chapter_threshold
 
@@ -410,6 +467,15 @@ class TurnUses:
 
 
 @dataclass(frozen=True, slots=True)
+class HolderUses:
+    """Prior uses of this exact activation on the same object, across turns and controllers."""
+
+    source: SourceAbilityId
+    holder: str
+    count: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class RestrictionFacts:
     """One proposed use and its snapshots. A pool includes only currently unspent units."""
 
@@ -426,7 +492,7 @@ class RestrictionFacts:
     unspent: tuple[Literal['W', 'U', 'B', 'R', 'G', 'C'], ...] | None = None
     charge_counters: int | None = None
     turn: str | None = None
-    uses: TurnUses | None = None
+    uses: TurnUses | HolderUses | None = None
     source_remained: bool | None | EllipsisType = ...
     cleanup_reached: bool | None | EllipsisType = ...
     zone_at_trigger: str | None | EllipsisType = ...
@@ -437,6 +503,11 @@ class RestrictionFacts:
     # CR 605.3a. An ordinary priority window excludes requests for mana
     # during casting, activation or resolution. No history is implied.
     outside_payment: bool = False
+    # Complete opponents of the controller. A different active player could be a teammate.
+    opponents: tuple[str, ...] | None = None
+    # CR 603.4. The actor belongs to one occurrence. Each check needs its own active player.
+    trigger: Observation | None = None
+    turn_player_at_resolution: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,13 +529,22 @@ def _count(value: int | None) -> int | None:
 
 
 def _same_player(left: str | None, right: str | None) -> bool | None:
-    """A wildcard side is not the identity of a particular player."""
-    if not isinstance(left, str) or not isinstance(right, str) or 'either' in (left, right):
-        return None
-    return compare_values('eq', left, right)
+    """Compare roles within a single action, including a supplied opposing controller."""
+    if left == right == 'opponent':
+        return True
+    return _same_seat(left, right)
 
 
-def _check(rule: ev.ActionRestriction, **values: int | bool | None) -> bool | None:
+def _same_seat(left: str | None, right: str | None) -> bool | None:
+    """Across independent bindings a relative side cannot identify an opponent."""
+    from pipeline.transforms.strategy.combat_events import _identity
+
+    if (left, right) in (('you', 'opponent'), ('opponent', 'you')):
+        return False
+    return compare_values('eq', _identity(left), _identity(right))
+
+
+def _check(rule: ev.ActionRestriction, **values: int | bool | str | None) -> bool | None:
     """Supply only the owning window's evidence to the verified program."""
     return compile_condition(rule.condition).evaluate(PredicateContext(values, {}))
 
@@ -512,7 +592,8 @@ def _result_duration(edge: Ability, facts: RestrictionFacts) -> tuple[bool | Non
     ):
         # CR 113.6, 601.2f. Qualify the standing issuer at price determination.
         # This check neither pays the quoted price nor revisits a locked cost.
-        return (compare_values('eq', facts.zone_at_resolution, 'battlefield'),)
+        zone = 'stack' if isinstance(result.rule, GenericPriceReduction) and result.rule.self_cast else 'battlefield'
+        return (compare_values('eq', facts.zone_at_resolution, zone),)
     if (
         isinstance(result, ev.RegulateResult)
         and isinstance(result.regulate, (LandRule, ActionRule))
@@ -549,7 +630,11 @@ def _result_duration(edge: Ability, facts: RestrictionFacts) -> tuple[bool | Non
             for zone in (facts.zone_at_trigger, facts.zone_at_resolution)
             if zone is not None and zone is not ...
         ]
-        if not edge.restrictions or facts.source_remained is not ...:
+        if (
+            not edge.restrictions
+            or facts.source_remained is not ...
+            or any(r.kind in ('own-turn', 'opponent-turn') for r in edge.restrictions)
+        ):
             checks.append(compare_values('eq', facts.source_remained, True))
         return tuple(checks)
     return ()
@@ -565,6 +650,42 @@ def _sorcery_window(rule: ev.ActionRestriction, facts: RestrictionFacts, own_tur
     )
 
 
+def _seat(value: object) -> str | None:
+    """Sides cannot identify a player for a comparison across windows."""
+    from pipeline.transforms.strategy.combat_events import _identity
+
+    seat = _identity(value)
+    return seat if seat and seat != 'you' and seat == seat.strip() else None
+
+
+def _trigger_actor(edge: Ability, facts: RestrictionFacts) -> tuple[bool | None, str | None]:
+    """Keep the observed actor tied to the admitted trigger, including its side and object guards."""
+    from pipeline.transforms.strategy.regulations import Source
+
+    incoming, port = facts.trigger, edge.trigger
+    if incoming is None or port is None:
+        return None, None
+    if incoming.action is not None and _citation(incoming.action) != edge.source_id:
+        return False, None
+    matched = incoming.check(port, holder=edge.object_id)
+    side = incoming.facts.get('actor')
+    if port.tapped_for_mana:
+        if incoming.facts.get('origin') not in (None, 'battlefield'):
+            return False, None
+        return matched, _seat(side)
+    actor = _seat(incoming.facts.get('caster'))
+    if side == 'opponent' and actor is not None:
+        source = Source(
+            holder=edge.object_id, controller=_seat(facts.controller), active=None, opponents=facts.opponents
+        )
+        matched = conjunction((matched, source.opponent(actor)))
+    elif side == 'you':
+        matched = conjunction((matched, _same_player(_seat(facts.controller), actor)))
+    elif _seat(side) is not None:
+        matched = conjunction((matched, _same_player(side, actor)))
+    return matched, actor
+
+
 def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> RestrictionCheck:
     """Bind participants before CEL compares operands. A known failure survives unknown siblings."""
     if not any(a is edge for a in graph.abilities):
@@ -572,7 +693,7 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
     if _citation(facts.source) != edge.source_id:
         raise ValueError('Evidence belongs to another ability')
     holder = compare_values('eq', facts.holder, edge.object_id)
-    own_turn = _same_player(facts.controller, facts.turn_player)
+    own_turn = _same_seat(facts.controller, facts.turn_player)
     rules = edge.restrictions
     intrinsic = edge.kind == 'loyalty' or (
         edge.kind == 'activated' and edge.keyword_rule in ('equip', 'station', 'unearth')
@@ -627,7 +748,7 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
         from pipeline.transforms.strategy.provision_regulation import under_limit
 
         prior = facts.uses
-        if prior is None:
+        if not isinstance(prior, TurnUses):
             checks.append(None)
         else:
             source = _citation(prior.source)
@@ -693,6 +814,7 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
         if compile_fragment(PERMANENT)(graph._cards[edge.position]) is True:
             trigger = conjunction((holder, compare_values('eq', zone, 'battlefield')))
             checks.append(trigger)
+    trigger_checks: list[bool | None] = []
     for rule in rules:
         if isinstance(rule, ev.DurationRestriction):
             if rule.until == 'end-of-turn':
@@ -705,16 +827,16 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
             uses = facts.uses
             if isinstance(rule, OnceOwnTurn):
                 checks.append(own_turn)
-            if uses is None:
-                checks.append(None)
+            lifetime = isinstance(rule, ev.ActivationLimit) and rule.reset == 'holder'
+            if isinstance(uses, HolderUses) and lifetime:
+                checks.append(compare_values('eq', uses.holder, edge.object_id))
+            elif isinstance(uses, TurnUses) and not lifetime:
+                checks.append(compare_values('eq', uses.turn, facts.turn))
             else:
-                checks.extend(
-                    (
-                        _citation(uses.source) == edge.source_id,
-                        compare_values('eq', uses.turn, facts.turn),
-                        under_limit(_count(uses.count), rule.maximum if isinstance(rule, ev.ActivationLimit) else 1),
-                    )
-                )
+                checks.append(None)
+                continue
+            checks.append(_citation(uses.source) == edge.source_id)
+            checks.append(under_limit(_count(uses.count), rule.maximum if isinstance(rule, ev.ActivationLimit) else 1))
         elif isinstance(rule, ChapterCrossing):
             crossing = conjunction(
                 (
@@ -740,6 +862,42 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
             )
         elif rule.kind == 'sorcery-timing':
             checks.append(_sorcery_window(rule, facts, own_turn))
+        elif rule.kind == 'own-turn':
+            timing_check = _check(rule, own_turn=own_turn)
+            if edge.kind == 'triggered':
+                trigger_checks.append(timing_check)
+            else:
+                checks.append(timing_check)
+        elif rule.kind == 'opponent-turn':
+            from pipeline.transforms.strategy.regulations import Source
+
+            opposed = None
+            if own_turn is not None and facts.turn_player is not None:
+                source = Source(
+                    holder=edge.object_id, controller=facts.controller, active=None, opponents=facts.opponents
+                )
+                opposed = source.opponent(facts.turn_player)
+            opposed_check = _check(rule, opponent_turn=opposed)
+            if edge.kind == 'triggered':
+                trigger_checks.append(opposed_check)
+            else:
+                checks.append(opposed_check)
+        elif rule.kind == 'actor-off-turn':
+            matched, actor = _trigger_actor(edge, facts)
+            trigger_checks.extend((matched, _check(rule, actor=actor, turn_player=_seat(facts.turn_player))))
+            checks.append(_check(rule, actor=actor, turn_player=_seat(facts.turn_player_at_resolution)))
+        elif rule.kind == 'trigger-limit':
+            uses = facts.uses
+            if not isinstance(uses, TurnUses):
+                trigger_checks.append(None)
+            else:
+                trigger_checks.extend(
+                    (
+                        _citation(uses.source) == edge.source_id,
+                        compare_values('eq', uses.turn, facts.turn),
+                        _check(rule, prior_triggers=_count(uses.count)),
+                    )
+                )
         elif rule.kind == 'players-lost':
             count = conjunction((holder, _check(rule, players_lost=_count(facts.lost_at_trigger))))
             trigger = count if trigger is None else conjunction((trigger, count))
@@ -752,6 +910,21 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
             checks.append(_check(rule, unspent_mana=total))
         else:
             checks.append(_check(rule, charge_counters=_count(facts.charge_counters)))
+    if trigger_checks:
+        if trigger is not None:
+            trigger_checks.append(trigger)
+        if (
+            facts.zone_at_trigger is not ...
+            and not edge.command_source
+            and isinstance(edge.declaration, ac.TriggeredAbility)
+            and edge.declaration.created_by is None
+        ):
+            from pipeline.transforms.strategy.fragments import PERMANENT, compile_fragment
+
+            if compile_fragment(PERMANENT)(edge.subject(list(graph._cards), graph._subjects)) is True:
+                trigger_checks.append(compare_values('eq', zone, 'battlefield'))
+        trigger = conjunction((holder, *trigger_checks))
+        checks.append(trigger)
     # A bare restriction query need not supply a schedule. When a
     # window is offered, check it against this specific trigger route.
     if (

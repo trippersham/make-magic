@@ -41,7 +41,7 @@ class Terms[Operation, Disposition](Closed):
 type StaticPrice = (
     provision_prices.AlternativeManaPayment
     | provision_prices.GrantedKeywordPrice
-    | provision_prices.GenericPriceReduction[provision_prices.CommanderPriceCount]
+    | provision_prices.GenericPriceReduction[provision_prices.CastPriceCount]
 )
 type SharedRegulation = (
     provision_land.LandRule
@@ -50,6 +50,7 @@ type SharedRegulation = (
     | Terms[Literal['cast'], provision_exile.ExileCast]
     | Terms[Literal['activate'], provision_permissions.ActivationManaAnyColor]
     | Terms[Literal['attack'], provision_permissions.AttackAlone]
+    | Terms[Literal['attack', 'block'], provision_permissions.CombatProhibition]
     | Terms[Literal['block'], provision_permissions.BlockingProhibition]
     | Terms[Literal['assign-combat-damage'], provision_permissions.CombatAssignmentProhibition]
 )
@@ -82,6 +83,7 @@ if TYPE_CHECKING or CANONICAL:
         | provision_land.LandRule
         | provision_land.DisplayRule
         | provision_permissions.Rule
+        | provision_permissions.CombatProhibition
         | provision_foundry.Rule
         | provision_exile.Rule
         | provision_prices.Rule
@@ -170,6 +172,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             provision_permissions.ActivationProhibition,
             provision_permissions.ActivationManaAnyColor,
             provision_permissions.BlockingProhibition,
+            provision_permissions.CombatProhibition,
             provision_permissions.AttackAlone,
             provision_permissions.CombatAssignmentProhibition,
         ),

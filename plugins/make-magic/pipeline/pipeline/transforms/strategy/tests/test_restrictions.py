@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from pipeline.transforms.strategy.ability_migration import cost_declaration
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
     ACT,
@@ -13,6 +14,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     RESULT,
     SPELL,
     TRIGGER,
+    archived_packet,
     card,
     packet,
     ref,
@@ -44,13 +46,13 @@ def activation(*guards, text=TIMING, effect=DRAW):
     source = card('Clock', 'Artifact', '{T}: Draw a card. ' + text)
     ability = dict(
         ACT,
-        cost=Cost(tap=True).model_dump(),
+        cost=cost_declaration(Cost(tap=True).model_dump()),
         moves_library=True,
         conditions=[TIMING],
         requires=list(guards),
         effects=[effect],
     )
-    return deck((source, packet(ability)), watcher('draw-a-card', subject='player'))
+    return deck((source, archived_packet(ability)), watcher('draw-a-card', subject='player'))
 
 
 def facts(edge, **changes):

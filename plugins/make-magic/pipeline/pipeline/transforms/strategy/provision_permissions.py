@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Observation
-    from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member
+    from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member, ParticipantEvidence
     from pipeline.transforms.strategy.provision_copies import CopyValues
     from pipeline.transforms.strategy.replacement_rules import ReplacementOutcome
 
@@ -92,6 +92,23 @@ class BlockingProhibition(p.Closed):
     until: Literal['uninterrupted-control']
 
 
+class CombatProhibition(p.Closed):
+    """Restrict declarations by the enchanted creature or blocks against the selected attacker."""
+
+    kind: Literal['attack-prohibition', 'block-prohibition', 'be-blocked-prohibition'] = Field(
+        description='Give both operations for attack and block bans. A ban on being blocked governs block only.'
+    )
+    clause: p.Text
+    subject: p.Ref[Literal['enchanted'] | None] = Field(
+        description='Use self via enchanted, or the direct target for this turn.'
+    )
+    until: Literal['while-source-applies', 'end-of-turn']
+
+    @property
+    def operation(self) -> Literal['attack', 'block']:
+        return 'attack' if self.kind == 'attack-prohibition' else 'block'
+
+
 class AttackAlone(p.Closed):
     """This permanent can only be declared as an attacker alone. Entry attacking remains legal."""
 
@@ -124,7 +141,7 @@ type Rule = (
 )
 
 
-def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
+def validate(rule: Rule | CombatProhibition, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     """Check owning form and references; the shared validator checks citations."""
     if not 0 <= index < len(ability.effects):
         raise ValueError('Permission must belong to an effect')
@@ -150,6 +167,38 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             and witness.match.subject == 'self'
         ):
             raise ValueError('The unblocked attacker must be the holder of this trigger')
+    elif isinstance(rule, CombatProhibition):
+        from pipeline.transforms.strategy.ability_events import RegulateResult
+
+        result = ability.effects[index]
+        if not isinstance(result, RegulateResult) or result.regulate.operation != rule.operation:
+            raise ValueError('The prohibition must govern the corresponding declaration')
+        ref = rule.subject
+        if rule.kind == 'be-blocked-prohibition':
+            if (
+                ability.kind == 'static'
+                or rule.until != 'end-of-turn'
+                or ref.via
+                or ref.role not in (None, 'subject')
+                or len(ability.targets) != 1
+                or not isinstance(slot := ability.targets[0], p.NamedParticipant)
+                or slot.id != ref.origin
+                or not slot.targeting
+                or slot.group_by
+                or slot.mode
+                or slot.count != p.BoundedCount(kind='exact', amount=1)
+                or not isinstance(slot.eligible, p.Object)
+                or slot.eligible.zone != 'battlefield'
+            ):
+                raise ValueError('A block against the attacker needs one resolved battlefield target this turn')
+        elif (
+            ability.kind != 'static'
+            or rule.until != 'while-source-applies'
+            or ref.origin != 'self'
+            or ref.role not in (None, 'subject')
+            or ref.via != 'enchanted'
+        ):
+            raise ValueError('A continuous declaration ban needs the creature enchanted by this Aura')
     elif isinstance(rule, BlockingProhibition):
         if ability.kind == 'static':
             raise ValueError('Uninterrupted control begins on resolution')
@@ -192,6 +241,8 @@ class ProposedAction:
     declared_attackers: int | None = None
     combat: str | None = None
     mana_value: int | float | None = None
+    # On a proposed block the subject is the blocker. Keep the other end of the pair separate.
+    attacker: str | None = None
 
 
 @dataclass(frozen=True)
@@ -219,6 +270,10 @@ class PermissionFacts:
     opponents: tuple[str, ...] | None = None
     resolution: dict[str, dict] | None = None
     trigger: Observation | None = None
+    exile: ParticipantEvidence | None = None
+    # Supplied window from resolution through the end of the controller's next turn.
+    through_next_turn: bool | None = None
+    attached_to: str | None = None
 
 
 @dataclass(frozen=True)
@@ -259,7 +314,7 @@ def evaluate(
         raise ValueError('Permission facts have the wrong source position')
     if not bound.authentic():
         raise ValueError('Permission does not match its owning effect')
-    rule = cast(Rule, bound.rule)
+    rule = cast(Rule | CombatProhibition, bound.rule)
     if not isinstance(
         rule,
         (
@@ -269,6 +324,7 @@ def evaluate(
             ActivationProhibition,
             ActivationManaAnyColor,
             BlockingProhibition,
+            CombatProhibition,
             AttackAlone,
             CombatAssignmentProhibition,
         ),
@@ -327,6 +383,24 @@ def evaluate(
         )
         dependencies.append('controlled-creature-activation')
         effect_kind = 'mana-color-permission'
+    elif isinstance(rule, CombatProhibition):
+        from pipeline.transforms.strategy.combat_events import _identity
+
+        subject = _identity(action.subject)
+        checks.extend([action.kind == rule.operation, _equal(facts.source, bound.edge.object_id)])
+        if rule.kind == 'be-blocked-prohibition':
+            assert isinstance(rule.subject.origin, str)
+            chosen = (assignments or {}).get(rule.subject.origin)
+            attacker = _identity(action.attacker)
+            selected = None if chosen is None else len(chosen) == 1 and _equal(attacker, _identity(chosen[0]))
+            checks.extend(
+                [selected, compare_values('ne', subject, attacker), _equal(facts.current_turn, facts.effect_turn)]
+            )
+            dependencies.extend(['selected-attacker', 'resolution-turn'])
+        else:
+            checks.extend([_equal(subject, _identity(facts.attached_to)), compare_values('ne', subject, facts.source)])
+            dependencies.append('enchanted-creature')
+        effect_kind = 'prohibition'
     elif isinstance(rule, AttackAlone):
         count = action.declared_attackers
         checks.extend(

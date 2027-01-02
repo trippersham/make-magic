@@ -1029,6 +1029,7 @@ def _extend_direct(
     card: dict,
     abilities: list[Ability],
     causes: dict[AbilityKey, Ability],
+    commander_colors: frozenset[str] | None,
 ) -> None:
     """Attach face-specific facts and deterministic consequences to already bound edges."""
     from pipeline.transforms.strategy import corpus_triggers
@@ -1041,6 +1042,14 @@ def _extend_direct(
             continue
         if edge.keyword_rule:
             edge = corpus_triggers.bind_holder(edge, card)
+        if edge.cost and edge.cost.life == 'commander-colors' and commander_colors is not None:
+            # The same price applies to every sibling. Paying zero life produces no loss Event.
+            debit = edge.payment_component and edge.output and edge.output.event == 'life-loss-drain'
+            if debit and not commander_colors:
+                continue
+            count = len(commander_colors)
+            cost = edge.cost.model_copy(update={'life': count or None})
+            edge = replace(edge, cost=cost, quantity=count if debit else edge.quantity)
         primary = replace(
             edge,
             trigger=_self_entry(edge.trigger, card),
@@ -1126,7 +1135,7 @@ def _granted_mana_quantity(grant: Ability, record: CardRecord) -> int | None:
         for action in record.packet.abilities:
             if action.id == result.granted_ability and len(action.effects) == 1:
                 effect = simple_mana(action, action.effects[0])
-                return effect.quantity if effect else None
+                return effect.quantity if effect and isinstance(effect.quantity, int) else None
     return None
 
 
@@ -1298,6 +1307,7 @@ class CompiledGraph:
     _missing_enchant: frozenset[str] = field(repr=False)
     _observed: Observation | None = field(repr=False)
     _opposing: frozenset[int] = field(repr=False)
+    _commander_colors: frozenset[str] | None = field(default=None, repr=False)
     _outside_stack: Mapping[int, dict] = field(default_factory=dict, repr=False)
     _withheld: frozenset[AbilityKey] = field(default=frozenset(), repr=False)
     _movements: Mapping[AbilityKey, tuple[bool | None, Member | None]] = field(default_factory=dict, repr=False)
@@ -1587,7 +1597,7 @@ class CompiledGraph:
         actor: str | None = None,
         trigger: Observation | None = None,
     ) -> PopulationValue:
-        """Read a token count or signed stat change on this exact result and holder."""
+        """Read a quantity, count condition or signed stat change on this exact result and holder."""
         from pipeline.transforms.strategy.participant_assignments import population_value
 
         return population_value(self, edge, population, actor, trigger)
@@ -2070,6 +2080,7 @@ def compile_graph(
 
     direct = direct_enabled()
     cards = deepcopy(cards)
+    identity = mana_rules.commander_colors(cards, opposing_targeters) if CANONICAL else None
     outside_stack: dict[int, dict] = {}
     supplies: list[tuple[Ability, Endpoint]] = []
     abilities = []
@@ -2108,6 +2119,8 @@ def compile_graph(
                 normal = adventurer(card, record.lines, selection[0])
             outside_stack[pos] = normal or card_at_rest(card)
             card, lines = selection
+            if CANONICAL and 'role' in cards[pos]:
+                card = dict(card, role=cards[pos]['role'])
             cards[pos] = card
             supplies.extend(_native(card, pos))
         citations[pos] = Source(pos, record.oracle_id, record.fingerprint, card['name'], tuple(sorted(lines)))
@@ -2135,7 +2148,7 @@ def compile_graph(
                 if any(e.line in lines and aftermath_rules.printed(e) for e in primary_edges):
                     card['aftermath'] = True
                     supplies = [(a, p) for a, p in supplies if a.position != pos or p.event != 'spell-cast']
-            _extend_direct(primary_edges, lines, events | EXTRA_EVENTS, card, abilities, causes)
+            _extend_direct(primary_edges, lines, events | EXTRA_EVENTS, card, abilities, causes, identity)
             if CANONICAL:
                 abilities.extend(mana_rules.land_abilities(card, pos))
             if normal:
@@ -2327,7 +2340,9 @@ def compile_graph(
             if ref.keyword_rule == 'aftermath' and ref.output.origin == 'stack':
                 # The replacement needs a pending departure of an actual cast.
                 continue
-            supplies.append((ref, ref.output))
+            # Keep the activation, even if the identity supplies no proven color.
+            if not ref.production or ref.production.symbol != 'commander-color' or identity:
+                supplies.append((ref, ref.output))
             # Secondary ports describe the same action and retain its object and price.
             if direct and (alias := placement_alias(ref)):
                 supplies.append((ref, alias))
@@ -2475,7 +2490,9 @@ def compile_graph(
     graph = CompiledGraph(
         _admitted_payments=tuple(_payment_events(payments)) if CANONICAL else (),
         _movements=movements,
-        _withheld=frozenset(e.key for e in withheld),
+        _withheld=frozenset(e.key for e in withheld)
+        | frozenset(e.key for e in abilities if e.cost and e.cost.life == 'commander-colors'),
+        _commander_colors=identity,
         _outside_stack=outside_stack,
         sources=tuple(citations),
         gaps=tuple(missing),
@@ -2493,7 +2510,7 @@ def compile_graph(
         _observed=observed,
         _opposing=opposing_targeters,
     )
-    if withheld:
+    if graph._withheld:
         graph = _withhold_dependents(graph)
     if CANONICAL and observed:
         for key, token in holders.items():

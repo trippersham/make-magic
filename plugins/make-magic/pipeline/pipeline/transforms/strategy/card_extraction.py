@@ -57,7 +57,7 @@ EXTRA_EVENTS = _ORIGINAL_EVENTS.union(event_kinds(), {'damage-prevented'})
 
 
 class CardSource(BaseModel):
-    """Only the six fields that card_input supplies may enter the author prompt."""
+    """Only intrinsic facts supplied by card_input may enter the author prompt."""
 
     model_config = ConfigDict(extra='forbid', strict=True)
     oracle_id: str
@@ -66,6 +66,9 @@ class CardSource(BaseModel):
     keywords: list[str]
     otags: list[str]
     lines: list[str]
+    if CANONICAL:
+        mana_cost: str | None = None
+        face_mana_costs: dict[str, str] | None = None
 
 
 def card_input(card: dict[str, Any]) -> dict[str, Any]:
@@ -76,7 +79,7 @@ def card_input(card: dict[str, Any]) -> dict[str, Any]:
         for line in (face.get('oracle_text') or '').splitlines():
             if line.strip():
                 lines.append(line.strip() if len(faces) == 1 else f'{face["name"]} | {line.strip()}')
-    return {
+    data: dict[str, Any] = {
         'oracle_id': card.get('oracle_id'),
         'name': _canonical_card_name(card['name']),
         'type_line': card.get('type_line'),
@@ -84,6 +87,16 @@ def card_input(card: dict[str, Any]) -> dict[str, Any]:
         'otags': sorted(card.get('otags') or []),
         'lines': lines,
     }
+    # X may be defined only by the price. Preserve an empty printed cost
+    # separately from an absent source field, including on a land back face.
+    if CANONICAL:
+        if len(faces) > 1:
+            prices = {face['name']: face['mana_cost'] for face in faces if face.get('mana_cost') is not None}
+            if prices:
+                data['face_mana_costs'] = prices
+        elif faces[0].get('mana_cost') is not None:
+            data['mana_cost'] = faces[0]['mana_cost']
+    return data
 
 
 def fingerprint(data: dict) -> str:
@@ -277,8 +290,8 @@ def _operation_guidance() -> dict[str, str]:
         examples = ' '.join(json.dumps(sample, separators=(',', ':')) for sample in field.examples)
         return f'{field.description} {examples}'
 
-    from pipeline.transforms.strategy import ability_costs
-    from pipeline.transforms.strategy.provision_land import LandRule
+    from pipeline.transforms.strategy import ability_costs, provision_prices, provision_regulation
+    from pipeline.transforms.strategy.provision_land import ExiledLand, LandRule
 
     land = LandRule.model_config.get('json_schema_extra')
     assert isinstance(land, dict) and isinstance(land['examples'], list)
@@ -286,13 +299,24 @@ def _operation_guidance() -> dict[str, str]:
     payment = ability_costs.SacrificeObject.model_fields['guards'].description
     assert payment
     return {
-        'land_guidance': f'An additional land play belongs on effects[].regulate. {example.model_dump_json()}',
+        'land_guidance': (
+            f'An additional land play belongs on effects[].regulate. {example.model_dump_json()}'
+            f'\n- {inspect.getdoc(ExiledLand)}'
+        ),
         'regulation_key': 'regulate',
         'regulation_guidance': (
             f'- Use effects[].regulate on the granting Ability. {inspect.getdoc(ability_events.RegulateResult)} '
             f'{ability_events.RegulateResult.model_fields["regulate"].description} '
             'A printed permission produces no occurrence or reverse requirement. '
             'Use eligibility and timing for a proposed use. Duration governs the grant.'
+            f'\n- {inspect.getdoc(provision_prices.GenericPriceReduction)}'
+            f'\n- {provision_regulation.ActivationLimit.model_fields["reset"].description}'
+            f'\n- {inspect.getdoc(ability_events.TappedWhen)} '
+            f'{ability_events.TappedWhen.model_fields["condition"].description}'
+            '\n- Bind a count to a non-targeted each participant. Use a resolution object for a result, '
+            'including mill or mana quantity. For cards in your graveyard use controller either, token false, '
+            'and an object guard event.object_owner == event.actor. For a fixed bonus conditional on the count '
+            'use delta.per null and a result requirement on the group with CEL over event.count.'
         ),
         'action_guidance': (
             '- Use effects[].change to set characteristics. '

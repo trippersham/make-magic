@@ -11,13 +11,19 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_permissions import PermissionEffect, printed_permission
 from pipeline.transforms.strategy.ability_resolution import PlayerLink, Scope, Supply, participant
 from pipeline.transforms.strategy.bindings import Guard
-from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, Endpoint, RedirectToSource
+from pipeline.transforms.strategy.card_rules import (
+    BATTLEFIELD_ENTRY_EVENTS,
+    COMMANDER_OWNER,
+    Endpoint,
+    RedirectToSource,
+)
 from pipeline.transforms.strategy.compiler_diagnostics import AuthorOmission, RuleViolation
 from pipeline.transforms.strategy.corpus_actions import discover_limit
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.fragments import compile_fragment, covers_all_permanents, object_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instructions import Effect
+from pipeline.transforms.strategy.mana_rules import IDENTITY
 from pipeline.transforms.strategy.payment_selectors import cards_match
 from pipeline.transforms.strategy.token_rules import Definition, Mana, TokenSpec, definitions
 
@@ -839,6 +845,8 @@ def lower(
     if incoming:
         _trigger_amount(scope, incoming)
     if isinstance(value, ev.TokenResult):
+        if ev.is_effective_x(value.quantity) and kind not in ('spell', 'activated'):
+            raise ValueError('A resolving amount needs a cast or activation')
         if value.rule and (definition := definitions().get(value.rule)) and definition.selection:
             # A selection copies the eligible token on the chosen route.
             # No template or count can be attached to that selection.
@@ -867,6 +875,23 @@ def lower(
                 )
             return Effect(rule=value.rule, output=None, **extra), ()
         fields = _creation(value, custom, extra, player_link)
+    elif isinstance(value, ev.ObjectResult) and isinstance(value.subject, ev.Commander):
+        fields = {
+            'subject': 'deck',
+            'actor': 'you',
+            'fragment': '',
+            'origin': 'command',
+            'destination': 'hand',
+            'token': False,
+        }
+        # This selector supplies both zones implicitly. Ground the endpoints
+        # in one source span without prescribing the verb or word order.
+        zones = {fields['origin'], fields['destination']}
+        if not any(zones.issubset(command.split()) for command in _commands(text, kind).split('. ')):
+            raise ValueError('Cite both zones of the declared transfer on its own instruction')
+        if any(quote not in _printed(text) for quote in value.conditions):
+            raise ValueError('The commander transfer must cite its own source')
+        guards.append(Guard(condition=COMMANDER_OWNER))
     elif (
         isinstance(value, ev.ObjectResult)
         and event in ('permanent-returned', 'permanent-destroyed')
@@ -930,6 +955,7 @@ def lower(
             subject = p.Player(kind='player', player='either', guards=[])
         elif player_link:
             subject = scope.linked_player(player_link)
+        assert not isinstance(subject, ev.Commander)
         suppliers = scope.resolve(subject, _kinds(value))
         fields = suppliers[0].transferred(event)
         if exile_route:
@@ -1009,6 +1035,15 @@ def lower(
                         option['actor'] = 'either'
                     option['guards'] = predicates
                 fields = options[0]
+            if CANONICAL and isinstance(value, (ev.EntryResult, ev.ReturnToPlay)):
+                # The selection can span zones. A result applies only to the
+                # members from its required zone, without splitting the count.
+                origin = ev.entry_origin(value)
+                if origin:
+                    options = [o for o in options if o.get('origin') in (None, origin)]
+                    if not options:
+                        raise ValueError('No selected alternative supplies the required origin')
+                    fields = options[0]
             common = _occurrence(fields)
             if any(_occurrence(option) != common for option in options):
                 raise ValueError('Homogeneous alternatives need compatible roles and occurrence qualifiers')
@@ -1046,13 +1081,21 @@ def lower(
             event = 'recursion-from-graveyard'
             fields['destination'] = 'exile'
         if event == 'recursion-from-graveyard' and fields.get('destination') == 'exile':
+            from pipeline.transforms.strategy.fragments import _tokens, matches_type_union
             from pipeline.transforms.strategy.result_table import mode_line
 
             # A price, quoted ability or unrelated exile cannot change
             # the destination of a printed graveyard return.
             # A separate mode has no activation cost or trigger prefix.
             prefix = 'mode' if CANONICAL and value.mode and mode_line(text) else kind
-            commands = _commands(text, prefix).replace(', ', '. ').split('. ')
+            body = _commands(text, prefix)
+            # Protect only the commas within the declared Scryfall type union.
+            fragment = fields.get('fragment') or ''
+            types = [t.partition(':')[2] for t in _tokens(fragment) if t.startswith(('t:', 'type:'))]
+            if CANONICAL and len(types) >= 3 and matches_type_union(fragment, {'t:' + t for t in types}):
+                selection = ', '.join(types[:-1]) + ', or ' + types[-1]
+                body = body.replace(selection, selection.replace(',', ''))
+            commands = body.replace(', ', '. ').split('. ')
             if any('return ' in c and 'graveyard' in c for c in commands) or not any(
                 {'exile', 'exiles'}.intersection(c.split())
                 and ('graveyard' in c or 'exile that card' in c or 'exile it' in c)
@@ -1064,7 +1107,8 @@ def lower(
             if not isinstance(subject, p.Ref) or not all(s.selection for s in suppliers):
                 raise ValueError('Attacking entry needs a selected object')
         if isinstance(value, ev.EntryResult):
-            extra['tapped'] = value.tapped
+            # A conditional state needs the population at entry, never just a deck.
+            extra['tapped'] = value.tapped if isinstance(value.tapped, bool) else None
             if isinstance(subject, p.Ref) and subject.role == 'found':
                 fields['actor'] = _found_controller(fields['actor'], guards, text)
         if event == 'discover':
@@ -1074,6 +1118,11 @@ def lower(
                 if value.amount.origin != value.source:
                     raise ValueError('Power reference requires a separate source assignment')
                 scope.single(value.amount.origin, {'object'})
+            elif value.x_factor is not None:
+                # The action binds X to its actual price. The multiplier is
+                # printed evidence, never a value inferred from the hit.
+                if kind not in ('spell', 'activated'):
+                    raise ValueError('A resolving amount needs a cast or activation')
             elif not incoming:
                 fields['amount'] = value.amount
         if isinstance(value, ev.GrantResult):
@@ -1116,7 +1165,16 @@ def lower(
             elif event in ('counter-placed', 'counter-modified'):
                 extra['quantity'] = value.quantity
         if isinstance(value, ev.ManaResult):
-            extra.update(symbol=value.symbol, spell_filter=value.spell_filter or '', quantity=value.quantity)
+            symbol = value.produced_symbol
+            if CANONICAL:
+                cited = IDENTITY in _commands(text, kind).partition('. ')[0]
+                if cited != (symbol == 'commander-color') or (
+                    cited and any(quote not in _printed(text) for quote in value.conditions)
+                ):
+                    raise ValueError('The mana unit must preserve its cited commander color selector')
+            extra.update(symbol=symbol, spell_filter=value.spell_filter or '')
+            if isinstance(value.quantity, int):
+                extra['quantity'] = value.quantity
         if isinstance(value, (ev.CountedResult, ev.DiscardResult)) and not incoming:
             from pipeline.transforms.strategy.contingent_payments import cites_quantity
 
@@ -1141,7 +1199,7 @@ def lower(
                 if ref.origin != 'self' or ref.via or ref.role not in (None, 'subject'):
                     raise ValueError('Quantity requires a linked power assignment')
                 scope.single(ref, {'object'})
-            elif event not in ('discard', 'scry'):
+            elif event not in ('discard', 'scry') and not ev.is_population(value.quantity):
                 extra['quantity'] = value.quantity
         if isinstance(value, (ev.PlayResult, ev.RevealResult)):
             citation = _reveal_citation(value, kind, text) if isinstance(value, ev.RevealResult) else value

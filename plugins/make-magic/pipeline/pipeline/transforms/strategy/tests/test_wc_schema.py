@@ -31,7 +31,7 @@ def test_isolated_probe_preserves_the_canonical_author() -> None:
         timeout=60,
     )
     report = json.loads(raw)
-    assert (report['extraction'], report['derivation']) == (38, 61)
+    assert (report['extraction'], report['derivation']) == (39, 63)
 
 
 def test_probe_rejects_an_author_switch_after_import(monkeypatch: pytest.MonkeyPatch) -> None:

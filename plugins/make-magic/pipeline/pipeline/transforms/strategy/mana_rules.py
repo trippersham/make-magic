@@ -10,12 +10,32 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from pipeline.transforms.strategy.cel_predicates import compare_values
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
 type SourceKind = Literal['activated', 'loyalty', 'triggered', 'delayed', 'spell', 'upkeep-payment']
-type Symbol = Literal['W', 'U', 'B', 'R', 'G', 'C', 'any-color', 'produced-type']
+if TYPE_CHECKING or CANONICAL:
+    type Symbol = Literal['W', 'U', 'B', 'R', 'G', 'C', 'any-color', 'produced-type', 'commander-color']
+else:
+    type Symbol = Literal['W', 'U', 'B', 'R', 'G', 'C', 'any-color', 'produced-type']
+
+IDENTITY = "in your commander's color identity"
+
+
+def commander_colors(cards: list[dict], opposing: frozenset[int]) -> frozenset[str] | None:
+    """Read whole-card identities before face selection. An empty identity still needs a commander."""
+    leaders = [c for i, c in enumerate(cards) if i not in opposing and c.get('role') == 'commander']
+    if not 1 <= len(leaders) <= 2:
+        return None
+    colors: set[str] = set()
+    for card in leaders:
+        identity = card.get('color_identity')
+        if not isinstance(identity, list) or any(c not in ('W', 'U', 'B', 'R', 'G') for c in identity):
+            return None
+        colors.update(identity)
+    return frozenset(colors)
 
 
 # CR 605.1a. The ability need only be capable of adding mana. Doubling
@@ -30,12 +50,18 @@ class ManaProduction(BaseModel):
     symbol: Symbol
     spell_filter: str = ''
 
-    def accepts(self, symbol: object, trigger: Observation | None) -> bool | None:
+    def accepts(
+        self, symbol: object, trigger: Observation | None, identity: frozenset[str] | None = None
+    ) -> bool | None:
         """Check a proposed unit against its producer, including a copied mana type."""
         if symbol is None:
             return None
         if symbol not in ('W', 'U', 'B', 'R', 'G', 'C'):
             return False
+        if self.symbol == 'commander-color':
+            if symbol == 'C':
+                return False
+            return None if identity is None else symbol in identity
         if self.symbol == 'any-color':
             return symbol != 'C'
         if self.symbol == 'produced-type':

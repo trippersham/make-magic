@@ -70,6 +70,9 @@ class _Record(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
 
 
+COMMANDER_OWNER = 'event.commander && event.object_owner == event.actor'
+
+
 class Endpoint(_Record):
     """A query always concerns the participant. The source card owns the ability."""
 
@@ -79,7 +82,10 @@ class Endpoint(_Record):
     snapshot: Literal['objects', 'resolution'] = 'objects'
     guards: list[StoredGuard] = Field(default_factory=list, max_length=8)
     actor: Literal['you', 'opponent', 'either']
-    origin: Zone | None = None
+    if TYPE_CHECKING or CANONICAL:
+        origin: Zone | Literal['command'] | None = None
+    else:
+        origin: Zone | None = None
     destination: Zone | None = None
     granted_keyword: RuleId | None = None
     amount: int | None = Field(default=None, gt=0)
@@ -156,7 +162,17 @@ class Endpoint(_Record):
             raise ValueError('Only a type grant declares an additional subtype')
         if self.granted_type and self.subject not in ('deck', 'self'):
             raise ValueError('A type grant needs a holder or eligible deck objects')
-        if self.event == 'discard':
+        if self.origin == 'command':
+            if not (
+                self.event == 'card-put-into-hand'
+                and self.destination == 'hand'
+                and self.subject == 'deck'
+                and self.actor == 'you'
+                and self.token is False
+                and Guard(condition=COMMANDER_OWNER) in self.guards
+            ):
+                raise ValueError('Only a commander can move from command into your hand')
+        elif self.event == 'discard':
             # Earlier-result references acquire zones after schema validation.
             _DISCARD_ROUTE.validate_python((self.origin, self.destination), strict=True)
         elif self.event == 'permanent-returned':
@@ -904,7 +920,13 @@ def verify_payment(
             if CANONICAL and cost.discard is True and not bindings.discard_hand:
                 cost = cost.model_copy(update={'discard': count})
             field = 'discard'
-        elif part == f'Pay {cost.life} life':
+        elif (
+            CANONICAL
+            and cost.life == 'commander-colors'
+            and part.startswith('Pay life ')
+            and 'commander' in part
+            and 'color identity' in part
+        ) or (isinstance(cost.life, int) and part == f'Pay {cost.life} life'):
             field = 'life'
         elif CANONICAL and part.startswith('Pay ') and cost.remove_from == 'you':
             from pipeline.transforms.strategy.payment_selectors import _number

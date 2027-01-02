@@ -241,6 +241,11 @@ class _Event(Closed):
     modified: Annotated[bool, _PER_OBJECT]
     of_chosen_type: Annotated[bool, _PER_OBJECT]
     priority: bool = Field(description='The controller has priority.')
+    if CANONICAL:
+        own_turn: bool = Field(description="The active player is the ability's controller.")
+        opponent_turn: bool = Field(description="The active player is an opponent of the ability's controller.")
+        turn_player: _Player = Field(description='Active player at the supplied check window.')
+        prior_triggers: _Count = Field(description='Prior triggers of this ability on this holder this turn.')
     own_main_phase: bool = Field(description="A main phase of the controller's own turn.")
     empty_stack: bool = Field(description='The stack is empty at the check.')
     paid: bool

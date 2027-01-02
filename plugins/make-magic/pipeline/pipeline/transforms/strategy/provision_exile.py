@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
@@ -24,7 +25,10 @@ class ExileCast(p.Closed):
     kind: Literal['cast-from-exile']
     clause: p.Text
     exiled: p.ResultName
-    window: Literal['resolution', 'turn']
+    if TYPE_CHECKING or CANONICAL:
+        window: Literal['resolution', 'turn', 'next-turn']
+    else:
+        window: Literal['resolution', 'turn']
     mana_cost: Literal['ordinary', 'waived']
     card_filter: p.Fragment
     spell_filter: p.Fragment
@@ -45,7 +49,6 @@ type Rule = ExileCast | Emblem
 
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
     from pipeline.transforms.strategy import ability_contract as ac
-    from pipeline.transforms.strategy import ability_events as ev
 
     effect = ability.effects[index]
     if isinstance(rule, Emblem):
@@ -56,22 +59,78 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         ):
             raise ValueError('A created holder requires both its creator and its result name')
         return
-    if len(effect.after) != 1 or effect.after[0].origin != rule.exiled or effect.after[0].role != 'action':
-        raise ValueError('A cast offer requires its own successful exile')
-    suppliers = [e for e in ability.effects[:index] if e.result_id == rule.exiled]
-    if len(suppliers) != 1 or not isinstance(src := suppliers[0], ev.ObjectResult) or src.event != 'card-exiled':
-        raise ValueError('Expected one earlier exile on this action')
-    if (
-        not isinstance(src.subject, p.Ref)
-        or not isinstance(ability, ac.Selecting)
-        or not any(
-            slot.id == src.subject.origin and isinstance(getattr(slot, 'count', None), p.LibraryCount)
-            for slot in ability.targets
-        )
-    ):
-        raise ValueError('The exiled group needs a named, ordered selection')
+    if rule.window == 'next-turn' and rule.mana_cost != 'ordinary':
+        raise ValueError('Only an ordinary price is supported through the next turn')
+    validate_exile(
+        ability,
+        index,
+        rule.exiled,
+        allow_target=CANONICAL and rule.mana_cost == 'ordinary' and rule.window != 'resolution',
+    )
     for expr in (rule.card_filter, rule.spell_filter):
         compile_fragment(expr)
+
+
+def validate_exile(ability: Ability, index: int, exiled: str, *, allow_target: bool) -> None:
+    """A zone permission must require the actual move of the named selection on its own route."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+
+    effect = ability.effects[index]
+    if len(effect.after) != 1 or effect.after[0].origin != exiled or effect.after[0].role != 'action':
+        raise ValueError('An offer requires its own successful exile')
+    suppliers = [e for e in ability.effects[:index] if e.result_id == exiled]
+    if len(suppliers) != 1 or not isinstance(ability, ac.Selecting):
+        raise ValueError('Expected one earlier exile on this action')
+    src = suppliers[0]
+    if not (
+        (isinstance(src, ev.ObjectResult) and src.event == 'card-exiled')
+        or (isinstance(src, ev.ReturnToZone) and src.destination == 'exile')
+    ):
+        raise ValueError('Expected an exile result')
+    if not isinstance(src.subject, p.Ref) or src.mode not in (None, effect.mode):
+        raise ValueError('Expected a named selection in the same mode')
+    for slot in ability.targets:
+        if slot.id != src.subject.origin:
+            continue
+        if isinstance(src, ev.ObjectResult) and isinstance(getattr(slot, 'count', None), p.LibraryCount):
+            return
+        if (
+            allow_target
+            and isinstance(slot, p.NamedParticipant)
+            and slot.targeting
+            and isinstance(slot.eligible, p.Object)
+            and slot.eligible.zone == 'graveyard'
+            and isinstance(slot.count, p.BoundedCount)
+            and slot.count.kind == 'exact'
+            and slot.count.amount == 1
+        ):
+            return
+    raise ValueError('Expected an ordered library selection or one targeted graveyard card')
+
+
+def supplier(graph: CompiledGraph, bound: BoundProvision) -> tuple[Edge, str] | None:
+    """Resolve the same exile edge for both proposals, including a graveyard exit's exile port."""
+    suppliers = [
+        edge
+        for edge in graph.abilities
+        if edge.declaration is bound.declaration
+        and edge.source_id == bound.edge.source_id
+        and edge.route_index == bound.edge.route_index
+        and edge.action_id == bound.edge.action_id
+        and edge.branch in bound.edge.after
+        and edge.result_port('card-exiled')
+    ]
+    if len(suppliers) != 1:
+        return None
+    move = suppliers[0]
+    if move.selection_id:
+        return move, move.selection_id
+    # A single target retains its participant reference on the printed result.
+    ref = getattr(move.printed_result, 'subject', None)
+    if move.exile_port and isinstance(ref, p.Ref) and isinstance(ref.origin, str):
+        return move, ref.origin
+    return None
 
 
 @dataclass(frozen=True)
@@ -126,27 +185,23 @@ def offers(
     during_resolution: bool | None,
     same_turn: bool | None,
     pool: CandidatePool | None = None,
+    through_next_turn: bool | None = None,
 ) -> CastOffer:
-    """Evaluate a proposed subset against this route, without asserting any cast occurred."""
+    """Evaluate proposed spells on this route without asserting a cast occurred.
+
+    Supply through_next_turn for the whole interval from resolution through
+    the end of the actor's next turn. It cannot extend a turn-only grant.
+    """
     rule = bound.rule
     if not isinstance(rule, ExileCast) or not bound.belongs_to(graph):
         raise ValueError('Use a cast permission from this graph')
-    suppliers = [
-        edge
-        for edge in graph.abilities
-        if edge.declaration is bound.declaration
-        and edge.source_id == bound.edge.source_id
-        and edge.route_index == bound.edge.route_index
-        and edge.action_id == bound.edge.action_id
-        and edge.branch in bound.edge.after
-        and edge.output
-        and edge.output.event == 'card-exiled'
-    ]
+    source = supplier(graph, bound)
     # A projected graph can retain the grant without its selected group.
-    if len(suppliers) != 1 or (slot := suppliers[0].selection_id) is None:
+    if source is None:
         return CastOffer(None, rule.mana_cost == 'waived')
-    supplier = suppliers[0]
-    assignment = graph.participants(supplier, {slot: members}, actor=actor, pools={slot: pool} if pool else None)
+    move, slot = source
+    window = {'resolution': during_resolution, 'turn': same_turn, 'next-turn': through_next_turn}
+    assignment = graph.participants(move, {slot: members}, actor=actor, pools={slot: pool} if pool else None)
     known = {m.identity: m for m in members if m.identity}
     allowed = [assignment.possible]
     chosen = set()
@@ -154,11 +209,11 @@ def offers(
     for request in choices:
         allowed.extend(
             (
-                request.exiled_by is supplier,
+                request.exiled_by is move,
                 request.identity not in chosen,
                 compare_values('eq', request.caster, actor),
                 compare_values('eq', request.zone, 'exile'),
-                during_resolution if rule.window == 'resolution' else same_turn,
+                window[rule.window],
             )
         )
         chosen.add(request.identity)

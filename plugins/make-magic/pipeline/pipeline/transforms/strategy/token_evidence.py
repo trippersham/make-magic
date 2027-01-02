@@ -3,10 +3,12 @@
 import re
 
 from pipeline.transforms.strategy import ability_contract as ac
+from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy.branch_coverage import _EFFECTS
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COLORS, _COUNTS
 from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
+from pipeline.transforms.strategy.source_citations import citation_body
 from pipeline.transforms.strategy.token_rules import TokenSpec, token_type_line
 from pipeline.transforms.strategy.tribes import creature_subtypes
 
@@ -17,6 +19,27 @@ def verify_identity(token: ac.TokenDefinition, citations: set[str]) -> None:
     Render only known declarations. A name, another card type, unknown stats
     or extra qualifiers need independent evidence outside this recovery path.
     """
+    descriptions = _descriptions(token)
+    for line in citations:
+        commands = _EFFECTS['token-created'].findall(_printed(line.partition('"')[0]).casefold())
+        if len(commands) != 1:
+            raise ValueError('Ambiguous token creation citation')
+        if not _matches_identity(commands[0], descriptions):
+            raise ValueError('Conflicting custom token characteristics')
+
+
+def _matches_identity(command: str, descriptions: set[str], maker: ev.TokenResult | None = None) -> bool:
+    """Compare the whole declared creature, keeping entry state on its maker."""
+    count, _, rest = command.partition(' ')[2].partition(' ')
+    if maker is not None:
+        quantity = 1 if count in ('a', 'an') else _COUNTS.get(count)
+        if quantity is None or maker.quantity != quantity or maker.tapped is not rest.startswith('tapped '):
+            return False
+        rest = rest.removeprefix('tapped ')
+    return count in ('a', 'an', 'x', *_COUNTS) and rest.removesuffix('s').removesuffix(' token') in descriptions
+
+
+def _descriptions(token: ac.TokenDefinition) -> set[str]:
     subtypes = ' '.join(creature_subtypes({'type_line': token.type_line}))
     if (
         not subtypes
@@ -32,17 +55,10 @@ def verify_identity(token: ac.TokenDefinition, citations: set[str]) -> None:
         raise ValueError('Unverified token colors')
     # Color order is immaterial. An empty set is distinct from unknown colors.
     shades = {' and '.join(colors), ' and '.join(reversed(colors))} if colors else {'colorless', ''}
-    descriptions = {
+    return {
         ' '.join(part for part in (f'{token.power}/{token.toughness}', shade, subtypes.casefold(), 'creature') if part)
         for shade in shades
     }
-    for line in citations:
-        commands = _EFFECTS['token-created'].findall(_printed(line.partition('"')[0]).casefold())
-        if len(commands) != 1:
-            raise ValueError('Ambiguous token creation citation')
-        count, _, rest = commands[0].partition(' ')[2].partition(' ')
-        if count not in ('a', 'an', 'x', *_COUNTS) or rest.removesuffix('s').removesuffix(' token') not in descriptions:
-            raise ValueError('Conflicting custom token characteristics')
 
 
 class QuotedToken(TokenSpec):
@@ -83,13 +99,71 @@ def quoted(token: ac.TokenDefinition, citations: set[str]) -> QuotedToken:
     return spec
 
 
-def repeated_keyword(token: ac.TokenDefinition, citations: set[str]) -> bool:
+def repeated_keyword(creation: ac.TokenCreation, citations: set[str], action: ac.Ability | None) -> bool:
     """Deduplicate only a single keyword already identified on every maker."""
+    token = creation.token
     if not citations or token.abilities or len(token.lines) != 1 or len(token.keywords) != 1:
         return False
     keyword = token.keywords[0].casefold()
     if keyword not in _NEIGHBORS | {'changeling'} or token.lines[0].casefold() != keyword:
         return False
+    if action is not None and len(citations) == 1:
+        (line,) = citations
+        if _conditional_keyword(creation, action, keyword, line):
+            return True
     pattern = rf' tokens? with {re.escape(keyword)}(?:\.|, where |$)'
     sources = [_printed(line).partition('"')[0].casefold() for line in citations]
-    return all(len(re.findall(r'\btokens?\b', source)) == 1 and re.search(pattern, source) for source in sources)
+    if not all(len(re.findall(r'\btokens?\b', source)) == 1 and re.search(pattern, source) for source in sources):
+        return False
+    verify_identity(token, citations)
+    return True
+
+
+def _conditional_keyword(creation: ac.TokenCreation, action: ac.Ability, keyword: str, line: str) -> bool:
+    """Bind one custom definition to its own command, independently of result order."""
+    from pipeline.transforms.strategy.ability_lowering import _commands
+    from pipeline.transforms.strategy.ability_selection import population_test
+
+    makers = [e for e in action.effects if isinstance(e, ev.TokenResult)]
+    candidates = [e for e in makers if e.definition == creation.definition]
+    if len(candidates) != 1 or any(e.line not in (None, action.line) or not e.conditions for e in makers):
+        return False
+    (fixed,) = candidates
+    check = population_test(fixed)
+    if not check or fixed.rule or fixed.tapped is not True or len(fixed.conditions) != 1:
+        return False
+    body = _commands(line, action.kind)
+    matches = list(_EFFECTS['token-created'].finditer(body))
+    if len(matches) != len(makers):
+        return False
+    source = _printed(line).casefold()
+    clause = citation_body(fixed.conditions[0].casefold(), source)
+    citations = list(re.finditer(rf'(?<!\w){re.escape(clause)}(?=[,.]|$)', body))
+    if len(citations) != 1:
+        return False
+    guard = check.guard.as_guard()
+    for maker in makers:
+        if maker is fixed:
+            continue
+        if bool(maker.rule) == bool(maker.definition) or any(
+            citation_body(c.casefold(), source) == clause for c in maker.conditions
+        ):
+            return False
+        other = population_test(maker)
+        if not other or other.participant != check.participant or guard.same_constraints(other.guard.as_guard()):
+            return False
+
+    descriptions = _descriptions(creation.token)
+    granted = re.compile(rf' with {re.escape(keyword)}(?=\.|$| {re.escape(clause)}(?:[,.]|$))')
+    # A neighboring instruction can cite a different condition on the same line.
+    sentence = body.count('. ', 0, citations[0].start())
+    return (
+        sum(
+            1
+            for m in matches
+            if body.count('. ', 0, m.start()) == sentence
+            and granted.match(body, m.end())
+            and _matches_identity(m[0], descriptions, fixed)
+        )
+        == 1
+    )

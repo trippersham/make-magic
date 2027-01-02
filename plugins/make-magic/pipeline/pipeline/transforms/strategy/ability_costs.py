@@ -15,7 +15,7 @@ from pipeline.transforms.strategy.cel_program import compile_condition
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.payment_expressions import AdditionalPayment
 from pipeline.transforms.strategy.token_rules import Cost as Price
-from pipeline.transforms.strategy.token_rules import SelectedDiscardCost
+from pipeline.transforms.strategy.token_rules import LifeAmount, SelectedDiscardCost
 
 
 class CostRef[Who: Literal['self', 'you']](p.DirectRef):
@@ -201,7 +201,11 @@ class PayLife(ev._Event[Literal['life-loss-drain']]):
     """Pay a fixed positive amount of life. A symbolic price belongs in additional."""
 
     subject: Payer = Field(description='The player paying this cost.')
-    quantity: p.Line = Field(description='Exact amount of life to pay.')
+    if TYPE_CHECKING or CANONICAL:
+        __doc__ = 'Pay life as one component of this price.'
+        quantity: LifeAmount = Field(description='Fixed life or the number of distinct commander identity colors.')
+    else:
+        quantity: p.Line = Field(description='Exact amount of life to pay.')
 
 
 type CostEvent = (
@@ -407,7 +411,7 @@ class Cost(p.Closed):
         return self.as_cost().tap
 
     @property
-    def life(self) -> int | None:
+    def life(self) -> LifeAmount | None:
         return self.as_cost().life
 
     @property

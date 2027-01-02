@@ -7,9 +7,10 @@ from pydantic import ValidationError
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import card_extraction as author
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.tests.test_ability_author import SOURCE
-from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, TRIGGER, card, packet
+from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, TRIGGER, archived_packet, card
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_restrictions import LIMIT, LOSSES, TIMING, activation, facts
 
@@ -32,6 +33,7 @@ def test_restriction_examples_round_trip_as_authored_cel():
         'players-lost',
         'unspent-mana',
         'charge-counters',
+        *(['own-turn', 'opponent-turn', 'actor-off-turn', 'trigger-limit'] if CANONICAL else []),
     }
     for example in shape['examples']:
         validator.validate(example)
@@ -78,7 +80,7 @@ def test_intervening_condition_cannot_read_another_supplier():
 
     def build(condition):
         rule = {'kind': 'players-lost', 'clause': LOSSES, 'condition': condition}
-        return deck((source, packet(dict(ability, requires=[rule]))))
+        return deck((source, archived_packet(dict(ability, requires=[rule]))))
 
     printed = 'event.players_lost >= 3'
     for condition in (

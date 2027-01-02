@@ -53,7 +53,7 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword, property_regulation
 from pipeline.transforms.strategy.library_evidence import qualify_library
-from pipeline.transforms.strategy.mana_rules import ADDS_MANA, ManaProduction, classify
+from pipeline.transforms.strategy.mana_rules import ADDS_MANA, IDENTITY, ManaProduction, classify
 from pipeline.transforms.strategy.result_references import bind_result
 from pipeline.transforms.strategy.result_table import roll_ranges
 from pipeline.transforms.strategy.targeting import relative
@@ -1048,7 +1048,9 @@ class _Graph(Routes):
         if e.quantity != 1 or sum(isinstance(r, ev.ManaResult) for r in a.effects) != 1:
             return False
         command = corpus_rules._printed(edge.evidence).partition(': ')[2]
-        add = 'Add one mana of any color' if e.symbol == 'any-color' else f'Add {{{e.symbol}}}'
+        add = 'Add one mana of any color' if e.symbol in ('any-color', 'commander-color') else f'Add {{{e.symbol}}}'
+        if e.symbol == 'commander-color' and IDENTITY not in e.conditions:
+            add += ' ' + IDENTITY
         first, _, rest = command.partition('. ')
         if not rest or '.' in rest.removesuffix('.'):
             return False
@@ -1062,7 +1064,7 @@ class _Graph(Routes):
             return bool(noun and noun.endswith(' spell') and _types(noun.split()[:-1], e.spell_filter))
         # Quoting a scaling or replacement clause cannot establish that
         # exactly one mana of the declared kind is available.
-        if e.conditions and not (e.symbol == 'any-color' and e.conditions == ["in your commander's color identity"]):
+        if e.conditions and not (e.symbol in ('any-color', 'commander-color') and e.conditions == [IDENTITY]):
             return False
         if first != ' '.join([add, *e.conditions]):
             return False

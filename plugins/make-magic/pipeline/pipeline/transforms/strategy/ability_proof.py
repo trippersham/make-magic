@@ -80,7 +80,7 @@ def payment_quantity(
         if port.event == 'permanent-returned' and cost.return_count is not None:
             return cost.return_count
     if CANONICAL and cost:
-        if port.event == 'life-loss-drain':
+        if port.event == 'life-loss-drain' and isinstance(cost.life, int):
             return cost.life
         if port.subject == 'deck':
             if port.event == 'discard' and type(cost.discard) is int:
@@ -319,9 +319,12 @@ def check_targets(
     text = ' '.join(outer(s) for s in sources)
     if 'target' not in text and not any(e.earthbend for e in effects):
         raise ValueError('Target details need a printed selection')
-    if target_player and not any(
-        term in text for term in ('target player', 'any target', 'any other target', f'target {target_player}')
-    ):
+    terms = ('target player', 'any target', 'any other target', f'target {target_player}')
+    if CANONICAL and target_player == 'either':
+        # An unqualified plural target can include a player. A qualified group
+        # such as "target creatures" cannot supply this alternative.
+        terms += (' targets.',)
+    if target_player and not any(term in text for term in terms):
         raise RuleViolation(
             'Cite the player target of this action',
             code='player-target-citation',

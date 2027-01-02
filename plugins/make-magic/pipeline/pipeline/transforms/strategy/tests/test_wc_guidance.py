@@ -49,6 +49,16 @@ def test_action_windows_only_teach_the_operands_the_graph_supplies():
         'players-lost': {'event.players_lost'},
         'unspent-mana': {'event.unspent_mana'},
         'charge-counters': {'event.charge_counters'},
+        **(
+            {
+                'own-turn': {'event.own_turn'},
+                'opponent-turn': {'event.opponent_turn'},
+                'actor-off-turn': {'event.actor', 'event.turn_player'},
+                'trigger-limit': {'event.prior_triggers'},
+            }
+            if CANONICAL
+            else {}
+        ),
     }
 
 

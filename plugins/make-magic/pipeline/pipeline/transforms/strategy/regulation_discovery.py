@@ -104,6 +104,8 @@ type Route = (
 def _operation(rule: Rule) -> Operation | None:
     if isinstance(rule, (permissions.ActivationProhibition, permissions.ActivationManaAnyColor)):
         return 'activate'
+    if isinstance(rule, permissions.CombatProhibition):
+        return rule.operation
     if isinstance(rule, permissions.BlockingProhibition):
         return 'block'
     if isinstance(rule, permissions.AttackAlone):
@@ -168,13 +170,11 @@ def _candidates(graph: CompiledGraph, action: Proposal | None) -> Iterator[Route
             origin = action.origin if isinstance(action, Cast) else action.source_zone
             if origin not in (None, 'exile'):
                 continue
-        if (
-            isinstance(action, Activate)
-            and isinstance(item.rule, prices.GenericPriceReduction)
-            and action.ability is not None
-            and action.ability != item.edge.source_id
-        ):
-            continue
+        if isinstance(item.rule, prices.GenericPriceReduction):
+            if isinstance(action, Activate) and action.ability is not None and action.ability != item.edge.source_id:
+                continue
+            if item.rule.self_cast and action and action.subject not in (None, item.edge.object_id):
+                continue
         yield ProvisionRegulation(item, operation)
 
 

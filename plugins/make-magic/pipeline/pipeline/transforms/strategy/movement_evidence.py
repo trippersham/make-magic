@@ -36,6 +36,7 @@ def _transfer(ability: ac.Ability, effect: ev.ObjectResult | ev.EntryResult) -> 
         objects = [subject]
     elif (
         isinstance(ability, ac.Selecting)
+        and isinstance(subject, p.Ref)
         and isinstance(subject.origin, str)
         and not subject.via
         and subject.role in (None, 'subject')
@@ -60,6 +61,8 @@ def _movement(ability: ac.Ability, effect: ev.Effect, edges: list[Ability] | Non
     match effect:
         case ev.CountedResult():
             return effect.event in ('draw-a-card', 'mill')
+        case ev.ObjectResult(subject=ev.Commander()):
+            return False
         case ev.ShuffleInto() | ev.ObjectResult(event='card-put-into-hand' | 'card-milled'):
             return True
         case ev.ReturnToZone():
@@ -164,7 +167,7 @@ def _complete(ability: ac.ActivatedAbility, edges: list[Ability]) -> bool:
                 not edge.output
                 or edge.output.event != effect.event
                 or not edge.production
-                or edge.production.symbol != effect.symbol
+                or edge.production.symbol != effect.produced_symbol
                 or edge.production.spell_filter != (effect.spell_filter or '')
                 for edge in suppliers
             ):

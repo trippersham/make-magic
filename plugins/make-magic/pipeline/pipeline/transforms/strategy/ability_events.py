@@ -13,6 +13,7 @@ from pipeline.transforms.strategy.ability_participants import (
     AbilityParticipant,
     BoundedCount,
     Closed,
+    CountCondition,
     DirectRef,
     DirectRole,
     DiscardDestination,
@@ -42,8 +43,8 @@ from pipeline.transforms.strategy.ability_participants import (
 from pipeline.transforms.strategy.cel_program import Condition, compile_scoped, evaluate_scoped
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
-from pipeline.transforms.strategy.mana_rules import Symbol
-from pipeline.transforms.strategy.provision_regulation import ActivationLimit
+from pipeline.transforms.strategy.mana_rules import IDENTITY, Symbol
+from pipeline.transforms.strategy.provision_regulation import ActivationLimit, Commander
 from pipeline.transforms.strategy.result_references import ResultName
 from pipeline.transforms.strategy.token_rules import RuleId
 from pipeline.transforms.strategy.typed_guards import ValueRef
@@ -406,6 +407,13 @@ type Endpoint = (
 SORCERY_TIMING = 'event.priority && event.own_main_phase && event.empty_stack'
 
 
+_ActionKind = Literal['players-lost', 'unspent-mana', 'charge-counters', 'sorcery-timing']
+if TYPE_CHECKING or CANONICAL:
+    _RestrictionKind = _ActionKind | Literal['own-turn', 'opponent-turn', 'actor-off-turn', 'trigger-limit']
+else:
+    _RestrictionKind = _ActionKind
+
+
 class ActionRestriction(Closed):
     """Use kind to identify the evidence and timing. Test exactly the printed restriction in CEL."""
 
@@ -428,15 +436,47 @@ class ActionRestriction(Closed):
                     'condition': 'event.unspent_mana >= 4',
                 },
                 {'kind': 'charge-counters', 'clause': '5+', 'condition': 'event.charge_counters >= 5'},
+                *(
+                    [
+                        {
+                            'kind': 'own-turn',
+                            'clause': 'Activate only during your turn.',
+                            'condition': 'event.own_turn',
+                        },
+                        {
+                            'kind': 'opponent-turn',
+                            'clause': "during an opponent's turn",
+                            'condition': 'event.opponent_turn',
+                        },
+                        {
+                            'kind': 'actor-off-turn',
+                            'clause': "if it's not their turn",
+                            'condition': 'event.actor != event.turn_player',
+                        },
+                        {
+                            'kind': 'trigger-limit',
+                            'clause': 'This ability triggers only once each turn.',
+                            'condition': 'event.prior_triggers == 0',
+                        },
+                    ]
+                    if CANONICAL
+                    else []
+                ),
             ]
         }
     )
-    kind: Literal['players-lost', 'unspent-mana', 'charge-counters', 'sorcery-timing'] = Field(
+    kind: _RestrictionKind = Field(
         description='Select the intervening condition, current mana pool, Station band or activation window.'
     )
     clause: Text = Field(description='Quote the complete printed restriction, including the plus sign on a band.')
     condition: Condition = Field(
-        description='Use the matching integer field with >= and the printed bound, or all three sorcery timing tests.'
+        description=(
+            'Use own_turn or opponent_turn independently of phase. Test prior_triggers == 0 for once each turn.'
+            ' For an intervening off-turn check, compare the tapper or caster to the active player.'
+            ' Use all three sorcery tests only for sorcery timing, or >= for printed minimum counts.'
+            if CANONICAL
+            else 'Use the matching integer field with >= and the printed bound, or all three sorcery timing tests.'
+        )
     )
 
 
@@ -672,6 +712,10 @@ def is_power(value: object) -> TypeGuard[Power]:
     return isinstance(value, ValueRef) and value.property == 'power' and isinstance(value.origin, Ref)
 
 
+def is_effective_x(value: object) -> TypeGuard[EffectiveX]:
+    return isinstance(value, ValueRef) and value.origin == 'action' and value.property == 'effective_x'
+
+
 def is_population(value: object) -> TypeGuard[Population]:
     return isinstance(value, ValueRef) and value.property == 'count' and isinstance(value.origin, str)
 
@@ -691,7 +735,18 @@ class ObjectResult(Outcome, _Event[Literal[ObjectEvent, Return]]):
     does not move the card or make its movement contingent on a reveal.
     """
 
-    subject: Object | ObjectRef = Field(description='Affected object or reference to the same object.')
+    if TYPE_CHECKING or CANONICAL:
+        subject: Object | ObjectRef | Commander = Field(
+            description='Use commander only for putting your commander into your hand from command.'
+        )
+
+        @model_validator(mode='after')
+        def commander_move(self) -> Self:
+            if isinstance(self.subject, Commander) and self.event != 'card-put-into-hand':
+                raise ValueError('Commander selection requires a hand transfer')
+            return self
+    else:
+        subject: Object | ObjectRef = Field(description='Affected object or reference to the same object.')
 
 
 class StatDelta(Closed):
@@ -736,11 +791,17 @@ class LifeTotalResult(Outcome, _Event[Literal['life-total-set']]):
     quantity: Line = Field(description='The resulting life total, independent of the previous total.', examples=[1])
 
 
+_Units = Line | Population
+if not TYPE_CHECKING and not CANONICAL:
+    # Preserve the archived quantity union on the reader wire.
+    _Units = Line
+
+
 class CountedResult(Outcome, _Event[CountedEvent]):
     """Preserve the operation when its magnitude is unknown."""
 
     subject: Player | PlayerRef = Field(description='Player drawing, gaining, losing or handling cards.')
-    quantity: Line | Power | Incoming | BoundedCount | SelectedValue | None = Field(
+    quantity: _Units | Power | Incoming | BoundedCount | SelectedValue | None = Field(
         description=(
             'Read a trigger amount for “that much”. For the mana value of one selected card name its '
             'object slot directly, even when a reveal and a move also use that slot. Null means unknown.'
@@ -801,23 +862,43 @@ class CounterEither(CounterResult, _Event[Literal['spell-or-ability-countered']]
     subject: Spell | AbilityParticipant | DirectRef = Field(description='Selected spell or ability.')
 
 
+class TappedWhen(Population, CountCondition):
+    """For mandatory static self entry, name one non-targeted each participant.
+    Use your battlefield objects at resolution or current opponents. The entrant is not yet present.
+    """
+
+    condition: Text = Field(
+        description='Boolean CEL on count. For "unless you control two or more basic lands" use count < 2 '
+        'with fragment t:basic t:land, controller you and token null.'
+    )
+
+
 class EntryResult(Outcome, _Event[Entry]):
     """A returning object can enter by reference to an earlier move."""
 
     if CANONICAL:
         __doc__ = """Declare an entry, including the tapped state on that entry.
-        For this permanent entering tapped use self and tapped true. Preserve any printed election.
+        For unconditional tapped entry use self and tapped true. For a pre-entry population test,
+        use self, optional false and a count reference with CEL for when it enters tapped.
+        Preserve any printed election.
         This changes its pending entry. Do not produce a tap or a second entry.
         A sibling placement must affect this entrant or require success of this named entry.
         """
 
     subject: Object | ObjectRef = Field(description='Object entering the battlefield.')
-    tapped: bool | None = Field(description='Printed tapped state on entry, or null if unspecified.')
+    if TYPE_CHECKING or CANONICAL:
+        tapped: bool | TappedWhen | None = Field(
+            description='Printed state, null if unspecified, or CEL on a pre-entry count for this permanent.'
+        )
+    else:
+        tapped: bool | None = Field(description='Printed tapped state on entry, or null if unspecified.')
 
 
 def own_tapped_entry(result: EntryResult) -> bool:
     """An unknown election still identifies the entrant. The result retains its own optionality."""
-    return entrant_reference(result.subject, 'self') and result.tapped is True
+    return entrant_reference(result.subject, 'self') and (
+        result.tapped is True or isinstance(result.tapped, TappedWhen)
+    )
 
 
 def accompanies_entry(result: object, entry: EntryResult) -> bool:
@@ -874,6 +955,15 @@ class ControlledReturnToPlay(ReturnToPlay):
     entry_controller: Literal['you']
 
 
+def entry_origin(result: EntryResult | ReturnToPlay) -> str | None:
+    """Use only an origin required by every CEL alternative for this entry."""
+    if isinstance(result, ReturnToPlay):
+        return 'graveyard'
+    zones = {g.as_guard().requirements.get('origin') for g in result.guards}
+    zones.discard(None)
+    return next(iter(zones)) if len(zones) == 1 else None
+
+
 class ReturnToZone(Outcome, _Event[Literal['recursion-from-graveyard']]):
     """Move a card from a graveyard to a zone outside the battlefield."""
 
@@ -889,6 +979,31 @@ class SearchResult(Outcome, _Event[Literal['search-library']]):
     found: Object | None = Field(description='Object eligible to be found. Later uses select the found role.')
     library_owner: Player | PlayerRef | None = Field(description='Whose library is searched, if separately specified.')
     maximum: Line | None = Field(description='Printed upper bound on cards found.')
+
+
+class JointSearchResult(SearchResult):
+    """Compare two actual finds. Zero or one find needs no pair comparison."""
+
+    joint_condition: str = Field(
+        description='Pair the same subtype in left.resolution.land_types and right.resolution.land_types '
+        'with &&. Use || across cave, desert, forest, island, mountain, plains and swamp.'
+    )
+
+    @model_validator(mode='after')
+    def paired_finds(self) -> Self:
+        from pipeline.transforms.strategy.joint_selection import operands
+
+        if not (
+            self.maximum == 2
+            and self.result_id
+            and self.found
+            and self.found.zone == 'library'
+            and self.found.destination == 'battlefield'
+            and self.found.snapshot == 'resolution'
+            and operands(self.joint_condition) == ('resolution', 'land_types')
+        ):
+            raise ValueError('Compare land types on two named library finds at resolution')
+        return self
 
 
 class VoteResult(Outcome, _Event[Literal['vote']]):
@@ -931,10 +1046,19 @@ class TokenResult(Outcome, _Event[Literal['token-created']]):
     subject: Object | LinkedToken | ObjectRef = Field(description='New token or the referenced template for a copy.')
     rule: RuleId | None
     definition: ResultName | None = Field(description='Name of a custom token definition, if used.')
-    quantity: Line | Population | Incoming | None = Field(
-        description='Fixed quantity, triggering amount or size of a named exhaustive selection.',
-        examples=[{'from': 'group', 'property': 'count'}],
-    )
+    if TYPE_CHECKING or CANONICAL:
+        quantity: Line | Population | Incoming | EffectiveX | None = Field(
+            description=(
+                'Fixed quantity, triggering amount, size of a named exhaustive selection or X '
+                'from this resolving spell or activation. For X use the action, never the number of targets.'
+            ),
+            examples=[{'from': 'group', 'property': 'count'}, {'from': 'action', 'property': 'effective_x'}],
+        )
+    else:
+        quantity: Line | Population | Incoming | None = Field(
+            description='Fixed quantity, triggering amount or size of a named exhaustive selection.',
+            examples=[{'from': 'group', 'property': 'count'}],
+        )
     tapped: bool | None
 
 
@@ -998,9 +1122,22 @@ class ManaResult(Outcome, _Event[Literal['mana-produced']]):
     """Preserve the producer and each possible symbol even when the amount varies."""
 
     subject: Object | Spell | ObjectRef = Field(description='Use self for mana this card produces.')
-    symbol: Symbol = Field(description='Mana symbol produced.')
+    symbol: Symbol = Field(
+        description=(
+            "Use commander-color for a color in the commander's color identity, any-color for unrestricted colors."
+        )
+        if CANONICAL
+        else 'Mana symbol produced.'
+    )
     spell_filter: Fragment | None = Field(description='Scryfall filter on permitted spells, if spending is restricted.')
-    quantity: Line | None = Field(description='Units produced, or null if unresolved.')
+    quantity: _Units | None = Field(description='Units produced, or null if unresolved.')
+
+    @property
+    def produced_symbol(self) -> Symbol:
+        """Preserve an archived condition on any-color as a restriction on the unit."""
+        if CANONICAL and self.symbol == 'any-color' and IDENTITY in self.conditions:
+            return 'commander-color'
+        return self.symbol
 
 
 class PlacementResult(Outcome, _Event[Placement]):
@@ -1093,15 +1230,42 @@ class CombatDamageResult(Outcome, _Event[Literal['combat-damage-dealt']]):
     source: Object | ObjectRef = Field(description='Participant dealing this damage.')
 
 
+class Scaled[Value](Closed):
+    """Apply a printed integer multiplier to one bound value."""
+
+    factor: int = Field(ge=2)
+    per: Value
+
+
 class DamageResult(Outcome, _Event[Literal['damage-dealt']]):
     """Identify the dealer separately from the ability causing the damage."""
 
     recipient: Object | Player | Ref = Field(description='Object or player dealt damage.')
-    amount: Line | Power | Incoming | None = Field(
-        description='Name the object supplying power or read the amount or mana spent from the trigger.',
-        examples=[{'from': {'from': 'self', 'role': None, 'via': None}, 'property': 'power'}],
-    )
+    if TYPE_CHECKING or CANONICAL:
+        amount: Line | Power | Incoming | EffectiveX | Scaled[EffectiveX] | None = Field(
+            description='Damage per recipient. Read power, a trigger amount or mana spent, or action.effective_x. '
+            'For a printed multiple of X use factor and per. Multiple symbols in the price do not scale damage.',
+            examples=[
+                {'from': {'from': 'self', 'role': None, 'via': None}, 'property': 'power'},
+                {'from': 'action', 'property': 'effective_x'},
+                {'factor': 2, 'per': {'from': 'action', 'property': 'effective_x'}},
+            ],
+        )
+    else:
+        amount: Line | Power | Incoming | None = Field(
+            description='Name the object supplying power or read the amount or mana spent from the trigger.',
+            examples=[{'from': {'from': 'self', 'role': None, 'via': None}, 'property': 'power'}],
+        )
     source: Object | Spell | ObjectRef = Field(description='Participant dealing this damage.')
+
+    @property
+    def x_factor(self) -> int | None:
+        """Only the action reference reads X, independently of the number of recipients."""
+        if isinstance(self.amount, Scaled):
+            return self.amount.factor
+        if is_effective_x(self.amount):
+            return 1
+        return None
 
 
 class TargetObservation(Outcome, _Event[Literal['became-target']]):
@@ -1145,6 +1309,13 @@ class Exploit(Outcome, _Event[Literal['creature-exploited']]):
     sacrificed: Object | ObjectRef = Field(description='Creature sacrificed for that exploit.')
 
 
+if TYPE_CHECKING or not CANONICAL:  # noqa: SIM108 - a conditional expression is not a type alias
+    _Search = SearchResult
+else:
+    # Preserve the ordinary search shape for archived declarations.
+    _Search = SearchResult | JointSearchResult
+
+
 type EventResult = (
     ObjectResult
     | StatChangeResult
@@ -1163,7 +1334,7 @@ type EventResult = (
     | ControlledReturnToPlay
     | ReturnToPlay
     | ReturnToZone
-    | SearchResult
+    | _Search
     | VoteResult
     | RevealResult
     | PlayResult

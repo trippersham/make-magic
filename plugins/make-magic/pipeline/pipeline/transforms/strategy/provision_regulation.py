@@ -103,7 +103,18 @@ class ActivationLimit(Closed):
     maximum: PositiveInt = Field(
         description='Activations of this Ability on this holder. Control changes do not reset it.'
     )
-    reset: Literal['turn'] = Field(description='A new turn starts a new allowance. Never predict the current count.')
+    if TYPE_CHECKING or CANONICAL:
+        reset: Literal['turn', 'holder'] = Field(
+            description=(
+                'A turn cap resets each turn. A holder cap lasts for this ability on this object. '
+                'The shared Exhaust rule already supplies one use per holder. Author the ordinary activation '
+                'and its full cost and results. No additional limit or current count is needed for Exhaust.'
+            )
+        )
+    else:
+        reset: Literal['turn'] = Field(
+            description='A new turn starts a new allowance. Never predict the current count.'
+        )
 
 
 class Allowance(Closed):
@@ -155,6 +166,9 @@ class AllowContribution(Closed):
 
 class Commander(Closed):
     """The triggered ability's controller may choose one commander they own in command."""
+
+    if CANONICAL:
+        __doc__ = "Choose one commander the ability's controller owns in command."
 
     kind: Literal['commander']
 

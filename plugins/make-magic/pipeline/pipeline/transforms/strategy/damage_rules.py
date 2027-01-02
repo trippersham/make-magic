@@ -408,7 +408,6 @@ def _surviving(
         # permanent needs its other lethal thresholds as well.
         if (
             card is not None
-            and facts.get('combat') is True
             and 'excess_damage' not in facts
             and compile_fragment('-t:planeswalker -t:battle')(card) is True
         ):

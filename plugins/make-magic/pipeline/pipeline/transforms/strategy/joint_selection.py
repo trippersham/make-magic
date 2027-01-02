@@ -1,4 +1,4 @@
-"""Bind two exact selections to one checked, finite CEL membership condition."""
+"""Bind two selected objects to one checked, finite CEL membership condition."""
 
 from functools import lru_cache
 from typing import Any, Literal, get_args
@@ -8,15 +8,19 @@ from pydantic import Field, create_model, field_validator
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_events import Color
 from pipeline.transforms.strategy.cel_program import compile_scoped, evaluate_scoped, membership_pair, scoped_operands
-from pipeline.transforms.strategy.fragments import _has_type
+from pipeline.transforms.strategy.fragments import _LAND_TYPES, _has_type
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.result_references import ResultName
 
 # CR 110.4. Kindred and supertypes do not qualify even on a permanent.
 type PermanentType = Literal['artifact', 'battle', 'creature', 'enchantment', 'land', 'planeswalker']
-type Characteristic = Literal['permanent_types', 'colors']
+type Characteristic = Literal['permanent_types', 'colors', 'land_types']
 
 _DOMAINS = {'permanent_types': PermanentType.__value__, 'colors': Color.__value__}
+
+
+if CANONICAL:
+    _DOMAINS['land_types'] = Literal[tuple(sorted(_LAND_TYPES))]
 
 
 def overlap(field: Characteristic, snapshot: p.Snapshot = 'objects') -> str:
@@ -120,6 +124,11 @@ def _values(card: dict, field: str) -> list[str] | None:
     head = line.lower().partition('—')[0].split()
     if len(set(head)) != len(head):
         return None
+    if field == 'land_types':
+        tail = line.lower().partition('—')[2].split()
+        if len(set(tail)) != len(tail) or any(item not in domain for item in tail):
+            return None
+        return tail if 'land' in head else []
     return [item for item in domain if item in head]
 
 

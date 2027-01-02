@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from pydantic import ConfigDict, Field, PositiveInt
 
-from pipeline.transforms.strategy.ability_participants import Closed, Text
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.ability_participants import Closed, ResultName, Text
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 if TYPE_CHECKING:
@@ -34,6 +34,20 @@ class LandOrigin(Closed):
     owner: Literal['actor'] = Field(description='The proposed card must belong to the acting player.')
 
 
+class ExiledLand(Closed):
+    """Only cards from the named successful exile can use this origin.
+
+    For permission to play exiled cards, supply separate cast and play-land regulations
+    if both are eligible. On both require the same successful named exile in the same mode.
+    For the land use the full line, fragment t:land, actor you and disposition allow-origin.
+    Match cast window turn with duration end-of-turn or use next-turn on both.
+    """
+
+    kind: Literal['allow-origin']
+    origin: Literal['exile']
+    exiled: ResultName
+
+
 class LandRule(Closed):
     """Change one term of a proposed land play on the acting player's own turn."""
 
@@ -56,8 +70,8 @@ class LandRule(Closed):
     clause: Text = Field(description='Cite the complete granting clause on its own line or embedded ability.')
     actor: Literal['you', 'either'] = Field(description='Use either for each player on their respective turns.')
     fragment: Text = Field(description='Scryfall land filter including t:land and all subtype restrictions.')
-    duration: Literal['while-source-applies', 'end-of-turn']
-    disposition: AdditionalPlays | LandOrigin
+    duration: Literal['while-source-applies', 'end-of-turn', 'next-turn']
+    disposition: AdditionalPlays | LandOrigin | ExiledLand
 
     def check_selector(self) -> None:
         """Limit this family to a conjunction of positive types containing the land type."""
@@ -100,10 +114,61 @@ def validate(rule: LandRule | DisplayRule, ability: Ability, index: int, lines: 
     if (ability.kind == 'static') != (rule.duration == 'while-source-applies'):
         raise ValueError('A continuous land rule needs a static ability and a temporary rule needs a resolution')
 
+    if isinstance(rule.disposition, ExiledLand):
+        from pipeline.transforms.strategy.provision_exile import validate_exile
+
+        if rule.actor != 'you' or ability.kind == 'static':
+            raise ValueError('A selected exile needs the controller of the resolving action')
+        validate_exile(ability, index, rule.disposition.exiled, allow_target=True)
+    elif rule.duration == 'next-turn':
+        raise ValueError('Only a selected exile supports access through the next turn')
+
 
 def _same(left: str | None, right: str | None) -> bool | None:
     """A wildcard player cannot identify a specific seat."""
     return None if 'either' in (left, right) else compare_values('eq', left, right)
+
+
+def _selected(graph: CompiledGraph, bound: BoundProvision, card: Member, facts: PermissionFacts) -> bool | None:
+    """Recheck the original selection separately from the face proposed for play."""
+    from pipeline.transforms.strategy.provision_exile import supplier
+
+    assert isinstance(bound.rule, LandRule)
+    receipt = facts.exile
+    source = supplier(graph, bound)
+    if receipt is None or source is None:
+        return None
+    move, slot = source
+    if receipt.edge is not move:
+        return False
+    actor = _same(receipt.actor, facts.controller)
+    members = receipt.assignments.get(slot)
+    if members is None:
+        return conjunction((actor, None))
+    assignment = graph.participants(move, receipt.assignments, pools=receipt.pools, actor=receipt.actor)
+    tests = [actor, assignment.possible, covers((m.identity for m in members), (card.identity,))]
+    for member in members:
+        if not card.identity or member.identity != card.identity:
+            continue
+        # A supplied face cannot turn a known spell into a land. For a modal
+        # card the graph can select a different face from the one at rest.
+        position = member.position if member.position is not None else card.position
+        if position is not None:
+            if card.position is not None and card.position != position:
+                return False
+            if type(position) is not int or not 0 <= position < len(graph._cards):
+                return False
+            tests.append(compile_fragment(bound.rule.fragment)(graph._cards[position]))
+        if card.owner and member.owner:
+            tests.append(_same(card.owner, member.owner))
+        original = (member.resolution or {}).get('oracle_id')
+        proposed = (card.resolution or {}).get('oracle_id')
+        if position is not None:
+            known = graph._cards[position].get('oracle_id')
+            tests.extend(_same(known, identity) for identity in (original, proposed) if identity)
+        elif original or proposed:
+            tests.append(_same(original, proposed))
+    return conjunction(tests)
 
 
 def evaluate(
@@ -142,11 +207,17 @@ def evaluate(
     ]
     if rule.actor == 'you':
         tests.append(_same(action.actor, facts.controller))
-    if rule.duration == 'while-source-applies':
+    if rule.duration == 'next-turn':
+        tests.extend((facts.resolved, facts.through_next_turn))
+    elif rule.duration == 'while-source-applies':
         tests.append(facts.applies)
     else:
         tests.extend((facts.resolved, _same(facts.current_turn, facts.effect_turn)))
-    if isinstance(rule.disposition, LandOrigin):
+    if isinstance(rule.disposition, ExiledLand):
+        tests.extend((_same(card.zone, 'exile'), _selected(graph, bound, card, facts)))
+        if action.source_zone is not None:
+            tests.append(_same(action.source_zone, 'exile'))
+    elif isinstance(rule.disposition, LandOrigin):
         top = rule.disposition.origin == 'library-top'
         zone = 'library' if top else 'graveyard'
         tests.extend((_same(action.actor, card.owner), _same(card.zone, zone)))
@@ -176,7 +247,7 @@ def authorized_entry(
     entry: Observation,
 ) -> bool | None:
     """Join a qualified origin to its own native land move without relaxing other entries."""
-    if not isinstance(bound.rule, LandRule) or not isinstance(bound.rule.disposition, LandOrigin):
+    if not isinstance(bound.rule, LandRule) or not isinstance(bound.rule.disposition, (LandOrigin, ExiledLand)):
         return False
     eligible = evaluate(graph, bound, action, card, facts)
     if card.position is None or card.zone is None or not card.identity:

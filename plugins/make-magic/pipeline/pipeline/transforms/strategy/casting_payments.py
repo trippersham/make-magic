@@ -395,7 +395,7 @@ def _allocate(
                     compare_values('eq', unit.facts.get('actor'), actor),
                     compare_values('eq', unit.facts.get('amount'), 1, strict=True),
                     compare_values('eq', producer.quantity, 1, strict=True),
-                    production.accepts(letter, unit.trigger),
+                    production.accepts(letter, unit.trigger, graph._commander_colors),
                     compile_fragment(production.spell_filter)(face)
                     if face is not None
                     else _ability_spend(graph, producer),

@@ -167,11 +167,25 @@ class ActionValues:
         return _identity_field(self.edge)
 
     def matches_actor(self, context: PredicateContext) -> bool:
-        """A named caster can coexist with a relative searcher. Neither supplies the other's identity."""
+        """A result can name a different player from the acting spell or ability."""
         actor = context.facts.get('actor')
         if self.identity_field == 'cast_id' and context.event == 'search-library':
             return self.search_actor(actor, context.facts.get('caster'))
+        if CANONICAL and context.event == 'damage-dealt':
+            return self.damage_actor(context) is True
         return actor == self.actor
+
+    def damage_actor(self, context: PredicateContext) -> bool | None:
+        """Damage names the recipient as actor. Use the dealer only when the source deals the hit."""
+        facts = context.facts
+        caster = facts.get('caster') if self.identity_field == 'cast_id' else None
+        controller = None
+        if facts.get('dealer') == self.edge.object_id:
+            field = 'dealer_controller' if self.actor in ('you', 'opponent') else 'dealer_controller_id'
+            controller = facts.get(field)
+        if self.actor == 'player' or (caster is None and controller in (None, 'either')):
+            return None
+        return caster in (None, self.actor) and controller in (None, 'either', self.actor)
 
     def search_actor(self, actor: object, caster: object) -> bool:
         """Check the same evidence at selection and when consuming the found role."""
@@ -224,6 +238,35 @@ def action_values(
     return ActionValues(
         graph, edge, identity, actor, chosen_x, payment, resolved, additional_index, modes, pay_optional, choice
     )
+
+
+def result_x(graph: CompiledGraph, edge: Ability, occurrence: Observation) -> tuple[bool | None, int | None]:
+    """Read the resolving action's X before comparing any offered amount."""
+    from pipeline.transforms.strategy.typed_guards import supply
+
+    use = occurrence.announcement
+    if not isinstance(use, ActionValues):
+        return None, None
+    context = occurrence.context()
+    facts = context.facts
+    bound = occurrence.participants
+    # A selection identifies an action independently of the offered amount.
+    if bound and (bound.actor != use.actor or bound._action not in (None, use)):
+        return False, None
+    selected = bound is not None and bound._action is use
+    if not use.owns(graph, edge):
+        return (False if selected and use.graph is graph else None), None
+    damage = occurrence.event == 'damage-dealt'
+    if (selected or damage) and facts.get(use.identity_field) not in (None, use.identity):
+        return False, None
+    if damage:
+        if use.damage_actor(context) is False:
+            return False, None
+    elif selected and facts.get('actor') is not None and not use.matches_actor(context):
+        return False, None
+    key = 'action.effective_x'
+    count = supply(frozenset({key}), context).get(key)
+    return (True, count) if type(count) is int else (None, None)
 
 
 def _same_snapshot(left: object, right: object) -> bool:

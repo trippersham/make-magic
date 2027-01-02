@@ -525,6 +525,10 @@ def symbolic_price(graph: CompiledGraph, edge: Ability, proposal: Observation) -
         return None, None
     if isinstance(payment, PaymentChoice):
         (price,) = use.price.additional
+        if price.life == 'commander-colors':
+            # Additional choices use fixed life. Commander identity is bound
+            # separately when the graph prices an activation.
+            return None, None
         return price.life is not None, price.life
     if isinstance(payment, RepeatedExile):
         # The selected group supplies N independently of the target limit X.

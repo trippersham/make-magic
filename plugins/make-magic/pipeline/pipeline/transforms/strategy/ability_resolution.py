@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS, RESULT_ZONE, Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 
 def _require_token(fields: dict[str, Any]) -> None:
@@ -98,13 +99,17 @@ class Supply:
         self_entry = (
             self.event in (*BATTLEFIELD_ENTRY_EVENTS, 'creature-copied') and self.fields.get('subject') == 'self'
         )
-        return {
+        fields = {
             'subject': 'self' if self_entry else 'deck',
             'actor': self.fields['actor'] if origin == 'battlefield' or placement else 'either',
             'fragment': '',
             'origin': origin,
             'token': True if self.event == 'token-created' else None,
         }
+        if CANONICAL and event == 'permanent-attached':
+            # The receipt selects the bearer. Check token status on that occurrence.
+            _require_token(fields)
+        return fields
 
 
 _DAMAGE = {'combat-damage-dealt', 'damage-dealt', 'damage-prevented'}

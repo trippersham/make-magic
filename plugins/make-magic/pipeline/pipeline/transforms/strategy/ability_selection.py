@@ -13,6 +13,7 @@ from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Branch
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.participant_assignments import (
     AssignmentResult as AssignmentResult,
 )
@@ -26,14 +27,45 @@ from pipeline.transforms.strategy.participant_assignments import (
     evaluate_participants as evaluate_participants,
 )
 from pipeline.transforms.strategy.player_bindings import attack_destination_guard
+from pipeline.transforms.strategy.typed_guards import OBJECT_FIELDS
 
 
-def collection(effect: ev.Effect) -> ev.Population | None:
-    """A modifier reads one population for both signed axes."""
+def population_test(effect: ev.Effect) -> ev.Test | None:
+    """A result may test the size of one entire selection instead of scaling by it."""
+    if not CANONICAL or not isinstance(effect, (ev.StatChangeResult, ev.TokenResult)) or len(effect.check) != 1:
+        return None
     if isinstance(effect, ev.StatChangeResult):
-        return effect.delta.per
-    if isinstance(effect, ev.TokenResult) and ev.is_population(effect.quantity):
-        return effect.quantity
+        if (
+            effect.delta.per
+            or not isinstance(effect.subject, p.Ref)
+            or effect.subject.origin != 'self'
+            or effect.subject.via
+        ):
+            return None
+    elif not isinstance(effect.quantity, int):
+        return None
+    test = effect.check[0]
+    ref, guard = test.participant, test.guard.as_guard()
+    if ref.via or ref.role or ref.origin == 'trigger' or not isinstance(ref.origin, str):
+        return None
+    if guard.fragment or guard.slot != 'object' or guard.snapshot != 'resolution':
+        return None
+    program = guard.program
+    if program and program.names == {'event.count'}:
+        return test
+    return None
+
+
+def collection(effect: ev.Effect) -> str | None:
+    """Name the local exhaustive selection supplying a quantity or result condition."""
+    if isinstance(effect, ev.EntryResult) and isinstance(effect.tapped, ev.TappedWhen):
+        return effect.tapped.origin
+    if test := population_test(effect):
+        return str(test.participant.origin)
+    if isinstance(effect, ev.StatChangeResult) and effect.delta.per:
+        return effect.delta.per.origin
+    if isinstance(effect, (ev.TokenResult, ev.ManaResult, ev.CountedResult)) and ev.is_population(effect.quantity):
+        return effect.quantity.origin
     return None
 
 
@@ -72,35 +104,130 @@ def shuffle_groups(action: ac.Ability, effect: ev.ShuffleInto) -> None:
             raise ValueError('Name each set of cards shuffled by owner')
 
 
-def population_slot(action: ac.Ability, size: ev.Population) -> p.NamedParticipant:
+def _population_domain(obj: p.EligibleObject, action: ac.Ability) -> bool:
+    """Check available inputs, leaving the membership predicate to CEL.
+
+    An exhaustive selection has no pending result, sibling assignments or
+    announcement. Each candidate supplies its own facts at the requested
+    snapshot. A graveyard card has an owner but no battlefield controller.
+    """
+    if not CANONICAL or obj.snapshot == 'objects':
+        return (
+            obj.zone == 'battlefield'
+            and obj.controller == 'you'
+            and (obj.snapshot == 'resolution' or isinstance(action, ac.StaticSelection))
+        )
+    if obj.zone == 'graveyard':
+        if obj.controller not in (None, 'either') or obj.token is not False:
+            return False
+    elif obj.zone != 'battlefield' or isinstance(obj.controller, p.Ref):
+        return False
+
+    def bound(name: str) -> bool:
+        if name in ('actor.identity', 'source.identity', 'event.actor', 'event.source', 'candidate.identity'):
+            return True
+        if name.startswith('candidate.resolution.'):
+            return True
+        if name == 'candidate.owner':
+            return True
+        if name == 'candidate.controller':
+            return obj.zone == 'battlefield'
+        domain, _, field = name.partition('.')
+        if domain != 'event' or field not in OBJECT_FIELDS:
+            return False
+        return obj.zone == 'battlefield' or field in ('object', 'owner', 'object_owner', 'zone', 'origin', 'token')
+
+    return all(
+        guard.slot == 'object' and guard.snapshot == obj.snapshot and all(map(bound, guard.as_guard().names))
+        for guard in obj.guards
+    )
+
+
+def _entry_population(action: ac.Ability, slot: p.NamedParticipant) -> bool:
+    """The collection must belong to this mandatory static entry, with no separate election."""
+    if not isinstance(action, ac.StaticSelection) or len(action.targets) != 1 or len(action.effects) != 1:
+        return False
+    entry = action.effects[0]
+    if (
+        type(entry) is not ev.EntryResult
+        or not ev.own_tapped_entry(entry)
+        or entry.line not in (None, action.line)
+        or entry.optional is not False
+        or slot.mode
+        or action.payments
+        or action.choices
+        or action.requires
+        or entry.mode
+        or entry.payment
+        or entry.guards
+        or entry.requirements
+    ):
+        return False
+    eligible = slot.eligible
+    if isinstance(eligible, p.Player):
+        return eligible.player == 'opponent' and not eligible.guards
+    return isinstance(eligible, p.Object) and eligible.zone == 'battlefield' and eligible.snapshot == 'resolution'
+
+
+def population_slot(action: ac.Ability, name: str) -> p.NamedParticipant:
     """Reject subsets, alternative suppliers and controller bindings outside this action."""
-    name = size.origin
-    if isinstance(action, ac.Selecting) and isinstance(name, str):
+    if isinstance(action, ac.Selecting):
         for slot in action.targets:
             if (
                 slot.id == name
                 and isinstance(slot, p.NamedParticipant)
                 and slot.count.kind == 'each'
                 and not (slot.targeting or slot.group_by or slot.distinct_from)
-                and isinstance(slot.eligible, p.Object)
-                and slot.eligible.zone == 'battlefield'
-                and slot.eligible.destination is None
-                and (slot.eligible.snapshot == 'resolution' or isinstance(action, ac.StaticSelection))
-                and slot.eligible.controller == 'you'
             ):
-                return slot
+                entry = any(
+                    isinstance(e, ev.EntryResult) and isinstance(e.tapped, ev.TappedWhen) and e.tapped.origin == name
+                    for e in action.effects
+                )
+                if entry:
+                    if not _entry_population(action, slot):
+                        continue
+                    if isinstance(slot.eligible, p.Player):
+                        return slot
+                if (
+                    isinstance(slot.eligible, p.Object)
+                    and slot.eligible.destination is None
+                    and _population_domain(slot.eligible, action)
+                ):
+                    return slot
     targets = action.targets if isinstance(action, ac.Selecting) else []
     matches = [s.model_dump(by_alias=True) for s in targets if s.id == name]
     raise RuleViolation(
-        'A population needs an exhaustive controlled battlefield collection',
+        'A population needs an exhaustive collection within its declared domain'
+        if CANONICAL
+        else 'A population needs an exhaustive controlled battlefield collection',
         code='population-collection',
         expected=(
             'from must name one local each selection without targeting, grouping or exclusions. '
-            'Use one battlefield object filter with controller=you, destination=null and snapshot=resolution '
-            'unless the ability is static.'
+            + (
+                'Use destination=null. Count battlefield objects or non-token graveyard cards at resolution. '
+                'Filter each member using its own facts and snapshot. Use owner, not controller, in a graveyard.'
+                if CANONICAL
+                else 'Use one battlefield object filter with controller=you, destination=null and snapshot=resolution '
+                'unless the ability is static.'
+            )
         ),
         observed=f'kind={action.kind!r}, members.from={name!r}, ids={[s.id for s in targets]}, matching={matches}',
     )
+
+
+def population_source(action: ac.Ability, effect: ev.Effect, name: str, scope: Scope) -> p.NamedParticipant:
+    """Match the population to this result and route before admitting its count."""
+    slot = population_slot(action, name)
+    if (
+        population_test(effect)
+        and isinstance(effect, ev.StatChangeResult)
+        and not isinstance(action, ac.StaticSelection)
+    ):
+        raise ValueError('A bonus with a count condition requires a continuous effect')
+    ref = p.DirectRef.model_validate({'from': name, 'role': None, 'via': None})
+    if not scope.single(ref, {slot.options[0].kind}).selection:
+        raise ValueError('The count must read a local Participant')
+    return slot
 
 
 def attached_population(

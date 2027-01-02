@@ -105,7 +105,7 @@ def check_joint() -> None:
         f'{side}.{window}.{field}'
         for side in ('left', 'right')
         for window in ('objects', 'resolution')
-        for field in ('permanent_types', 'colors')
+        for field in ('permanent_types', 'colors', 'land_types')
     }
     assert len(spec['examples']) == 2
     for condition in spec['examples']:

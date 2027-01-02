@@ -1426,9 +1426,20 @@ def _return_attachment(
 
 
 def _linked_choice(graph: CompiledGraph, producer: Ability, entry: Observation) -> bool | None:
-    """A linked return can only attach to the member of its own named selection."""
+    """An attachment must follow its own creation or the selection of its linked return."""
     from pipeline.transforms.strategy.provision_auras import linked_return
 
+    if CANONICAL:
+        suppliers = graph.dependency_roles(producer).get('subject', ())
+        if None in suppliers:
+            return None
+        tokens = {f'token:{s.key}' for s in suppliers if s and s.result_port('token-created')}
+        if tokens:
+            # Token status alone cannot establish which action created the bearer.
+            bearer = entry.facts.get('object')
+            if not graph.is_token_identity(bearer):
+                return None
+            return bearer in tokens
     evidence = entry.participants
     if not evidence or not (move := linked_return(graph, producer)):
         return True
@@ -1598,6 +1609,25 @@ def ward_payment(graph: CompiledGraph, ward: Ability, price: Observation, modifi
     return conjunction((*checks, allowed))
 
 
+def conditional_tapped(graph: CompiledGraph, rule: Ability, pending: Observation, tapped: ev.TappedWhen) -> bool | None:
+    """Read the incoming controller's exhaustive population before adding this permanent."""
+    proof = pending.population
+    obj = pending.facts.get('object')
+    controller = pending.facts.get('object_controller')
+    if not proof or not obj or any(m.identity == obj for m in proof.pool.members):
+        return None
+    if pending.facts.get('controller', controller) != controller:
+        return None
+    for view in (pending.objects, pending.resolution or {}):
+        if view.get(obj, {}).get('oracle_id', rule.oracle_id) != rule.oracle_id:
+            return None
+    try:
+        size = graph.population_value(rule, proof, actor=controller)
+    except (ValueError, IndexError):
+        return None
+    return tapped.matches(size.amount)
+
+
 def _entry_tapped(graph: CompiledGraph, producer: Ability, pending: Observation, result: ev.EntryResult) -> bool | None:
     """CR 110.5b. Check the actual entrant's own static rule before defaulting to untapped."""
     from pipeline.transforms.strategy import ability_contract as ac
@@ -1605,6 +1635,8 @@ def _entry_tapped(graph: CompiledGraph, producer: Ability, pending: Observation,
     obj = pending.facts.get('object')
     if not isinstance(obj, str) or not obj:
         return None
+    if isinstance(result.tapped, ev.TappedWhen):
+        return conditional_tapped(graph, producer, pending, result.tapped) if obj == producer.object_id else None
     proof, ref = pending.participants, result.subject
     if proof and isinstance(ref, participants.Ref) and isinstance(ref.origin, str) and ref.origin in proof.assignments:
         members = [m for m in proof.assignments[ref.origin] if m.identity == obj]
@@ -1624,6 +1656,8 @@ def _entry_tapped(graph: CompiledGraph, producer: Ability, pending: Observation,
             continue
         entry = rule.printed_result
         if isinstance(entry, ev.EntryResult) and ev.own_tapped_entry(entry):
+            if isinstance(entry.tapped, ev.TappedWhen):
+                return conditional_tapped(graph, rule, pending, entry.tapped)
             if rule.optional or rule.conditions or rule.requires or not rule.output or rule.output.guards:
                 return None
             return True
@@ -1746,6 +1780,17 @@ def bind_pending(
         command,
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
     ]
+    if port.origin == 'command':
+        # The graph owns the designation. A proposed object snapshot cannot promote a legend.
+        position = next((i for i in range(len(graph._cards)) if str(i) == obj), None)
+        role = graph._cards[position].get('role') if position is not None else None
+        if position in graph._opposing:
+            return False, pending
+        if 'owner' in facts:
+            checks.append(compare_values('eq', facts['owner'], facts.get('actor')))
+        if 'commander' in facts:
+            checks.append(compare_values('eq', facts['commander'], True, strict=True))
+        facts['commander'] = compare_values('eq', role, 'commander')
     if producer.requires_creature_tap:
         # Priority and control apply at activation, independently of later resolution.
         if producer.payment_component or port.event == 'ability-activated':
@@ -1870,11 +1915,15 @@ def bind_pending(
                 checks.append(compare_values('eq', facts[field], expected, strict=True))
             if field in ('origin', 'destination', 'library_rank'):
                 facts[field] = expected
-        if (
-            participants.is_unguarded_you(result.subject)
-            and obj not in ('you', 'opponent')
-            and 'source_controller' in facts
-        ):
+    if CANONICAL and isinstance(result, ev.CountedResult) and participants.is_unguarded_you(result.subject):
+        # The population supplies a quantity. It doesn't replace the recipient.
+        if pending.participants and ev.is_population(result.quantity):
+            for seat in (obj, facts.get('source_controller', 'you')):
+                if seat in ('you', 'opponent'):
+                    checks.append(compare_values('eq', seat, 'you'))
+                else:
+                    checks.append(_same_seat(seat, pending.participants.actor))
+        elif obj not in ('you', 'opponent') and 'source_controller' in facts:
             checks.append(_same_seat(obj, facts['source_controller']))
     if (
         CANONICAL
@@ -1938,7 +1987,7 @@ def bind_pending(
         tapped = _entry_tapped(graph, producer, pending, result)
         # An unresolved entry rule leaves the state unspecified. It cannot
         # certify an explicit state or erase independent entry evidence.
-        if tapped is None and facts.get('tapped') is not None:
+        if tapped is None and (isinstance(result.tapped, ev.TappedWhen) or facts.get('tapped') is not None):
             checks.append(None)
     if CANONICAL and tapped is None and isinstance(result, ev.ReturnToPlay) and port.is_battlefield_entry:
         from pipeline.transforms.strategy.participant_assignments import returned_tapped
@@ -1946,6 +1995,8 @@ def bind_pending(
         tapped = returned_tapped(graph, producer, pending)
         if tapped is None and pending.participants is None:
             facts.setdefault('tapped', False)
+        elif tapped is None and facts.get('tapped') is not None:
+            checks.append(None)
     if CANONICAL and ordinary:
         if producer.template and 'counter_count' in facts:
             checks.append(compare_values('eq', facts['counter_count'], 0, strict=True))
@@ -2118,8 +2169,12 @@ def bind_pending(
         from pipeline.transforms.strategy.named_counters import proliferation
 
         checks.append(proliferation(pending)[0])
-    if port.event == 'mana-produced' and producer.production and 'mana_symbol' in facts:
-        checks.append(producer.production.accepts(facts['mana_symbol'], pending.trigger))
+    if (
+        port.event == 'mana-produced'
+        and producer.production
+        and ('mana_symbol' in facts or producer.production.symbol == 'commander-color')
+    ):
+        checks.append(producer.production.accepts(facts.get('mana_symbol'), pending.trigger, graph._commander_colors))
     if port.event == 'counter-placed' and producer.keyword_rule == 'fabricate':
         # The choice follows entry. Only the counter alternative needs the
         # original permanent to remain on the battlefield at resolution.
@@ -2214,40 +2269,38 @@ def bind_pending(
         checks.append(proof.possible)
         amount = proof.amount
     result = producer.printed_result
-    if isinstance(result, ev.InvestigateResult) and producer.investigate:
-        from pipeline.transforms.strategy.action_values import ActionValues
-        from pipeline.transforms.strategy.typed_guards import supply
+    factor = result.x_factor if isinstance(result, ev.DamageResult) else None
+    variable_creation = (
+        isinstance(result, ev.TokenResult) and port.event == result.event and ev.is_effective_x(result.quantity)
+    )
+    if variable_creation or factor is not None or (isinstance(result, ev.InvestigateResult) and producer.investigate):
+        from pipeline.transforms.strategy.action_values import result_x
 
-        # Clues share the Investigate count. An offered total cannot supply
-        # missing X or substitute the number of targets that actually moved.
-        use = occurrence.announcement
-        if not isinstance(use, ActionValues):
-            return None, occurrence
-        # A bound assignment positively identifies the chosen cast.
-        # An unattested announcement alone may simply be unavailable.
-        if (
-            occurrence.participants
-            and occurrence.participants._action is use
-            and use.graph is graph
-            and (
-                not use.owns(graph, producer)
-                or facts.get(use.identity_field) not in (None, use.identity)
-                or (facts.get('actor') is not None and not use.matches_actor(occurrence.context()))
-            )
-        ):
-            return False, occurrence
-        if not use.owns(graph, producer):
-            return None, occurrence
-        key = f'{result.quantity.origin}.{result.quantity.property}'
-        count = supply(frozenset({key}), occurrence.context()).get(key)
-        if type(count) is not int:
-            return None, occurrence
-        amount = count
-    if (isinstance(result, ev.CountedResult) and ev.is_selected_value(result.quantity)) or (
+        valid, amount = result_x(graph, producer, occurrence)
+        if factor is None and amount is None:
+            return valid, occurrence
+        # Even an unresolved hit must still check the dealer and recipient.
+        checks.append(valid)
+        if factor is not None and factor > 1 and amount is not None:
+            amount = cel.scale(amount, factor)
+    from pipeline.transforms.strategy.ability_selection import population_test
+
+    selected = isinstance(result, ev.CountedResult) and ev.is_selected_value(result.quantity)
+    counted = isinstance(result, (ev.ManaResult, ev.CountedResult)) and ev.is_population(result.quantity)
+    # An identity-only token query can verify the definition and creator
+    # without answering how many tokens were made. A proposed batch size
+    # or an actual trigger/selection must have its own population evidence.
+    tokens = (
         isinstance(result, ev.TokenResult)
         and ev.is_population(result.quantity)
-        and (occurrence.participants is not None or occurrence.trigger is not None)
-    ):
+        and (
+            occurrence.participants is not None
+            or occurrence.trigger is not None
+            or 'amount' in facts
+            or 'quantity' in facts
+        )
+    )
+    if selected or counted or tokens or (result and population_test(result)):
         if occurrence.participants is None:
             return None, occurrence
         valid, amount = occurrence.participants.amount(graph, producer, occurrence)
@@ -2266,7 +2319,7 @@ def bind_pending(
             return False, pending
         if amount is not None:
             checks.append(compare_values('eq', supplied, amount, strict=True))
-        elif producer.trigger_amount:
+        elif producer.trigger_amount or factor is not None:
             checks.append(None)
         else:
             amount = supplied

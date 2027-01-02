@@ -46,7 +46,8 @@ from pipeline.transforms.strategy.ability_selection import (
     count_references,
     independent_mode,
     is_targeting,
-    population_slot,
+    population_source,
+    population_test,
     selection_base,
     selection_branch,
     selection_slots,
@@ -589,6 +590,9 @@ def _checks(
         and {'returned', 'enters'}.intersection(c.casefold().split())
     ]
     for test in value.check:
+        if test is population_test(value):
+            # The collection is checked on the result, never on the triggering object.
+            continue
         if isinstance(value, ev.RuleResult):
             from pipeline.transforms.strategy.provision_permissions import BlockingProhibition
 
@@ -1468,8 +1472,8 @@ class Routes(ABC):
                     from pipeline.transforms.strategy.ability_selection import shuffle_groups
 
                     shuffle_groups(a, value)
-                if size := collection(value):
-                    slot = population_slot(a, size)
+                if population := collection(value):
+                    slot = population_source(a, value, population, assignment)
                     if (isinstance(slot.eligible, p.Object) and slot.eligible.snapshot == 'objects') or (
                         self.token_definition and isinstance(a, ac.StaticSelection)
                     ):
@@ -1478,10 +1482,6 @@ class Routes(ABC):
                         attached_population(
                             a, value, slot, self.card, self.lines[a.line - 1], token=self.token_definition
                         )
-                    if not assignment.single(
-                        p.DirectRef.model_validate({'from': size.origin, 'role': None, 'via': None}), {'object'}
-                    ).selection:
-                        raise ValueError('The count must read a local Participant')
                 extras = {**citation(n, value.mode), **requirements(value)}
                 source = a.source_clause if n == a.line and a.source_clause else self.lines[n - 1]
                 choice = choice_source(a, value, source, offers)
@@ -1800,8 +1800,9 @@ class Routes(ABC):
         if not token.lines or any(n > len(self.lines) for n in uses):
             return compile_holder(token)
         citations = {self.lines[n - 1] for n in uses}
-        if repeated_keyword(token, citations):
-            verify_identity(token, citations)
+        owners = [a for a in self.doc.abilities if a.line in uses]
+        owner = owners[0] if len(uses) == len(owners) == 1 and self.independent_prerequisites else None
+        if repeated_keyword(creation, citations, owner):
             return compile_holder(token.model_copy(update={'lines': []}))
         try:
             fields, spec = compile_holder(token)
@@ -1957,16 +1958,19 @@ class Routes(ABC):
             # A result can itself be the offered price (CR 118.12). Keep
             # both commands on the same route and verify the reference there.
             offers = {e.result_id for e in a.effects if e.optional is True and e.result_id}
-            if any(payment.id not in used for payment in a.payments):
+            unused = [payment.id for payment in a.payments if payment.id not in used]
+            if unused:
                 try:
-                    if not declined_payment(a, self.lines[a.line - 1]):
+                    if declined_payment(a, self.lines[a.line - 1]):
+                        unused = []
+                    else:
                         self.gap(
                             a.line,
                             'Unlinked contingent payment',
                             pointer=f'/abilities/{index}/payments',
                             code='unlinked-payment',
                             expected='Link each payment id to its dependent effects.',
-                            observed=f'Unused: {[pmt.id for pmt in a.payments if pmt.id not in used]!r}',
+                            observed=f'Unused: {unused!r}',
                         )
                 except ValueError as error:
                     self.gap(a.line, _reason(error), pointer=f'/abilities/{index}', error=error)
@@ -1982,6 +1986,17 @@ class Routes(ABC):
                             n, _reason(error), pointer=self.effect_pointer(index, i), error=error, code='payment-link'
                         )
                         continue
+                # An unrestricted target says nothing about a payer's decision.
+                # Withhold the counter before it can supply derived events.
+                # A separate casting-price line cannot make a counter contingent.
+                # Archived contracts keep their historical partial recovery.
+                if (
+                    CANONICAL
+                    and isinstance(e, ev.CounterResult)
+                    and e.payment is None
+                    and any(price.id in unused and price.optional and price.line == n for price in a.payments)
+                ):
+                    continue
                 label = e.payment
                 linkage = linked_exile.binding_of(e)
                 if linkage:

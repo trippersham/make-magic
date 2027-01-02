@@ -11,7 +11,13 @@ from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypeVar
 
 from pipeline.transforms.strategy import bindings, typed_guards
-from pipeline.transforms.strategy.cel_program import Condition, compile_condition, guard_guidance
+from pipeline.transforms.strategy.cel_program import (
+    Condition,
+    compile_condition,
+    compile_scoped,
+    evaluate_scoped,
+    guard_guidance,
+)
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.result_references import ResultName
@@ -49,6 +55,26 @@ type Role = Literal[
 
 class Closed(typed_guards.Closed):
     """All keys appear on the wire. An explicit null preserves unknown evidence."""
+
+
+class PopulationFacts(Closed):
+    """Bound size of a qualifying selection at its declared snapshot."""
+
+    count: int = Field(ge=0)
+
+
+class CountCondition(Closed):
+    """Evaluate a CEL predicate on a complete count supplied by the graph."""
+
+    condition: Text = Field(description='Boolean CEL over count. Use count >= 2 for two or more qualifying members.')
+
+    @model_validator(mode='after')
+    def bound_count(self) -> Self:
+        compile_scoped(self.condition, PopulationFacts)
+        return self
+
+    def matches(self, count: int | None) -> bool | None:
+        return None if count is None else evaluate_scoped(self.condition, PopulationFacts, {'count': count})
 
 
 # The set of executable Scryfall predicates belongs to the graph consumer.

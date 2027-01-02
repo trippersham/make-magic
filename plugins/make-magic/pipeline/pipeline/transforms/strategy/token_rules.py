@@ -37,6 +37,9 @@ class _Fact(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
 
 
+type LifeAmount = Annotated[int, Field(gt=0)] | Literal['commander-colors']
+
+
 class Cost(_Fact):
     """Known requirements only. Missing payment evidence never implies a free action."""
 
@@ -73,7 +76,10 @@ class Cost(_Fact):
     discard: bool | Annotated[int, Field(gt=0)] = False
     sacrifice_token: bool | None = None
     sacrifice: str | None = None
-    life: int | None = Field(default=None, gt=0)
+    if TYPE_CHECKING or CANONICAL:
+        life: LifeAmount | None = None
+    else:
+        life: int | None = Field(default=None, gt=0)
     additional: AdditionalPayment | None = None
 
     @model_validator(mode='after')
