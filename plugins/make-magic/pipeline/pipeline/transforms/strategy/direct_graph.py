@@ -48,7 +48,7 @@ from pipeline.transforms.strategy.casting_costs import (
     symbolic_payment,
 )
 from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, describe
-from pipeline.transforms.strategy.event_evidence import Ability, ActionId
+from pipeline.transforms.strategy.event_evidence import Ability, ActionId, PaidCast
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword, property_regulation
@@ -552,6 +552,13 @@ class _Graph(Routes):
             # The shared verifier reserves source_clause for quoted abilities.
             # Keep the reflexive span for participant checks on the emitted edge.
             base['_reflexive_clause'] = clause
+        if (
+            CANONICAL
+            and isinstance(a, ac.TriggeredAbility)
+            and isinstance(entry, ac.Trigger)
+            and (unit := self._mana_creator(a, entry, base['trigger']))
+        ):
+            base.update(_mana_creator=unit.branch, kind='delayed', source_clause=None)
         if holder := holder_trigger(a, self.edges, self.lines):
             base['_command_holder'] = holder
         return base, bindings
@@ -645,9 +652,9 @@ class _Graph(Routes):
             from pipeline.transforms.strategy.damage_rules import prevention_creator
 
             return prevention_creator(self.edges, line, ref.origin, entry)
-        from pipeline.transforms.strategy.entrant_copy import exile_creator
+        from pipeline.transforms.strategy.entrant_copy import departure_creator
 
-        if creator := exile_creator(a, self.edges, self.lines[a.line - 1]):
+        if creator := departure_creator(a, self.edges, self.lines[a.line - 1]):
             return creator
         candidates = [
             b.branch
@@ -1002,10 +1009,22 @@ class _Graph(Routes):
                 edge = replace(edge, granted_by=grant.key, after=(*edge.after, grant.branch))
             if origin.creator:
                 grant = next((e for e in self.edges if e.branch == origin.creator), None)
-                if grant and edge.kind == 'delayed' and edge.output and edge.output.event == 'card-exiled':
-                    from pipeline.transforms.strategy.entrant_copy import bind_exile
+                if (
+                    grant
+                    and edge.kind == 'delayed'
+                    and edge.output
+                    and edge.output.event in ('card-exiled', 'permanent-sacrificed')
+                ):
+                    from pipeline.transforms.strategy.entrant_copy import bind_departure
 
-                    edge = bind_exile(edge, grant)
+                    edge = bind_departure(edge, grant)
+                if grant and grant.production and edge.trigger and base.get('_mana_creator'):
+                    # A copy-target choice already depends on the successful copy.
+                    edge = replace(
+                        edge,
+                        trigger=PaidCast.model_validate(edge.trigger.model_dump()),
+                        created_by=grant.key if edge.output else None,
+                    )
                 if grant and edge.trigger and edge.trigger.event == 'damage-prevented':
                     edge = replace(edge, prevention_from=grant.occurrence)
                 if grant and edge.kind == 'delayed' and edge.trigger and edge.trigger.event == 'upkeep-begins':
@@ -1036,7 +1055,36 @@ class _Graph(Routes):
         self.actions[key] = action
         self.edges.extend(pending)
 
-    def _independent_mana(self, edge: Ability) -> bool:
+    def _mana_creator(self, action: ac.TriggeredAbility, entry: ac.Trigger, port: Endpoint) -> Ability | None:
+        """Bind the activation to the unit whose use the cast must prove.
+
+        Allocation of that exact unit entails a positive payment. A guard
+        on the total mana spent is neither required nor sufficient.
+        """
+        creator = action.created_by
+        if (
+            not creator
+            or creator.role not in (None, 'action')
+            or creator.via
+            or len(action.triggers) != 1
+            or entry.same_as
+            or port.event != 'spell-cast'
+            or port.subject != 'any'
+            or not action.source_clause
+        ):
+            return None
+        units = [
+            e
+            for e in self.edges
+            if e.line == action.line
+            and e.production
+            and e.declaration
+            and e.declaration.id == creator.origin
+            and self._independent_mana(e, action)
+        ]
+        return units[0] if len(units) == 1 else None
+
+    def _independent_mana(self, edge: Ability, listener: ac.TriggeredAbility | None = None) -> bool:
         """Match one proven production and its citations. Never interpret the gap reason."""
         from pipeline.transforms.strategy.branch_coverage import _EFFECTS
         from pipeline.transforms.strategy.payment_selectors import _quantity, _types
@@ -1053,6 +1101,8 @@ class _Graph(Routes):
             add += ' ' + IDENTITY
         first, _, rest = command.partition('. ')
         if not rest or '.' in rest.removesuffix('.'):
+            return False
+        if listener and (listener.source_clause != rest or not rest.startswith('When ')):
             return False
         if e.spell_filter:
             # A printed filter must account for every type in the cited restriction.
@@ -1276,6 +1326,7 @@ class _Graph(Routes):
                     source, output=source.output.model_copy(update={'origin': 'battlefield'})
                 )
             dependencies = {
+                'mana producer': (edge.created_by[2],) if edge.created_by and edge.requires_spent_mana else (),
                 'next upkeep': (edge.next_upkeep_from,) if edge.next_upkeep_from else (),
                 'shared choice': (edge.choice_from,) if edge.choice_from else (),
                 'participant': edge.from_results,

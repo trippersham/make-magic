@@ -350,6 +350,38 @@ def _result_price(ability: ac.Ability, index: int, marker: re.Match[str], source
     return index == prior or (index > prior and len(effect.after) == 1 and effect.after[0].origin == supplier.result_id)
 
 
+def _controller_offer(ability: ac.Ability, effect: ev.CounterUnlessPaid, text: str) -> None:
+    """Check the named price and payer before the counter can supply any consequences."""
+    from pipeline.transforms.strategy.ability_selection import single_target
+
+    prices = ability.payments
+    subject = effect.subject
+    if (
+        len(prices) != 1
+        or prices[0].id != effect.unless_controller_pays
+        or not prices[0].optional
+        or prices[0].sacrifice_guards
+        or sum(isinstance(e, ev.CounterUnlessPaid) for e in ability.effects) != 1
+        or _OFFER.search(text)
+        or subject.via
+        or prices[0].line != (effect.line or ability.line)
+        or any(other.payment == effect.unless_controller_pays for other in ability.effects)
+        or not isinstance(ability, ac.Selecting)
+        or not isinstance(subject.origin, str)
+        or subject.role not in (None, 'subject')
+        or single_target([t for t in ability.targets if t.id == subject.origin]) is not True
+    ):
+        raise ValueError('unless_controller_pays needs one optional price and its single target spell')
+    price = prices[0].cost
+    if not price.mana or price.events or price.additional or price.loyalty is not None or '{X}' in price.mana:
+        raise ValueError('The controller offer requires fixed mana only')
+    if not any(
+        clause.startswith('Counter target ') and clause.endswith(f' spell unless its controller pays {price.mana}')
+        for clause in text.removesuffix('.').split('. ')
+    ):
+        raise ValueError('Cite the exact mana price offered to the target controller')
+
+
 def verify_link(
     ability: ac.Ability, index: int, line: str, *, local_index: int | None = None, source_card: dict | None = None
 ) -> None:
@@ -359,6 +391,22 @@ def verify_link(
     field = f'effects[{index if local_index is None else local_index}].payment'
     cast = ability.additional if isinstance(ability, ac.SpellAbility) else None
     text = _unquoted(line)
+    if isinstance(effect, ev.CounterUnlessPaid):
+        _controller_offer(ability, effect, text)
+        return
+    if (
+        CANONICAL
+        and isinstance(effect, ev.CounterResult)
+        and (not effect.payment or _OFFER.search(text))
+        and (
+            any(
+                'counter target ' in clause and ' spell unless its controller pays ' in clause
+                for clause in text.casefold().split('. ')
+            )
+            or (ability.payments and effect.line and effect.line != ability.line and 'counter' not in text.casefold())
+        )
+    ):
+        raise ValueError('Use unless_controller_pays to link the optional price to the target spell')
     marker = _OFFER.search(text)
     if not marker and cast and cast.optional:
         marker = _ADDITIONAL.search(text)

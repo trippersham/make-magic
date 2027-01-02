@@ -43,7 +43,7 @@ def document(action, count, result, fragment='t:creature', **fields):
 
 
 @pytest.mark.parametrize('budget', [False, True])
-def test_entry_has_conditional_ports_but_no_target_count_or_borrowed_cast(budget):
+def test_entry_has_conditional_ports_but_cannot_borrow_an_unbound_cast(budget):
     if budget:
         text = (
             'When this creature enters, destroy any number of target artifacts and/or enchantments '
@@ -70,8 +70,10 @@ def test_entry_has_conditional_ports_but_no_target_count_or_borrowed_cast(budget
     (target,) = graph.select(Selector(0, 'became-target', trigger=event))
     assert edge.source_id == target.source_id and edge.action_id == target.action_id
     assert edge.trigger and edge.output and target.selection_id == 'victims'
-    assert edge.payment_id is None and graph.gaps[0].lines == (1,)
-    (diagnostic,) = compile_card(packet, [text], source, 0).diagnostics
+    assert edge.payment_id is None and not graph.gaps
+    unpriced = compile_card(packet, [text], dict(source, mana_cost=None), 0)
+    assert unpriced.gaps == {1}
+    (diagnostic,) = unpriced.diagnostics
     assert diagnostic.code == 'trigger-target-x-unsupported'
     assert diagnostic.pointer == f'/abilities/0/participants/0/count/{field}'
     objects = {'0': source, '1': candidate, 'other': card('Command Tower', 'Land')}

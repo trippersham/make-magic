@@ -496,7 +496,7 @@ def _kinds(value: ev.EventResult) -> set[str]:
         # Only a cast can put a selected card on the stack. Check the
         # actual selection and permission before accepting an object here.
         return {'spell', 'object'}
-    if isinstance(value, (ev.SpellResult, ev.CounterSpell)):
+    if isinstance(value, (ev.SpellResult, ev.CounterSpell, ev.CounterUnlessPaid)):
         return {'spell'}
     if isinstance(value, (ev.CounterAbility, ev.ActivationResult)):
         return {'ability'}
@@ -811,6 +811,7 @@ def lower(
     kind: str,
     player_link: PlayerLink | None = None,
     exile_route: bool = False,
+    entry_targets: frozenset[str] = frozenset(),
 ) -> tuple[Effect, tuple[str, ...]]:
     """Only alternatives of the primary role can enter the shared OR receipt list."""
     if isinstance(value, (ev.CreatureCopy, ev.SpellCopy)):
@@ -838,6 +839,7 @@ def lower(
         return _response(value, scope, extra), ()
     event = value.event
     guards = [g.as_guard() for g in value.guards]
+    guards.extend(extra.pop('_holder_guards', ()))
     fields: dict[str, Any]
     origins: tuple[str, ...] = ()
     dealer: tuple[str, ...] = ()
@@ -1126,7 +1128,13 @@ def lower(
             elif value.x_factor is not None:
                 # The action binds X to its actual price. The multiplier is
                 # printed evidence, never a value inferred from the hit.
-                if kind not in ('spell', 'activated'):
+                if kind not in ('spell', 'activated') and not (
+                    isinstance(value.source, p.Ref)
+                    and value.source.origin == 'self'
+                    and isinstance(value.recipient, p.Ref)
+                    and isinstance(value.recipient.origin, str)
+                    and value.recipient.origin in entry_targets
+                ):
                     raise ValueError('A resolving amount needs a cast or activation')
             elif not incoming:
                 fields['amount'] = value.amount
@@ -1162,7 +1170,7 @@ def lower(
                 p.Ref.model_validate({'from': 'you', 'role': None, 'via': None}),
             ):
                 raise ValueError('Separate counter placer needs its own assignment')
-            if value.counter_kind and event == 'counter-placed':
+            if value.counter_kind and (event == 'counter-placed' or (CANONICAL and event == 'counter-removed')):
                 guards.append(Guard.equals('counter_kind', value.counter_kind))
             if incoming:
                 if event != 'counter-placed':

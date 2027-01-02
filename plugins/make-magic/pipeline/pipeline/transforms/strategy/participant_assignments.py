@@ -70,6 +70,17 @@ class CandidatePool:
 
 
 @dataclass(frozen=True)
+class StackPayment:
+    """Evidence for a single offer on one target of one resolving action."""
+
+    action: str
+    target: str
+    payment: str
+    payer: str
+    paid: bool
+
+
+@dataclass(frozen=True)
 class ParticipantEvidence:
     """Inputs for replaying one selection against the occurrence that uses it."""
 
@@ -78,6 +89,7 @@ class ParticipantEvidence:
     pools: Mapping[str, CandidatePool]
     actor: str
     affiliations: Source | None = None
+    stack_payment: StackPayment | None = None
     # Only an accepted assignment can bind an occurrence. Replacing the group loses that binding.
     _action: ActionValues | None = field(init=False, default=None, repr=False, compare=False)
 
@@ -1079,7 +1091,9 @@ def token_controller(edge: Ability, pending: Observation) -> bool | None:
     return _all([history, *(creator(v) for v in values), *(compare_values('eq', v, seats[0]) for v in seats[1:])])
 
 
-def selected_token(graph: CompiledGraph, edge: Ability, pending: Observation, ref: p.Ref) -> bool | None:
+def selected_token(
+    graph: CompiledGraph, edge: Ability, pending: Observation, ref: p.Ref, *, creature: bool = False
+) -> bool | None:
     """Bind a copy to the surviving original on this branch, independent of the new token."""
     evidence = pending.participants
     if not evidence:
@@ -1100,10 +1114,19 @@ def selected_token(graph: CompiledGraph, edge: Ability, pending: Observation, re
     assignment = graph.participants(
         edge, evidence.assignments, pools=evidence.pools, actor=evidence.actor, context=pending.context()
     )
+    current = member
+    checks = [assignment.possible]
+    if creature:
+        # A creature-copy receipt needs a creature at resolution even if the
+        # selector also admits other permanents. The original can change hands.
+        image = {**(pending.resolution or {}).get(member.identity or '', {}), **(member.resolution or {})}
+        checks.append(compile_fragment('t:creature')(image))
+        if 'controller' in image:
+            current = replace(member, controller=image['controller'])
     return _all(
         (
-            assignment.possible,
-            _current_target(graph, edge, pending, evidence, slot, member),
+            *checks,
+            _current_target(graph, edge, pending, evidence, slot, current),
             compare_values('ne', member.identity, pending.facts.get('object')),
             compare_values('eq', member.identity, pending.facts.get('original', member.identity)),
         )
@@ -1664,6 +1687,18 @@ def evaluate_participants(
                     origin, prop = name.split('.')
                     scalars[origin, prop] = value
 
+    entry_valid = None
+    entry_groups: set[str] = set()
+    if CANONICAL and isinstance(action, ac.TriggeredAbility):
+        from pipeline.transforms.strategy.ability_selection import target_needs_resolved_x
+        from pipeline.transforms.strategy.action_values import entry_values
+
+        entry_groups = {slot.id for slot in slots.values() if target_needs_resolved_x(slot, triggered=True)}
+        # A fixed target needs no X to be legal. Retain the cast for the damage it receives.
+        result = edge.printed_result
+        if entry_groups or (isinstance(result, ev.DamageResult) and result.x_factor is not None):
+            entry_valid, use = entry_values(graph, edge, context, actor)
+
     rules = AttachmentRules(
         graph.abilities,
         missing_enchant=graph._missing_enchant,
@@ -1848,7 +1883,11 @@ def evaluate_participants(
             library_groups[name] = groups
             tests.append(status)
         elif prior is None:
-            tests.append(_group_count(decl, selected, pool, scalars, graph, context, assignments))
+            bounds = scalars
+            if name in entry_groups and use and use.effective_x is not None:
+                # Targets lock when the trigger goes on the stack, after the cast's X modifiers.
+                bounds = {('action', key): use.effective_x for key in ('chosen_x', 'effective_x')}
+            tests.append(_group_count(decl, selected, pool, bounds, graph, context, assignments))
         role = 'recipient' if isinstance(printed, (ev.DamageResult, ev.AttachmentResult)) else 'subject'
         reference = getattr(printed, role, None)
         if edge.template and isinstance(reference, p.Ref) and reference.origin == name:
@@ -1864,7 +1903,7 @@ def evaluate_participants(
                 'player'
                 if edge.output.subject == 'player'
                 else 'spell'
-                if isinstance(printed, (ev.SpellResult, ev.CounterSpell))
+                if isinstance(printed, (ev.SpellResult, ev.CounterSpell, ev.CounterUnlessPaid))
                 or (isinstance(printed, ev.ObjectResult) and all(o.kind == 'spell' for o in decl.options))
                 else 'ability'
                 if isinstance(printed, ev.CounterAbility)
@@ -1905,12 +1944,9 @@ def evaluate_participants(
                 tests.append(
                     evaluate_joint(decl.joint_condition, effective(left[0], snapshot), effective(selected[0], snapshot))
                 )
-        if CANONICAL and isinstance(action, ac.TriggeredAbility):
-            from pipeline.transforms.strategy.ability_selection import target_uses_effective_x
-
-            # Even an empty set of partitions cannot establish a missing group bound.
-            if target_uses_effective_x(decl):
-                tests.append(None)
+        if name in entry_groups:
+            # Even an empty set of partitions needs the cast that supplied its bound.
+            tests.append(entry_valid)
         results[name] = _all(tests)
         if results[name] is not True:
             reasons.append(f'Participant {name} is {"incompatible" if results[name] is False else "unresolved"}')
@@ -2270,9 +2306,60 @@ def population_value(
     return PopulationValue(edge, population, members, amount)
 
 
+def controller_declined(edge: Ability, pending: Observation) -> bool | None:
+    """Check the controller's answer on the exact subject, including completed receipts."""
+    from pipeline.transforms.strategy.replacement_rules import _same_seat
+
+    result, evidence, facts = edge.printed_result, pending.participants, pending.facts
+    if not isinstance(result, ev.CounterUnlessPaid):
+        return True
+    if not evidence or not (decision := evidence.stack_payment):
+        return None
+    if not isinstance(result.subject, p.Ref) or not isinstance(result.subject.origin, str):
+        return False
+    slot = result.subject.origin
+    selected = evidence.assignments.get(slot, ())
+    if evidence.edge is not edge or len(selected) != 1:
+        return False
+    member = selected[0]
+    identity = _identity(facts.get('object'))
+    if not identity:
+        return None
+    payer = _identity(decision.payer)
+    checks = [
+        member.kind == 'spell',
+        compare_values('eq', _identity(decision.action), _identity(facts.get('stack_identity'))),
+        compare_values('eq', _identity(decision.target), identity),
+        compare_values('eq', _identity(member.identity), identity),
+        compare_values('eq', _identity(decision.payment), result.unless_controller_pays),
+        compare_values('eq', decision.paid, False, strict=True),
+    ]
+    if 'paid' in facts:
+        checks.append(compare_values('eq', facts['paid'], False, strict=True))
+    if 'payer' in facts:
+        checks.append(_same_seat(payer, facts['payer']))
+    # Owner and controller need not agree. Check only evidence about this
+    # spell's controller, never the owner of the destination graveyard.
+    snapshots: list[Mapping] = [facts, pending.objects.get(identity, {}), (pending.resolution or {}).get(identity, {})]
+    pool = evidence.pools.get(slot)
+    same = tuple(m for m in pool.members if m.identity == identity) if pool else ()
+    for m in (member, *same):
+        checks.append(_same_seat(payer, _identity(m.controller)))
+        snapshots.extend((m.facts, m.resolution or {}))
+    for snapshot in snapshots:
+        for key in ('object_controller', 'controller'):
+            if key in snapshot:
+                checks.append(_same_seat(payer, _identity(snapshot[key])))
+        if 'counterable' in snapshot:
+            checks.append(compare_values('eq', snapshot['counterable'], True, strict=True))
+    return _all(checks)
+
+
 def bind_stack_subject(graph: CompiledGraph, edge: Ability, pending: Observation, facts: dict) -> bool | None:
     """Preserve the selected stack occurrence, including whether it is a physical card."""
     evidence, result = pending.participants, edge.printed_result
+    if not evidence and isinstance(result, ev.CounterUnlessPaid):
+        return None
     if not evidence or not isinstance(result, (ev.CounterResult, ev.ObjectResult)):
         return True
     ref = result.subject
@@ -2314,5 +2401,7 @@ def bind_stack_subject(graph: CompiledGraph, edge: Ability, pending: Observation
                 if facts.get(name) is not None and (type(facts[name]) is not type(value) or facts[name] != value):
                     return False
                 facts[name] = value
+            if isinstance(result, ev.CounterUnlessPaid):
+                return controller_declined(edge, pending)
             return True
     return False

@@ -1,4 +1,4 @@
-"""Bind a paid copy to its entrant, source recheck and one delayed token departure."""
+"""Bind entrant copies and verify scheduled departures of individual copied tokens."""
 
 from __future__ import annotations
 
@@ -23,7 +23,15 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
 
 
-class EntrantCopy(Endpoint):
+class TemplateCopy(Endpoint):
+    """A referenced template supplies the face at resolution, without a fixed token definition."""
+
+
+class TargetCopy(TemplateCopy):
+    """The named selection supplies the template. Only the creation supplies the token."""
+
+
+class EntrantCopy(TemplateCopy):
     """The trigger supplies the original. Its copiable values can change before resolution."""
 
 
@@ -82,26 +90,35 @@ def lower_entrant(a: ac.Ability, value: ev.TokenResult, extra: dict, text: str) 
     )
 
 
-def exile_schedule(a: ac.TriggeredAbility, text: str) -> str | None:
+def departure_schedule(a: ac.TriggeredAbility, text: str) -> str | None:
+    """Verify the full departure citation and the typed step before resolving its creator."""
+    from pipeline.transforms.strategy.graph_builder import CANONICAL
+
     timing = 'at the beginning of the next end step'
+    if not a.created_by or not a.source_clause or len(a.effects) != 1 or not isinstance(a.effects[0], ev.ObjectResult):
+        return None
+    effect = a.effects[0]
+    if effect.event == 'card-exiled':
+        verb = 'Exile'
+        cited = cites_only(a.conditions, text, 'If you do', timing)
+    elif CANONICAL and effect.event == 'permanent-sacrificed' and effect.line in (None, a.line):
+        verb = 'Sacrifice'
+        cited = not a.conditions
+    else:
+        return None
     if (
-        a.created_by
-        and a.source_clause is not None
-        and a.source_clause == f'Exile it {timing}.'
-        and (cites_only(a.conditions, a.source_clause, timing) or cites_only(a.conditions, text, 'If you do', timing))
+        a.source_clause == f'{verb} it {timing}.'
+        and (cited or cites_only(a.conditions, a.source_clause, timing))
         and a.triggers == [ac.Step(step='end-step', player='either')]
-        and len(a.effects) == 1
-        and isinstance(a.effects[0], ev.ObjectResult)
-        and a.effects[0].event == 'card-exiled'
         and not (
-            a.effects[0].optional
-            or a.effects[0].guards
-            or a.effects[0].requires
-            or a.effects[0].conditions
-            or a.effects[0].check
-            or a.effects[0].mode
-            or a.effects[0].payment
-            or a.effects[0].after
+            effect.optional
+            or effect.guards
+            or effect.requires
+            or effect.conditions
+            or effect.check
+            or effect.mode
+            or effect.payment
+            or effect.after
         )
         and not (a.targets or a.payments or a.requires or a.choices)
     ):
@@ -109,16 +126,18 @@ def exile_schedule(a: ac.TriggeredAbility, text: str) -> str | None:
     return None
 
 
-def exile_creator(a: ac.TriggeredAbility, edges: list[Ability], text: str) -> str | None:
+def departure_creator(a: ac.TriggeredAbility, edges: list[Ability], text: str) -> str | None:
     """The subject and creating action must identify the same earlier branch."""
-    if not a.created_by or not exile_schedule(a, text):
+    if not a.created_by or not departure_schedule(a, text):
         return None
     result = a.effects[0]
     assert isinstance(result, ev.ObjectResult)
+    template = EntrantCopy if result.event == 'card-exiled' else TargetCopy
     makers = [
         e.branch
         for e in edges
-        if isinstance(e.output, EntrantCopy)
+        if isinstance(e.output, template)
+        and e.output.event == 'token-created'
         and e.declaration
         and e.declaration.id == a.created_by.origin
         and e.line == a.line
@@ -127,17 +146,20 @@ def exile_creator(a: ac.TriggeredAbility, edges: list[Ability], text: str) -> st
         and _subject(result.subject, e.printed_result.result_id)
     ]
     if len(makers) != 1:
-        raise ValueError('Exile needs one paid creation of this token')
+        raise ValueError('A scheduled departure needs the creation of this token by the named action')
     return makers[0]
 
 
-def bind_exile(edge: Ability, maker: Ability) -> Ability:
-    if not isinstance(maker.output, EntrantCopy):
+def bind_departure(edge: Ability, maker: Ability) -> Ability:
+    """The creator can sacrifice only a token they still control, while exile follows it across control changes."""
+    if not isinstance(maker.output, TemplateCopy):
         return edge
     if edge.from_results != (maker.branch,):
         raise ValueError('The scheduled token must be the one created by this action')
-    # CR 603.7c follows that permanent even when its controller changes.
     assert edge.output
+    if isinstance(maker.output, TargetCopy):
+        return replace(edge, created_by=maker.key, output=TargetCopy.model_validate(edge.output.model_dump()))
+    # CR 603.7c follows that permanent even when its controller changes.
     return replace(edge, created_by=maker.key, output=edge.output.model_copy(update={'actor': 'either'}))
 
 
@@ -173,12 +195,18 @@ class Resolution:
 
 
 @dataclass(kw_only=True)
-class CopyObservation(Observation):
+class CopyDeparture(Observation):
+    """Identify the surviving permanent and count end-step beginnings since its creation."""
+
+    survivor: Member | None = None
+    beginning: int | None = None
+
+
+@dataclass(kw_only=True)
+class CopyObservation(CopyDeparture):
     """Retain the originating proposal when the graph checks downstream results."""
 
     use: Resolution
-    survivor: Member | None = None
-    beginning: int | None = None
 
 
 def _due(survivor: Member, token: str | None, beginning: int | None) -> bool | None:

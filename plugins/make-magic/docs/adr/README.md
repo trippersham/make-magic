@@ -39,6 +39,8 @@ which points back here.
 | [0031](0031-named-results.md) | Named result dependencies and the complete author schema | Implemented | Pending | instruction_schema.py, result_references.py, earthbend.py, conditional_edges.py |
 | [0032](0032-structured-ability-evidence.md) | Structured ability evidence and fresh-author verification | Development baseline | Pending | ability_contract.py, ability_compiler.py, card_extraction.py, graph_observation.py, benchmark_contract.py |
 | [0033](0033-card-filters-and-bound-predicates.md) | Scryfall filters, Participant binding and CEL predicates | Accepted | Pending | query.py, fragments.py, ability_participants.py, participant_assignments.py, typed_guards.py, cel_program.py, cel_predicates.py |
+| [0034](0034-mechanical-possibility.md) | Mechanical possibility and the boundary of game-state reconstruction | Accepted | Pending | graph_observation.py, conditional_edges.py, participant_assignments.py, whole_card_judgment.py |
+| [0035](0035-canonical-cel-bindings.md) | Canonical evidence and bounded CEL over collections | Accepted direction, implementation pending | Pending | typed_guards.py, cel_program.py, ability_participants.py, card_extraction.py |
 
 *0005–0006 (tribe catalog, config universal-or-gone) were authored in the same change that
 implemented them, from observed post-change behavior.*

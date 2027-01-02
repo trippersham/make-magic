@@ -1163,7 +1163,18 @@ def lower_copy(value, scope, extra):
     guards = [*fields.pop('guards', ()), *(g.as_guard() for g in value.guards)]
     guards.extend(extra.pop('_copy_source_guards', ()))
     if isinstance(value, ev.SpellCopy):
-        if not _self(value.original):
+        if paid := extra.pop('_paid_cast', None):
+            if (
+                not isinstance(value.original, p.Ref)
+                or value.original.origin != 'trigger'
+                or value.original.via
+                or original.event != 'spell-cast'
+                or fields['actor'] != 'you'
+                or fields['fragment'] not in ('', paid.fragment)
+            ):
+                raise ValueError('The original must be the spell cast with this mana')
+            fields['fragment'] = paid.fragment
+        elif not _self(value.original):
             # The original supplies characteristics. Its controller is independent
             # of the player who puts the new spell on the stack (CR 707.10).
             if (

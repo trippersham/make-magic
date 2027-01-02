@@ -416,11 +416,15 @@ def _direct_reference(value: object, name: str) -> bool:
 
 
 def copy_receipts(
-    values: list[tuple[int, ev.Effect]], copies: list[tuple[int, ev.TokenResult]], text: str
+    values: list[tuple[int, ev.Effect]],
+    copies: list[tuple[int, ev.TokenResult]],
+    text: str,
+    *,
+    original: str = 'self',
 ) -> dict[int, int]:
     """Match one later copy relationship to its exact token in this route.
 
-    A reference to the holder identifies the original. A token descriptor
+    A direct reference identifies the holder or the selected original. A token descriptor
     alone cannot establish a copy source. Leave unrelated claims to normal
     validation, including unsupported copies of other objects.
     """
@@ -438,14 +442,14 @@ def copy_receipts(
         ordinal, relation = links[0]
         if (
             ordinal > i
-            and _direct_reference(relation.original, 'self')
+            and _direct_reference(relation.original, original)
             and relation.line in (None, token.line)
             and not relation.result_id
             and not relation.mode
             and not relation.check
             and not relation.payment
-            # copied_event always requires the creation it annotates. A redundant
-            # success citation must point at that very action, never its alternative.
+            # A redundant success citation must identify the same creation
+            # as the named child, never an alternative action.
             and (
                 not relation.after
                 or (CANONICAL and len(relation.after) == 1 and relation.after[0].origin == token.result_id)
@@ -1286,6 +1290,7 @@ class ReplacementOutcome:
             or seen.cause != edge.source_id
             or self.proposed.cause != edge.source_id
             or seen.facts.get('object') != self.proposed.facts.get('object')
+            or not _preserves_offer(self.proposed, seen, edge)
         ):
             return None
         return compare_values('eq', _identity(seen.facts.get('object')), stack_identity)
@@ -1310,7 +1315,7 @@ def _counter_domain(producer: Ability) -> str | None:
         return 'either'
     if isinstance(result, ev.CounterAbility):
         return 'ability'
-    if isinstance(result, ev.CounterSpell):
+    if isinstance(result, (ev.CounterSpell, ev.CounterUnlessPaid)):
         return 'spell'
     return None
 
@@ -1735,6 +1740,7 @@ def bind_pending(
     payment: PaymentRoles | None = None,
     payments: Sequence[Observation] = (),
     upkeep: Upkeep | None = None,
+    cast: Assessment | None = None,
 ) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
     from pipeline.transforms.strategy import aftermath_rules
@@ -2293,6 +2299,18 @@ def bind_pending(
         pending, cause=producer.source_id, action=producer.source_id, producer_key=producer.key, facts=facts
     )
     amount = port.amount if port.amount is not None else producer.quantity
+    if CANONICAL and isinstance(result, ev.PlacementResult) and result.event == port.event == 'counter-removed':
+        # A threshold permits the instruction but cannot supply its removal quantity.
+        if isinstance(result.quantity, int):
+            amount = result.quantity
+        elif any(facts.get(key) is not None for key in ('amount', 'quantity')):
+            checks.append(None)
+    if producer.requires_spent_mana:
+        from pipeline.transforms.strategy.casting_payments import paid_trigger
+
+        checks.append(paid_trigger(graph, producer, pending, cast))
+        if isinstance(result, ev.CountedResult) and isinstance(result.quantity, int):
+            amount = result.quantity
     if isinstance(result, ev.SpellCopy):
         amount = 1
     if CANONICAL and producer.payment_component and producer.cost and producer.cost.additional:
@@ -2414,8 +2432,13 @@ def bind_pending(
             facts['quantity'] = amount
     from pipeline.transforms.strategy import ninjutsu
     from pipeline.transforms.strategy.action_values import bind_selection
+    from pipeline.transforms.strategy.entrant_copy import TargetCopy
+    from pipeline.transforms.strategy.target_copy import bound_target_copy
 
-    if CANONICAL and occurrence.participants is not None and not producer.trigger_amount:
+    if isinstance(port, TargetCopy):
+        # The chosen participant is the template, never the new Event object.
+        checks.append(bound_target_copy(graph, producer, occurrence))
+    elif CANONICAL and occurrence.participants is not None and not producer.trigger_amount:
         from pipeline.transforms.strategy.participant_assignments import fixed_group_port, selected_target
 
         checks.append(selected_target(graph, producer, occurrence))
@@ -3136,6 +3159,19 @@ def _applied_move(graph: CompiledGraph, outcome: ReplacementOutcome) -> str | No
     return None
 
 
+def _preserves_offer(proposed: Observation, seen: Observation, producer: Ability) -> bool:
+    if not isinstance(producer.printed_result, ev.CounterUnlessPaid):
+        return True
+    from pipeline.transforms.strategy.participant_assignments import controller_declined
+
+    return (
+        proposed.participants is seen.participants
+        and proposed.facts.get('stack_identity') == seen.facts.get('stack_identity')
+        and controller_declined(producer, proposed) is True
+        and controller_declined(producer, seen) is True
+    )
+
+
 def _same_stack_occurrence(proposed: Observation, seen: Observation, producer: Ability) -> bool:
     """A zone change preserves the stack member's identity, kind and copy evidence."""
     from pipeline.transforms.strategy.adventure_rules import AdventureExit
@@ -3184,6 +3220,7 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         or seen.cause != source.source_id
         or seen.facts.get('object') != outcome.proposed.facts.get('object')
         or seen.event != (substitute or outcome.proposed.event)
+        or not _preserves_offer(outcome.proposed, seen, source)
         or (port.origin == 'stack' and not _same_stack_occurrence(outcome.proposed, seen, source))
     ):
         return False

@@ -347,6 +347,13 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
             edge = replace(edge, trigger=edge.trigger.model_copy(update={'guards': kept}))
     # Validate declared windows by source, role and available operands. Whether the
     # chosen predicate captures the printed meaning is an extraction review question.
+    result_rules = edge.printed_result.restrictions if edge.printed_result else ()
+    if CANONICAL and isinstance(action, ac.SpellAbility):
+        # A window on one result governs that result alone. Use the same
+        # typed predicate checks and turn evidence as the enclosing action.
+        local = tuple(r for r in result_rules if r.kind in ('own-turn', 'opponent-turn'))
+        declared += local
+        result_rules = tuple(r for r in result_rules if r not in local)
     windows = tuple(
         r
         for r in declared
@@ -471,12 +478,12 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
         duration = printed_duration(action, result, lines, source_name=edge.card)
         # The signed result and its complete printed clause suffice to derive
         # this duration. Never trust free text or replace an authored guard.
-        if isinstance(result, ev.StatChangeResult) and not result.restrictions:
+        if isinstance(result, ev.StatChangeResult) and not result_rules:
             rules += duration
-        elif result.restrictions != duration:
+        elif result_rules != duration:
             raise ValueError('Restriction does not match this result')
         else:
-            rules += result.restrictions
+            rules += result_rules
     return replace(edge, restrictions=rules) if rules else edge
 
 

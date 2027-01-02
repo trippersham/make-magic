@@ -34,11 +34,12 @@ def graph():
     return deck((source, packet(first, second, unsupported=[gap])), (legendary, packet()), (ordinary, packet()))
 
 
-def production(graph, total, line=2, symbol='G'):
-    (producer,) = graph.select(Selector(0, 'mana-produced', line=line))
-    (tap,) = graph.select(Selector(0, 'became-tapped', line=line))
-    actor = {'source': '0', 'object': '0', 'actor': 'you', 'activation_id': 'tap', 'token': False}
-    face = {'0': graph.cards[0]}
+def production(graph, total, line=2, symbol='G', *, position=0):
+    (producer,) = graph.select(Selector(position, 'mana-produced', line=line))
+    (tap,) = graph.select(Selector(position, 'became-tapped', line=line))
+    holder = str(position)
+    actor = {'source': holder, 'object': holder, 'actor': 'you', 'activation_id': 'tap', 'token': False}
+    face = {holder: graph.cards[position]}
     cost = dict(actor, origin='battlefield', object_controller='you', tapped=False, entered_this_turn=False)
     payment = Observation('became-tapped', cost, face, producer_key=tap.key)
     unit = Observation('mana-produced', dict(actor, mana_symbol=symbol), face, cast_payment=total)

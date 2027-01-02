@@ -273,7 +273,15 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
             'BlockingProhibition': direct,
             'ParticipantChange': direct,
             **dict.fromkeys(
-                ('ActivationResult', 'SpellResult', 'CounterAbility', 'CounterSpell', 'CounterEither', 'DiscardResult'),
+                (
+                    'ActivationResult',
+                    'SpellResult',
+                    'CounterAbility',
+                    'CounterSpell',
+                    'CounterUnlessPaid',
+                    'CounterEither',
+                    'DiscardResult',
+                ),
                 direct,
             ),
             **dict.fromkeys(

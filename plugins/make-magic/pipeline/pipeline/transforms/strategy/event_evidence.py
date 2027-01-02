@@ -54,6 +54,10 @@ def after_parent(
     return None
 
 
+class PaidCast(Endpoint):
+    """A cast filter that also requires a verified allocation from the creating activation."""
+
+
 class SourceAbilityId(NamedTuple):
     """A citation in one deck snapshot. Face lines are numbered across the entire card."""
 
@@ -284,6 +288,18 @@ class Ability:
         return bool(price and (price.sacrifice_self or price.exile_self_from_graveyard or price.exile_self_from_hand))
 
     @property
+    def requires_spent_mana(self) -> bool:
+        """A delayed cast listener needs the exact unit from its creating activation."""
+        return isinstance(self.trigger, PaidCast)
+
+    @property
+    def requires_commander_type(self) -> bool:
+        return bool(
+            self.trigger
+            and any(g.requirements.get('shares_creature_type_with') == 'commander' for g in self.trigger.guards)
+        )
+
+    @property
     def binds_mana_source(self) -> bool:
         return bool(self.trigger and self.trigger.tapped_for_mana and self.binds_input)
 
@@ -454,6 +470,12 @@ class Observation:
 
     def check(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
         """Return True only when all predicates hold on the same subject."""
+        matched = self._check_predicates(port, holder=holder, producer=producer)
+        # Even complete Event facts cannot identify the activation that paid.
+        return conjunction((matched, None)) if isinstance(port, PaidCast) else matched
+
+    def _check_predicates(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
+        """Evaluate the participant filters independently of a cast's allocation."""
         if self.event == 'creature-attacks' and not producer and port.event == 'became-tapped':
             # CR 508.1f. Only the declaration can cause this tap. Project
             # the transition on the attacker, keeping the same occurrence.

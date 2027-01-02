@@ -207,10 +207,10 @@ class Endpoint(_Record):
         if self.granted_keyword == 'fabricate' and self.grant_amount is None:
             raise ValueError('A Fabricate grant needs its printed amount')
         if self.subject == 'created':
-            if self.token_type is None and self.event == 'token-created':
-                from pipeline.transforms.strategy.entrant_copy import EntrantCopy
+            if self.token_type is None and self.event in ('token-created', 'creature-copied'):
+                from pipeline.transforms.strategy.entrant_copy import TemplateCopy
 
-                if isinstance(self, EntrantCopy):
+                if isinstance(self, TemplateCopy):
                     return self
             if not self.token_type or self.token is False or '//' in self.token_type:
                 raise ValueError('A created token needs its own effective type line')

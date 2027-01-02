@@ -62,6 +62,9 @@ class Assessment:
     # fabricated or dataclasses.replace'd assessment cannot attest a route.
     _election: tuple[Ability, CastPaymentTotal] | None = field(init=False, default=None, repr=False, compare=False)
 
+    # Keep only immutable identities of units checked by _allocate.
+    _spent: tuple[tuple[AbilityKey, str], ...] = field(init=False, default=(), repr=False, compare=False)
+
     @property
     def permitted(self) -> bool | None:
         return conjunction((self.paid, self.route))
@@ -1066,7 +1069,70 @@ def assess(
         elected = via or cast
     if result.permitted is True and total and elected:
         object.__setattr__(result, '_election', (elected, total))
+        if CANONICAL:
+            spent_units = tuple(
+                unit.funded_by
+                for unit in units
+                if isinstance(unit, Observation) and unit.event == 'mana-produced' and unit.funded_by
+            )
+            object.__setattr__(result, '_spent', spent_units)
     return result
+
+
+def paid_trigger(
+    graph: CompiledGraph, edge: Ability, pending: Observation, allocation: Assessment | None
+) -> bool | None:
+    """Check one proposed use of a unit, separately from the legality of spending it."""
+    from pipeline.transforms.strategy.mana_rules import shares_commander_type
+
+    incoming = pending.trigger
+    if not allocation or not incoming or not edge.trigger:
+        return None
+    if allocation.permitted is not True:
+        return allocation.permitted
+    if not allocation._election:
+        return None
+    issuer, total = allocation._election
+    if incoming is not allocation.spell or incoming.cast_payment != total:
+        return False
+    (producer,) = graph.dependency_roles(edge)['created-by']
+    if not producer or not _production_available(graph, producer):
+        return None
+    if not any(a is issuer and port.event == 'spell-cast' for a, port in graph.supplies):
+        return None
+    activation = pending.facts.get('activation_id')
+    facts = incoming.facts.copy()
+    checks = [
+        compare_values('eq', facts.get('object'), total.spell),
+        compare_values('eq', facts.get('actor'), 'you'),
+        payment_evidence.cast_identity(issuer.object_id, incoming, [pending]) is not None,
+        disjunction(compare_values('eq', activation, used) for key, used in allocation._spent if key == producer.key)
+        if allocation._spent
+        else None,
+    ]
+    if 'mana_spent' in facts:
+        checks.append(compare_values('eq', facts['mana_spent'], total.mana_spent, strict=True))
+    facts['mana_spent'] = total.mana_spent
+    face = graph._cards[issuer.position]
+    submitted = incoming.objects.get(total.spell, {})
+    checks.append(compare_values('eq', submitted.get('type_line'), face.get('type_line')))
+    if edge.requires_commander_type:
+        shared = shares_commander_type(graph, face)
+        checks.append(shared)
+        if shared is True:
+            facts.setdefault('shares_creature_type_with', 'commander')
+    checks.append(replace(incoming, facts=facts)._check_predicates(edge.trigger, holder=edge.object_id))
+    if edge.output and edge.output.event == 'spell-copied':
+        # A stack identity names the paid cast. A matching printing alone cannot do that.
+        for identity in (total.cast_id, pending.facts.get('object')):
+            if isinstance(identity, str):
+                snapshot = pending.objects.get(identity, {})
+                for name in ('name', 'mana_cost', 'type_line'):
+                    if name in snapshot and name in face:
+                        checks.append(compare_values('eq', snapshot[name], face[name]))
+        checks.append(compare_values('eq', pending.facts.get('original'), total.cast_id))
+        checks.append(compare_values('ne', pending.facts.get('stack_identity'), total.cast_id))
+    return conjunction(checks)
 
 
 def paid_blitz(

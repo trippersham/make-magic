@@ -54,10 +54,10 @@ from pipeline.transforms.strategy.ability_selection import (
     single_target,
     slot_bounds,
     slot_options,
-    target_uses_effective_x,
+    target_needs_resolved_x,
 )
 from pipeline.transforms.strategy.assets import load_assets
-from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.bindings import HOLDER_STATE, Guard, HolderGuard
 from pipeline.transforms.strategy.branch_coverage import qualify_branch
 from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS
 from pipeline.transforms.strategy.card_rules import (
@@ -572,7 +572,13 @@ def _movement_guard(clause: str, guard: Guard, source: str, *, enters: bool) -> 
 
 
 def _checks(
-    value: ev.Effect, ability: ac.Ability, base: dict, scope: Scope, after: tuple[str, ...], text: str
+    value: ev.Effect,
+    ability: ac.Ability,
+    base: dict,
+    scope: Scope,
+    after: tuple[str, ...],
+    text: str,
+    shared: list[HolderGuard] | None = None,
 ) -> tuple[tuple[Guard, ...], tuple[Guard, ...]]:
     """Keep restrictions on a prior result local to the dependent edge.
 
@@ -581,6 +587,9 @@ def _checks(
     """
     checks = []
     filters = []
+    # A price or a success dependency does not share the supplier's election.
+    if shared and isinstance(value.optional, p.Operation):
+        base['_holder_guards'] = shared.copy()
     source = ability.source_clause or text
     clauses = [
         c
@@ -619,6 +628,23 @@ def _checks(
             and 'sacrifice_filter' not in base
         ):
             base['sacrifice_filter'] = guard.fragment
+        elif (
+            CANONICAL
+            and isinstance(value, ev.Outcome)
+            and not ref.via
+            and ref.role in (None, 'subject')
+            and guard.slot == 'object'
+            and guard.snapshot == 'resolution'
+            and guard.names
+            and guard.names <= HOLDER_STATE
+        ):
+            holder = scope.single(ref, {'object'})
+            if holder.fields.get('subject') != 'self' or (
+                ref.origin != 'self' and (not after or holder.receipt != after[0])
+            ):
+                raise ValueError('Expected the holder or the same successful result on it')
+            qualified = HolderGuard.model_validate({**guard.model_dump(), 'slot': 'source'})
+            base.setdefault('_holder_guards', []).append(qualified)
         elif after and ref.origin == value.after[0].origin and not ref.via and guard.fragment:
             prior = scope.single(ref, {'object'})
             entry = prior.event in BATTLEFIELD_ENTRY_EVENTS or (
@@ -759,9 +785,9 @@ def _schedule(a: ac.TriggeredAbility, text: str) -> str:
         raise ValueError('An embedded schedule needs its creating action')
     schedule, comma, _ = clause.partition(', ')
     if not comma and a.created_by:
-        from pipeline.transforms.strategy.entrant_copy import exile_schedule
+        from pipeline.transforms.strategy.entrant_copy import departure_schedule
 
-        if timing := return_schedule(a) or exile_schedule(a, printed):
+        if timing := return_schedule(a) or departure_schedule(a, printed):
             return timing
     schedule = schedule.rpartition(' — ')[2]
     steps = [t for t in a.triggers if isinstance(t, ac.Step)]
@@ -905,8 +931,8 @@ def _template(
     card: dict,
     source: str,
     extras: dict,
-    self_links: set[int],
-) -> Effect:
+    copy_links: dict[int, Endpoint],
+) -> tuple[Effect, tuple[str, ...]]:
     """Resolve a copy on its declared source and retain only a corroborated local link."""
     from pipeline.transforms.strategy.entrant_copy import lower_entrant
 
@@ -923,8 +949,12 @@ def _template(
         from pipeline.transforms.strategy.replacement_rules import ordinary_self_copy
 
         port, receipt = ordinary_self_copy(a, value, ordinal, card, source)
-        self_links.add(receipt)
-        return Effect(output=port, quantity=value.quantity, tapped=value.tapped, **extras)
+        copy_links[receipt] = Endpoint(event='creature-copied', subject='self', actor='you', fragment='')
+        return Effect(output=port, quantity=value.quantity, tapped=value.tapped, **extras), ()
+    if CANONICAL and len(templates) == 1 and templates[0].single_target:
+        from pipeline.transforms.strategy.target_copy import lower_target
+
+        return lower_target(a, value, ordinal, templates[0], source, extras, copy_links)
     if (
         value.subject.origin != 'trigger'
         or not isinstance(a, ac.TriggeredAbility)
@@ -938,7 +968,7 @@ def _template(
             expected='Keep the template reference. Do not substitute a fixed token definition.',
             observed=f'action={a.kind}, subject={value.subject.model_dump(by_alias=True)}',
         )
-    return lower_entrant(a, value, extras, source)
+    return lower_entrant(a, value, extras, source), ()
 
 
 class Routes(ABC):
@@ -1252,6 +1282,99 @@ class Routes(ABC):
                 return tuple(dict.fromkeys((*after, *links)))
         return after
 
+    def _delayed_creator(
+        self,
+        index: int,
+        a: ac.TriggeredAbility,
+        entry: ac.Trigger | ac.Step | None,
+        visible: dict[str, list[Supply]],
+        face: str,
+        base: dict[str, Any],
+    ) -> tuple[str | None, bool]:
+        """Resolve the earlier action before binding the delayed trigger's results."""
+        assert a.created_by
+        creator, linked_upkeep = None, False
+        if base.get('_mana_creator'):
+            creator = base['_mana_creator']
+        elif (
+            isinstance(entry, ac.Trigger) and entry.match.event == 'damage-prevented' and self.independent_prerequisites
+        ):
+            creator = self.creator(a, a.line)
+        elif isinstance(entry, ac.Step):
+            creator = scheduled_transfer(index, self.doc, visible, self.evidence) or self.creator(a, a.line)
+        elif isinstance(entry, ac.Trigger) and upkeep_continuation(a, entry, _printed(self.lines[a.line - 1])):
+            # A continuation is a separate delayed action. Its creator
+            # must already have a verified result on this same face.
+            linked_upkeep = a.source_clause != _printed(self.lines[a.line - 1])
+            previous = a.line if linked_upkeep else a.line - 1
+            if linked_upkeep and not self.independent_prerequisites:
+                raise ValueError('A delayed player assignment requires the direct graph')
+            if not linked_upkeep and (
+                not previous
+                or self.lines[previous - 1].rpartition(' | ')[0] != face
+                or a.line not in continuation_lines(previous, 'spell', False, {a.line}, self.lines)
+            ):
+                raise ValueError('The schedule must continue the creating spell')
+            try:
+                creator = self.creator(a, previous)
+            except RuleViolation:
+                raise
+            except ValueError as error:
+                raise RuleViolation(
+                    _reason(error),
+                    code='delayed-creator',
+                    suffix='/created_by/from',
+                    expected=f'Name the earlier spell with one admitted result on line {previous}.',
+                    observed=f'created_by.from={a.created_by.origin!r}, delayed draw line={a.line}',
+                ) from error
+            base.update(kind='delayed', source_clause=None)
+        return creator, linked_upkeep
+
+    def _selection_bounds(
+        self,
+        slot: p.Declaration,
+        a: ac.Ability,
+        scope: Scope,
+        modes: dict[str, ac.Mode],
+        entry_targets: frozenset[str],
+        index: int,
+        target_index: int,
+    ) -> tuple[int | None, int | None]:
+        """Check a participant's count suppliers before publishing the selection."""
+        minimum, maximum = slot_bounds(slot)
+        if (minimum is not None and maximum is not None and minimum > maximum) or (
+            slot.mode and slot.mode not in modes
+        ):
+            raise ValueError('Invalid selection count or mode')
+        if (
+            CANONICAL
+            and slot.id not in entry_targets
+            and target_needs_resolved_x(slot, triggered=isinstance(a, ac.TriggeredAbility))
+        ):
+            if not isinstance(a, ac.TriggeredAbility):
+                raise ValueError('A target count locks chosen_x before resolution')
+            field = (
+                'maximum' if isinstance(slot, p.NamedSlot) and isinstance(slot.count, p.ManaValueBudget) else 'amount'
+            )
+            self.gap(
+                modes[slot.mode].line if slot.mode else a.line,
+                'The trigger has no bound X for its target group',
+                pointer=f'/abilities/{index}/participants/{target_index}/count/{field}',
+                code='trigger-target-x-unsupported',
+            )
+        for bound in count_references(slot):
+            if bound.origin == 'result':
+                prior = scope.names.get(bound.property)
+                if not prior or any(s.selection or not s.event or (s.mode and s.mode != slot.mode) for s in prior):
+                    raise ValueError('Unavailable participant count supplier')
+            if bound.origin == 'payment':
+                payments = {payment.id for payment in a.payments}
+                if isinstance(a, ac.SpellAbility) and a.additional:
+                    payments.add(a.additional.id)
+                if bound.property not in payments and not (bound.property == 'action' and a.kind == 'spell'):
+                    raise ValueError('Unavailable participant payment count supplier')
+        return minimum, maximum
+
     def route(
         self,
         index: int,
@@ -1339,40 +1462,7 @@ class Routes(ABC):
                 base['_aura_departure'] = True
                 base['source_clause'] = None
         elif isinstance(a, ac.TriggeredAbility) and a.created_by:
-            if (
-                isinstance(entry, ac.Trigger)
-                and entry.match.event == 'damage-prevented'
-                and self.independent_prerequisites
-            ):
-                creator = self.creator(a, a.line)
-            elif isinstance(entry, ac.Step):
-                creator = scheduled_transfer(index, self.doc, visible, self.evidence) or self.creator(a, a.line)
-            elif isinstance(entry, ac.Trigger) and upkeep_continuation(a, entry, _printed(self.lines[a.line - 1])):
-                # A continuation is a separate delayed action. Its creator
-                # must already have a verified result on this same face.
-                linked_upkeep = a.source_clause != _printed(self.lines[a.line - 1])
-                previous = a.line if linked_upkeep else a.line - 1
-                if linked_upkeep and not self.independent_prerequisites:
-                    raise ValueError('A delayed player assignment requires the direct graph')
-                if not linked_upkeep and (
-                    not previous
-                    or self.lines[previous - 1].rpartition(' | ')[0] != face
-                    or a.line not in continuation_lines(previous, 'spell', False, {a.line}, self.lines)
-                ):
-                    raise ValueError('The schedule must continue the creating spell')
-                try:
-                    creator = self.creator(a, previous)
-                except RuleViolation:
-                    raise
-                except ValueError as error:
-                    raise RuleViolation(
-                        _reason(error),
-                        code='delayed-creator',
-                        suffix='/created_by/from',
-                        expected=f'Name the earlier spell with one admitted result on line {previous}.',
-                        observed=f'created_by.from={a.created_by.origin!r}, delayed draw line={a.line}',
-                    ) from error
-                base.update(kind='delayed', source_clause=None)
+            creator, linked_upkeep = self._delayed_creator(index, a, entry, visible, face, base)
         try:
             trigger_from = (
                 () if creator else resolve_trigger(entry, index, self.doc, visible, self.evidence, port=base['trigger'])
@@ -1383,6 +1473,7 @@ class Routes(ABC):
         # export an identity to dependent uses or discard unrelated results.
         predicate_only = isinstance(entry, ac.Trigger) and entry.role in ('copy', 'original')
         scope = route_scope(visible, a.kind, None if predicate_only else base['trigger'])
+        entry_targets: frozenset[str] = frozenset()
         # Project the owner only for the shuffle. Keep the original scope
         # so this result cannot authorize an unrelated player reference.
         if (
@@ -1391,7 +1482,11 @@ class Routes(ABC):
             and entry.role in (None, 'subject')
             and not (self.token_definition or creator or a.created_by or entry.same_as)
         ):
+            from pipeline.transforms.strategy.action_values import cast_entry
+
             base['trigger'], values = _graveyard_owner(base['trigger'], values)
+            if CANONICAL and not holder and cast_entry(base['trigger'], self.card):
+                entry_targets = frozenset(s.id for s in a.targets if is_targeting(s))
         if holder:
             scope.put(holder[1], scope.names['self'])
         scope.initial_enchant = initial_enchant(a, tuple(self.lines))
@@ -1440,38 +1535,7 @@ class Routes(ABC):
             if a.targets and all(slot.mode for slot in a.targets):
                 base['single_target'] = None
             for target_index, slot in enumerate(a.targets):
-                minimum, maximum = slot_bounds(slot)
-                if (minimum is not None and maximum is not None and minimum > maximum) or (
-                    slot.mode and slot.mode not in modes
-                ):
-                    raise ValueError('Invalid selection count or mode')
-                if CANONICAL and target_uses_effective_x(slot):
-                    if not isinstance(a, ac.TriggeredAbility):
-                        raise ValueError('A target count locks chosen_x before resolution')
-                    field = (
-                        'maximum'
-                        if isinstance(slot, p.NamedSlot) and isinstance(slot.count, p.ManaValueBudget)
-                        else 'amount'
-                    )
-                    self.gap(
-                        modes[slot.mode].line if slot.mode else a.line,
-                        'The trigger has no bound X for its target group',
-                        pointer=f'/abilities/{index}/participants/{target_index}/count/{field}',
-                        code='trigger-target-x-unsupported',
-                    )
-                for bound in count_references(slot):
-                    if bound.origin == 'result':
-                        prior = scope.names.get(bound.property)
-                        if not prior or any(
-                            s.selection or not s.event or (s.mode and s.mode != slot.mode) for s in prior
-                        ):
-                            raise ValueError('Unavailable participant count supplier')
-                    if bound.origin == 'payment':
-                        payments = {payment.id for payment in a.payments}
-                        if isinstance(a, ac.SpellAbility) and a.additional:
-                            payments.add(a.additional.id)
-                        if bound.property not in payments and not (bound.property == 'action' and a.kind == 'spell'):
-                            raise ValueError('Unavailable participant payment count supplier')
+                minimum, maximum = self._selection_bounds(slot, a, scope, modes, entry_targets, index, target_index)
                 if maximum == 0:
                     scope.put(slot.id, [])
                     empty_names.add(slot.id)
@@ -1529,8 +1593,9 @@ class Routes(ABC):
         from pipeline.transforms.strategy import immediate_exile
 
         offers: dict[str, tuple[ev.Effect, str]] = {}
+        offer_guards: dict[str, list[HolderGuard]] = {}
         folded: int | None = None
-        self_links: set[int] = set()
+        copy_links: dict[int, Endpoint] = {}
         for ordinal, value, assignment in _assignments(scope, values):
             if ordinal == folded:
                 continue
@@ -1609,7 +1674,10 @@ class Routes(ABC):
                     # controller requires the creator's assignment at resolution.
                     value = value.model_copy(update={'subject': p.Player(kind='player', player='either', guards=[])})
                 player_link = assignment.player_link(value, moved)
-                checks, after_filters = _checks(value, a, extras, assignment, after, self.lines[n - 1])
+                checks, after_filters = _checks(
+                    value, a, extras, assignment, after, self.lines[n - 1], offer_guards.get(choice or '')
+                )
+                holder_guards = extras.get('_holder_guards', [])
                 if checks and not base['trigger']:
                     raise ValueError('No trigger for local restriction')
                 if isinstance(entry, ac.Step) and isinstance(value, ev.ManaResult) and value.symbol:
@@ -1627,12 +1695,17 @@ class Routes(ABC):
                     and not value.definition
                     and isinstance(value.subject, p.Ref)
                 ):
-                    effect = _template(a, value, assignment, ordinal, self.card, source, extras, self_links)
+                    effect, links = _template(a, value, assignment, ordinal, self.card, source, extras, copy_links)
+                elif ordinal in copy_links and isinstance(value, ev.CreatureCopy):
+                    port = copy_links[ordinal]
                     links = ()
-                elif ordinal in self_links and isinstance(value, ev.CreatureCopy) and after:
-                    # The exact success dependency passed the ordinary receipt and scope checks above.
-                    port = Endpoint(event='creature-copied', subject='self', actor='you', fragment='')
-                    effect, links = Effect(output=port, **extras), ()
+                    if port.subject == 'created':
+                        # The named child already requires its creator's success.
+                        child = assignment.single(value.copy_result, {'object'})
+                        if child.event != 'token-created' or not child.receipt:
+                            raise ValueError('A copy needs its admitted token creation')
+                        links = (child.receipt,)
+                    effect = Effect(output=port, **extras)
                 elif self.independent_prerequisites and isinstance(value, ev.GrantResult) and value.inherit:
                     from pipeline.transforms.strategy.ability_inheritance import admit_grant
 
@@ -1667,6 +1740,8 @@ class Routes(ABC):
                         selector_object = entry_original(a, projected.original)
                         assignment.single(projected.original, {'object'})
                         projected = projected.model_copy(update={'original': selector_object})
+                    if base.get('_mana_creator') and isinstance(projected, ev.SpellCopy):
+                        extras['_paid_cast'] = base['trigger']
                     exile_route = (index, ordinal) in self.movements
                     if failure := self.movements.get((index, ordinal)):
                         raise failure
@@ -1682,6 +1757,7 @@ class Routes(ABC):
                         kind=a.kind,
                         player_link=player_link,
                         exile_route=exile_route,
+                        entry_targets=entry_targets,
                     )
                     effect = sacrifice_control(a, effect, value.result_id, departure=bool(base.get('_aura_departure')))
                 output = effect.output
@@ -1713,6 +1789,7 @@ class Routes(ABC):
                 roots[key] = selectors
                 if value.optional is True and value.result_id:
                     offers[value.result_id] = value, key
+                    offer_guards[key] = holder_guards
                 if value.result_id and output and isinstance(value, (ev.CreatureCopy, ev.SpellCopy)):
                     from pipeline.transforms.strategy.provision_copies import copy_supplies
 
@@ -2036,6 +2113,7 @@ class Routes(ABC):
             groups: dict[str | None, list[tuple[int, ev.Effect]]] = {}
             cast = a.additional if isinstance(a, ac.SpellAbility) else None
             used = {e.payment for e in a.effects}
+            used.update(e.unless_controller_pays for e in a.effects if isinstance(e, ev.CounterUnlessPaid))
             # A result can itself be the offered price (CR 118.12). Keep
             # both commands on the same route and verify the reference there.
             offers = {e.result_id for e in a.effects if e.optional is True and e.result_id}

@@ -905,6 +905,9 @@ def _qualifies(
         result = conjunction(
             (
                 base,
+                # Check known exclusions on both sides before deferring
+                # eligibility to the allocation of a specific mana unit.
+                None if path.source.requires_spent_mana else True,
                 None if path.targeting and path.target.unqualified_target else True,
                 actor_match,
                 selected,
@@ -996,6 +999,12 @@ def _counter_kind(branch: Branch | Ability, card: dict, evidence: str) -> str | 
             return branch.cost.put_counter
         if branch.output.event == 'counter-removed':
             return branch.cost.remove_counter
+    if CANONICAL and isinstance(branch, Ability) and branch.output and branch.output.event == 'counter-removed':
+        from pipeline.transforms.strategy.ability_events import PlacementResult
+
+        removal = branch.printed_result
+        if isinstance(removal, PlacementResult) and removal.event == branch.output.event:
+            return removal.counter_kind
     declared = declared_counter_kind(branch) if isinstance(branch, Ability) else None
     if isinstance(branch, Ability) and branch.declaration and branch.output and branch.output.subject == 'player':
         return declared
@@ -1545,6 +1554,8 @@ class CompiledGraph:
             if supplier is not None and not any(edge is supplier for edge, _ in self._ordinary):
                 supplier = None
             roles[role] = (supplier,)
+        if result.requires_spent_mana and result.output:
+            roles['created-by'] = (next((e for e in self.abilities if e.key == result.created_by), None),)
         if result.next_upkeep_from:
             roles['created-by'] = (self._results.get(_result_key(result, result.next_upkeep_from)),)
         if result.trigger_from:
@@ -1703,6 +1714,20 @@ class CompiledGraph:
         """
         if edge.key in self._withheld:
             return False
+        if CANONICAL and edge.optional_choice and edge.printed_result and edge.printed_result.optional is not True:
+            # A partial graph can retain the consequence while losing its offer.
+            if not edge.choice_from:
+                return False
+            supplier = self._results.get(_result_key(edge, edge.choice_from))
+            if (
+                not supplier
+                or supplier.key in self._withheld
+                or supplier.action_id != edge.action_id
+                or supplier.optional_choice != edge.optional_choice
+                or not supplier.printed_result
+                or supplier.printed_result.optional is not True
+            ):
+                return False
         proof = self.copies.get(edge.object_id) if self.copies else None
         if edge.copy_origin and (not proof or proof.supplier.key != edge.copy_origin):
             return False
@@ -1776,6 +1801,7 @@ class CompiledGraph:
         payment: PaymentRoles | None,
         payments: Sequence[Observation] = (),
         upkeep: Upkeep | None = None,
+        cast: Assessment | None = None,
     ) -> tuple[bool | None, Observation]:
         """Only a joint price can supply the payer and owners of sibling components."""
         if not any(producer is a for a in self.abilities):
@@ -1883,7 +1909,7 @@ class CompiledGraph:
             if eligible is not True:
                 return eligible, pending
         valid, occurrence = replacement_rules.bind_pending(
-            self, producer, pending, payment=payment, payments=payments, upkeep=upkeep
+            self, producer, pending, payment=payment, payments=payments, upkeep=upkeep, cast=cast
         )
         if producer.keyword_rule == 'battle-cry' and producer.output.event == 'power-toughness-changed':
             from pipeline.transforms.strategy.battle_cry import bound_change
@@ -1934,7 +1960,9 @@ class CompiledGraph:
         Supply the completed Unearth return in returned to check its
         replacement on a proposed departure of the same permanent.
         A scheduled draw takes the creator's upkeep and a stack departure
-        can carry its verified cast allocation. Supply a counter receipt
+        can carry its verified cast allocation. For a mana-linked result,
+        pass the cast allocation, its spell as the trigger and the unit's
+        activation_id on the result. Supply a counter receipt
         to test a result of that stack use independently of its payments.
         """
         outcome = self._replace_pending(
@@ -1968,7 +1996,9 @@ class CompiledGraph:
         """Use the same evidence and modifier checks for allocation and retained observations."""
         if any(not any(m is member for member in self.modifiers) for m in modifiers):
             raise ValueError('Each modifier must belong to this graph')
-        valid, occurrence = self._bind_pending(producer, pending, payment=payment, payments=payments, upkeep=upkeep)
+        valid, occurrence = self._bind_pending(
+            producer, pending, payment=payment, payments=payments, upkeep=upkeep, cast=cast
+        )
         if counter is not None:
             if not any(a is counter.producer for a in self.abilities):
                 raise ValueError('Counter must belong to this graph')
@@ -2006,7 +2036,7 @@ class CompiledGraph:
             from pipeline.transforms.strategy.damage_rules import resolve_damage
 
             return resolve_damage(self, producer, occurrence, modifiers, preventions=preventions)
-        if cast is not None:
+        if cast is not None and not producer.requires_spent_mana:
             return replacement_rules.cast_departure(self, producer, occurrence, modifiers, cast)
         if returned is not None:
             return replacement_rules.returned_departure(self, producer, occurrence, modifiers, returned)
@@ -2618,6 +2648,12 @@ def _joins(
                 bound = replace(bound, player_role=bound.player_role or draw.player, delayed_draw=draw)
             evidence: list[Ability] = []
             matches = [] if receipt or source.from_results else None
+            if bound.target.requires_spent_mana and bound.target.requires_commander_type:
+                from pipeline.transforms.strategy.mana_rules import shares_commander_type
+
+                if shares_commander_type(deck, subject) is False:
+                    yield bound, subject, False, evidence
+                    continue
             result = _qualifies(bound, subject, cards, subjects, observed, rules, evidence, receipts, matches)
             if receipt and bound.target is _RECEIPT:
                 if preparing and source.key in receipts.creators and result:

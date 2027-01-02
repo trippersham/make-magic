@@ -13,6 +13,7 @@ from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
 type SourceKind = Literal['activated', 'loyalty', 'triggered', 'delayed', 'spell', 'upkeep-payment']
@@ -36,6 +37,18 @@ def commander_colors(cards: list[dict], opposing: frozenset[int]) -> frozenset[s
             return None
         colors.update(identity)
     return frozenset(colors)
+
+
+def shares_commander_type(graph: CompiledGraph, face: dict) -> bool | None:
+    """Compare the paid spell to either designated commander in this deck."""
+    from pipeline.transforms.strategy.cel_predicates import disjoint, disjunction
+    from pipeline.transforms.strategy.tribes import creature_subtypes
+
+    leaders = [c for i, c in enumerate(graph._cards) if i not in graph._opposing and c.get('role') == 'commander']
+    if not 1 <= len(leaders) <= 2 or not face.get('type_line'):
+        return None
+    types = creature_subtypes(face)
+    return disjunction(not disjoint(types, creature_subtypes(c)) if c.get('type_line') else None for c in leaders)
 
 
 # CR 605.1a. The ability need only be capable of adding mana. Doubling

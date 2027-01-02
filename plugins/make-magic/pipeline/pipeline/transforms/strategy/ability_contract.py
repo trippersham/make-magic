@@ -310,7 +310,10 @@ class Payment(Closed):
     """Declare one price once. Paying it can enable several results even if a payment Event is replaced."""
 
     if CANONICAL:
-        __doc__ = """Declare a payment once. Only a paid result references it.
+        __doc__ = """Declare a payment once. A paid result names it in payment.
+        For "counter target spell unless its controller pays", declare the
+        optional mana price and use spell-countered with unless_controller_pays
+        referencing that id, payment null, optional false and no unrestricted.
         For a triggered sacrifice unless paid, cite the exact unless clause on the
         result of declining. If another player's decline cannot be linked, mark
         the dependent result unavailable. Keep independent results."""
@@ -561,7 +564,13 @@ class TriggeredAbility(Selecting[bool | None], _AbilityKind[Literal['triggered']
     )
     missing_trigger: Text | None = Field(description='Exact unsupported trailing alternative of a modal trigger.')
     created_by: Operation[Literal['action']] | None = Field(
-        description='Name the action creating a delayed or reflexive trigger. Use null for an independent trigger.',
+        description=(
+            'Name the action creating a delayed or reflexive trigger. Use null for an independent trigger. '
+            'For a trigger when that mana is spent to cast, name the producing activation here. '
+            'Match spell-cast with the printed filter. Keep the activation even if part of the trigger is unsupported.'
+            if CANONICAL
+            else 'Name the action creating a delayed or reflexive trigger. Use null for an independent trigger.'
+        ),
         examples=[{'from': 'entry', 'role': 'action', 'via': None}],
     )
     effects: Results

@@ -234,6 +234,13 @@ use X, link them to the same cast or activation. For a derived
 amount, identify the exact supplying occurrence. Equal values from two
 actions cannot establish shared identity.
 
+Use one binding for each supplied fact across guards, amounts, costs and
+modifiers. A guard can read the same counter balance as a removal quantity.
+Passing a threshold does not supply the quantity. A consumer must support
+the reference and its evidence window before inference can use it there.
+See [0035](0035-canonical-cel-bindings.md) for the authoring and verification
+requirements.
+
 For variable costs, distinguish the symbol on the cost, the value chosen
 for a particular cast or activation, any change to that value under a
 shared rule and the payment actually made. The action owns the choice.
@@ -547,11 +554,31 @@ Use the same ordered list of 256 unique Oracle IDs across both arms and
 repeats. Increment the round for a new experiment. Keep the targeted
 regression suite separate, even when a card also appears in the draw.
 
-Use `compare_panel` for each frozen set of expectations. Include native
-cards, partial answers and rejections. Report both gained and lost claims
-and the subset where both arms admitted an answer. A paired draw can
-detect a large regression early. It cannot replace full replay, held-out
-tests, fresh paired extraction and graph checks for adoption.
+Use this panel to detect delivery or admission problems. Preserve native
+inputs, partial answers and rejections. Keep the matched receipts so a
+reviewer can distinguish a changed answer from a changed consumer.
+
+## Independent evidence for whole cards
+
+Measure the reviewed mechanical obligations on each source. Keep each
+claim ID stable across representations. Observe an eligible case and its
+counterexample through the public consumer. Preserve missing evidence.
+Remove or change the relevant supplier and restore it. Verify both the
+dependent result and an independent sibling. A grant alone cannot prove
+that a cast occurred.
+
+Use [probe checks](../../pipeline/tools/whole_card_grading.py) to locate
+lost witnesses, changed proofs and failed exclusions. A shared exercise
+can supply evidence for several questions. Give each claim its own
+assertion and retain a link to the source, receipt and evidence. A passing
+subset cannot close the remaining questions. Report missing controls
+separately from a contradicted claim. Require controls before clearance.
+
+[Archive replay](../../pipeline/tools/mechanical_retention.py) checks only
+explicit requirements and exclusions within one delivery. Keep the
+archive projections for that purpose. They omit restrictions and identity.
+Neither archive totals nor ratios over selected probes establish semantic
+accuracy. Preserve the original reports with the build that produced them.
 
 ## Rules carried by an ability
 
@@ -653,6 +680,52 @@ Evaluate reference fidelity independently from graph execution. A
 faithful reference may still expose a missing graph consumer. A graph
 with no reported gaps can still omit a mechanic. Preserve both results
 and challenge the exact witness for each claim.
+
+### Choices on a proposed action
+
+Keep intrinsic modes, target bounds and optional costs on the action.
+Use the same typed terms when a separate ability changes those choices
+through `regulate`. The granting ability can be on the same card. Give
+each change one declaration. Do not generate a regulation for every
+choice, or use a later effect to repair an invalid target selection.
+
+| Example | What the proposed action must preserve |
+|---|---|
+| Comet Storm | One target plus one for each multikicker election on this cast. The damage to each target uses the effective X. |
+| Divine Resilience | One selection. Kicker changes exactly one creature you control to any number, including zero. |
+| Jeska's Will | Controlling a commander as you cast the spell permits both modes together. Either mode alone remains legal. Only the mana mode needs a target opponent. |
+| Deflecting Swat | A separate ability on this spell permits waiving the mana cost. Keep the ordinary route and any applicable additional costs. |
+
+For casting, bind the chosen modes and elected costs before determining
+required targets. Verify payment on that same cast. Choosing a cost
+does not prove payment, and the total mana spent cannot identify the
+choice. See [CR 601.2b–c and 601.2h](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt).
+These are acceptance cases. General conditional target and mode bounds
+and the optional self-waiver still need consumer support.
+
+### Jointly required consequences
+
+Share the eligibility check and its evidence across the consequences of
+one operation. Each shared rule defines its own required parts. Preserve
+ordinary observable Events, their Participants and their common cause.
+If any required part is prohibited, none of the linked changes occur.
+If a necessary fact is missing, withhold dependent claims. Independent
+effects and prices keep their own evidence.
+
+For a single counter move, bind the donor, recipient, counter kind and
+amount once. Under Solemnity, Weapon Rack cannot place a counter on the
+target creature, so the move cannot remove it from the artifact either.
+Decimator Beetle has separate instructions. Spike Feeder removes a counter
+as a cost. Neither pair constitutes a move. Never infer a joint operation
+from equal amounts, shared targets or membership in the same activation.
+
+Reuse the [exchange mechanism](../../pipeline/pipeline/transforms/strategy/provision_exchange.py)
+for joint eligibility. Keep the resulting changes specific to each rule.
+An exchange of life totals can produce unequal gains and losses after
+replacement. See [CR 122.5 and 701.12](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt).
+The [operation union](../../pipeline/pipeline/transforms/strategy/provision_schema.py)
+still needs a counter move. No extra graph node or general rollback
+mechanism is required.
 
 ### Choices during resolution
 

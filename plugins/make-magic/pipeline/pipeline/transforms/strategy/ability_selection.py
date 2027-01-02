@@ -325,10 +325,11 @@ def count_references(slot: p.Declaration) -> tuple[p.NamedValue, ...]:
     return () if value is None or isinstance(value, int) else (value,)
 
 
-def target_uses_effective_x(slot: p.Declaration) -> bool:
-    """An action's resolution value cannot prove a targeting bound."""
+def target_needs_resolved_x(slot: p.Declaration, *, triggered: bool) -> bool:
+    """A trigger chooses its targets after the originating spell's X has taken effect."""
     return is_targeting(slot) and any(
-        (ref.origin, ref.property) == ('action', 'effective_x') for ref in count_references(slot)
+        ref.origin == 'action' and (ref.property == 'effective_x' or (triggered and ref.property == 'chosen_x'))
+        for ref in count_references(slot)
     )
 
 

@@ -217,3 +217,26 @@ def test_turn_guard_uses_listener_controller_even_when_an_opponent_casts():
     for player, expected in [('A', True), ('B', False), (None, None)]:
         facts = RestrictionFacts(edge.source_id, edge.object_id, 'A', player)
         assert graph.check_restrictions(edge, facts).at_trigger is expected
+
+
+def test_turn_on_one_result_never_restricts_the_creation():
+    clause = "If it's your turn"
+    source = card(
+        'Fated Infatuation',
+        'Instant',
+        "Create a token that's a copy of target creature you control. If it's your turn, scry 2.",
+    )
+    from pipeline.transforms.strategy.tests.test_wc_target_copy import copy_action
+
+    instruction: dict = dict(copy_action(), kind='spell', additional=None)
+    instruction['effects'].append(
+        effect(event='scry', subject=ref('you'), quantity=2, optional=False, requires=[dict(OWN, clause=clause)])
+    )
+    graph = deck((source, packet(instruction)))
+    assert not graph.gaps
+    (scry,) = [edge for edge in graph.abilities if edge.output and edge.output.event == 'scry']
+    assert all(not e.restrictions for e in graph.abilities if e is not scry)
+    use = RestrictionFacts(scry.source_id, scry.object_id, 'A', 'A', 'A', False, False)
+    assert graph.check_restrictions(scry, use).possible is True
+    assert graph.check_restrictions(scry, replace(use, turn_player='B')).possible is False
+    assert graph.check_restrictions(scry, replace(use, turn_player=None)).possible is None

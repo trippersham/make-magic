@@ -13,7 +13,7 @@ from pipeline.transforms.strategy.cel_predicates import conjunction as conjuncti
 from pipeline.transforms.strategy.cel_predicates import disjunction
 from pipeline.transforms.strategy.cel_program import FieldRef, Program, compile_condition
 from pipeline.transforms.strategy.fragments import compile_fragment
-from pipeline.transforms.strategy.typed_guards import PredicateContext, Slot
+from pipeline.transforms.strategy.typed_guards import OBJECT_FIELDS, PredicateContext, Slot, domains
 
 
 class Guard(BaseModel):
@@ -160,3 +160,38 @@ class Guard(BaseModel):
                 )
             )
         return conjunction(results)
+
+
+# Charge counters describe the holder even on a grouped Event. They do not
+# follow the individual payment members classified by OBJECT_FIELDS.
+HOLDER_STATE = frozenset(
+    name
+    for name, kind in domains().items()
+    # Movement origins qualify the moving participant, not the holder.
+    if kind in ('bool', 'int', 'text')
+    and name.startswith('event.')
+    and name.removeprefix('event.') in OBJECT_FIELDS | {'charge_counters'}
+)
+
+
+class HolderGuard(Guard):
+    """Read local state from the resolving holder, independently of the Event recipient."""
+
+    def check(
+        self,
+        facts: Mapping[str, Any],
+        objects: Mapping[str, dict],
+        resolution: Mapping[str, dict] | None = None,
+        *,
+        context: PredicateContext | None = None,
+    ) -> bool | None:
+        holder = facts.get('source')
+        if not isinstance(holder, str) or not holder.strip():
+            return None
+        # Do not splice an incomplete snapshot together with another view.
+        # Only an Event on the holder itself can supply its state inline.
+        inline = facts if facts.get('object') == holder else {}
+        state = resolution.get(holder, {}) if resolution is not None else inline
+        if not isinstance(state, Mapping):
+            return None
+        return super().check({**state, 'source': holder}, objects, resolution, context=context)

@@ -557,6 +557,11 @@ class Evidence(_Cited):
 class Test(Closed):
     """Restrict a result using evidence about one referenced participant."""
 
+    if CANONICAL:
+        __doc__ = """Test the participant that supplies the fact, even if the recipient differs.
+        For a source state checked on resolution, reference self with an object guard
+        at resolution. Keep shared choices distinct from success prerequisites."""
+
     participant: Ref = Field(description='Name the participant whose qualification controls this result.')
     guard: Guard = Field(
         description='Bind each operand to its own source and snapshot. Missing evidence leaves the comparison unknown.',
@@ -852,24 +857,42 @@ class ActivationResult(Outcome, _Event[AbilityEvent]):
 
 
 class CounterResult(Outcome):
+    """A stack counter must retain the eligibility of the selected action."""
+
+
+class PlainCounter(CounterResult):
     """Plain counters require an explicit claim checked against the command at admission."""
 
     unrestricted: TrueFlag = Field(description='Assert only when the counter has no protected-target condition.')
 
 
-class CounterSpell(CounterResult, _Event[Literal['spell-countered']]):
+class CounterSpell(PlainCounter, _Event[Literal['spell-countered']]):
     """Counter a spell without also countering its abilities."""
 
     subject: Spell | DirectRef = Field(description='Spell to counter.')
 
 
-class CounterAbility(CounterResult, _Event[Literal['ability-countered']]):
+class CounterUnlessPaid(CounterResult, _Event[Literal['spell-countered']]):
+    """Counter a selected spell unless its controller pays a fixed mana price.
+
+    Reference the optional payment by id. The controller of this exact
+    target may pay. Only nonpayment enables this result. The counter
+    itself is mandatory on that path. Keep independent results separate.
+    """
+
+    payment: None = Field(description='Null. The controller did not pay.')  # pyright: ignore[reportIncompatibleVariableOverride]
+    optional: FalseFlag = Field(description='False. The controller chooses the payment, not the result.')  # pyright: ignore[reportIncompatibleVariableOverride]
+    subject: DirectRef = Field(description='The single named target spell. Its controller is the payer.')
+    unless_controller_pays: ResultName = Field(description='Id of the optional mana price in payments.')
+
+
+class CounterAbility(PlainCounter, _Event[Literal['ability-countered']]):
     """Counter an ability independently of its source."""
 
     subject: AbilityParticipant | DirectRef = Field(description='Ability to counter.')
 
 
-class CounterEither(CounterResult, _Event[Literal['spell-or-ability-countered']]):
+class CounterEither(PlainCounter, _Event[Literal['spell-or-ability-countered']]):
     """Keep alternatives for the same counter instruction together."""
 
     subject: Spell | AbilityParticipant | DirectRef = Field(description='Selected spell or ability.')
@@ -1055,6 +1078,12 @@ class PlayResult(Outcome, _PlayEvent):
 
 class TokenResult(Outcome, _Event[Literal['token-created']]):
     """Identify the new token independently of its creator."""
+
+    if CANONICAL:
+        __doc__ = """For a token copy of a targeted creature, select the original in participants.
+        Use rule copy and reference that selection as subject. Name the token-created
+        result. Link creature-copied to that creation with succeeded, using the selection
+        as original and the new token as copy. A delayed departure refers to the token."""
 
     subject: Object | LinkedToken | ObjectRef = Field(description='New token or the referenced template for a copy.')
     rule: RuleId | None
@@ -1257,6 +1286,7 @@ class DamageResult(Outcome, _Event[Literal['damage-dealt']]):
     if TYPE_CHECKING or CANONICAL:
         amount: Line | Power | Incoming | EffectiveX | Scaled[EffectiveX] | None = Field(
             description='Damage per recipient. Read power, a trigger amount or mana spent, or action.effective_x. '
+            'For X from the cast of this entering permanent, refer to action.effective_x in its entry trigger. '
             'For a printed multiple of X use factor and per. Multiple symbols in the price do not scale damage.',
             examples=[
                 {'from': {'from': 'self', 'role': None, 'via': None}, 'property': 'power'},
@@ -1322,11 +1352,13 @@ class Exploit(Outcome, _Event[Literal['creature-exploited']]):
     sacrificed: Object | ObjectRef = Field(description='Creature sacrificed for that exploit.')
 
 
-if TYPE_CHECKING or not CANONICAL:  # noqa: SIM108 - a conditional expression is not a type alias
+if TYPE_CHECKING or not CANONICAL:
     _Search = SearchResult
+    _CounterSpell = CounterSpell
 else:
     # Preserve the ordinary search shape for archived declarations.
     _Search = SearchResult | JointSearchResult
+    _CounterSpell = CounterSpell | CounterUnlessPaid
 
 
 type EventResult = (
@@ -1339,7 +1371,7 @@ type EventResult = (
     | DiscardResult
     | SpellResult
     | ActivationResult
-    | CounterSpell
+    | _CounterSpell
     | CounterAbility
     | CounterEither
     | EntryResult

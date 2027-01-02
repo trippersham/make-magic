@@ -14,6 +14,7 @@ from pipeline.transforms.strategy.typed_guards import AnnouncedValue, PredicateC
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.card_rules import Endpoint
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.provision_x import Resolution
 
@@ -240,10 +241,102 @@ def action_values(
     )
 
 
+def cast_entry(trigger: Endpoint | None, card: dict) -> bool:
+    """Only a permanent's own entry can read X from its printed spell price."""
+    from pipeline.transforms.strategy.card_rules import BATTLEFIELD_ENTRY_EVENTS
+    from pipeline.transforms.strategy.conditional_edges import event_accepts
+
+    return bool(
+        trigger
+        and trigger.event in BATTLEFIELD_ENTRY_EVENTS
+        and trigger.subject == 'self'
+        and trigger.origin in (None, 'stack')
+        and trigger.token is not True
+        and _has_x(card.get('mana_cost'))
+        and event_accepts('spell-cast', card, trigger.event)
+    )
+
+
+def entry_values(
+    graph: CompiledGraph, edge: Ability, context: PredicateContext | None, actor: str | None
+) -> tuple[bool | None, ActionValues | None]:
+    """Match the entering permanent to the cast before reading the spell's final X."""
+    from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+    from pipeline.transforms.strategy.conditional_edges import event_accepts
+    from pipeline.transforms.strategy.player_bindings import trigger_witness
+
+    if not context or not context.trigger or not edge.trigger or not context.trigger.event:
+        return None, None
+    use = context.trigger.announcement
+    if (
+        not isinstance(use, ActionValues)
+        or use.graph is not graph
+        or use.edge.line != 0
+        or use.edge.object_id != edge.object_id
+        or use.additional_index is not None
+        or edge.granted_by
+        or edge.created_by
+        or edge.copy_origin
+        or not cast_entry(edge.trigger, graph._cards[edge.position])
+    ):
+        return None, None
+    entry = trigger_witness(edge, context)
+    if not entry:
+        return False, None
+    facts = entry.facts
+    face = entry.objects.get(edge.object_id, {})
+    valid = conjunction(
+        (
+            entry.check(edge.trigger, holder=edge.object_id),
+            event_accepts(entry.event, face),
+            entry.cause in (None, use.source),
+            compare_values('eq', facts.get('cast'), True, strict=True),
+            compare_values('eq', facts.get('origin'), 'stack'),
+            compare_values('eq', facts.get('cast_id'), use.identity),
+            compare_values('eq', face.get('oracle_id'), edge.oracle_id),
+            facts.get('caster') in (None, use.actor),
+            facts.get('token') is not True,
+            facts.get('source') in (None, edge.object_id),
+            facts.get('object_controller') in (None, actor),
+            actor not in ('player', 'opponent'),
+            compare_values('eq', actor, use.actor),
+            context.facts.get('cast_id') in (None, use.identity),
+            context.facts.get('caster') in (None, use.actor),
+            True if use.effective_x is not None else None,
+        )
+    )
+    return valid, use if valid is True else None
+
+
+def _entry_selection(
+    graph: CompiledGraph, edge: Ability, occurrence: Observation
+) -> tuple[bool | None, ActionValues | None]:
+    """Recheck the exact cast on the selection before using X for a limit or a hit."""
+    from pipeline.transforms.strategy.bargain_rules import same_cast
+
+    group = occurrence.participants
+    if not group or not group._action or not occurrence.trigger:
+        return None, None
+    valid, source = entry_values(graph, edge, occurrence.context(), group.actor)
+    if not source:
+        return valid, None
+    if group.edge is not edge or group._action is not source:
+        return False, None
+    if not same_cast(edge.object_id, occurrence, (occurrence.trigger,), (source,)):
+        return False, None
+    return True, source
+
+
 def result_x(graph: CompiledGraph, edge: Ability, occurrence: Observation) -> tuple[bool | None, int | None]:
     """Read the resolving action's X before comparing any offered amount."""
     from pipeline.transforms.strategy.typed_guards import supply
 
+    if CANONICAL and isinstance(edge.declaration, ac.TriggeredAbility):
+        valid, source = _entry_selection(graph, edge, occurrence)
+        if not source:
+            return valid, None
+        dealer = source.damage_actor(occurrence.context())
+        return dealer, source.effective_x if dealer is True else None
     use = occurrence.announcement
     if not isinstance(use, ActionValues):
         return None, None
@@ -386,9 +479,11 @@ def _search_owner(edge: Ability, search: Observation, facts: dict) -> bool | Non
 def _needs_target_x(graph: CompiledGraph, edge: Ability, action: ac.TriggeredAbility) -> bool:
     """Follow the selected roles of this result, without blocking independent siblings."""
     from pipeline.transforms.strategy import ability_participants as p
-    from pipeline.transforms.strategy.ability_selection import target_uses_effective_x
+    from pipeline.transforms.strategy.ability_selection import target_needs_resolved_x
 
-    groups = {s.id for s in action.targets if s.mode in (None, edge.mode) and target_uses_effective_x(s)}
+    groups = {
+        s.id for s in action.targets if s.mode in (None, edge.mode) and target_needs_resolved_x(s, triggered=True)
+    }
     if not groups:
         return False
     pending = [edge]
@@ -449,7 +544,28 @@ def bind_selection(
         and isinstance(edge.declaration, ac.TriggeredAbility)
         and _needs_target_x(graph, edge, edge.declaration)
     ):
-        return None, replace(occurrence, selection=None)
+        from pipeline.transforms.strategy.ability_events import DamageResult
+
+        result = edge.printed_result
+        if isinstance(result, DamageResult) and result.amount is None:
+            # The target limit alone cannot supply a damage amount.
+            return None, occurrence
+        # Explicit X damage checks the receipt in result_x before computing the amount.
+        if not isinstance(result, DamageResult) or result.x_factor is None:
+            valid, _ = _entry_selection(graph, edge, occurrence)
+            if valid is not True:
+                return valid, replace(occurrence, selection=None)
+        if edge.selection_id:
+            group = occurrence.participants
+            assert group
+            members = group.assignments.get(edge.selection_id, ())
+            if occurrence.facts.get('object') not in (m.identity for m in members):
+                return False, occurrence
+            valid = graph.participants(
+                edge, group.assignments, pools=group.pools, actor=group.actor, context=occurrence.context()
+            ).possible
+            if valid is not True:
+                return valid, occurrence
     facts = occurrence.facts
     member, actor = facts.get('object'), facts.get('actor')
     snapshot = (occurrence.resolution or {}).get(member) if isinstance(member, str) else None
