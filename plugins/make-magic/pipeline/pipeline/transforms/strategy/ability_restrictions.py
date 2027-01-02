@@ -169,7 +169,83 @@ def _paid_offer(action: ac.Ability) -> bool:
     )
 
 
-def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) -> tuple[ev.Restriction, ...]:
+def _cited_change(action: ac.Ability, result: ev.StatChangeResult, text: str, name: str | None) -> bool:
+    """Corroborate a fixed delta and its own expiry on one instruction.
+
+    Resolve selection, cardinality and eligibility through the declared
+    Participant. A joint expiry also needs a grant on the same paid route.
+    """
+    from pipeline.transforms.strategy.ability_participants import Object
+    from pipeline.transforms.strategy.participant_assignments import named_participant
+
+    subject = result.subject
+    if (
+        not isinstance(action, ac.Selecting)
+        or not isinstance(subject, ev.Ref)
+        or subject.role not in (None, 'subject')
+        or subject.via
+        or result.delta.per
+        or sum(isinstance(e, ev.StatChangeResult) for e in action.effects) != 1
+    ):
+        return False
+    pair = f'{result.delta.power:+d}/{result.delta.toughness:+d}'
+    before, marker, after = text.casefold().partition(f' {pair} ')
+    if not marker or text.count(pair) != 1 or len(re.findall(r'\bgets? ', text, re.I)) != 1:
+        return False
+    suffix = after.partition('.')[0]
+    expiry = 'until end of turn'
+    if suffix != expiry:
+        grants = [
+            g
+            for g in action.effects
+            if isinstance(g, ev.GrantResult)
+            and g.granted_keyword
+            and g.until == 'end-of-turn'
+            and g.payment == result.payment
+            and g.mode == result.mode
+            and (g.line or action.line) == (result.line or action.line)
+        ]
+        if len(grants) != 1 or not grants[0].granted_keyword:
+            return False
+        keyword = grants[0].granted_keyword.replace('-', ' ')
+        if not suffix.startswith('and ') or not suffix.endswith(f' {keyword} {expiry}'):
+            return False
+    if subject.origin == 'self':
+        return bool(
+            name
+            and not isinstance(action, ac.SpellAbility)
+            and before.endswith(
+                tuple(f'{who} gets' for who in (name.casefold(), name.partition(',')[0].casefold(), 'this creature'))
+            )
+        )
+    slots = [named_participant(t) for t in action.targets if t.id == subject.origin]
+    if (
+        len(slots) != 1
+        or not isinstance(obj := slots[0].eligible, Object)
+        or obj.zone != 'battlefield'
+        or obj.fragment != 't:creature'
+    ):
+        return False
+    if slots[0].targeting:
+        if before.endswith('they each get'):
+            return any(
+                isinstance(e, ev.ObjectResult)
+                and e.subject == subject
+                and e.mode == result.mode
+                and e.payment == result.payment
+                for e in action.effects[: action.effects.index(result)]
+            )
+        holder = ' you control' if obj.controller == 'you' else ''
+        return before.endswith(f'target creature{holder} gets') and obj.controller in ('you', 'either', None)
+    if obj.controller != 'you' or slots[0].count.kind != 'each':
+        return False
+    # A qualified subgroup cannot supply a citation for the entire pool.
+    return bool(re.fullmatch(r'(?:[^,]+(?:, | — |: ))?creatures you control get', before))
+
+
+def printed_duration(
+    action: ac.Ability, result: ev.Effect, lines: list[str], *, source_name: str | None = None
+) -> tuple[ev.Restriction, ...]:
     """A duration qualifies a change, never unrelated actions on the same line."""
     line = result.line or action.line
     text = _body(lines[line - 1], action.source_clause if line == action.line else None)
@@ -183,6 +259,8 @@ def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) ->
         from pipeline.transforms.strategy.ability_participants import Object
         from pipeline.transforms.strategy.participant_assignments import named_participant
 
+        if result.restrictions and _cited_change(action, result, text, source_name):
+            return (ev.DurationRestriction(kind='duration', clause='until end of turn', until='end-of-turn'),)
         delta = result.delta
         clause = f'gets {delta.power:+d}/{delta.toughness:+d} until end of turn'
         if (
@@ -204,7 +282,7 @@ def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) ->
             raise RuleViolation(
                 'A resolved stat change needs its own printed, bounded duration',
                 code='stat-duration',
-                expected='One battlefield creature target referenced directly. The printed magnitude and '
+                expected='A self or battlefield creature change. The printed magnitude and '
                 'end-of-turn duration must match that effect without a per-member adjustment.',
                 observed=f'{clause!r}, per member={delta.per is not None}, '
                 f'target ids={[t.id for t in targets]}, subject={result.subject.model_dump(by_alias=True)}',
@@ -212,6 +290,10 @@ def printed_duration(action: ac.Ability, result: ev.Effect, lines: list[str]) ->
         return (ev.DurationRestriction(kind='duration', clause='until end of turn', until='end-of-turn'),)
     if isinstance(result, ev.TypeGrantResult):
         match = re.search(r'\bbecomes? [^.]*(until end of turn)\b', text, re.I)
+        if not match:
+            # A leading time clause qualifies the change within that
+            # instruction. It cannot bridge a sentence or a later activation.
+            match = re.search(r'(?:^|: |\. )(until end of turn), [^.:]*\bbecomes?\b', text, re.I)
         if match:
             return (ev.DurationRestriction(kind='duration', clause=match[1], until='end-of-turn'),)
     return ()
@@ -306,7 +388,7 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
             and result.until != 'while-source-applies'
         ):
             raise ValueError('A continuous mana threshold needs a continuous grant')
-        duration = printed_duration(action, result, lines)
+        duration = printed_duration(action, result, lines, source_name=edge.card)
         # The signed result and its complete printed clause suffice to derive
         # this duration. Never trust free text or replace an authored guard.
         if isinstance(result, ev.StatChangeResult) and not result.restrictions:
@@ -387,7 +469,7 @@ def _check(rule: ev.ActionRestriction, **values: int | bool | None) -> bool | No
     return compile_condition(rule.condition).evaluate(PredicateContext(values, {}))
 
 
-# CR 606.3, 702.84a and 702.184a apply to the activation across its payment and
+# CR 606.3, 702.6a, 702.84a and 702.184a apply to the activation across its payment and
 # result branches. Keyword expansions have no authored action declaration.
 _ACTIVATION_WINDOW = _shared_limit(_PrintedLimit('sorcery-timing', 'Activate only as a sorcery.'))
 
@@ -492,7 +574,9 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
     holder = compare_values('eq', facts.holder, edge.object_id)
     own_turn = _same_player(facts.controller, facts.turn_player)
     rules = edge.restrictions
-    intrinsic = edge.kind == 'loyalty' or (edge.kind == 'activated' and edge.keyword_rule in ('station', 'unearth'))
+    intrinsic = edge.kind == 'loyalty' or (
+        edge.kind == 'activated' and edge.keyword_rule in ('equip', 'station', 'unearth')
+    )
     if intrinsic and not any(rule.kind == 'sorcery-timing' for rule in rules):
         # A charge-only query checks Station availability across bands. Any window
         # evidence, including a known false operand, requires the complete CEL check.

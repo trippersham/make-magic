@@ -77,7 +77,7 @@ EXTRACTION_VERSION: int = 38 if graph_builder.CANONICAL else 34
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 60 if graph_builder.CANONICAL else 53
+DERIVATION_VERSION: int = 61 if graph_builder.CANONICAL else 53
 
 _CARD_DIRECTORY = f'cards-v{EXTRACTION_VERSION}' if graph_builder.CANONICAL else 'cards'
 

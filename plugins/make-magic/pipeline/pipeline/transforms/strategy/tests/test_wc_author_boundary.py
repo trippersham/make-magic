@@ -55,7 +55,7 @@ def test_archived_spelling_cannot_bypass_the_candidate_or_enter_the_reader():
     candidate = _run('canonical')
     assert reference[:4] == ['accepted'] * 4
     assert candidate[:4] == ['rejected'] * 4
-    assert reference[4] == '34 53' and candidate[4] == '38 60'
+    assert reference[4] == '34 53' and candidate[4] == '38 61'
     old_schema, old_prompt = reference[5].split()
     new_schema, new_prompt = candidate[5].split()
     assert old_schema != new_schema and old_prompt != new_prompt

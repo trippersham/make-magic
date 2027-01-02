@@ -444,7 +444,12 @@ def copy_receipts(
             and not relation.mode
             and not relation.check
             and not relation.payment
-            and not relation.after
+            # copied_event always requires the creation it annotates. A redundant
+            # success citation must point at that very action, never its alternative.
+            and (
+                not relation.after
+                or (CANONICAL and len(relation.after) == 1 and relation.after[0].origin == token.result_id)
+            )
             and not relation.requires
             and not relation.guards
             and {citation_body(q, text) for q in relation.conditions}
@@ -1636,6 +1641,7 @@ def bind_pending(
 ) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
     from pipeline.transforms.strategy import aftermath_rules
+    from pipeline.transforms.strategy.combat_events import _identity
     from pipeline.transforms.strategy.command_holders import CommandObservation
     from pipeline.transforms.strategy.named_counters import placement_alias
 
@@ -1673,8 +1679,6 @@ def bind_pending(
         ):
             # Use the same acting occurrence as the participant check. A missing
             # identity cannot discharge an authored exclusion on the source.
-            from pipeline.transforms.strategy.combat_events import _identity
-
             source_id = _identity(facts.get('stack_identity'))
     if (
         not port
@@ -1770,8 +1774,6 @@ def bind_pending(
     if CANONICAL and producer.optional_choice and not producer.mode and 'choice' in facts:
         # A resolution election belongs to this proposed result. It cannot
         # remove the earlier target requirement or override a mandatory sibling.
-        from pipeline.transforms.strategy.combat_events import _identity
-
         choice = facts['choice']
         use = _identity(facts.get('stack_identity'))
         if use and choice in ('accept', 'decline'):
@@ -2162,9 +2164,11 @@ def bind_pending(
         amount = 1
     trigger = producer.trigger
     if trigger and producer.kind == 'triggered':
+        subject = getattr(result, 'subject', None)
+        recipient = result.recipient if isinstance(result, (ev.DamageResult, ev.AttachmentResult)) else subject
+        same_subject = producer.relation == 'same' and _direct_reference(recipient, 'trigger')
         # A from-anywhere arrival binds both the card and its owner. The
         # shuffle still depends on that arrival if the card has left again.
-        subject = getattr(result, 'subject', None)
         arrival = (
             trigger.event == 'card-enters-graveyard'
             and trigger.subject == 'self'
@@ -2175,8 +2179,20 @@ def bind_pending(
         # A destination match cannot discharge restrictions on the actual
         # unblocked trigger that supplied this player (CR 509.3g).
         unblocked = CANONICAL and trigger.event == 'creature-unblocked' and isinstance(result, ev.LifeTotalResult)
-        if arrival or producer.keyword_rule == 'prowess' or unblocked:
-            checks.append(pending.trigger.check(trigger, holder=producer.object_id) if pending.trigger else None)
+        incoming = pending.trigger
+        if same_subject or arrival or producer.keyword_rule == 'prowess' or unblocked:
+            checks.append(incoming.check(trigger, holder=producer.object_id) if incoming else None)
+        if same_subject and incoming:
+            # A matching filter cannot distinguish two occurrences of the same card.
+            # A completed receipt can still name the action that produced it.
+            checks.append(
+                incoming.action in (None, producer.source_id)
+                or (incoming.completed and incoming.action == incoming.cause)
+            )
+            checks.append(compare_values('eq', _identity(obj), _identity(incoming.facts.get('object'))))
+            # On entry the actor is the entrant's controller. Later control may differ.
+            if trigger.is_battlefield_entry and incoming.facts.get('object_controller') in ('you', 'opponent'):
+                checks.append(_same_seat(incoming.facts.get('actor'), incoming.facts['object_controller']))
     if CANONICAL and producer.keyword_rule == 'station' and port.event == 'counter-placed':
         # Payment permission independently validates the tap and reconciles
         # the activation. A proposed total cannot supply missing power.
@@ -3185,7 +3201,7 @@ def _matches_survivor(
             # checks, and never project from the displaced operation.
             obj = seen.facts.get('object')
             subject = seen.objects.get(obj, {}) if isinstance(obj, str) else {}
-            eligible = event_accepts(port.event, subject, need.event, token=seen.facts.get('token'))
+            eligible = event_accepts(port.event, subject, need.event, token=seen.facts.get('token'), listener=need)
             seen = replace(seen, event=need.event)
         else:
             return False

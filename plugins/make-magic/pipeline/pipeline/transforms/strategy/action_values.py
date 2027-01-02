@@ -252,7 +252,7 @@ class SearchWitness:
     _proposal: Observation | None = field(init=False, default=None, repr=False, compare=False)
 
     def _verified(self, graph: CompiledGraph) -> bool:
-        """Replay the search on its own facts. A supplied verdict alone cannot authorize entry."""
+        """Replay the search on its own facts. A supplied verdict alone cannot authorize a dependent result."""
         if self._proposal is None or not any(self.search is a for a in graph.abilities):
             return False
         valid, found = graph.bind_pending(self.search, self._proposal)
@@ -278,8 +278,8 @@ def _reads_x(edge: Ability) -> bool:
 
 def _named_find(edge: Ability, *, consumer: Ability | None = None) -> bool:
     """Bind one verified card per proposal, independently of the search's upper bound."""
-    from pipeline.transforms.strategy.ability_events import EntryResult, SearchResult
-    from pipeline.transforms.strategy.ability_participants import Ref
+    from pipeline.transforms.strategy.ability_events import SearchResult
+    from pipeline.transforms.strategy.participant_assignments import found_reference
 
     if _reads_x(edge):
         return True
@@ -290,24 +290,18 @@ def _named_find(edge: Ability, *, consumer: Ability | None = None) -> bool:
         and result.result_id
         and result.maximum is not None
         and result.found
-        and result.found.destination in (None, 'battlefield')
+        and result.found.destination in (None, 'battlefield', 'hand')
         and edge.output
         and edge.output.event == 'search-library'
     ):
         return False
-    if result.maximum == 1:
-        return result.found.destination == 'battlefield'
-    # The entry can supply the destination itself. Only its direct found
-    # role consumes this member, never a sibling or an entire group.
     if consumer is None:
         return True
-    entry = consumer.printed_result
-    return (
-        isinstance(entry, EntryResult)
-        and isinstance(entry.subject, Ref)
-        and entry.subject.role == 'found'
-        and entry.subject.via is None
-    )
+    ref = found_reference(consumer.printed_result)
+    return ref is not None and ref.origin == result.result_id
+
+
+_OWNER_FIELDS = frozenset({'object_owner', 'owner', 'origin_player'})
 
 
 def _found_card(edge: Ability, occurrence: Observation) -> bool | None:
@@ -326,15 +320,22 @@ def _found_card(edge: Ability, occurrence: Observation) -> bool | None:
         count = facts.get('amount', facts.get('quantity'))
         checks.append(compare_values('lte', count, result.maximum, strict=True))
         checks.append(compare_values('gt', count, 0, strict=True))
-    # Lowering admits only searches of the searcher's own library. Compare
-    # side with side and a named seat only with a bound searcher's seat.
-    evidence = occurrence.participants
-    seat = evidence.actor if evidence and evidence.edge is edge else facts.get('source_controller')
-    for name in ('object_owner', 'owner', 'origin_player'):
+    checks.append(_search_owner(edge, occurrence, facts))
+    return conjunction(checks)
+
+
+def _search_owner(edge: Ability, search: Observation, facts: dict) -> bool | None:
+    """Check ownership against the original searcher, even when the proposal describes a later result."""
+    from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+
+    evidence = search.participants
+    seat = evidence.actor if evidence and evidence.edge is edge else search.facts.get('source_controller')
+    checks = []
+    for name in _OWNER_FIELDS:
         if name not in facts:
             continue
         owner = facts[name]
-        expected = facts.get('actor') if owner in ('you', 'opponent') else seat
+        expected = search.facts.get('actor') if owner in ('you', 'opponent') else seat
         checks.append(compare_values('eq', owner, expected if expected != 'either' else None))
     return conjunction(checks)
 
@@ -413,6 +414,13 @@ def bind_selection(
     if _named_find(edge):
         if not actor or not member or (_reads_x(edge) and (not evidence or not identity)):
             return True, replace(occurrence, selection=None)
+        # Permission to search (even unsuccessfully) is distinct from
+        # evidence that this member came from the declared library.
+        from pipeline.transforms.strategy.ability_events import SearchResult
+
+        result = edge.printed_result
+        if CANONICAL and isinstance(result, SearchResult) and result.library_owner and _OWNER_FIELDS.isdisjoint(facts):
+            return True, replace(occurrence, selection=None)
         witness = SearchWitness(edge, member, actor, identity, evidence, deepcopy(snapshot))
         # Keep the action and graph edges by identity. Isolate caller-editable
         # search facts from both the entry and the receipt's public snapshot.
@@ -453,6 +461,10 @@ def bind_selection(
                     and facts['object_controller'] != edge.output.actor
                 ):
                     return False, occurrence
+            if CANONICAL and receipt._proposal is not None:
+                owner = _search_owner(receipt.search, receipt._proposal, facts)
+                if owner is not True:
+                    return owner, occurrence
             if (
                 receipt.evidence is not evidence
                 or (

@@ -53,7 +53,7 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, missed_keyword, property_regulation
 from pipeline.transforms.strategy.library_evidence import qualify_library
-from pipeline.transforms.strategy.mana_rules import ManaProduction, classify
+from pipeline.transforms.strategy.mana_rules import ADDS_MANA, ManaProduction, classify
 from pipeline.transforms.strategy.result_references import bind_result
 from pipeline.transforms.strategy.result_table import roll_ranges
 from pipeline.transforms.strategy.targeting import relative
@@ -133,7 +133,7 @@ def _price(
 def _mana(base: dict, effects: list[Effect]) -> bool | None:
     trigger = base.get('trigger')
     event = trigger.event if trigger else None
-    produces = any(e.output and e.output.event == 'mana-produced' for e in effects)
+    produces = any(e.output and e.output.event in ADDS_MANA for e in effects)
     if produces and event == 'spell-on-stack':
         raise ValueError('A selected spell cannot supply a mana trigger')
     return classify(
@@ -558,8 +558,46 @@ class _Graph(Routes):
 
     def _actions(self):
         from pipeline.transforms.strategy.chapter_grants import chapter_order
+        from pipeline.transforms.strategy.mana_rules import land_symbols
 
-        return chapter_order(super()._actions(), self.grants)
+        symbols = land_symbols(self.card) if CANONICAL else ()
+        for index, action in chapter_order(super()._actions(), self.grants):
+            if symbols and self._mana_reminder(action, symbols):
+                # The type line supplies these activations once, after face selection.
+                self.empty_lines.add(action.line)
+                continue
+            yield index, action
+
+    def _mana_reminder(self, action: ac.Ability, symbols: tuple[str, ...]) -> bool:
+        """Accept a redundant citation only when the entire declaration is intrinsic."""
+        if (
+            not isinstance(action, ac.ActivatedAbility)
+            or action.id
+            or action.source_clause
+            or action.occurrence != 1
+            or action.cost.as_cost() != Cost(tap=True)
+            or sum(a.line == action.line for a in self.declarations.values()) != 1
+            or len(action.effects) != len(symbols)
+        ):
+            return False
+        body = self.lines[action.line - 1].rpartition(' | ')[2]
+        if not (body.startswith('({T}: Add ') and body.endswith('.)') and not corpus_rules._printed(body)):
+            return False
+        declared = []
+        for result in action.effects:
+            mana = simple_mana(action, result)
+            if (
+                not mana
+                or mana.line not in (None, action.line)
+                or mana.conditions
+                or mana.optional
+                or mana.result_id
+                or mana.spell_filter
+                or mana.quantity != 1
+            ):
+                return False
+            declared.append(mana.symbol)
+        return sorted(declared) == sorted(symbols)
 
     def grant_definition(self, a: ac.Ability) -> Mana | ac.StaticAbility | ac.ActivatedAbility:
         from pipeline.transforms.strategy.chapter_grants import chapter_line, validate
@@ -988,7 +1026,11 @@ class _Graph(Routes):
             self.headers.add(base['line'])
         for n in commands:
             self.commands.setdefault(n, []).append(base.get('trigger'))
-        if CANONICAL and kind == 'activated' and any(e.production and e.is_mana_ability is not False for e in pending):
+        if (
+            CANONICAL
+            and kind == 'activated'
+            and any(e.output and e.output.event in ADDS_MANA and e.is_mana_ability is not False for e in pending)
+        ):
             # Keep the whole instruction's targeting and production facts, including other modes.
             self.mana_checks[self.position, action] = base, effects
         self.actions[key] = action

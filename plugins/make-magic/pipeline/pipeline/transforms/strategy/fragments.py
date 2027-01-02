@@ -199,6 +199,11 @@ def _tokens(text: str) -> deque[str]:
     return tokens
 
 
+def has_positive_type(fragment: str) -> bool:
+    """Identify an explicit type selector without treating negation as a type."""
+    return any(term.startswith(('t:', 'type:')) for term in _tokens(fragment))
+
+
 def covers_all_permanents(fragment: str | None) -> bool:
     """Recognize the unrestricted response selector or its exact positive type union.
 

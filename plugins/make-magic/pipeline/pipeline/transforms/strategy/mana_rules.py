@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -10,10 +12,15 @@ from pipeline.transforms.strategy.cel_predicates import compare_values
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 if TYPE_CHECKING:
-    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
 type SourceKind = Literal['activated', 'loyalty', 'triggered', 'delayed', 'spell', 'upkeep-payment']
 type Symbol = Literal['W', 'U', 'B', 'R', 'G', 'C', 'any-color', 'produced-type']
+
+
+# CR 605.1a. The ability need only be capable of adding mana. Doubling
+# depends on an existing pool and supplies no fixed symbol or quantity.
+ADDS_MANA = frozenset({'mana-produced', 'mana-doubled'})
 
 
 class ManaProduction(BaseModel):
@@ -70,3 +77,62 @@ def classify(
         # CR 605.1b excludes landfall and attack triggers, even when they add mana.
         return False
     return None if targets is None else True
+
+
+# CR 305.6. These are five independent intrinsic abilities. A land with
+# multiple basic land types does not add all those colors for a single tap.
+_BASIC: dict[str, Symbol] = {'Plains': 'W', 'Island': 'U', 'Swamp': 'B', 'Mountain': 'R', 'Forest': 'G'}
+
+
+def land_symbols(card: dict) -> tuple[Symbol, ...]:
+    """Use only the selected face's intrinsic types, never its name or color identity."""
+    types, _, subtypes = (card.get('type_line') or '').partition(' — ')
+    if 'Land' not in types.split() or '//' in subtypes or '//' in types:
+        return ()
+    return tuple(_BASIC[t] for t in dict.fromkeys(subtypes.split()) if t in _BASIC)
+
+
+def land_abilities(card: dict, position: int) -> Iterator[Ability]:
+    """As with native ports, line zero cites the type line, independent of printed instructions."""
+    from pipeline.transforms.strategy.card_rules import Endpoint
+    from pipeline.transforms.strategy.event_evidence import Ability
+    from pipeline.transforms.strategy.token_rules import Cost
+
+    for symbol in land_symbols(card):
+        branch = f'land-mana-{symbol}'
+        action = ((position, 0, branch), 1)
+        producer = Ability(
+            card['name'],
+            position,
+            0,
+            branch,
+            card['type_line'],
+            card.get('oracle_id'),
+            occurrence=tuple(_BASIC.values()).index(symbol) + 1,
+            kind='activated',
+            cost=Cost(tap=True),
+            is_mana_ability=True,
+            payment_id=action,
+            action_id=action,
+            quantity=1,
+            output=Endpoint(event='mana-produced', subject='self', actor='you', fragment=''),
+            production=ManaProduction(symbol=symbol),
+        )
+        yield from mana_payments(producer)
+        yield producer
+
+
+def mana_payments(producer: Ability) -> Iterator[Ability]:
+    """Project a rule-supplied price on the holder without inheriting the mana result."""
+    from pipeline.transforms.strategy.ability_proof import payment_events, payment_quantity
+
+    assert producer.output and producer.cost and producer.payment_id
+    for index, port in enumerate(payment_events(producer.cost), 1):
+        yield replace(
+            producer,
+            branch=f'{producer.branch}-pay-{index}',
+            output=port.model_copy(update={'actor': producer.output.actor}),
+            payment_component=index,
+            production=None,
+            quantity=payment_quantity(None, index, port, None, producer.cost),
+        )

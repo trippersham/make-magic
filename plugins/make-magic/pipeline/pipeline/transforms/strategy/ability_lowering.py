@@ -298,7 +298,15 @@ def _search(value: ev.SearchResult, scope: Scope, link: PlayerLink | None, text:
         raise ValueError('Unresolved searcher for the selected card')
     _verify_search_list(text, value.found.fragment)
     obj = participant(value.found)
-    if value.found.zone != 'library' or value.found.controller not in (None, actor.fields['actor']):
+    # Unrestricted control of a library card says nothing about its owner.
+    # Resolve the searcher and library independently before accepting it.
+    if CANONICAL and value.found.controller == 'either':
+        compatible = value.library_owner == value.subject or (
+            p.is_unguarded_you(value.subject) and p.is_unguarded_you(value.library_owner)
+        )
+    else:
+        compatible = value.found.controller in (None, actor.fields['actor'])
+    if value.found.zone != 'library' or not compatible:
         raise ValueError('Search needs a library selection by the same actor')
     # The search supplies the selection in the library. A later entry must
     # have its own receipt and cite this found role.

@@ -544,7 +544,7 @@ def fixed_group_port(edge: Ability, pending: Observation, port: Endpoint) -> End
         isinstance(pending.participants, ParticipantEvidence)
         and pending.participants.edge is edge
         and isinstance(action, ac.Selecting)
-        and isinstance(result, (ev.ObjectResult, ev.GrantResult))
+        and isinstance(result, (ev.ObjectResult, ev.GrantResult, ev.StatChangeResult))
         and isinstance(result.subject, p.Ref)
         and result.subject.role in (None, 'subject')
         and not result.subject.via
@@ -714,7 +714,10 @@ def selected_target(graph: CompiledGraph, edge: Ability, pending: Observation) -
         if not ((targeted or object_choice(ref)) and object_choice(result.source)):
             return _chapter_actor(edge, pending.context(), evidence.actor, evidence=evidence)
     elif not targeted and not (
-        (isinstance(result, (ev.EntryResult, ev.ObjectResult, ev.GrantResult)) and object_choice(ref))
+        (
+            isinstance(result, (ev.EntryResult, ev.ObjectResult, ev.GrantResult, ev.StatChangeResult))
+            and object_choice(ref)
+        )
         # A draw may use one member of an assigned group. A matching name
         # alone cannot prove the group's resolution guards.
         or (isinstance(result, ev.CountedResult) and result.event == 'draw-a-card' and player_group(action, result))
@@ -1396,26 +1399,25 @@ def _attachment_uses(
     return tests
 
 
+def found_reference(result: object) -> p.Ref | None:
+    """A direct use of the found card preserves its identity through reveals and moves."""
+    ref = _participant_ref(result, 'subject')
+    return ref if isinstance(ref, p.Ref) and ref.role == 'found' and ref.via is None else None
+
+
 def _found_subject(
     graph: CompiledGraph,
     edge: Ability,
     uses: Mapping[tuple[int, str], tuple[str, ...]],
 ) -> bool | None:
-    """Compare the named search group with its direct entry, independently of eligibility.
+    """Compare the named search group with its direct use, independently of eligibility.
 
     The compiler exports the search's found role. A single receipt cannot
     establish the group. Only an explicit empty list establishes zero members.
     """
-    entry = edge.printed_result
+    ref = found_reference(edge.printed_result)
     sources = graph.dependency_roles(edge).get('subject', ())
-    if (
-        not isinstance(entry, ev.EntryResult)
-        or not isinstance(entry.subject, p.Ref)
-        or entry.subject.role != 'found'
-        or entry.subject.via
-        or edge.result_index is None
-        or len(sources) != 1
-    ):
+    if not ref or edge.result_index is None or len(sources) != 1:
         return None
     search = sources[0]
     if (
@@ -1425,7 +1427,7 @@ def _found_subject(
         or search.route_index != edge.route_index
         or search.result_index is None
         or not isinstance(result := search.printed_result, ev.SearchResult)
-        or result.result_id != entry.subject.origin
+        or result.result_id != ref.origin
         or not result.found
         or result.maximum is None
     ):
@@ -1885,10 +1887,8 @@ def evaluate_participants(
             if not (
                 edge.result_index is not None
                 and (edge.result_index, 'subject') in pair_uses
-                and isinstance(printed, ev.EntryResult)
-                and isinstance(printed.subject, p.Ref)
-                and printed.subject.origin == result.result_id
-                and printed.subject.role == 'found'
+                and (direct := found_reference(printed)) is not None
+                and direct.origin == result.result_id
             ):
                 role_tests.append(None)
             continue
@@ -1899,13 +1899,7 @@ def evaluate_participants(
             role_tests.append(None)
             continue
         name = ref.origin
-        if (
-            CANONICAL
-            and ordinal == edge.result_index
-            and role == 'subject'
-            and ref.role == 'found'
-            and isinstance(result, ev.EntryResult)
-        ):
+        if CANONICAL and ordinal == edge.result_index and role == 'subject' and ref.role == 'found':
             role_tests.append(_found_subject(graph, edge, pair_uses))
             continue
         if (
@@ -2067,7 +2061,7 @@ def population_value(
     """Count only an exhaustive assignment on the cited action, never a deck or token definition."""
     from pipeline.transforms.strategy.ability_selection import collection, population_slot
 
-    if not any(edge is owned for owned in graph.abilities) or not edge.declaration or not edge.output:
+    if not any(edge is owned for owned in graph.abilities) or not edge.output:
         raise ValueError('The result must belong to this graph')
     result = edge.printed_result
     if not isinstance(result, (ev.StatChangeResult, ev.TokenResult)) or edge.output.event != result.event:
@@ -2079,6 +2073,10 @@ def population_value(
         if isinstance(result, ev.StatChangeResult):
             return PopulationValue(edge, None, (), None, result.delta.power, result.delta.toughness)
         return PopulationValue(edge, None, (), edge.quantity)
+    # Fixed quantities can come from verified shared rules. Only a
+    # collection needs the declared slot that supplies its members.
+    if not edge.declaration:
+        raise ValueError('A population requires a declared selection')
     slot = population_slot(edge.declaration, size)
     if population is None:
         return PopulationValue(edge, None, (), None)

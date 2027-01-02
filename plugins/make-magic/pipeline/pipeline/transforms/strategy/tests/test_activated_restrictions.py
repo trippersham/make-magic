@@ -88,3 +88,29 @@ def test_channel_grant_expires_without_expiring_creation_or_discard(monkeypatch)
         use = RestrictionFacts(edge.source_id, '0', 'A', 'B', 'A', False, False, cleanup_reached=True)
         assert graph.check_restrictions(edge, use).possible is (edge.output.event != 'ability-granted')
         assert graph.check_restrictions(edge, replace(use, priority='B')).possible is False
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical keyword declarations')
+@pytest.mark.parametrize(
+    ('name', 'clause'),
+    [
+        ('Swiftfoot Boots', 'Equip {1}'),
+        ('Lightning Greaves', 'Equip {0}'),
+        ('Blackblade Reforged', 'Equip legendary creature {3}'),
+    ],
+)
+def test_equip_activation_uses_the_sorcery_window(name, clause):
+    """A supported Equip ability has this restriction even without a reminder (CR 702.6)."""
+    from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, packet
+
+    source = card(name, 'Artifact — Equipment', clause)
+    doc = packet(keywords=[dict(BASE, keyword={'name': 'equip', 'clause': clause})])
+    graph = deck((source, doc))
+    assert not graph.gaps
+    (edge,) = graph.abilities
+    assert edge.keyword_rule == 'equip' and edge.output and edge.output.event == 'permanent-attached'
+    own = RestrictionFacts(edge.source_id, edge.object_id, 'A', 'A', 'A', True, True)
+    for key, bad in [('turn_player', 'B'), ('priority', 'B'), ('main_phase', False), ('empty_stack', False)]:
+        for value, wanted in [(bad, False), (None, None), (getattr(own, key), True)]:
+            use = replace(own, **{key: value})
+            assert graph.check_restrictions(edge, use).possible is wanted

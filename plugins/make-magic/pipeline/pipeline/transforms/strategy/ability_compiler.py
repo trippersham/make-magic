@@ -1976,7 +1976,7 @@ class Routes(ABC):
                 if n <= len(self.lines):
                     try:
                         _, local = self.owners.get((index, i), (index, i))
-                        verify_link(a, i, self.lines[n - 1], local_index=local)
+                        verify_link(a, i, self.lines[n - 1], local_index=local, source_card=self.card)
                     except ValueError as error:
                         self.gap(
                             n, _reason(error), pointer=self.effect_pointer(index, i), error=error, code='payment-link'
@@ -2118,6 +2118,9 @@ class Routes(ABC):
                     except ValueError as error:
                         self.gap(a.line, _reason(error), pointer=self._route_pointer(index, a, error), error=error)
             self.exports.update(exported)
+        # corpus_rules.resolve expands every matching printed list member at once.
+        # A second receipt can corroborate a distinct position, never create more triggers.
+        expanded: set[tuple[int, str, int, str]] = set()
         for ki, keyword in enumerate(self.doc.keywords):
             try:
                 use = self.keyword_use(keyword)
@@ -2141,7 +2144,26 @@ class Routes(ABC):
                             observed=str(keyword.occurrence),
                         )
                         continue
+                remaining = set()
+                if (
+                    CANONICAL
+                    and isinstance(keyword.keyword, ac.PrintedKeyword)
+                    and use.clause
+                    and not (keyword.id or keyword.conditions or keyword.requires or keyword.source_clause)
+                ):
+                    claim = keyword.line, use.name, keyword.occurrence, use.clause
+                    if claim in expanded:
+                        expanded.remove(claim)
+                        continue
+                    members = printed_keyword_items(self.lines[keyword.line - 1])
+                    if keyword.occurrence <= len(members) and members[keyword.occurrence - 1] == use.clause:
+                        remaining = {
+                            (keyword.line, use.name, i, text)
+                            for i, text in enumerate(members, 1)
+                            if i > keyword.occurrence and text.casefold() == use.receipt
+                        }
                 self.keyword(keyword, use)
+                expanded.update(remaining)
                 self.number += 1
             except ValueError as error:
                 self.gap(keyword.line, _reason(error), pointer=f'/keywords/{ki}', error=error, code='keyword')

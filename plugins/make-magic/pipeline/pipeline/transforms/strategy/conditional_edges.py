@@ -47,7 +47,7 @@ from pipeline.transforms.strategy.event_evidence import Ability as Ability
 from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId, after_parent, graveyard_listener_facts
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import PERMANENT as _PERMANENT
-from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.fragments import compile_fragment, has_positive_type
 from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.named_counters import PLAYER_COUNTERS, declared_counter_kind, placement_alias
@@ -430,7 +430,12 @@ def candidate_events(output: Endpoint, *, native: bool = False) -> tuple[str, ..
 
 
 def event_accepts(
-    event: str, subject: dict, projection: str | None = None, *, token: bool | None = None
+    event: str,
+    subject: dict,
+    projection: str | None = None,
+    *,
+    token: bool | None = None,
+    listener: Endpoint | None = None,
 ) -> bool | None:
     """The same participant must qualify for both the source Event and its projection."""
     if token and projection == 'card-enters-graveyard':
@@ -441,7 +446,19 @@ def event_accepts(
     if projection and projection != event:
         restrictions.append(_EVENT_TYPES.get(projection, ''))
         if event == 'permanent-sacrificed' and projection == 'permanent-dies':
-            restrictions.append('t:creature')
+            # CR 700.4 defines the battlefield-to-graveyard move. Use the
+            # departing object's explicit type filter when the listener
+            # supplies one. Bare projections retain the creature restriction.
+            if (
+                listener
+                and listener.event == projection
+                and listener.origin == 'battlefield'
+                and listener.snapshot == 'objects'
+                and has_positive_type(listener.fragment)
+            ):
+                restrictions.append(listener.fragment)
+            else:
+                restrictions.append('t:creature')
     return conjunction(compile_fragment(fragment)(subject) for fragment in restrictions)
 
 
@@ -582,7 +599,7 @@ def _qualifies(
     if out.event == 'became-target' and out.origin == 'graveyard':
         base = not token
     else:
-        base = event_accepts(out.event, subject, path.event, token=token)
+        base = event_accepts(out.event, subject, path.event, token=token, listener=need)
     if base is False:
         return False
     if (
@@ -892,7 +909,6 @@ def _qualifies(
                 actor_match,
                 selected,
                 receipts.prerequisite(path.source, cards, path.participant) if receipts else True,
-                receipts.prerequisite(path.target, cards) if receipts else True,
                 trigger_target,
                 support,
                 before,
@@ -901,6 +917,16 @@ def _qualifies(
                 check_port(observed, need, path.target, rules, listener=listener, evidence=routes),
             )
         )
+
+        # The trigger can match while a later result still awaits a search
+        # witness. Check that prerequisite both here and on every outgoing
+        # path, so missing resolution evidence stays unknown.
+        if receipts and result is not False:
+            ready = receipts.prerequisite(path.target, cards)
+            if result and path.target.needs_trigger_witness and (ready or (ready is None and path.target.trigger_from)):
+                receipts.triggers.record(path.target, participant, actor)
+            if ready is not True:
+                result = ready
 
         if result and observations is not None:
             # Entry establishes control, independently of the card's owner.
@@ -911,8 +937,6 @@ def _qualifies(
             if out.is_battlefield_entry or path.targeting:
                 normalized['object_controller'] = controlling
             observations.append(replace(observed, facts=normalized))
-        if result and receipts and path.target.needs_trigger_witness:
-            receipts.triggers.record(path.target, participant, actor)
         if result and evidence is not None:
             evidence.extend(routes)
         if matches is not None and result is not False:
@@ -2041,6 +2065,7 @@ def compile_graph(
     opposing_targeters: frozenset[int] = frozenset(),
 ) -> CompiledGraph:
     """Bind cached instructions, native actions and shared rules before choosing any listener."""
+    from pipeline.transforms.strategy import mana_rules
     from pipeline.transforms.strategy.ability_compiler import ResolvedCard, target_relative
 
     direct = direct_enabled()
@@ -2111,6 +2136,8 @@ def compile_graph(
                     card['aftermath'] = True
                     supplies = [(a, p) for a, p in supplies if a.position != pos or p.event != 'spell-cast']
             _extend_direct(primary_edges, lines, events | EXTRA_EVENTS, card, abilities, causes)
+            if CANONICAL:
+                abilities.extend(mana_rules.land_abilities(card, pos))
             if normal:
                 from pipeline.transforms.strategy.adventure_rules import departure_edge
 
@@ -2309,7 +2336,7 @@ def compile_graph(
             if ref.output.event == 'search-library' and ref.output.subject == 'deck' and ref.output.origin == 'library':
                 supplies.append((ref, _searcher(ref.output)))
             if ref.output.event == 'mana-doubled':
-                # CR 701.10f. The source adds mana without establishing a fixed amount or a mana ability.
+                # CR 701.10f. This projection supplies no fixed amount. The source determines activation timing.
                 supplies.append(
                     (ref, Endpoint(event='mana-produced', subject='self', actor=ref.output.actor, fragment=''))
                 )
@@ -2342,7 +2369,7 @@ def compile_graph(
     for ref in abilities:
         if ref.kind not in ('activated', 'loyalty') or not ref.payment_id or ref.payment_id in activations:
             continue
-        if ref.is_mana_ability and not ref.production:
+        if ref.is_mana_ability and not (ref.output and ref.output.event in mana_rules.ADDS_MANA):
             continue
         activations.add(ref.payment_id)
         actor = holders[ref.holder].actor if ref.holder else 'you'
@@ -2375,8 +2402,6 @@ def compile_graph(
         ]
         supplies.extend(exhaust)
 
-    from pipeline.transforms.strategy.token_derivation import token_mana_payments
-
     # Grants belong to an external ability, independent of the token's intrinsic instructions.
     for ref in token_mana_abilities(holders.values(), sources, grants_only=True):
         if CANONICAL and ref.granted_by and ref.oracle_id:
@@ -2393,7 +2418,7 @@ def compile_graph(
         if CANONICAL:
             # The listener ports describe the activation. Only a proposed payment
             # checks readiness, using the original prepayment snapshot.
-            abilities.extend(token_mana_payments(ref))
+            abilities.extend(mana_rules.mana_payments(ref))
 
     # A player can be targeted by an Aura spell without a permanent attachment port.
     player_auras = {
@@ -2675,13 +2700,16 @@ def _traverse(
     receipts = _Receipts(
         selections, creators=pending, movements=deck._movements, draws={draw.ability.key: draw for draw in draws}
     )
-    mana_inputs = [(a, t) for a, t in consumers.get('mana-produced', ()) if t.tapped_for_mana and a.binds_input]
-    if mana_inputs or any(a.after for a in abilities):
-        # A native input can precede the listener's prerequisite in deck order.
-        # Prove local results without requiring a listener for each supplier.
-        # A target can be listed before its tap ability. Resolve the input
-        # even when there are no other listeners for the mana.
-        for _ in _joins(deck, rules, {'mana-produced': mana_inputs} if mana_inputs else {}, receipts, None):
+    # A native input can precede the listener's prerequisite or mana
+    # source in deck order. A reflexive supplier needs its own trigger
+    # before it can witness a later success requirement on the same action.
+    required = {_result_key(a, branch) for a in abilities for branch in a.after}
+    inputs: dict[str, list[Port]] = defaultdict(list)
+    for a in abilities:
+        if a.trigger and (a.binds_mana_source or (a.trigger_from and _result_key(a, a.branch) in required)):
+            inputs[a.trigger.event].append((a, a.trigger))
+    if inputs or required:
+        for _ in _joins(deck, rules, inputs, receipts, None):
             pass
     deferred_grants = any(grant.from_results for grant in grants)
     pending_entries = []

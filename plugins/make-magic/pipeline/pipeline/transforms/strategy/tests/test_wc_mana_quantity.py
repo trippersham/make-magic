@@ -6,6 +6,7 @@ from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.tests.test_ability_compiler import MAKE, OBJ, card, packet, ref, trigger
+from pipeline.transforms.strategy.tests.test_cost_events import BASE, TAP
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_wc_grant_shapes import ACTIVATE, STATIC, grant
 from pipeline.transforms.strategy.tests.test_wc_participant_contract import ACTION, effect, spell
@@ -93,3 +94,24 @@ def test_spell_creating_treasure_supplies_one_unit_per_activation():
     assert not graph.gaps
     (producer,) = graph.select(Selector(0, 'mana-produced'))
     check_units(graph, producer, 1)
+
+
+def test_doubling_mana_is_a_mana_ability_without_a_fixed_symbol_or_amount():
+    """The result can add mana. No particular pool is needed to classify the action."""
+    source = card('Doubling Cube', 'Artifact', '{3}, {T}: Double the amount of each type of unspent mana you have.')
+    action = dict(
+        ACTIVATE,
+        participants=[],
+        cost=dict(BASE, mana='{3}', events=[TAP]),
+        effects=[effect(event='mana-doubled', subject=ref('you'))],
+    )
+    graph = deck((source, packet(action)))
+    assert not graph.gaps
+    (cube,) = graph.select(Selector(0, 'mana-doubled'))
+    (tap,) = graph.payment_components
+    assert tap.payment_id == cube.payment_id and cube.cost and cube.cost.mana == '{3}'
+    assert tap.is_mana_ability is cube.is_mana_ability is True
+    assert cube.quantity is None and cube.production is None
+    for event in ('mana-produced', 'ability-activated'):
+        (supplier,) = [e for e, port in graph.supplies if port.event == event]
+        assert supplier is cube

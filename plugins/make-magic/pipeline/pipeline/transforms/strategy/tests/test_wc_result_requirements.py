@@ -138,3 +138,67 @@ def test_ability_cannot_take_result_only_operands() -> None:
     schema = Extraction.model_json_schema()
     for node in schema['$defs'].values():
         assert {'after', 'check', 'requirements'}.isdisjoint(node.get('properties', {}))
+
+
+@canonical
+@pytest.mark.parametrize('supplier', [None, 'copy', 'insect', 'absent'])
+def test_local_copy_can_corroborate_its_creation_but_cannot_consume_the_displaced_result(supplier):
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.replacement_rules import enabled
+    from pipeline.transforms.strategy.tests.test_ability_compiler import MAKE, SPIRIT, card, packet, trigger
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+    from pipeline.transforms.strategy.tests.test_wc_participant_contract import ACTION, effect
+
+    clause = "If you control six or more lands, create a token that's a copy of this creature instead."
+    source = card(
+        'Scute Swarm',
+        'Creature — Insect',
+        'Landfall — Whenever a land you control enters, create a 1/1 green Insect creature token. ' + clause,
+    )
+    source['cmc'] = 3
+    insect = dict(SPIRIT, type_line='Creature — Insect', colors=['G'])
+    products = [
+        effect(MAKE, definition='insect', result_id='insect', quantity=1),
+        effect(MAKE, subject=ref('self'), rule='copy', definition=None, result_id='copy', quantity=1),
+        effect(
+            guards=[dict(GUARD, slot='player', fragment='', condition='event.lands_controlled >= 6')],
+            replace={
+                'kind': 'local',
+                'pending': ref('insect', 'action'),
+                'displaced': 'result',
+                'outcome': 'copy',
+                'optional': False,
+                'clause': clause,
+            },
+        ),
+        effect(
+            event='creature-copied',
+            original=ref('self'),
+            copy=ref('copy'),
+            requires=[{'succeeded': supplier}] if supplier else [],
+        ),
+    ]
+    action = dict(
+        ACTION,
+        kind='triggered',
+        participants=[],
+        missing_trigger=None,
+        created_by=None,
+        triggers=[trigger('land-enters-battlefield')],
+        effects=products,
+    )
+    graph = deck((source, packet(action, tokens=[{'definition': 'insect', 'token': insect}])))
+    copied = graph.select(Selector(0, 'creature-copied'))
+    if supplier not in (None, 'copy'):
+        assert graph.gaps and not copied
+        return
+    assert not graph.gaps
+    (copy,) = copied
+    made, alternative = graph.select(Selector(0, 'token-created'))
+    assert copy.after == (alternative.branch,) and copy.action_id == alternative.action_id
+    for count, want in [(5, False), (6, True), (None, None), (6, True)]:
+        facts = {'actor': 'you', 'lands_controlled': count}
+        witness = Observation('token-created', facts, {}, {})
+        assert enabled(copy, witness) is enabled(alternative, witness) is want
+        assert enabled(made, witness) is (None if want is None else not want)

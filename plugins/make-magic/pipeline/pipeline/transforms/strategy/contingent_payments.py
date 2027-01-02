@@ -263,7 +263,7 @@ def _cited(effect: ev.Effect, text: str) -> bool:
     return bool(pattern and pattern.search(text))
 
 
-def _result_price(ability: ac.Ability, index: int, marker: re.Match[str]) -> bool:
+def _result_price(ability: ac.Ability, index: int, marker: re.Match[str], source_card: dict | None) -> bool:
     """A mandatory sacrifice can itself be an observable result (CR 118.12).
 
     Qualify the supplier here. The compiler still has to resolve its exact
@@ -297,16 +297,24 @@ def _result_price(ability: ac.Ability, index: int, marker: re.Match[str]) -> boo
                 and isinstance(trigger.same_as.origin, str)
                 and ability.source_clause == marker.string[marker.start('condition') :]
             )
-        # "It" must refer to the entering source, never an unrelated trigger.
+        # "It" must refer to the entering source. A generic self trigger
+        # can cite its single printed type just as it can in graph discovery.
+        antecedent = marker.string[: marker.start()].casefold()
+        event = trigger.match.event
+        if event == 'permanent-enters-battlefield' and source_card and antecedent != 'when this permanent enters':
+            from pipeline.transforms.strategy.conditional_edges import _self_entry
+
+            port = trigger.match.as_endpoint()
+            event = (_self_entry(port, source_card) or port).event
         entry = {
             'land-enters-battlefield': 'land',
             'creature-enters-battlefield': 'creature',
             'artifact-enters': 'artifact',
             'permanent-enters-battlefield': 'permanent',
-        }.get(trigger.match.event)
+        }.get(event)
         return bool(
             entry
-            and marker.string[: marker.start()].casefold() == f'when this {entry} enters'
+            and antecedent == f'when this {entry} enters'
             and len(ability.effects) == 1
             and isinstance(effect, ev.ObjectResult)
             and effect.event == 'permanent-sacrificed'
@@ -342,7 +350,9 @@ def _result_price(ability: ac.Ability, index: int, marker: re.Match[str]) -> boo
     return index == prior or (index > prior and len(effect.after) == 1 and effect.after[0].origin == supplier.result_id)
 
 
-def verify_link(ability: ac.Ability, index: int, line: str, *, local_index: int | None = None) -> None:
+def verify_link(
+    ability: ac.Ability, index: int, line: str, *, local_index: int | None = None, source_card: dict | None = None
+) -> None:
     """Never let a missing or transposed price reference create a free result."""
     effect = ability.effects[index]
     # Payment scope spans the cast, but field guidance addresses the submitted paragraph.
@@ -363,7 +373,7 @@ def verify_link(ability: ac.Ability, index: int, line: str, *, local_index: int 
                 ),
             )
         return
-    if marker.re is _OFFER and _result_price(ability, index, marker):
+    if marker.re is _OFFER and _result_price(ability, index, marker, source_card):
         return
     before = text[: marker.start()]
     if isinstance(ability, ac.TriggeredAbility):

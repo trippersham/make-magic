@@ -210,22 +210,6 @@ def token_mana_abilities(
             yield producer
 
 
-def token_mana_payments(producer: Ability) -> Iterator[Ability]:
-    """Project the granted price on the recipient without inheriting the mana result."""
-    from pipeline.transforms.strategy.ability_proof import payment_events, payment_quantity
-
-    assert producer.output and producer.cost and producer.payment_id
-    for index, port in enumerate(payment_events(producer.cost), 1):
-        yield replace(
-            producer,
-            branch=f'{producer.branch}-pay-{index}',
-            output=port.model_copy(update={'actor': producer.output.actor}),
-            payment_component=index,
-            production=None,
-            quantity=payment_quantity(None, index, port, None, producer.cost),
-        )
-
-
 def _intrinsic_keywords(refs: list[Ability], original: int | None) -> tuple[str, ...]:
     # A printing's keyword index can include grants to other objects. Copy
     # only keyword properties of the identified original (CR 707.2).

@@ -148,6 +148,6 @@ if __name__ == '__main__':
     else:
         typed, plain = publish(experiment)
         check_isolation(experiment, root / 'control', 'cards')
-        assert (typed.extraction_version, plain.extraction_version, machine_vocab.DERIVATION_VERSION) == (38, 38, 60)
+        assert (typed.extraction_version, plain.extraction_version, machine_vocab.DERIVATION_VERSION) == (38, 38, 61)
         with pytest.raises(ValueError, match='direct'):
             _ = typed.extraction
