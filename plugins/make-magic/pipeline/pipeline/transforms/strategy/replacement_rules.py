@@ -844,6 +844,39 @@ def _entry_view(observation: Observation, port: Endpoint) -> tuple[Observation, 
     return replace(observation, event=port.event, objects=objects), eligible
 
 
+def _same_seat(left: object, right: object) -> bool | None:
+    """Relative sides and named seats are separate frames without a shared anchor."""
+    if left in ('either', 'player') or right in ('either', 'player'):
+        return None
+    if (left in ('you', 'opponent')) != (right in ('you', 'opponent')):
+        return None
+    return compare_values('eq', left, right)
+
+
+def modifier_controller(modifier: Ability, observation: Observation) -> str | None:
+    """Static rules follow their holder. A resolved shield keeps its original scope."""
+    if modifier.kind is not None:
+        return 'you'
+    # Unqualified observations already use the modifier's frame. An explicit
+    # unresolved controller cannot establish either side.
+    side = observation.objects.get(modifier.object_id, {}).get('controller', 'you')
+    return side if side in ('you', 'opponent') else None
+
+
+def _modifier_view(modifier: Ability, observation: Observation) -> Observation:
+    """Translate damage and placement roles for one check, leaving the receipt in the caller's frame."""
+    from pipeline.transforms.strategy.targeting import relative
+
+    side = modifier_controller(modifier, observation)
+    if side == 'you':
+        return observation
+    facts = observation.facts.copy()
+    for key in ('actor', 'object_controller', 'controller', 'dealer_controller'):
+        if facts.get(key) in ('you', 'opponent'):
+            facts[key] = relative(facts[key], True) if side else None
+    return replace(observation, facts=facts)
+
+
 def match_modifier(
     modifier: Ability, observation: Observation, *, player: bool | None = None, producer: Endpoint | None = None
 ) -> bool | None:
@@ -872,6 +905,18 @@ def match_modifier(
         prior = observation.objects.get(holder, {}).get('zone')
         observation, eligible = _entry_view(observation, port)
         entry = conjunction((compare_values('eq', prior, 'battlefield'), eligible))
+    arrival = observation.trigger
+    if (
+        observation.event == port.event == 'counter-placed'
+        and observation.facts.get('destination') == 'battlefield'
+        and arrival is not None
+        and arrival.event in (*BATTLEFIELD_ENTRY_EVENTS, *FACE_DOWN_ENTRIES)
+        and arrival.facts.get('destination') in (None, 'battlefield')
+        and arrival.facts.get('object') == observation.facts.get('object')
+    ):
+        # CR 122.6, 614.12. Initial counters belong to the prospective
+        # permanent. Keep the placement's own facts, cause and other objects.
+        observation, entry = _entry_view(replace(observation, event=arrival.event), port)
     if observation.event == 'combat-damage-dealt' and port.event in ('damage-dealt', 'combat-damage-dealt'):
         # Keep combat as a bound property even when matching a broader damage rule.
         if observation.facts.get('combat') is False:
@@ -922,6 +967,22 @@ def match_modifier(
         extra = [_damage_guard(g) for g in extra]
     pending = port.model_copy(update={'guards': [*port.guards, *extra]})
     bound = replace(observation, action=modifier.source_id)
+    if damage or port.event == 'counter-placed':
+        bound = _modifier_view(modifier, bound)
+    elif CANONICAL and port.event == 'token-created' and modifier.kind is None:
+        # CR 614.4. A static modifier must be present before creation. Its
+        # controller can differ from the controller of the producing action.
+        holder = observation.objects.get(modifier.object_id, {})
+        if 'zone' in holder:
+            entry = compare_values('eq', holder['zone'], 'battlefield')
+        controller = holder.get('controller', 'you')
+        if controller in ('you', 'opponent'):
+            bound = _modifier_view(modifier, bound)
+        else:
+            recipient = observation.facts.get('object_controller')
+            same = _same_seat(controller, recipient)
+            actor = None if same is None else 'you' if same else 'opponent'
+            bound = replace(bound, facts={**bound.facts, 'actor': actor})
     zone = _counter_zone(port, bound) if port.event == 'counter-placed' else True
     verdict = conjunction((amount, zone, entry, _card_witness(bound), bound.check(pending, holder=modifier.object_id)))
     # Supplying a verified temporary modifier asserts its resolution and
@@ -1091,12 +1152,31 @@ def _stack_evidence(producer: Ability, port: Endpoint, facts: dict) -> bool | No
             return False
         if kind not in ('spell', 'ability'):
             return None if kind is None else False
+    elif isinstance(result, ev.SpellCopy):
+        # CR 707.10. The new spell has its own stack identity and was
+        # never cast. A permanent spell copy only becomes a token on entry.
+        for field, expected in (
+            ('kind', 'spell'),
+            ('cast', False),
+            ('token', False),
+            ('copy', True),
+            ('is_card', False),
+        ):
+            if facts.get(field) is not None and compare_values('eq', facts[field], expected, strict=True) is not True:
+                return False
+            facts[field] = expected
+        kind = 'spell'
     elif not isinstance(result, ev.ObjectResult):
         return True
     identity = _identity(facts.get('object'))
     acting = stack_member(producer, _identity(facts.get('stack_identity')))
     # Even a nontargeting group cannot assign the same ID to two different kinds.
-    if identity and identity == acting.identity and kind and (kind != acting.kind or producer.targets):
+    if (
+        identity
+        and identity == acting.identity
+        and kind
+        and (kind != acting.kind or producer.targets or isinstance(result, ev.SpellCopy))
+    ):
         return False
     if kind == 'spell':
         if facts.get('ability_kind') is not None or facts.get('mana_ability') is True:
@@ -1108,6 +1188,18 @@ def _stack_evidence(producer: Ability, port: Endpoint, facts: dict) -> bool | No
             return False
         if copy is True:
             facts['is_card'] = False
+        # CR 701.6a. Check a claimed destination only for an ordinary spell
+        # card. A replacement or destination guard governs its own move.
+        if (
+            domain
+            and card is True
+            and port.event in ('spell-countered', 'spell-or-ability-countered')
+            and producer.replacement is None
+            and port.destination is None
+            and facts.get('destination') not in (None, 'graveyard')
+            and not any('event.destination' in guard.names for guard in port.guards)
+        ):
+            return False
         if domain and port.event == 'card-enters-graveyard':
             # The derived move is specifically the card branch of CR 701.6a.
             # Reject a copy here without denying the underlying counter.
@@ -1178,8 +1270,181 @@ def _implicit_original(producer: Ability, pending: Observation) -> bool | None:
     return conjunction(checks)
 
 
+def _return_attachment(
+    graph: CompiledGraph, producer: Ability, entry: Observation, result: ev.ReturnToPlay
+) -> bool | None:
+    """Use the selected card's enchant clauses and the recipient's current characteristics."""
+    from pipeline.transforms.strategy.attachment_roles import entering_attached
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.fragments import compile_fragment
+
+    obj = _identity(entry.facts.get('object'))
+    if not obj:
+        return None
+    is_aura = compile_fragment('t:aura')
+    current = is_aura((entry.resolution or {}).get(obj, {}))
+    if current is None:
+        # An earlier face can establish the need for a check, never its outcome.
+        if 'recipient' in entry.facts or 'attached_to' in entry.facts or is_aura(entry.objects.get(obj, {})):
+            return None
+        return True
+    if not current:
+        return True
+    holder = obj
+    evidence, ref = entry.participants, result.subject
+    if evidence and evidence.edge is producer and isinstance(ref, participants.Ref) and isinstance(ref.origin, str):
+        # An occurrence can have a different identity from its printed position.
+        selected = evidence.assignments.get(ref.origin, ())
+        for member in selected:
+            if member.identity == obj and member.position is not None:
+                holder = str(member.position)
+                break
+    if not any(a.object_id == holder and a.property_name == 'enchant' for a in graph.abilities):
+        return None
+    return entering_attached(graph, entry, holder=holder)
+
+
+def _linked_choice(graph: CompiledGraph, producer: Ability, entry: Observation) -> bool | None:
+    """A linked return can only attach to the member of its own named selection."""
+    from pipeline.transforms.strategy.provision_auras import linked_return
+
+    evidence = entry.participants
+    if not evidence or not (move := linked_return(graph, producer)):
+        return True
+    result = move.printed_result
+    if not isinstance(result, ev.ReturnToPlay) or not isinstance(result.subject, participants.Ref):
+        return True
+    ref = result.subject
+    if ref.via or not isinstance(ref.origin, str) or not move.single_target:
+        return True
+    if evidence.edge is not producer and evidence.edge is not move:
+        return False
+    if ref.origin not in evidence.assignments:
+        return None
+    if len(evidence.assignments[ref.origin]) != 1:
+        return False
+    return compare_values('eq', evidence.assignments[ref.origin][0].identity, entry.facts.get('object'))
+
+
+def _ward_grant(graph: CompiledGraph, ward: Ability, target: Observation) -> bool | None:
+    """A continuous grant must cover this holder when targeted, even if it ends before resolution."""
+    if not ward.granted_by:
+        return True
+    grant = next((a for a in graph.abilities if a.key == ward.granted_by), None)
+    if not grant or not grant.output or grant.key in graph._withheld:
+        return None
+    source = target.objects.get(grant.object_id, {})
+    holder = target.objects.get(ward.object_id, {})
+    controller = target.facts.get('object_controller', holder.get('controller'))
+    origin = target.facts.get('origin', holder.get('zone'))
+    checks = [
+        compare_values('eq', source.get('zone'), 'battlefield'),
+        _same_seat(source.get('controller'), controller),
+    ]
+    if controller in ('you', 'opponent'):
+        checks.append(compare_values('ne', controller, target.facts.get('actor')))
+    if 'controller' in holder:
+        checks.append(_same_seat(holder['controller'], controller))
+    if 'zone' in holder:
+        checks.append(compare_values('eq', holder['zone'], origin))
+    # Evaluate the selector in the issuer's frame. The targeting action's
+    # actor and source are independent of the grant's participants.
+    facts = {
+        'source': grant.object_id,
+        'object': ward.object_id,
+        'actor': grant.output.actor,
+        'origin': origin,
+        'token': target.facts.get('token', holder.get('token')),
+        'source_controller': source.get('controller'),
+        'object_controller': controller,
+    }
+    view = replace(target, event=grant.output.event, facts=facts, resolution=None)
+    checks.append(view.check(grant.output, holder=grant.object_id, producer=True))
+    return conjunction(checks)
+
+
+def _ward_counter(graph: CompiledGraph, ward: Ability, pending: Observation, facts: dict) -> bool | None:
+    """CR 702.21a. Bind the unpaid response to the same completed targeting occurrence."""
+    target = pending.trigger
+    checks = [compare_values('eq', facts.get('paid'), False, strict=True)]
+    if not target or not ward.trigger:
+        return conjunction((*checks, None))
+    incoming = target.facts
+    checks.extend(
+        (
+            target.completed,
+            target.check(ward.trigger, holder=ward.object_id),
+            compare_values('eq', facts.get('object'), incoming.get('stack_identity')),
+            _ward_grant(graph, ward, target),
+        )
+    )
+    for evidence in (incoming, facts):
+        if 'counterable' in evidence:
+            checks.append(compare_values('eq', evidence['counterable'], True, strict=True))
+    if 'counterable' not in incoming and 'counterable' not in facts:
+        checks.append(None)
+    kind = ward.mode or facts.get('kind')
+    if 'targeting_kind' in incoming:
+        checks.append(compare_values('eq', incoming['targeting_kind'], kind))
+    if incoming.get('targeting_cast') is True:
+        checks.append(kind == 'spell')
+    # A redirector does not supply the original action's ability kind.
+    if target.producer_key and not incoming.get('redirected'):
+        source = next((a for a in graph.abilities if a.key == target.producer_key), None)
+        if not source:
+            checks.append(None)
+        else:
+            checks.append(target.action in (None, source.source_id))
+            checks.append(incoming.get('targeting_source', source.object_id) == source.object_id)
+            if source.kind in ('activated', 'triggered', 'delayed', 'loyalty'):
+                checks.append(kind == 'ability')
+                if 'ability_kind' in facts:
+                    actual = 'activated' if source.kind == 'loyalty' else source.kind
+                    checks.append(compare_values('eq', facts['ability_kind'], actual))
+            elif source.kind == 'spell':
+                checks.append(kind == 'spell')
+    return conjunction(checks)
+
+
+def _entry_tapped(graph: CompiledGraph, producer: Ability, pending: Observation, result: ev.EntryResult) -> bool | None:
+    """CR 110.5b. Check the actual entrant's own static rule before defaulting to untapped."""
+    from pipeline.transforms.strategy import ability_contract as ac
+
+    obj = pending.facts.get('object')
+    if not isinstance(obj, str) or not obj:
+        return None
+    proof, ref = pending.participants, result.subject
+    if proof and isinstance(ref, participants.Ref) and isinstance(ref.origin, str) and ref.origin in proof.assignments:
+        members = [m for m in proof.assignments[ref.origin] if m.identity == obj]
+        if proof.edge is not producer or len(members) != 1 or members[0].position is None:
+            return None
+        positions = {members[0].position}
+    else:
+        # An occurrence identifier need not be a deck position. Use the
+        # supplied card's printed identity, never a namesake or a sibling.
+        card = (pending.resolution or {}).get(obj, pending.objects.get(obj, {}))
+        oracle_id = card.get('oracle_id')
+        positions = {s.position for s in graph.sources if oracle_id and s.oracle_id == oracle_id}
+    if positions.intersection(graph.incomplete):
+        return None
+    for rule in graph.abilities:
+        if rule.position not in positions or rule.holder or not isinstance(rule.declaration, ac.StaticAbility):
+            continue
+        entry = rule.printed_result
+        if isinstance(entry, ev.EntryResult) and ev.own_tapped_entry(entry):
+            if rule.optional or rule.conditions or rule.requires or not rule.output or rule.output.guards:
+                return None
+            return True
+    return False
+
+
 def bind_pending(
-    graph: CompiledGraph, producer: Ability, pending: Observation, *, payment: PaymentRoles | None = None
+    graph: CompiledGraph,
+    producer: Ability,
+    pending: Observation,
+    *,
+    payment: PaymentRoles | None = None,
+    payments: Sequence[Observation] = (),
 ) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
     from pipeline.transforms.strategy import aftermath_rules
@@ -1200,7 +1465,10 @@ def bind_pending(
     result = producer.printed_result
     stack: bool | None = True
     if port and port.origin == 'stack':
-        stack = _stack_evidence(producer, port, facts)
+        from pipeline.transforms.strategy.participant_assignments import bind_stack_subject
+
+        bound_stack = bind_stack_subject(graph, producer, pending, facts)
+        stack = conjunction((bound_stack, _stack_evidence(producer, port, facts)))
         if (
             producer.kind == 'spell'
             and isinstance(result, ev.ObjectResult)
@@ -1222,6 +1490,12 @@ def bind_pending(
     ):
         return False, pending
     from pipeline.transforms.strategy import payment_evidence, payment_selection
+
+    if port.event == 'permanent-transformed' and port.subject == 'self':
+        from pipeline.transforms.strategy.selected_face import transform_in_place
+
+        if not transform_in_place(graph, producer, pending):
+            return False, pending
 
     if CANONICAL and producer.casting:
         from pipeline.transforms.strategy.action_values import ActionValues
@@ -1271,13 +1545,140 @@ def bind_pending(
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
         None if producer.unresolved_actor else True,
     ]
+    if (
+        CANONICAL
+        and producer.trigger
+        and pending.trigger
+        and any('event.source_ability' in guard.names for guard in producer.trigger.guards)
+    ):
+        # The incoming producer and the listener are distinct citations.
+        # Bind the listener here so the caller cannot substitute its sibling.
+        incoming = pending.trigger
+        checks.append(incoming.action in (None, producer.source_id))
+        checks.append(replace(incoming, action=producer.source_id).check(producer.trigger, holder=producer.object_id))
+    if CANONICAL and not producer.payment_component and port.event in ('became-tapped', 'untap'):
+        # CR 110.5. Only a battlefield permanent can change status. Check the
+        # recipient when the effect happens, independently of any earlier cost.
+        if 'origin' in facts:
+            checks.append(compare_values('eq', facts['origin'], 'battlefield', strict=True))
+        snapshot = pending.resolution if pending.resolution is not None else pending.objects
+        recipient = snapshot.get(obj, {}) if isinstance(obj, str) else {}
+        if 'zone' in recipient:
+            checks.append(compare_values('eq', recipient['zone'], 'battlefield', strict=True))
+    if isinstance(result, ev.SpellCopy) and isinstance(result.original, participants.Ref):
+        # CR 707.10. A targeted copy has three distinct stack identities.
+        # Only a self copy derives its characteristics from the acting spell.
+        name = result.original.origin
+        stack_id = facts.get('stack_identity')
+        original_id = facts.get('original')
+        if name == 'self':
+            original_id = stack_id
+        elif isinstance(name, str) and pending.participants:
+            chosen = pending.participants.assignments.get(name)
+            if chosen is not None and len(chosen) == 1:
+                original_id = chosen[0].identity
+        if facts.get('original') is not None:
+            checks.append(compare_values('eq', facts['original'], original_id))
+        checks.append(compare_values('ne', obj, original_id))
+        original = pending.objects.get(original_id, {}) if isinstance(original_id, str) else {}
+        if name == 'self' and not original:
+            original = pending.objects.get(producer.object_id, {})
+        duplicate = pending.objects.get(obj, {}) if isinstance(obj, str) else {}
+        for field in ('name', 'mana_cost', 'type_line'):
+            if original.get(field) and duplicate.get(field):
+                checks.append(compare_values('eq', duplicate[field], original[field]))
+    if CANONICAL and isinstance(result, ev.CountedResult) and port.event == 'draw-a-card':
+        # CR 121.1. Any supplied movement evidence belongs to this drawer.
+        for field, expected in (
+            ('origin', 'library'),
+            ('destination', 'hand'),
+            ('library_rank', 1),
+            ('origin_player', obj),
+            ('destination_player', obj),
+        ):
+            if field in facts:
+                checks.append(compare_values('eq', facts[field], expected, strict=True))
+            if field in ('origin', 'destination', 'library_rank'):
+                facts[field] = expected
+        if (
+            participants.is_unguarded_you(result.subject)
+            and obj not in ('you', 'opponent')
+            and 'source_controller' in facts
+        ):
+            checks.append(_same_seat(obj, facts['source_controller']))
+    if (
+        CANONICAL
+        and port.event == 'search-library'
+        and port.subject == 'deck'
+        and isinstance(result, ev.SearchResult)
+        and participants.is_unguarded_you(result.library_owner)
+    ):
+        # A card in the searcher's library is owned by that player (CR 400.3).
+        for field in ('object_owner', 'owner', 'origin_player'):
+            if field in facts:
+                owner = facts[field]
+                seat = 'you' if owner in ('you', 'opponent') else facts.get('source_controller')
+                checks.append(_same_seat(owner, seat))
+    if producer.keyword_rule == 'ward' and port.origin == 'stack' and producer.trigger:
+        checks.append(_ward_counter(graph, producer, pending, facts))
+    if port.event == 'ability-granted' and isinstance(result, ev.GrantResult):
+        from pipeline.transforms.strategy.ability_inheritance import current_recipient
+        from pipeline.transforms.strategy.ability_restrictions import _same_player
+
+        checks.append(current_recipient(producer, pending))
+        if (
+            result.until == 'while-source-applies'
+            and port.subject == 'deck'
+            and port.actor == 'you'
+            and 'source_controller' in facts
+        ):
+            # A continuous "you control" selector follows its source. An
+            # already issued temporary grant keeps its original assignment.
+            checks.append(_same_player(facts['source_controller'], facts.get('object_controller')))
+    if CANONICAL and (port.event == 'card-exiled' or port.destination == 'exile'):
+        from pipeline.transforms.strategy import immediate_exile
+
+        # CR 406.3. A bound search may specify its own visibility. A
+        # foretell setup is private, unlike an ordinary exile (CR 702.143a).
+        private = producer.keyword_rule == 'foretell' and port.origin == 'hand'
+        if private and producer.cost and 'mana_spent' in facts:
+            from pipeline.transforms.strategy.casting_costs import SelectedCost
+
+            # The fixed setup payment belongs to the special action, not the later cast.
+            setup = SelectedCost(base_mana=producer.cost.mana, modes=(), additional=())
+            checks.append(compare_values('eq', facts['mana_spent'], setup.total_mana, strict=True))
+        if immediate_exile.gated(producer):
+            _, moved = graph._movements.get(producer.key, (None, None))
+            private = moved.facts.get('face_down') if moved else None
+        if type(private) is bool:
+            if 'face_down' in facts:
+                checks.append(compare_values('eq', facts['face_down'], private, strict=True))
+            if 'face_up' in facts:
+                checks.append(compare_values('eq', facts['face_up'], not private, strict=True))
+            facts['face_up'] = not private
     # CR 110.5b. Check the proposed creation before any replacement.
     # Deriving a token through a keyword does not change its entry defaults.
-    ordinary = port.event == 'token-created' and isinstance(
-        result, (ev.TokenResult, ev.KeywordEffect, ev.InvestigateResult)
+    ordinary = port.event == 'token-created' and (
+        isinstance(result, (ev.TokenResult, ev.KeywordEffect, ev.InvestigateResult))
+        or producer.keyword_rule == 'fabricate'
     )
     tapped = producer.tapped
-    if CANONICAL and ordinary and not producer.template:
+    # CR 110.5b. Check the proposed entry before applying entry modifiers.
+    if CANONICAL and isinstance(result, ev.EntryResult) and port.is_battlefield_entry and tapped is None:
+        tapped = _entry_tapped(graph, producer, pending, result)
+        # An unresolved entry rule leaves the state unspecified. It cannot
+        # certify an explicit state or erase independent entry evidence.
+        if tapped is None and facts.get('tapped') is not None:
+            checks.append(None)
+    if CANONICAL and tapped is None and isinstance(result, ev.ReturnToPlay) and port.is_battlefield_entry:
+        from pipeline.transforms.strategy.participant_assignments import returned_tapped
+
+        tapped = returned_tapped(graph, producer, pending)
+        if tapped is None and pending.participants is None:
+            facts.setdefault('tapped', False)
+    if CANONICAL and ordinary:
+        if producer.template and 'counter_count' in facts:
+            checks.append(compare_values('eq', facts['counter_count'], 0, strict=True))
         from pipeline.transforms.strategy.battle_cry import entry_facts
 
         if tapped is None:
@@ -1324,8 +1725,34 @@ def bind_pending(
             and result.subject.controller.via == 'controller-before-move'
         ):
             checks.append(linked_token_target(graph, producer, pending))
+    if CANONICAL and port.event == 'type-granted':
+        from pipeline.transforms.strategy.ability_restrictions import station_type
+        from pipeline.transforms.strategy.fragments import compile_fragment
+
+        if station_type(producer):
+            # CR 205.1b. Becoming an artifact creature retains the artifact
+            # type. Check only the supplied result on this holder.
+            current = (pending.resolution or {}).get(producer.object_id)
+            if 'origin' in facts:
+                checks.append(compare_values('eq', facts['origin'], 'battlefield'))
+            if current is not None:
+                if 'zone' in current:
+                    checks.append(compare_values('eq', current['zone'], 'battlefield'))
+                if port.granted_type and port.granted_type.casefold() == 'creature':
+                    checks.append(compile_fragment('t:creature')(current))
+                    if compile_fragment('t:artifact')(graph._cards[producer.position]):
+                        checks.append(compile_fragment('t:artifact')(current))
     if graph._cards[producer.position].get('aftermath'):
         checks.append(aftermath_rules.target_evidence(graph, producer, pending))
+    if CANONICAL and port.event == 'spell-cast' and producer.keyword_rule == 'foretell':
+        # Shared exile identifies neither the caster nor the setup.
+        if 'caster' in facts and facts['caster'] in (None, 'either'):
+            checks.append(None)
+        if None in graph.dependencies(producer):
+            checks.append(None)
+        for key, expected in (('face_up', True), ('face_down', False), ('this_turn', False)):
+            if key in facts:
+                checks.append(compare_values('eq', facts[key], expected, strict=True))
     if port.event == 'spell-cast' and pending.cast_payment is not None:
         from pipeline.transforms.strategy.event_evidence import CastPaymentTotal
 
@@ -1335,9 +1762,36 @@ def bind_pending(
         ):
             return False, pending
         facts.update(cast_id=paid.cast_id, caster=paid.caster)
+        if CANONICAL and producer.keyword_rule in ('flashback', 'foretell'):
+            from pipeline.transforms.strategy.casting_payments import keyword_spend
+
+            checks.append(keyword_spend(graph, producer, paid.mana_spent))
+    if CANONICAL and port.event == 'spell-cast' and producer.keyword_rule == 'flashback':
+        from pipeline.transforms.strategy.ability_restrictions import _same_player
+
+        # A named caster needs their own graveyard. An anonymous port
+        # inspection alone can still establish which zone this route uses.
+        if 'origin_player' in facts or (
+            'caster' in facts and not any(p.payment_id == producer.payment_id for p in graph.payment_components)
+        ):
+            checks.append(_same_player(facts.get('caster'), facts.get('origin_player')))
+    port, controlled = payment_evidence.token_activation_port(graph, producer, port, pending, payments)
+    checks.append(controlled)
     if producer.payment_component:
+        # CR 400.3. A specified hand or graveyard belongs to the moving
+        # object's owner. A replaced sacrifice may go elsewhere.
+        if (
+            CANONICAL
+            and 'destination_player' in facts
+            and (
+                (port.event == 'permanent-sacrificed' and facts.get('destination') == 'graveyard')
+                or (port.event == 'permanent-returned' and facts.get('destination') == 'hand')
+            )
+        ):
+            owner = facts.get('object_owner', facts.get('owner'))
+            checks.append(_same_seat(owner, facts['destination_player']))
         checks.extend(
-            payment_evidence.eligible(graph, producer, view, payer=payer)
+            payment_evidence.eligible(graph, producer, view, payer=payer, port=port)
             for view in payment_selection.views(producer, replace(pending, facts=facts))
         )
     if port.subject == 'player' and obj in ('you', 'opponent'):
@@ -1360,6 +1814,49 @@ def bind_pending(
         checks.append(compare_values('eq', facts.get('tapped'), False, strict=True))
         if CANONICAL or facts.get('origin') is not None:
             checks.append(compare_values('eq', facts.get('origin'), 'battlefield'))
+    if (
+        port.event == 'search-library'
+        and port.subject != 'player'
+        and isinstance(result, ev.SearchResult)
+        and isinstance(result.library_owner, participants.Player)
+        and result.library_owner.player == 'you'
+        and any(key in facts for key in ('object_owner', 'owner', 'source_controller', 'origin_player'))
+    ):
+        # The searcher and library owner are independent. Only an explicit
+        # own-library instruction binds the found card to this controller.
+        from pipeline.transforms.strategy.ability_restrictions import _same_player
+
+        owner = facts.get('object_owner', facts.get('owner'))
+        controller = 'you' if owner in ('you', 'opponent') else facts.get('source_controller')
+        checks.append(_same_player(owner, controller))
+        if 'owner' in facts and 'object_owner' in facts:
+            checks.append(_same_player(facts['owner'], facts['object_owner']))
+    if port.event == 'ring-bearer-chosen' and isinstance(result, ev.PlayerResult) and result.event == 'ring-tempts':
+        # CR 701.54a. The choice is untargeted, but it still requires control.
+        from pipeline.transforms.strategy.ability_restrictions import _same_player
+
+        controller = facts.get('object_controller')
+        actor = facts.get('actor')
+        if controller not in ('you', 'opponent') and actor in ('you', 'opponent'):
+            actor = (
+                (pending.participants.actor if pending.participants else facts.get('source_controller'))
+                if actor == 'you'
+                else None
+            )
+        checks.append(_same_player(controller, actor))
+    if port.event == 'mana-produced' and producer.production and 'mana_symbol' in facts:
+        checks.append(producer.production.accepts(facts['mana_symbol'], pending.trigger))
+    if port.event == 'counter-placed' and producer.keyword_rule == 'fabricate':
+        # The choice follows entry. Only the counter alternative needs the
+        # original permanent to remain on the battlefield at resolution.
+        current = (pending.resolution or {}).get(producer.object_id, {})
+        if 'zone' in current or 'zone' in facts:
+            for supplied in (current, facts):
+                if 'zone' in supplied:
+                    checks.append(compare_values('eq', supplied['zone'], 'battlefield'))
+        elif 'origin' in facts:
+            # This is placement on an existing permanent, never a move or entry.
+            checks.append(compare_values('eq', facts['origin'], 'battlefield'))
     if port.event == 'counter-placed' or producer.counter_kind is not None:
         if port.subject != 'player' and facts.get('object_controller') is not None:
             checks.append(compare_values('eq', facts.get('actor'), facts['object_controller']))
@@ -1372,12 +1869,37 @@ def bind_pending(
         pending, cause=producer.source_id, action=producer.source_id, producer_key=producer.key, facts=facts
     )
     amount = port.amount if port.amount is not None else producer.quantity
+    if isinstance(result, ev.SpellCopy):
+        amount = 1
     if CANONICAL and producer.payment_component and producer.cost and producer.cost.additional:
         possible, amount = payment_evidence.symbolic_price(graph, producer, pending)
         checks.append(possible)
     if selected_price:
         amount = payment_selection.quantity(producer, pending)
     elif amount is None and payment_evidence.fixed_unit(producer):
+        amount = 1
+    trigger = producer.trigger
+    if trigger and producer.kind == 'triggered':
+        # A from-anywhere arrival binds both the card and its owner. The
+        # shuffle still depends on that arrival if the card has left again.
+        subject = getattr(result, 'subject', None)
+        arrival = (
+            trigger.event == 'card-enters-graveyard'
+            and trigger.subject == 'self'
+            and not trigger.origin
+            and isinstance(subject, participants.Ref)
+            and subject.origin == 'trigger'
+        )
+        if arrival or producer.keyword_rule == 'prowess':
+            checks.append(pending.trigger.check(trigger, holder=producer.object_id) if pending.trigger else None)
+    if CANONICAL and producer.keyword_rule == 'station' and port.event == 'counter-placed':
+        # Payment permission independently validates the tap and reconciles
+        # the activation. A proposed total cannot supply missing power.
+        amount = corpus_actions.station_charges(graph, producer, pending, payments)
+        if amount is None:
+            checks.append(None)
+    if CANONICAL and isinstance(result, ev.PlayerResult) and port.event == 'extra-turn' and amount is None:
+        # One extra-turn operation supplies a single turn (CR 500.7).
         amount = 1
     if producer.trigger_amount:
         proof = graph.trigger_quantity(producer, pending.trigger, occurrence)
@@ -1391,7 +1913,22 @@ def bind_pending(
         # Clues share the Investigate count. An offered total cannot supply
         # missing X or substitute the number of targets that actually moved.
         use = occurrence.announcement
-        if not isinstance(use, ActionValues) or not use.owns(graph, producer):
+        if not isinstance(use, ActionValues):
+            return None, occurrence
+        # A bound assignment positively identifies the chosen cast.
+        # An unattested announcement alone may simply be unavailable.
+        if (
+            occurrence.participants
+            and occurrence.participants._action is use
+            and use.graph is graph
+            and (
+                not use.owns(graph, producer)
+                or facts.get(use.identity_field) not in (None, use.identity)
+                or (facts.get('actor') is not None and not use.matches_actor(occurrence.context()))
+            )
+        ):
+            return False, occurrence
+        if not use.owns(graph, producer):
             return None, occurrence
         key = f'{result.quantity.origin}.{result.quantity.property}'
         count = supply(frozenset({key}), occurrence.context()).get(key)
@@ -1429,14 +1966,21 @@ def bind_pending(
         facts['amount'] = amount
         if 'quantity' in facts:
             facts['quantity'] = amount
-    checks.extend((occurrence.check(port, holder=producer.object_id, producer=True), enabled(producer, occurrence)))
     from pipeline.transforms.strategy import ninjutsu
     from pipeline.transforms.strategy.action_values import bind_selection
 
-    if CANONICAL and occurrence.participants is not None:
-        from pipeline.transforms.strategy.participant_assignments import selected_target
+    if CANONICAL and occurrence.participants is not None and not producer.trigger_amount:
+        from pipeline.transforms.strategy.participant_assignments import fixed_group_port, selected_target
 
         checks.append(selected_target(graph, producer, occurrence))
+        port = fixed_group_port(producer, occurrence, port)
+    checks.extend((occurrence.check(port, holder=producer.object_id, producer=True), enabled(producer, occurrence)))
+    if producer.from_results and port.event in ('permanent-attached', 'permanent-sacrificed'):
+        from pipeline.transforms.strategy.provision_auras import pending_use
+
+        checks.append(pending_use(graph, producer, occurrence))
+        if port.event == 'permanent-attached':
+            checks.append(_linked_choice(graph, producer, occurrence))
     if producer.result_port('card-exiled'):
         from pipeline.transforms.strategy.participant_assignments import exile_target
 
@@ -1445,6 +1989,7 @@ def bind_pending(
         from pipeline.transforms.strategy.participant_assignments import return_target
 
         checks.append(return_target(graph, producer, occurrence))
+        checks.append(_return_attachment(graph, producer, occurrence, result))
     if producer.keyword_rule in ninjutsu.VARIANTS:
         checks.append(ninjutsu.bound_part(graph, producer, occurrence))
     return bind_selection(graph, producer, occurrence, conjunction(checks))
@@ -1608,6 +2153,18 @@ def payment_permission(
             and isinstance(_disposition(m), ev.Prohibit)
         ]
         contributions = supplied[key]
+        # The mana-producing permanent can carry pre-tap evidence itself.
+        # Check it against the same tap rule even without a separate proposal.
+        if (
+            occurrence.event == 'mana-produced'
+            and port.event == 'became-tapped'
+            and port.subject == 'self'
+            and occurrence.facts.get('object') == component.object_id
+            and 'tapped' in occurrence.facts
+        ):
+            possible = conjunction((possible, payment_evidence.eligible(graph, component, occurrence, payer=payer)))
+            if possible is False:
+                return False, ()
         if not contributions:
             if not bans:
                 continue
@@ -1647,6 +2204,17 @@ def payment_permission(
 
     if effect.keyword_rule in ninjutsu.VARIANTS and occurrence.event == 'creature-enters-battlefield':
         possible = conjunction((possible, ninjutsu.pending_payment(effect, occurrence, proposals)))
+    if (
+        CANONICAL
+        and not casting
+        and effect.kind == 'spell'
+        and occurrence.participants is not None
+        and isinstance(effect.printed_result, ev.ReturnToPlay)
+        and effect.printed_result.payment
+    ):
+        from pipeline.transforms.strategy.participant_assignments import return_target
+
+        possible = conjunction((possible, return_target(graph, effect, occurrence, for_payment=True)))
     return possible, ()
 
 
@@ -1678,6 +2246,48 @@ def apply_pending(producer: Ability | None, pending: Observation, modifiers: Seq
         return ReplacementOutcome(producer, pending, None, None, (), 'unknown', unresolved_result=possible)
     if not permitted:
         return ReplacementOutcome(producer, pending, None, False, blocked, 'prohibited')
+
+    # CR 701.3b. Equipping the same bearer is legal but cannot trigger a
+    # listener for a new attachment. Use the supplied pre-move link only.
+    if pending.event == 'permanent-attached':
+        attachment = pending.facts.get('attachment')
+        recipient = pending.facts.get('object')
+        if (
+            isinstance(attachment, str)
+            and isinstance(recipient, str)
+            and recipient
+            and pending.objects.get(attachment, {}).get('attached_to') == recipient
+        ):
+            return ReplacementOutcome(producer, pending, None, True, (), 'unchanged')
+    if (
+        pending.event == 'permanent-attached'
+        and producer is not None
+        and (choice := pending.participants) is not None
+        and choice.edge is producer
+        and isinstance(result := producer.printed_result, ev.AttachmentResult)
+        and isinstance(result.source, participants.Ref)
+        and isinstance(result.source.origin, str)
+    ):
+        for item in choice.assignments.get(result.source.origin, ()):
+            if item.identity == pending.facts.get('attachment') and item.facts.get('attached_to') == pending.facts.get(
+                'object'
+            ):
+                return ReplacementOutcome(producer, pending, None, True, (), 'unchanged')
+
+    # An explicit prestate can rule out a change without barring the
+    # instruction. Tap costs have their own eligibility checks.
+    if (
+        producer is not None
+        and producer.payment_component is None
+        and pending.event in ('became-tapped', 'untap', 'creature-suspected')
+        and (key := 'suspected' if pending.event == 'creature-suspected' else 'tapped') in pending.facts
+    ):
+        prior = pending.facts[key]
+        if not isinstance(prior, bool):
+            # Unknown prestate withholds an occurrence, not permission to try.
+            return ReplacementOutcome(producer, pending, None, True, (), 'unknown')
+        if prior == (pending.event != 'untap'):
+            return ReplacementOutcome(producer, pending, None, True, (), 'unchanged')
 
     applied: tuple[AbilityKey, ...] = ()
     current = pending
@@ -1805,6 +2415,12 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
 
         if proven != outcome or not same_evidence(proven.observed, seen):
             return False
+    if port.event == 'permanent-sacrificed' and seen is not None and seen.event == port.event:
+        from pipeline.transforms.strategy.payment_receipts import same_evidence
+
+        # Authenticate the original payer and card before any listener-relative projection.
+        if not same_evidence(outcome.proposed, replace(seen, completed=False)):
+            return False
     witness = source.result_port(need.event)
     if not matches_trigger(source, listener, witness or port, listener.trigger_from):
         return False
@@ -1882,7 +2498,17 @@ def _matches_survivor(
                 route = action.triggers[listener.route_index]
                 if isinstance(route, Trigger) and route.match.event == 'permanent-enters-battlefield':
                     need = need.model_copy(update={'event': route.match.event})
+        if isinstance(source.printed_result, ev.ReturnToPlay):
+            from pipeline.transforms.strategy.provision_characteristics import return_view
+
+            seen = return_view(graph, source, proposed, seen, need)
         seen, eligible = _entry_view(seen, need)
+        if isinstance(source.printed_result, ev.ReturnToPlay):
+            eligible = conjunction((eligible, _return_attachment(graph, source, seen, source.printed_result)))
+        elif {'attached_to', 'recipient'}.intersection(seen.facts) and seen.facts.get('cast') is False:
+            from pipeline.transforms.strategy.attachment_roles import entering_attached
+
+            eligible = conjunction((eligible, entering_attached(graph, seen)))
     elif seen.event != need.event:
         alias = placement_alias(source)
         if (alias and {alias.event, port.event} == {seen.event, need.event}) or (
@@ -1898,5 +2524,21 @@ def _matches_survivor(
             seen = replace(seen, event=need.event)
         else:
             return False
+    if (
+        port.event == 'permanent-sacrificed'
+        and seen.event == 'card-enters-graveyard'
+        and need.subject == 'self'
+        and not need.origin
+    ):
+        from pipeline.transforms.strategy.event_evidence import graveyard_listener_facts
+
+        facts = seen.guard_facts()
+        destination = facts.get('destination', RESULT_ZONE[port.event])
+        checks = [eligible, cel.compare_values('eq', destination, 'graveyard')]
+        if 'destination_player' in seen.facts:
+            owner = seen.facts.get('object_owner', seen.facts.get('owner'))
+            checks.append(cel.compare_values('eq', seen.facts['destination_player'], owner))
+        eligible = conjunction(checks)
+        seen = replace(seen, facts=graveyard_listener_facts(facts), payment_roles=None)
     bound = replace(seen, action=listener.source_id)
     return conjunction((original, eligible, _card_witness(bound), bound.check(need, holder=listener.object_id)))

@@ -20,6 +20,23 @@ def attack_destination_guard() -> Guard:
     return Guard(snapshot='resolution', condition='event.attack_target == event.trigger_destination')
 
 
+def trigger_witness(edge: Ability, context: PredicateContext) -> Observation | None:
+    """Bind the supplied trigger snapshot to this action before checking its player roles."""
+    incoming, port = context.trigger, edge.trigger
+    if incoming is None or port is None:
+        return None
+    if any(action is not None and action != edge.source_id for action in (context.action, incoming.action)):
+        return None
+    return Observation(
+        incoming.event if incoming.event is not None else port.event,
+        dict(incoming.facts),
+        dict(incoming.objects),
+        dict(incoming.resolution) if incoming.resolution is not None else None,
+        cause=incoming.cause,
+        action=edge.source_id,
+    )
+
+
 def trigger_player(edge: Ability, context: PredicateContext | None, *, damage: bool) -> tuple[bool | None, str | None]:
     """Check the incoming player role once, even if the proposed group is empty."""
     port = edge.trigger
@@ -37,16 +54,9 @@ def trigger_player(edge: Ability, context: PredicateContext | None, *, damage: b
     if context is None or context.trigger is None:
         return None, None
     incoming = context.trigger
-    if any(action is not None and action != edge.source_id for action in (context.action, incoming.action)):
+    witness = trigger_witness(edge, context)
+    if witness is None:
         return False, None
-    witness = Observation(
-        incoming.event if incoming.event is not None else port.event,
-        dict(incoming.facts),
-        dict(incoming.objects),
-        dict(incoming.resolution) if incoming.resolution is not None else None,
-        cause=incoming.cause,
-        action=edge.source_id,
-    )
     kind = compare_values('eq', incoming.facts.get(domain), 'player')
     # An actor category cannot identify an individual opposing seat.
     identity = _identity(incoming.facts.get(role)) if kind is True else None

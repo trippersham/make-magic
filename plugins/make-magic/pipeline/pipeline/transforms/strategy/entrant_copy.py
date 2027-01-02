@@ -434,7 +434,21 @@ def bound_copy(graph: CompiledGraph, edge: Ability, pending: Observation) -> boo
             return None if isinstance(pending, CopyObservation) or edge.created_by else True
         maker = suppliers[0]
     if not isinstance(maker.output, EntrantCopy):
-        return not isinstance(pending, CopyObservation)
+        if isinstance(pending, CopyObservation):
+            return False
+        if (
+            edge is not maker
+            and maker.output
+            and maker.output.event == 'token-created'
+            and isinstance(edge.printed_result, ev.GrantResult)
+        ):
+            # A graph token identifies its maker even when two makers
+            # create identical faces. An external occurrence name still
+            # checks only the port, without claiming a creation receipt.
+            recipient = pending.facts.get('object')
+            if graph.is_token_identity(recipient):
+                return compare_values('eq', recipient, f'token:{maker.key}')
+        return True
     if not isinstance(pending, CopyObservation):
         return None
     use = pending.use

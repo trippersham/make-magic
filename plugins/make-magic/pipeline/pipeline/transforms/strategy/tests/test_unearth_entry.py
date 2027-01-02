@@ -1,5 +1,7 @@
 """Unearth has separate activation, entry and haste evidence on the same source."""
 
+from dataclasses import replace
+
 import pytest
 
 from pipeline.transforms.strategy.event_evidence import Observation
@@ -72,3 +74,16 @@ def test_unearth_is_untapped_before_modifiers(graph):
 def test_named_player_requires_the_same_bound_actor(graph, event, field):
     for seat, expected in [('Ada', True), ('Bo', False), (None, None)]:
         assert propose(graph, event, seat=seat, **{field: 'Ada'}).permitted is expected
+
+
+def test_intrinsic_activation_accepts_the_actor_without_inventing_targets(graph):
+    (edge,) = graph.select(Selector(0, 'ability-activated', line=3))
+    facts = {'actor': 'you', 'object': edge.object_id, 'origin': 'graveyard', 'object_owner': 'Ada'}
+    seat = ParticipantEvidence(edge, {}, {}, 'Ada')
+    for supplied, count, expected in [
+        (seat, 0, True),
+        (seat, 1, False),
+        (replace(seat, assignments={'x': ()}), 0, False),
+    ]:
+        proposal = Observation('ability-activated', dict(facts, target_count=count), {}, participants=supplied)
+        assert graph.replace_pending(edge, proposal, ()).permitted is expected

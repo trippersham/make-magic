@@ -22,6 +22,7 @@ from pipeline.transforms.strategy.attachment_roles import (
     Participant,
     attached_role,
     aura_entries,
+    bind_aura_ports,
     check_port,
     linked_role,
     participants,
@@ -42,14 +43,14 @@ from pipeline.transforms.strategy.combat_events import COMBAT_GROUPS, COMBAT_PRO
 from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 from pipeline.transforms.strategy.enablement import Enablement, counter_goal, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
-from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId, after_parent
+from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId, after_parent, graveyard_listener_facts
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import PERMANENT as _PERMANENT
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.named_counters import PLAYER_COUNTERS, declared_counter_kind, placement_alias
-from pipeline.transforms.strategy.selected_face import select_face
+from pipeline.transforms.strategy.selected_face import bind_transform_value, present_face
 from pipeline.transforms.strategy.targeting import (
     Targeting,
     assignments,
@@ -364,6 +365,10 @@ def _path_subject(path: Path, cards: list[dict], subjects: dict[AbilityKey, dict
     return None
 
 
+class AuraCast(Endpoint):
+    """The printed Aura spell has one target, including when it enchants a player."""
+
+
 def _native(card: dict, position: int) -> Iterator[tuple[Ability, Endpoint]]:
     """Normal use of a printed object. A search or a stack copy is a different producer."""
     types = card.get('type_line') or ''
@@ -371,9 +376,10 @@ def _native(card: dict, position: int) -> Iterator[tuple[Ability, Endpoint]]:
         return
     for event, fragment in {**_NATIVE_EVENTS, 'permanent-enters-battlefield': _PERMANENT}.items():
         if compile_fragment(fragment)(card):
+            port = AuraCast if event == 'spell-cast' and compile_fragment('t:aura')(card) else Endpoint
             yield (
                 Ability(card['name'], position, 0, event, types, card.get('oracle_id')),
-                Endpoint(
+                port(
                     event=event,
                     subject='self',
                     actor='you',
@@ -798,7 +804,7 @@ def _qualifies(
             # the resulting graveyard move observes its owner's graveyard.
             # Keep the original proposal intact for the producer check.
             if path.event == 'card-enters-graveyard' and path.listener.subject == 'self' and not path.listener.origin:
-                facts['actor'] = facts.get('object_owner')
+                facts = graveyard_listener_facts(facts)
         if face_down:
             effective = {**objects, key: _face_down_card(out.event)}
             facts['object_name'] = ''
@@ -918,6 +924,16 @@ def _qualifies(
     return True if True in outcomes else None if None in outcomes else False
 
 
+class PermanentEntry(Endpoint):
+    """A generic self listener indexed by its printed type for discovery."""
+
+    def accepts_entry(self, event: str, face: dict) -> bool | None:
+        """An observed entry can supply a different effective permanent type."""
+        if event not in BATTLEFIELD_ENTRY_EVENTS or self.subject != 'self':
+            return False
+        return compile_fragment(_NATIVE_EVENTS.get(event, _PERMANENT))(face)
+
+
 def _self_entry(trigger: Endpoint | None, card: dict) -> Endpoint | None:
     """Use the single printed entry kind when a permanent listens for its own entry.
 
@@ -931,7 +947,9 @@ def _self_entry(trigger: Endpoint | None, card: dict) -> Endpoint | None:
         for event in ('land-enters-battlefield', 'creature-enters-battlefield', 'artifact-enters')
         if compile_fragment(_EVENT_TYPES[event])(card) is True
     ]
-    return trigger.model_copy(update={'event': kinds[0]}) if len(kinds) == 1 else trigger
+    if len(kinds) != 1:
+        return trigger
+    return PermanentEntry.model_validate(trigger.model_dump()).model_copy(update={'event': kinds[0]})
 
 
 def _counter_kind(branch: Branch | Ability, card: dict, evidence: str) -> str | None:
@@ -988,7 +1006,9 @@ def _extend_direct(
         if edge.keyword_rule:
             edge = corpus_triggers.bind_holder(edge, card)
         primary = replace(
-            edge, trigger=_self_entry(edge.trigger, card), counter_kind=_counter_kind(edge, card, edge.evidence)
+            edge,
+            trigger=_self_entry(edge.trigger, card),
+            counter_kind=_counter_kind(edge, card, edge.evidence),
         )
         if goal := counter_goal(primary):
             primary = replace(primary, requires=(*primary.requires, goal))
@@ -1588,6 +1608,12 @@ class CompiledGraph:
             return False
         if not any(current is maker for current in self.abilities):
             return False
+        # One intervening copy may itself be the selection. Verify its
+        # own original and reject cycles or deeper, unadmitted chains.
+        if maker.template is not None:
+            root = self._makers.get(maker.template)
+            if not root or root.template is not None or not self._available(maker):
+                return False
         return (
             any(s.position == maker.position and s.oracle_id == maker.oracle_id for s in self.sources)
             and any(t.maker == key and not t.unresolved_rule for t in self.tokens)
@@ -1599,7 +1625,12 @@ class CompiledGraph:
         return self._bind_pending(producer, pending, payment=None)
 
     def _bind_pending(
-        self, producer: Ability, pending: Observation, *, payment: PaymentRoles | None
+        self,
+        producer: Ability,
+        pending: Observation,
+        *,
+        payment: PaymentRoles | None,
+        payments: Sequence[Observation] = (),
     ) -> tuple[bool | None, Observation]:
         """Only a joint price can supply the payer and owners of sibling components."""
         if not any(producer is a for a in self.abilities):
@@ -1625,7 +1656,28 @@ class CompiledGraph:
                 return False, pending
             observed = pending.objects.get(obj, {})
             actual = observed.get('type_line')
-            if actual and token_type_line(actual) != token_type_line(producer.output.token_type):
+            expected_type = producer.output.token_type
+            if (
+                actual
+                and producer.rule == 'copy'
+                and pending.trigger
+                and producer.trigger
+                and producer.trigger.event == 'permanent-dies'
+                and any(t.maker == producer.key and t.original is None for t in self.tokens)
+            ):
+                from pipeline.transforms.strategy.token_derivation import death_copy_type
+
+                # A graph compiled without a death can receive the same
+                # victim on the pending creation instead.
+                death = pending.trigger
+                matched = death.check(producer.trigger, holder=producer.object_id)
+                if matched is not True:
+                    return matched, pending
+                victim = death.facts.get('object')
+                if not isinstance(victim, str) or victim not in death.objects:
+                    return None, pending
+                expected_type = death_copy_type(expected_type, death.objects[victim])
+            if actual and token_type_line(actual) != token_type_line(expected_type):
                 return False, pending
             # Observational evidence can narrow a token definition but
             # cannot replace its known characteristics with another token's.
@@ -1666,7 +1718,7 @@ class CompiledGraph:
             eligible = aftermath_rules.target_evidence(self, producer, pending)
             if eligible is not True:
                 return eligible, pending
-        valid, occurrence = replacement_rules.bind_pending(self, producer, pending, payment=payment)
+        valid, occurrence = replacement_rules.bind_pending(self, producer, pending, payment=payment, payments=payments)
         if producer.keyword_rule == 'battle-cry' and producer.output.event == 'power-toughness-changed':
             from pipeline.transforms.strategy.battle_cry import bound_change
 
@@ -1732,7 +1784,7 @@ class CompiledGraph:
         """Use the same evidence and modifier checks for allocation and retained observations."""
         if any(not any(m is member for member in self.modifiers) for m in modifiers):
             raise ValueError('Each modifier must belong to this graph')
-        valid, occurrence = self._bind_pending(producer, pending, payment=payment)
+        valid, occurrence = self._bind_pending(producer, pending, payment=payment, payments=payments)
         if valid is False or not replacement_rules.distinct_modifiers(modifiers):
             return replacement_rules.ReplacementOutcome(producer, occurrence, None, False, (), 'rejected')
         allowed, blocked = replacement_rules.payment_permission(self, producer, occurrence, modifiers, payments)
@@ -1842,7 +1894,7 @@ def compile_graph(
 
                 selection = select_split(card, record)
             else:
-                selection = select_face(card, record.lines)
+                selection = present_face(card, record.lines)
             if not selection:
                 missing.append(Gap(pos, 'face'))
                 continue
@@ -1857,6 +1909,8 @@ def compile_graph(
             primary_edges, unsupported = record.direct_evidence(
                 card=card, position=pos, opposing=pos in opposing_targeters
             )
+            if pos in outside_stack:
+                bind_transform_value(outside_stack[pos], card, record.lines, primary_edges)
             if card.get('layout') == 'split' and isinstance(card.get('selected_face'), tuple):
                 from pipeline.transforms.strategy.fuse_rules import group_spell
 
@@ -1960,6 +2014,9 @@ def compile_graph(
         hand = [outside_stack.get(i, c) for i, c in enumerate(cards)]
         abilities.extend(ninjutsu.granted(abilities, hand, rule_edges))
         abilities.extend(myriad_rules.granted(abilities, cards, rule_edges))
+        from pipeline.transforms.strategy.token_derivation import granted_ward
+
+        abilities.extend(list(granted_ward(abilities, cards)))
 
     from pipeline.transforms.strategy.death_copy import DeathCopy, copy_event
 
@@ -2061,6 +2118,14 @@ def compile_graph(
         activations.add(ref.payment_id)
         actor = holders[ref.holder].actor if ref.holder else 'you'
         zone = 'hand' if ref.keyword_rule in ('cycling', 'ninjutsu') else None
+        # A redirect to the source permanent and an operation on the
+        # equipped or enchanted object use a battlefield holder (CR 113.6).
+        if (
+            ref.output
+            and ref.output.origin == 'battlefield'
+            and (attached_role(ref.output) or (ref.response and ref.output.subject == 'self'))
+        ):
+            zone = 'battlefield'
         activation = Endpoint(event='ability-activated', subject='self', actor=actor, fragment='', origin=zone)
         supplies.append((ref, activation))
 
@@ -2081,12 +2146,14 @@ def compile_graph(
         ]
         supplies.extend(exhaust)
 
+    from pipeline.transforms.strategy.token_derivation import token_mana_payments
+
     # Grants belong to an external ability, independent of the token's intrinsic instructions.
     for ref in token_mana_abilities(holders.values(), sources, grants_only=True):
         if CANONICAL and ref.granted_by and ref.oracle_id:
             grant = sources[ref.granted_by]
             ref = replace(ref, quantity=_granted_mana_quantity(grant, records[ref.oracle_id]))
-        assert ref.output and ref.cost
+        assert ref.output and ref.cost and ref.holder
         ports = [ref.output, ref.output.model_copy(update={'event': 'ability-activated'})]
         if ref.cost.tap:
             ports.append(ref.output.model_copy(update={'event': 'became-tapped'}))
@@ -2094,6 +2161,10 @@ def compile_graph(
             ports.append(ref.output.model_copy(update={'event': 'permanent-sacrificed'}))
         abilities.append(ref)
         supplies.extend((ref, port) for port in ports)
+        if CANONICAL:
+            # The listener ports describe the activation. Only a proposed payment
+            # checks readiness, using the original prepayment snapshot.
+            abilities.extend(token_mana_payments(ref))
 
     # A player-only Aura retains its Enchant property. Neither of these
     # object Events can represent an attachment to a player.
@@ -2109,6 +2180,13 @@ def compile_graph(
                 continue
             seen_auras.add(ref.object_id)
         supplies.extend((ref, port) for port in selections(ref))
+
+    bind_aura_ports(supplies, missing_enchant)
+    if seen_auras:
+        rules = AttachmentRules(abilities, missing_enchant=missing_enchant)
+        for index, (source, port) in enumerate(supplies):
+            if not source.line and port.is_battlefield_entry and source.object_id in seen_auras:
+                supplies[index] = source, rules.native_entry(source.object_id, port)
 
     if withheld:
         # Retain token definitions, never the abilities or entries of an unproven holder.

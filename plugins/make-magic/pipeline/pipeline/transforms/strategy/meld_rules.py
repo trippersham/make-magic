@@ -15,12 +15,13 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy.ability_provisions import BoundProvision
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Endpoint
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjoint
+from pipeline.transforms.strategy.cel_predicates import adjust, compare_values, conjunction, disjoint
 from pipeline.transforms.strategy.conditional_edges import CompiledGraph, compile_graph
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.provision_meld import Meld
+from pipeline.transforms.strategy.typed_guards import _characteristic
 
 
 @dataclass(frozen=True)
@@ -169,6 +170,13 @@ def meld_pair(first: dict, second: dict, catalog: Sequence[dict]) -> tuple[bool 
         if face and face['oracle_id'] != results[0]['oracle_id']:
             return False, None
         face = results[0]
+    # CR 202.3. Only the verified physical fronts supply a missing meld value.
+    # Keep the catalog row unchanged for other holders and copy effects.
+    if face and face.get('cmc') is None:
+        left = _characteristic('mana_value', first.get('cmc'))
+        right = _characteristic('mana_value', second.get('cmc'))
+        if type(left) is int and type(right) is int and left >= 0 and right >= 0:
+            face = dict(face, cmc=adjust(left, right))
     return True, face
 
 

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from types import EllipsisType
 from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
 from pipeline.transforms.strategy.cel_program import compile_condition
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
+from pipeline.transforms.strategy.provision_land import LandRule
+from pipeline.transforms.strategy.provision_regulation import Rule as ActionRule
 from pipeline.transforms.strategy.source_citations import citation_body
 from pipeline.transforms.strategy.typed_guards import PredicateContext, _citation
 
@@ -340,9 +343,9 @@ class RestrictionFacts:
     charge_counters: int | None = None
     turn: str | None = None
     uses: TurnUses | None = None
-    source_remained: bool | None = None
-    cleanup_reached: bool | None = None
-    zone_at_trigger: str | None = None
+    source_remained: bool | None | EllipsisType = ...
+    cleanup_reached: bool | None | EllipsisType = ...
+    zone_at_trigger: str | None | EllipsisType = ...
     zone_at_resolution: str | None = None
     # Optional endpoints of one placement on this holder. No history is reconstructed.
     lore_before: int | None = None
@@ -381,6 +384,74 @@ def _check(rule: ev.ActionRestriction, **values: int | bool | None) -> bool | No
 _ACTIVATION_WINDOW = _shared_limit(_PrintedLimit('sorcery-timing', 'Activate only as a sorcery.'))
 
 
+def station_type(edge: Ability) -> bool:
+    """A static self type change shares the charge band's battlefield duration."""
+    return bool(
+        isinstance(edge.printed_result, ev.TypeGrantResult)
+        and isinstance(edge.declaration, ac.StaticAbility)
+        and edge.output
+        and edge.output.subject == 'self'
+        and any(rule.kind == 'charge-counters' for rule in edge.restrictions)
+    )
+
+
+def _result_duration(edge: Ability, facts: RestrictionFacts) -> tuple[bool | None, ...]:
+    """Bind a duration only to its result, never to a sibling or payment."""
+    from pipeline.transforms.strategy.provision_prices import GenericPriceReduction, GrantedKeywordPrice
+
+    result = edge.printed_result
+    if (
+        isinstance(edge.declaration, ac.StaticAbility)
+        and isinstance(result, ev.RuleResult)
+        and isinstance(result.rule, (GrantedKeywordPrice, GenericPriceReduction))
+    ):
+        # CR 113.6, 601.2f. Qualify the standing issuer at price determination.
+        # This check neither pays the quoted price nor revisits a locked cost.
+        return (compare_values('eq', facts.zone_at_resolution, 'battlefield'),)
+    if (
+        isinstance(result, ev.RegulateResult)
+        and isinstance(result.regulate, (LandRule, ActionRule))
+        and result.regulate.duration == 'end-of-turn'
+        and facts.cleanup_reached is not ...
+    ):
+        return (compare_values('eq', facts.cleanup_reached, False, strict=True),)
+    if isinstance(result, ev.SignedStatResult):
+        if result.delta.until == 'end-of-turn' and facts.cleanup_reached is not ...:
+            return (compare_values('eq', facts.cleanup_reached, False),)
+        return ()
+    attached = (
+        isinstance(result, ev.StatChangeResult)
+        and isinstance(result.subject, ev.Ref)
+        and result.subject.via in ('enchanted', 'equipped')
+    )
+    grant = isinstance(result, ev.GrantResult) and result.until == 'while-source-applies'
+    if isinstance(result, ev.GrantResult) and result.until == 'end-of-turn':
+        if edge.restrictions and facts.cleanup_reached is ...:
+            return ()
+        return (compare_values('eq', facts.cleanup_reached, False),)
+    if station_type(edge) or ((attached or grant) and isinstance(edge.declaration, ac.StaticAbility)):
+        # CR 113.6 and 611.3b. Check supplied zones of the issuer, not the recipient.
+        checks = [
+            compare_values('eq', zone, 'battlefield')
+            for zone in (facts.zone_at_trigger, facts.zone_at_resolution)
+            if zone is not None and zone is not ...
+        ]
+        if not edge.restrictions or facts.source_remained is not ...:
+            checks.append(compare_values('eq', facts.source_remained, True))
+        return tuple(checks)
+    return ()
+
+
+def _sorcery_window(rule: ev.ActionRestriction, facts: RestrictionFacts, own_turn: bool | None) -> bool | None:
+    main_phase = facts.main_phase if type(facts.main_phase) is bool else None
+    return _check(
+        rule,
+        priority=_same_player(facts.controller, facts.priority),
+        own_main_phase=conjunction((own_turn, main_phase)),
+        empty_stack=facts.empty_stack,
+    )
+
+
 def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> RestrictionCheck:
     """Bind participants before CEL compares operands. A known failure survives unknown siblings."""
     if not any(a is edge for a in graph.abilities):
@@ -397,8 +468,117 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
         window = (facts.controller, facts.turn_player, facts.priority, facts.main_phase, facts.empty_stack)
         if edge.keyword_rule != 'station' or facts.charge_counters is None or any(v is not None for v in window):
             rules = (*rules, _ACTIVATION_WINDOW)
-    checks = [holder] if rules or intrinsic else []
+    duration = _result_duration(edge, facts)
+    checks = [holder, *duration] if rules or intrinsic or duration else []
+    # CR 117.1b, 605.3a. Check an offered timing window, not a bare
+    # capability query. Mana abilities can also be used during payment.
+    timing = (facts.priority, facts.main_phase, facts.empty_stack, facts.turn_player)
+    if (
+        edge.kind == 'activated'
+        and edge.payment_id
+        and not intrinsic
+        and edge.is_mana_ability is False
+        and any(v is not None for v in timing)
+    ):
+        checks.extend((holder, _same_player(facts.controller, facts.priority)))
+    if edge.keyword_rule == 'foretell' and edge.payment_component and edge.output and edge.output.origin == 'hand':
+        # CR 702.143a. This special action has no empty-stack or main-phase requirement.
+        checks.extend((holder, own_turn, _same_player(facts.controller, facts.priority)))
+    if edge.keyword_rule in ('flashback', 'foretell') and edge.output and edge.output.event == 'spell-cast':
+        from pipeline.transforms.strategy.fragments import compile_fragment
+
+        # A keyword price does not change the ordinary casting window.
+        # Timing permissions from other sources compose in regulations.resolve.
+        fast = compile_fragment('t:instant or kw:flash')(graph._cards[edge.position])
+        checks.extend(
+            (
+                holder,
+                _same_player(facts.controller, facts.priority),
+                disjunction((fast, _sorcery_window(_ACTIVATION_WINDOW, facts, own_turn))),
+            )
+        )
+    # CR 305.1. A window on a standing "you" rule describes the controller's
+    # proposed play. A source or charge check alone only qualifies the grant.
+    if (
+        any(v is not None for v in (facts.priority, facts.main_phase, facts.empty_stack))
+        and isinstance(result := edge.printed_result, ev.RuleResult)
+        and isinstance(land := result.rule, LandRule)
+        and land.duration == 'while-source-applies'
+        and land.actor == 'you'
+    ):
+        checks.extend((holder, _sorcery_window(_ACTIVATION_WINDOW, facts, own_turn)))
+    # CR 606.3 counts activations on the permanent, across all its loyalty
+    # abilities. A timing-only query need not propose a particular turn.
+    if edge.kind == 'loyalty' and (facts.turn is not None or facts.uses is not None):
+        from pipeline.transforms.strategy.provision_regulation import under_limit
+
+        prior = facts.uses
+        if prior is None:
+            checks.append(None)
+        else:
+            source = _citation(prior.source)
+            earlier = next((a for a in graph.abilities if a.kind == 'loyalty' and a.source_id == source), None)
+            checks.append(earlier is not None)
+            checks.append(compare_values('eq', prior.turn, facts.turn))
+            if earlier and earlier.object_id == edge.object_id:
+                checks.append(under_limit(_count(prior.count), 1))
     trigger = None
+    zone = None if facts.zone_at_trigger is ... else facts.zone_at_trigger
+    # CR 113.6, 113.7a and 400.7. A permanent watching another cast
+    # must be active when it happens. Its independent results survive
+    # departure, but a returned permanent cannot receive its old counters.
+    if (
+        edge.kind == 'triggered'
+        and edge.trigger
+        and edge.trigger.event == 'spell-cast'
+        and edge.trigger.subject != 'self'
+        and not edge.command_source
+        and not any(isinstance(rule, ev.SourcePresence) for rule in rules)
+    ):
+        from pipeline.transforms.strategy.fragments import PERMANENT, compile_fragment
+
+        if compile_fragment(PERMANENT)(edge.subject(list(graph._cards), graph._subjects)) is True:
+            if facts.zone_at_trigger is not ...:
+                trigger = conjunction((holder, compare_values('eq', zone, 'battlefield')))
+                checks.append(trigger)
+            if edge.output and edge.output.subject == 'self' and isinstance(edge.printed_result, ev.PlacementResult):
+                if facts.zone_at_resolution is not None:
+                    checks.extend((holder, compare_values('eq', facts.zone_at_resolution, 'battlefield')))
+                if facts.source_remained is not ...:
+                    checks.extend((holder, compare_values('eq', facts.source_remained, True)))
+    if (
+        (facts.zone_at_trigger is not ... or facts.zone_at_resolution is not None)
+        and isinstance(edge.declaration, ac.TriggeredAbility)
+        and edge.declaration.created_by is None
+        and edge.trigger
+        and edge.trigger.event in ('permanent-dies', 'permanent-sacrificed')
+        and not any(isinstance(rule, ev.SourcePresence) for rule in rules)
+    ):
+        # CR 603.10. A standing listener can leave with the observed
+        # permanent. Its later location cannot prove its earlier presence.
+        trigger = conjunction((holder, compare_values('eq', zone, 'battlefield')))
+        checks.append(trigger)
+    heard = edge.trigger
+    if (
+        heard
+        and edge.kind == 'triggered'
+        and isinstance(edge.declaration, ac.TriggeredAbility)
+        and not rules
+        and facts.zone_at_trigger is not ...
+        and not edge.granted_by
+        and not edge.command_source
+        and (
+            (heard.subject == 'self' and heard.event == 'permanent-leaves-battlefield')
+            or (heard.event == 'became-target' and heard.origin == 'battlefield')
+        )
+    ):
+        # CR 113.6, 603.10. Check the permanent's trigger window alone.
+        # For its own departure this is the instant before it left play.
+        from pipeline.transforms.strategy.fragments import PERMANENT, compile_fragment
+
+        if compile_fragment(PERMANENT)(graph._cards[edge.position]) is True:
+            trigger = conjunction((holder, compare_values('eq', zone, 'battlefield')))
+            checks.append(trigger)
     for rule in rules:
         if isinstance(rule, ev.DurationRestriction):
             if rule.until == 'end-of-turn':
@@ -432,7 +612,7 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
             trigger = crossing if trigger is None else conjunction((trigger, crossing))
             checks.append(crossing)
         elif isinstance(rule, ev.SourcePresence):
-            now = conjunction((holder, rule.matches(facts.zone_at_trigger)))
+            now = conjunction((holder, rule.matches(zone)))
             trigger = now if trigger is None else conjunction((trigger, now))
             # A source leaving one allowed zone for another changes identity
             # even if both snapshots separately satisfy the predicate.
@@ -440,24 +620,16 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
                 (
                     now,
                     rule.matches(facts.zone_at_resolution),
-                    compare_values('eq', facts.zone_at_trigger, facts.zone_at_resolution),
+                    compare_values('eq', zone, facts.zone_at_resolution),
                     compare_values('eq', facts.source_remained, True),
                 )
             )
         elif rule.kind == 'sorcery-timing':
-            # Validate before combining evidence. Python equates 1 with True.
-            main_phase = facts.main_phase if type(facts.main_phase) is bool else None
-            checks.append(
-                _check(
-                    rule,
-                    priority=_same_player(facts.controller, facts.priority),
-                    own_main_phase=conjunction((own_turn, main_phase)),
-                    empty_stack=facts.empty_stack,
-                )
-            )
+            checks.append(_sorcery_window(rule, facts, own_turn))
         elif rule.kind == 'players-lost':
-            trigger = conjunction((holder, _check(rule, players_lost=_count(facts.lost_at_trigger))))
-            checks.extend((trigger, _check(rule, players_lost=_count(facts.lost_at_resolution))))
+            count = conjunction((holder, _check(rule, players_lost=_count(facts.lost_at_trigger))))
+            trigger = count if trigger is None else conjunction((trigger, count))
+            checks.extend((count, _check(rule, players_lost=_count(facts.lost_at_resolution))))
         elif rule.kind == 'unspent-mana':
             checks.append(_same_player(facts.pool_owner, facts.controller))
             if facts.unspent is not None and any(unit not in ('W', 'U', 'B', 'R', 'G', 'C') for unit in facts.unspent):
@@ -466,4 +638,21 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
             checks.append(_check(rule, unspent_mana=total))
         else:
             checks.append(_check(rule, charge_counters=_count(facts.charge_counters)))
+    # A bare restriction query need not supply a schedule. When a
+    # window is offered, check it against this specific trigger route.
+    if (
+        isinstance(edge.declaration, ac.TriggeredAbility)
+        and edge.route_index is not None
+        and edge.route_index < len(edge.declaration.triggers)
+        and isinstance(step := edge.declaration.triggers[edge.route_index], ac.Step)
+        and step.step == 'beginning-of-combat'
+        and any(v is not None for v in (facts.turn, facts.turn_player, facts.main_phase))
+    ):
+        window_checks = [holder, compare_values('eq', facts.main_phase, False, strict=True)]
+        if step.player == 'you':
+            window_checks.append(own_turn)
+        if trigger is not None or any(rule.kind == 'players-lost' for rule in rules):
+            window_checks.append(trigger)
+        trigger = conjunction(window_checks)
+        checks.append(trigger)
     return RestrictionCheck(edge, conjunction(checks), trigger)

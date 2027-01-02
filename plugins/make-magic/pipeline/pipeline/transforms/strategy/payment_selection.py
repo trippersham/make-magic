@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from pipeline.transforms.strategy.action_values import ActionValues
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import requires_chosen_type
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.payment_expressions import RepeatedExile, VariableSacrifice
@@ -202,6 +202,7 @@ class _Material:
     relative_owner: str | None = None
     token: bool | None = None
     moved: bool = False
+    tapped: bool = False
 
     def owner_agrees(self, owner: object, payer: str | None) -> bool:
         # Control never implies ownership. A named and a relative owner can
@@ -226,14 +227,16 @@ class _Material:
             return True
         return (payer == self.named_owner) == (self.relative_owner == 'you')
 
-    def use(self, origin: str | None, moves: bool, token: object) -> bool:
+    def use(self, origin: str | None, moves: bool, token: object, *, taps: bool) -> bool:
         if origin is not None:
             if self.origin not in (None, origin):
                 return False
             self.origin = origin
-        if moves and self.moved:
+        # One object can be tapped and sacrificed, but cannot pay two taps.
+        if (moves and self.moved) or (taps and self.tapped):
             return False
         self.moved |= moves
+        self.tapped |= taps
         if token is not None:
             if type(token) is not bool or (self.token is not None and self.token is not token):
                 return False
@@ -272,7 +275,7 @@ def bind_materials(pairs: Sequence[tuple[Ability, Observation]], *, payer: str |
                     token = _object_facts(member)['token']
                 if not all(material.owner_agrees(owner, payer) for owner in _owners(member)):
                     return None
-            if not material.use(origin, moves, token):
+            if not material.use(origin, moves, token, taps=port.event == 'became-tapped'):
                 return None
             slots = ('owner', 'object_owner') if i == 0 else ('second_owner',) if i == 1 else ()
             if not all(material.owner_agrees(proposal.facts.get(slot), payer) for slot in slots):
@@ -498,6 +501,13 @@ def bind(edge: Ability, proposal: Observation) -> tuple[bool | None, Observation
     checks: list[bool | None] = [True if complete else None]
     if assignment:
         checks.append(compare_values('eq', assignment.actor, actor, strict=True))
+        pool = assignment.pools.get('object')
+        if port.event == 'permanent-sacrificed' and pool and pool.complete:
+            # A complete pool can rule out a sacrifice, but never selects a payer.
+            candidates = [m.identity for m in pool.members if m.kind == 'object']
+            if count is not None and len(candidates) < count:
+                return False, proposal
+            checks.append(covers(candidates, (m.identity for m in group)))
     if port.event != 'card-exiled' and facts.get('controller') is not None:
         checks.append(compare_values('eq', facts['controller'], actor, strict=True))
     tapping = port.event == 'became-tapped'

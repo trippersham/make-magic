@@ -7,14 +7,17 @@ from typing import Literal
 
 from pipeline.transforms.strategy.ability_contract import Selecting
 from pipeline.transforms.strategy.ability_participants import Player
-from pipeline.transforms.strategy.ability_selection import is_targeting
+from pipeline.transforms.strategy.ability_selection import is_targeting, slot_options
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.card_rules import Endpoint, RedirectToSource
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path, _qualifies
+from pipeline.transforms.strategy.corpus_properties import enchant_eligible
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.fragments import compile_fragment
-from pipeline.transforms.strategy.participant_assignments import named_participant
+from pipeline.transforms.strategy.participant_assignments import Member, named_participant
 from pipeline.transforms.strategy.targeting import Targeting, assignments, relative
+from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,43 @@ class ResponseResult:
 
 
 _ANY = Endpoint(event='became-target', subject='any', actor='either', fragment='')
+
+
+def protected_target(
+    response: Ability, member: Member, controller: str | None, context: PredicateContext
+) -> bool | None:
+    """A supplied targeting event must concern this spell and a protected player or permanent.
+
+    CR 115.9b checks the existing target, without selecting it again.
+    An ability's targeting source names its holder, not its stack occurrence.
+    """
+    rule = response.response
+    if not rule or rule.operation != 'counter' or context.event != 'became-target':
+        return True
+    facts = context.facts
+    obj = facts.get('object')
+    checks = [
+        compare_values('eq', facts.get('targeting_kind'), member.kind),
+        compare_values('eq', facts.get('targeting_controller'), member.controller),
+    ]
+    if member.kind == 'spell':
+        checks.append(compare_values('eq', facts.get('targeting_source'), member.identity))
+    else:
+        # No spell identity links an activated or triggered ability to
+        # the supplied holder. This event can only rule it out.
+        checks.append(None)
+    if facts.get('kind') == 'player':
+        return conjunction((*checks, rule.protects_you, compare_values('eq', obj, controller)))
+    if rule.controlled is None:
+        return False
+    checks.extend(
+        (
+            compare_values('eq', facts.get('origin'), 'battlefield'),
+            compare_values('eq', facts.get('object_controller'), controller),
+            compile_fragment(rule.controlled)(context.objects.get(obj, {})) if isinstance(obj, str) and obj else None,
+        )
+    )
+    return conjunction(checks)
 
 
 def _selection(
@@ -99,6 +139,20 @@ def _player_only(action: Ability) -> bool:
     return len(slots) == 1 and isinstance(named_participant(slots[0]).eligible, Player)
 
 
+def _stack_only(action: Ability) -> bool:
+    """A spell or ability on the stack cannot be the protected permanent or player."""
+    declaration = action.declaration
+    if not isinstance(declaration, Selecting):
+        return False
+    options = [
+        option
+        for slot in declaration.targets
+        if slot.mode in (None, action.mode) and is_targeting(slot)
+        for option in slot_options(slot)
+    ]
+    return bool(options) and all(o.kind in ('spell', 'ability') for o in options)
+
+
 def evaluate(
     graph: ConditionalGraph,
     response: Ability,
@@ -117,6 +171,17 @@ def evaluate(
             raise IndexError('Target outside this graph')
     if action.action_id == response.action_id and action.action_id is not None:
         return ResponseResult(False, False, 'itself')
+    if action.property_name == 'enchant' and isinstance(target, str) and enchant_eligible(action, None):
+        # A player-only restriction excludes a permanent even when the
+        # property alone cannot establish an action on the stack.
+        if rule.operation == 'counter' and not rule.protects_you:
+            return ResponseResult(False, False, 'player')
+        if rule.operation == 'change' and type(replacement) is int:
+            return ResponseResult(None, False, 'replacement')
+    # A special action is a known non-stack operation (CR 116).
+    # Its payment is distinct from the spell that can be cast later.
+    if action.payment_component and action.keyword_rule in ('foretell', 'plot') and action.kind is None:
+        return ResponseResult(False, False, 'special-action')
     if action.kind not in ('spell', 'triggered', 'delayed', 'activated', 'loyalty'):
         return ResponseResult(None, None, 'missing-action')
     kind = 'spell' if action.kind == 'spell' else 'ability'
@@ -132,6 +197,11 @@ def evaluate(
     selected = True if change else None
     if target is None:
         return ResponseResult(selected, None, 'missing-target')
+    if _stack_only(action):
+        if not change:
+            return ResponseResult(False, False, 'original-target')
+        if isinstance(rule, RedirectToSource):
+            return ResponseResult(True, False, 'replacement')
     controller = relative('you', response.position in graph._opposing)
     if isinstance(target, str):
         if action.target_player is None:

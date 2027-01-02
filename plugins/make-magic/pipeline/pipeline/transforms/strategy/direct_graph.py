@@ -258,8 +258,14 @@ def _emit(
             payment_id=(position, number) if payment else None,
             cost=payment,
             conditions=(*conditions, *e.conditions),
-            targets=local.get('targets'),
-            single_target=local.get('single_target'),
+            # CR 115.1b. All enchant clauses constrain one Aura spell target.
+            # Static selections do not themselves target.
+            targets=True
+            if e.property == 'enchant'
+            else False
+            if isinstance(declaration, ac.StaticAbility)
+            else local.get('targets'),
+            single_target=True if e.property == 'enchant' else local.get('single_target'),
             target_player=local.get('target_player'),
             response=e.response,
             mode=e.mode,
@@ -280,6 +286,18 @@ def _emit(
         )
         edges.extend(earthbend.expand(edge) if e.earthbend else [edge])
     return edges
+
+
+def _delayed_result(edge: Ability, creator: Ability) -> Ability:
+    """Keep the originating price and citation while separating the later stack action."""
+    return replace(
+        edge,
+        kind='delayed',
+        action_id=(edge.key, 1),
+        is_mana_ability=False,
+        created_by=creator.key,
+        after=(creator.branch,),
+    )
 
 
 def rule_edges(
@@ -316,6 +334,11 @@ def rule_edges(
         from pipeline.transforms.strategy import bargain_rules
 
         edges = bargain_rules.qualify(edges, card.get('mana_cost'))
+    elif keyword == 'prowess':
+        edges = [
+            replace(edge, restrictions=result.restrictions) if (result := edge.printed_result) else edge
+            for edge in edges
+        ]
     elif keyword in ('ninjutsu', 'commander-ninjutsu'):
         from pipeline.transforms.strategy import ninjutsu
 
@@ -324,6 +347,17 @@ def rule_edges(
         card_rules.validate_edge(edge, lines)
     from pipeline.transforms.strategy.casting_payments import CONTRIBUTIONS
 
+    if CANONICAL and keyword == 'unearth':
+        # CR 702.84a. Only the return creates the delayed exile. The
+        # activation and immediate haste still belong to the original action.
+        entries = [edge for edge in edges if edge.output and edge.output.is_battlefield_entry]
+        if len(entries) == 1:
+            return [
+                _delayed_result(edge, entries[0])
+                if edge.output and edge.output.event == 'card-exiled' and edge.output.origin == 'battlefield'
+                else edge
+                for edge in edges
+            ]
     if keyword in CONTRIBUTIONS:
         # CR 702.51b, 702.66b. Each contributes to the existing spell's
         # locked price. Neither method supplies a separate cast.
@@ -1253,6 +1287,16 @@ class _Graph(Routes):
                     )
         if self.mana_checks:
             resolved = self._classify_activations(resolved, gaps)
+        # Classify the complete activation first. A payment-bound replacement
+        # then refers to a separate stack action, conditional on the mana use
+        # established by payment_resolution.
+        for index, edge in enumerate(resolved):
+            if CANONICAL and isinstance(edge.printed_result, ev.PaymentReplacementResult):
+                creators = [
+                    prior for prior in resolved if prior.action_id == edge.action_id and prior.branch in edge.after
+                ]
+                if len(creators) == 1:
+                    resolved[index] = _delayed_result(edge, creators[0])
         return resolved, gaps
 
     def _classify_activations(self, edges: list[Ability], gaps: set[int]) -> list[Ability]:

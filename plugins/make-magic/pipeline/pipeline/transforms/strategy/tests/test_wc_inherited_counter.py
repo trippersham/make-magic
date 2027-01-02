@@ -112,3 +112,42 @@ def test_actor_restriction_survives_on_the_trigger_without_narrowing_the_exile()
             assert Observation('card-exiled', facts, objects).check(trigger, holder=holder) is None
             own = Observation('card-exiled', dict(facts, actor='you'), objects)
             assert own.check(trigger, holder=holder) is True
+
+
+def test_linked_grant_requires_the_same_exiling_source():
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
+
+    graph = graph_for(typed())
+    (loan,) = graph.traverse().inherited_activations
+    source = loan.grant
+    present = RestrictionFacts(
+        source.source_id,
+        source.object_id,
+        source_remained=True,
+        zone_at_trigger='battlefield',
+        zone_at_resolution='battlefield',
+    )
+    assert graph.check_restrictions(source, present).possible is True
+    assert graph.check_restrictions(source, replace(present, source_remained=None)).possible is None
+    assert graph.check_restrictions(source, replace(present, source_remained=False)).possible is False
+    assert graph.check_restrictions(source, replace(present, zone_at_resolution='graveyard')).possible is False
+    assert graph.check_restrictions(source, present).possible is True
+
+
+def test_linked_keyword_gives_one_ability_without_turning_a_cost_into_a_result():
+    from pipeline.transforms.strategy.tests.test_wc_keyword_identity import printed
+
+    graph = graph_for(typed(), printed())
+    loans = [
+        r
+        for r in graph.traverse().inherited_activations
+        if r.donor.position == 4 and r.recipient.participant == ('printed', 3)
+    ]
+    (loan,) = loans
+    assert loan.donor.keyword_rule == 'commander-ninjutsu'
+    assert loan.donor.cost and loan.donor.cost.mana == '{U}{B}'
+    assert [r.output.event for r in loan.results if r.output] == ['creature-enters-battlefield']
+    assert all(r.action_id == loan.donor.action_id for r in loan.results)
+    assert not graph.select(Selector(3, 'creature-enters-battlefield', origin='hand'))

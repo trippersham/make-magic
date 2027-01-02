@@ -413,6 +413,14 @@ def copy_values(
         possible = False
     else:
         selector = entry_original(bound.declaration, result.original)
+        # The entry choice uses the supplied object at selection time. A
+        # resolution snapshot alone cannot replace that view of the original.
+        if context and original_id and original_id in context.objects and original.position is not None:
+            from dataclasses import replace
+
+            if not 0 <= original.position < len(graph._cards):
+                raise IndexError('Participant position outside this graph')
+            original = replace(original, position=None)
         possible = conjunction((possible, _eligible(graph, copied, selector, original, {}, actor, context)))
     ability = (
         grant.printed_result.granted_ability
@@ -830,6 +838,14 @@ def selected_copy(
     returned = original.identity if move else None
     owner = _identity(original.owner) if move else None
     card = original_is_card if move else None
+    # The same spell can be copied and returned even when no physical
+    # card backs it. A hand claim cannot override either occurrence view.
+    if move and any(
+        member.facts.get('copy') is True or member.facts.get('is_card') is False
+        for member in (selected, original)
+        if member is not None
+    ):
+        card = False
     if possible is not True:
         return SelectedCopy(possible, copied, spell, None, possible, None, None, returned, owner, card)
 

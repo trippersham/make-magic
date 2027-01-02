@@ -7,11 +7,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.action_values import ActionValues
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
+from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.payment_expressions import PaymentChoice, RepeatedExile
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.card_rules import Endpoint
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
@@ -107,6 +109,22 @@ def cast_identity(
     return CastEvidence(identities.get('caster'), spent)
 
 
+def _alternative_price(edge: Ability) -> bool:
+    """A static alternative price belongs to its own cast, including the nonmana payment."""
+    from pipeline.transforms.strategy.ability_contract import StaticAbility
+    from pipeline.transforms.strategy.ability_events import RuleResult
+    from pipeline.transforms.strategy.provision_prices import AlternativeManaPayment
+
+    return bool(
+        edge.payment_component
+        and isinstance(edge.declaration, StaticAbility)
+        and any(
+            isinstance(effect, RuleResult) and isinstance(effect.rule, AlternativeManaPayment)
+            for effect in edge.declaration.effects
+        )
+    )
+
+
 def cast_bound(edge: Ability) -> bool:
     """Prices paid while casting, including keyword costs observed by a later trigger.
 
@@ -114,12 +132,80 @@ def cast_bound(edge: Ability) -> bool:
     and offspring carry the spell's additional price on that follow-up.
     An offer paid during resolution has its own payment identity instead.
     """
-    return edge.casting is not None or bool(
-        edge.keyword_rule and (edge.kind == 'spell' or edge.keyword_rule in ('replicate', 'offspring', 'miracle'))
+    return (
+        edge.casting is not None
+        or _alternative_price(edge)
+        or bool(
+            edge.keyword_rule and (edge.kind == 'spell' or edge.keyword_rule in ('replicate', 'offspring', 'miracle'))
+        )
     )
 
 
 def bind_activation(
+    graph: CompiledGraph, uses: Sequence[tuple[Ability, Observation]]
+) -> tuple[bool | None, str | None, ActionValues | None]:
+    """Bind a joint use. A standalone price checks identity without asserting a mode."""
+    from pipeline.transforms.strategy.ability_contract import ActivatedAbility
+
+    compatible, seat, choice = _activation_identity(graph, uses)
+    if not compatible or not CANONICAL or not uses:
+        return compatible, seat, choice
+    owner = uses[0][0]
+    for edge, item in uses:
+        # In a partial graph a registered price may have lost its producer.
+        # complete_payment independently determines whether that price is proven.
+        registry = graph.payments if edge.payment_component else graph.abilities
+        if (
+            not any(edge is candidate for candidate in registry)
+            or edge.source_id != owner.source_id
+            or edge.action_id != owner.action_id
+            or edge.payment_id != owner.payment_id
+            or edge.declaration is not owner.declaration
+            or edge.route_index != owner.route_index
+            or item.producer_key not in (None, edge.key)
+            or item.action not in (None, edge.source_id)
+            or item.cause not in (None, edge.source_id)
+            or item.facts.get('source', edge.object_id) != edge.object_id
+        ):
+            return False, None, None
+
+    declaration = owner.declaration
+    modes = declaration.choices if isinstance(declaration, ActivatedAbility) else None
+    if not modes or modes.minimum != 1 or modes.maximum != 1 or modes.repeatable:
+        return True, seat, choice
+
+    # An activation port may be carried by the payment or by a result.
+    # Its announcement is evidence of the election, never another result.
+    options = tuple(option.id for option in modes.options)
+    selected = None
+    missing = False
+    results = []
+    for edge, item in uses:
+        announced = item.facts.get('choice')
+        if item.event == 'ability-activated':
+            if item.facts.get('object', edge.object_id) != edge.object_id:
+                return False, None, None
+            missing |= announced is None
+        elif not edge.payment_component:
+            # Distinct effects can implement the same choice. An identical
+            # proposal for the same instruction cannot elect it twice.
+            if (edge.key, item) in results:
+                return False, None, None
+            results.append((edge.key, item))
+            if edge.mode is not None:
+                if selected not in (None, edge.mode):
+                    return False, None, None
+                selected = edge.mode
+        if announced is not None:
+            if announced not in options or selected not in (None, announced):
+                return False, None, None
+            selected = announced
+    if missing:
+        return None, seat, choice
+    return selected in options, seat, choice
+
+
+def _activation_identity(
     graph: CompiledGraph, uses: Sequence[tuple[Ability, Observation]]
 ) -> tuple[bool, str | None, ActionValues | None]:
     """Unify only supplied evidence of the activation behind these payments and results.
@@ -189,8 +275,8 @@ def _payer_zone(edge: Ability, proposal: Observation, choice: ActionValues | Non
     # A card payment from hand or graveyard excludes token objects.
     if facts.get('token') is not None or edge.keyword_rule == 'delve':
         checks.append(compare_values('eq', facts.get('token', False), False, strict=True))
-    if edge.keyword_rule == 'delve':
-        # The component contributes one card from this payer's graveyard.
+    if edge.keyword_rule == 'delve' or _alternative_price(edge):
+        # An alternative exile price also names a card in the payer's own zone.
         # Enforce this at observation time, even without a spell allocation.
         if all(facts.get(key) is None for key in ('object_owner', 'owner', 'origin_player')):
             checks.append(None)
@@ -227,7 +313,7 @@ def bind_payer(graph: CompiledGraph, edge: Ability, proposal: Observation) -> tu
     if not CANONICAL or not edge.payment_component:
         return True, None
     if edge.kind == 'activated':
-        compatible, seat, _ = bind_activation(graph, [(edge, proposal)])
+        compatible, seat, _ = _activation_identity(graph, [(edge, proposal)])
         return compatible, seat
 
     # A cost can itself trigger a listener before any dependent result is
@@ -241,9 +327,73 @@ def bind_payer(graph: CompiledGraph, edge: Ability, proposal: Observation) -> tu
     return payment_seat((proposal,))
 
 
-def eligible(graph: CompiledGraph, edge: Ability, proposal: Observation, *, payer: str | None = None) -> bool | None:
+def token_activation_port(
+    graph: CompiledGraph, edge: Ability, port: Endpoint, pending: Observation, payments: Sequence[Observation]
+) -> tuple[Endpoint, bool | None]:
+    """A token's own self costs and controller benefit follow the same activation.
+
+    The graph scopes intrinsic ports to the maker's side. Only a self payment
+    can witness a different controller. The joint price check still verifies
+    every component, source, actor and activation identity.
+    """
+    if (
+        not CANONICAL
+        or not edge.holder
+        or edge.granted_by
+        or edge.kind != 'activated'
+        or not edge.payment_id
+        or port.actor == 'either'
+        or not any(t.maker == edge.holder and t.actor == port.actor for t in graph.tokens)
+    ):
+        return port, True
+    if edge.payment_component and port.subject == 'self':
+        prices = [pending]
+    elif (
+        not edge.payment_component
+        and payments
+        and (port.subject == 'player' or (port.subject == 'self' and port.event == 'mana-produced' and edge.production))
+    ):
+        keys = {
+            p.key
+            for p in graph.payment_components
+            if p.payment_id == edge.payment_id and p.holder == edge.holder and p.output and p.output.subject == 'self'
+        }
+        prices = [p for p in payments if p.producer_key in keys]
+    else:
+        return port, True
+
+    # Check every supplied component, independently of proposal order.
+    # Leave the receipt's actor and owner intact for listeners and prohibitions.
+    actors = (p.facts.get(key) for p in prices for key in ('object_controller', 'actor'))
+    actor = next((a for a in actors if a in ('you', 'opponent') and a != port.actor), None)
+    checks = []
+    if port.event == 'mana-produced':
+        # The object is the mana source. Its controller receives the mana.
+        for key in ('source_controller', 'object_controller'):
+            if key in pending.facts:
+                checks.append(compare_values('eq', pending.facts[key], actor or port.actor))
+    if not actor:
+        return port, conjunction(checks)
+    for price in prices:
+        checks.append(compare_values('eq', price.facts.get('actor'), actor))
+        checks.append(compare_values('eq', price.facts.get('object_controller'), actor))
+        if 'source_controller' in price.facts:
+            checks.append(compare_values('eq', price.facts['source_controller'], actor))
+        if not edge.payment_component:
+            checks.append(compare_values('eq', pending.facts.get('activation_id'), price.facts.get('activation_id')))
+    return port.model_copy(update={'actor': actor}), conjunction(checks)
+
+
+def eligible(
+    graph: CompiledGraph,
+    edge: Ability,
+    proposal: Observation,
+    *,
+    payer: str | None = None,
+    port: Endpoint | None = None,
+) -> bool | None:
     """A holder can supply the participant. Do not ignore conflicting facts about it."""
-    port = edge.output
+    port = port or edge.output
     if not CANONICAL or not edge.payment_component or not port:
         return True
     facts = proposal.facts
@@ -266,15 +416,45 @@ def eligible(graph: CompiledGraph, edge: Ability, proposal: Observation, *, paye
     if actor in ('either', 'player'):
         actor = None
     expected: dict[str, object] = {'origin': 'battlefield', 'object_controller': actor, 'controller': actor}
+    checks = [
+        compare_values('eq', facts[key], value, strict=True)
+        for key, value in expected.items()
+        if facts.get(key) is not None
+    ]
+    # Only the cost proposal supplies a snapshot of the paying permanent.
+    # A mana result can carry pre-tap facts alongside a later object state.
+    subject = proposal.objects.get(edge.object_id, {}) if proposal.event == port.event else {}
+    if 'zone' in subject:
+        checks.append(compare_values('eq', subject['zone'], 'battlefield', strict=True))
     if port.event == 'became-tapped':
-        expected['tapped'] = False
-    return conjunction(
-        [
-            compare_values('eq', facts[key], value, strict=True)
-            for key, value in expected.items()
-            if facts.get(key) is not None
-        ]
-    )
+        # CR 117.1b. Only a proposed nonmana activation needs priority
+        # here. A mana ability may be used inside another payment.
+        if edge.kind == 'activated' and edge.is_mana_ability is False and 'priority' in facts:
+            checks.append(compare_values('eq', facts['priority'], True, strict=True))
+        for state in (facts, subject):
+            if 'tapped' in state:
+                checks.append(compare_values('eq', state['tapped'], False, strict=True))
+        # CR 302.6. A fresh creature needs haste for its own tap symbol.
+        # Use the payment face, not a later resolution or an unbound grant.
+        if edge.cost and edge.cost.tap:
+            holder = graph._subjects.get(edge.holder, {}) if edge.holder else graph._cards[edge.position]
+            face = proposal.objects.get(edge.object_id, {})
+            # An animated noncreature gains a readiness restriction. Its ordinary
+            # tap permission supplies neither tenure nor haste on this new face.
+            animated = compile_fragment('-t:creature')(holder) and compile_fragment('t:creature')(face)
+            if 'entered_this_turn' not in facts and not animated:
+                return conjunction(checks)
+            current = {**holder, **face}
+            checks.append(
+                disjunction(
+                    (
+                        compare_values('eq', facts.get('entered_this_turn'), False, strict=True),
+                        face.get('type_line') == '' or compile_fragment('-t:creature')(current),
+                        compile_fragment('kw:haste')(current),
+                    )
+                )
+            )
+    return conjunction(checks)
 
 
 def excluded_by_choice(edge: Ability, choice: ActionValues) -> bool:

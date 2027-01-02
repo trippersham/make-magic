@@ -18,10 +18,12 @@ from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Cas
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.payment_expressions import PaymentChoice
-from pipeline.transforms.strategy.provision_prices import reduce_price
+from pipeline.transforms.strategy.provision_prices import AlternativeManaPayment, PriceAction, quote, reduce_price
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.provision_exile import CastOffer
 
 # These methods contribute units to the same spell's locked price (CR 702.51b, 702.66b).
 CONTRIBUTIONS = frozenset({'convoke', 'delve'})
@@ -47,6 +49,23 @@ class Assessment:
         return conjunction((self.paid, self.route))
 
 
+def keyword_spend(graph: CompiledGraph, edge: Ability, spent: int | None) -> bool | None:
+    """Check a receipt against the irreducible symbols, independently of generic adjustments.
+
+    Only assess() has the allocation, increases and reductions. Convoke can
+    supply colors without spending mana. A total alone cannot identify its units.
+    """
+    if not edge.cost or not edge.cost.mana or edge.cost.model_dump(exclude_defaults=True, exclude={'mana'}):
+        # Composite prices are checked with their separate payment components.
+        return True
+    if spent is None:
+        return None
+    if any(p.object_id == edge.object_id and p.keyword_rule == 'convoke' for p in graph.payment_components):
+        return True
+    minimum = sum(symbol in ('W', 'U', 'B', 'R', 'G', 'C') for symbol in mana_symbols(edge.cost.mana))
+    return spent >= minimum
+
+
 def _price(
     graph: CompiledGraph,
     cast: Ability,
@@ -54,9 +73,11 @@ def _price(
     reduction: int | None,
     chosen_x: int | None,
     election: ActionValues | None,
+    *,
+    base: str | None,
 ) -> str | None:
     """Apply the generic reduction after adding all mandatory mana, including taxes."""
-    printed = graph._cards[cast.position].get('mana_cost')
+    printed = base
     if not printed or increase is None or cast.position in graph.incomplete:
         return None
     if type(increase) is not int or increase < 0:
@@ -367,6 +388,63 @@ def _paid(
     return conjunction(checks)
 
 
+def _alternative(
+    graph: CompiledGraph,
+    action: regulations.Cast,
+    identity: str | None,
+    via: tuple[BoundProvision, PriceAction],
+    decisions: Sequence[regulations.Decision],
+    bans: Sequence[regulations.BanEvidence],
+) -> tuple[bool | None, str | None, list[Ability]]:
+    """Requote the elected price on this cast. A detached quote cannot identify its payer or occurrence."""
+    from pipeline.transforms.strategy.ability_provisions import BoundProvision
+
+    if not CANONICAL or len(via) != 2:
+        return False, None, []
+    bound, use = via
+    if (
+        not isinstance(bound, BoundProvision)
+        or not isinstance(use, PriceAction)
+        or not isinstance(bound.rule, AlternativeManaPayment)
+        or not bound.belongs_to(graph)
+        or bound.edge.object_id != action.subject
+        or use.source != bound.edge.source_id
+        or use.base_price is not None
+    ):
+        return False, None, []
+    card = graph._cards[bound.position]
+    if use.card is not None and any(use.card.get(k, card.get(k)) != card.get(k) for k in ('oracle_id', 'mana_cost')):
+        return False, None, []
+    turns = {d.source.turn_player for d in decisions}
+    turns.update(facts.turn_player for _, _, facts in bans)
+    turns.add(use.turn_player)
+    offer = quote(bound, use)
+    eligible = conjunction(
+        (
+            offer.possible,
+            compare_values('eq', use.identity, identity),
+            compare_values('eq', use.actor, action.actor),
+            len(turns - {None, 'either'}) <= 1,
+        )
+    )
+    cost = offer.cost
+    price = bound.edge.payment_id
+    if not price or not cost or not graph._available(bound.edge):
+        return conjunction((eligible, None)), None, []
+    parts = [p for p in graph.payment_components if p.payment_id == price]
+    # A missing component or a separate unbound obligation cannot produce a free allocation.
+    if (
+        offer.mandatory
+        or cost.additional
+        or cost.loyalty is not None
+        or cost.crew_power is not None
+        or len(parts) != len(cost.events)
+        or not graph.complete_payment(price, parts)
+    ):
+        return eligible, None, []
+    return eligible, cost.mana or '{0}', parts
+
+
 def assess(
     graph: CompiledGraph,
     action: regulations.Cast,
@@ -375,6 +453,7 @@ def assess(
     units: Sequence[Unit],
     *,
     timing: bool | None,
+    via: Ability | CastOffer | tuple[BoundProvision, PriceAction] | None = None,
     increase: int | None = 0,
     reduction: int | None = 0,
     extras: Sequence[Observation] = (),
@@ -389,6 +468,11 @@ def assess(
     Supply mandatory nonmana Events separately, even after a full reduction.
     Bind printed X through the same cast's ActionValues on spell.announcement.
     A receipt checks the allocation but cannot supply a missing choice.
+    Pass an admitted keyword cast or a selected immediate exile offer as via.
+    For a static alternative, pass (bound provision, PriceAction) as via
+    and its actual payment proposals in extras. It grants no zone access.
+    Compare the proposed route under its own prerequisites. An origin alone
+    never elects a price or proves that a prior setup took place.
     """
     facts = spell.facts
     total = spell.cast_payment
@@ -414,11 +498,15 @@ def assess(
     if len(native) != 1:
         return Assessment(spell, None, None)
     cast = native[0]
-    if (
-        spell.producer_key not in (None, cast.key)
-        or spell.action not in (None, cast.source_id)
-        or spell.cause not in (None, cast.source_id)
-        or facts.get('source', action.subject) != action.subject
+    # A native proposal can still price a competing route. All supplied
+    # stamps must agree on one producer, and bind_pending below requires
+    # the selected keyword itself before that route can be used.
+    if facts.get('source', action.subject) != action.subject or not any(
+        isinstance(producer, Ability)
+        and spell.producer_key in (None, producer.key)
+        and spell.action in (None, producer.source_id)
+        and spell.cause in (None, producer.source_id)
+        for producer in (cast, via)
     ):
         return Assessment(spell, False, None)
     card = graph._cards[cast.position]
@@ -449,7 +537,13 @@ def assess(
     proposed = regulations.announced_face(card, chosen_x)
     face = action.matches_face(proposed)
     if action.origin in ('hand', 'graveyard') and 'object_owner' in facts:
-        face = conjunction((face, compare_values('eq', facts['object_owner'], action.origin_player)))
+        if isinstance(via, Ability) and via.keyword_rule == 'flashback':
+            from pipeline.transforms.strategy.ability_restrictions import _same_player
+
+            owner = _same_player(facts['object_owner'], action.origin_player)
+        else:
+            owner = compare_values('eq', facts['object_owner'], action.origin_player)
+        face = conjunction((face, owner))
     # A static permission may add a nonmana price on a different card.
     # Only the proposed components choose a route. Never charge every
     # available grant or use a free grant to authorize an unrelated cost.
@@ -470,6 +564,45 @@ def assess(
         spent = evidence.mana_spent
     if visible and (spent is None or CANONICAL):
         spent = max(visible, spent or 0)
+    # The selected route supplies both its origin and its base. A second
+    # permission cannot repair an ineligible price, or waive additional costs.
+    base = card.get('mana_cost')
+    selected: bool | None = True
+    waived = False
+    if via is not None:
+        from pipeline.transforms.strategy.provision_exile import CastOffer
+
+        if prices:
+            return Assessment(spell, False, False)
+        if isinstance(via, tuple):
+            selected, base, grant_costs = _alternative(graph, action, identity, via, decisions, bans)
+            waived = True
+        elif isinstance(via, CastOffer):
+            selected = via.waives(graph, action)
+            base = '{0}'
+            waived = True
+        elif (
+            isinstance(via, Ability)
+            and via.object_id == action.subject
+            and any(edge is via for edge in graph.abilities)
+            and via.output
+            and via.output.event == 'spell-cast'
+            and via.keyword_rule in ('flashback', 'foretell')
+            and via.cost
+            and via.cost.mana
+        ):
+            # Nonmana keyword prices require their own selected payment components.
+            if via.cost.model_dump(exclude_defaults=True, exclude={'mana'}):
+                return Assessment(spell, None, None)
+            base = via.cost.mana
+            pending = replace(
+                named_spell, facts=dict(named_spell.facts, origin=action.origin, origin_player=action.origin_player)
+            )
+            selected = conjunction((action.priority, graph.bind_pending(via, pending)[0]))
+        else:
+            return Assessment(spell, False, False)
+        if not isinstance(via, tuple):
+            ordinary = selected
     route = regulations.resolve(
         graph,
         action,
@@ -482,11 +615,44 @@ def assess(
         prior=prior,
         bans=bans,
     )
-    route = conjunction((route, face))
-    if not compatible:
+    if CANONICAL and spell.participants is not None:
+        from pipeline.transforms.strategy.ability_selection import is_targeting
+
+        proof = spell.participants
+        source = proof.edge
+        declaration = source.declaration
+        if isinstance(declaration, SpellAbility):
+            # CR 601.2c. Reuse the selected spell's assignment checks. Its
+            # library choices and other resolution participants can wait.
+            targets = [s.id for s in declaration.targets if is_targeting(s) and s.mode in (None, source.mode)]
+            if targets:
+                if (
+                    source.object_id != cast.object_id
+                    or not any(source is a for a in graph.abilities)
+                    or proof.actor not in (action.actor, 'you')
+                    or (set(proof.assignments) | set(proof.pools))
+                    - {s.id for s in declaration.targets if s.mode in (None, source.mode)}
+                ):
+                    route = False
+                else:
+                    assignment = graph.participants(
+                        source,
+                        proof.assignments,
+                        pools=proof.pools,
+                        actor=proof.actor,
+                        context=replace(spell.context(), action=source.source_id),
+                        stack_identity=identity,
+                    )
+                    route = conjunction((route, *(assignment.participants.get(name) for name in targets)))
+    route = conjunction((route, face, selected))
+    if not compatible or (waived and selected is False):
         return Assessment(spell, False, route)
-    price = _price(graph, cast, increase, reduction, chosen_x, evidence.election)
+    price = _price(graph, cast, increase, reduction, chosen_x, evidence.election, base=base)
     paid = _paid(
         graph, cast, action.actor, named_spell, price, units, extras, modifiers, components, grant_costs, evidence
     )
+    if waived:
+        # A missing window or announcement cannot prove the zero base price.
+        zero_x = compare_values('eq', chosen_x, 0, strict=True) if printed_x else True
+        paid = conjunction((paid, selected, zero_x))
     return Assessment(spell, paid, route, price)

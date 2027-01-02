@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.card_rules import (
+    BATTLEFIELD_ENTRY_EVENTS,
     RESULT_ZONE,
     Endpoint,
     PaymentBindings,
@@ -172,6 +173,11 @@ class Ability:
     @property
     def printed_result(self) -> ability_events.Effect | None:
         if self.declaration is None or self.result_index is None:
+            # A verified keyword carries its own result without an authored action.
+            if self.keyword_rule == 'prowess' and self.output and self.output.event == 'power-toughness-changed':
+                from pipeline.transforms.strategy.corpus_triggers import prowess_change
+
+                return prowess_change()
             return None
         return self.declaration.effects[self.result_index]
 
@@ -372,6 +378,7 @@ class Observation:
             self.trigger.context() if self.trigger else None,
             event=self.event,
             announcement=self.announcement,
+            completed_key=self.producer_key if self.completed else None,
         )
 
     def _dealer_facts(self, facts: dict) -> dict:
@@ -383,10 +390,54 @@ class Observation:
         commander = role == 'commander' if role in ('main', 'commander') else facts.get('dealer_commander')
         return {**facts, 'controller': facts.get('dealer_controller'), 'commander': commander}
 
+    def _cast_objects(self) -> dict[str, dict]:
+        """Fill a missing stack value from this cast's printed X, never from mana spent."""
+        from pipeline.transforms.strategy.casting_costs import SelectedCost
+        from pipeline.transforms.strategy.regulations import announced_face
+        from pipeline.transforms.strategy.typed_guards import _citation, supply
+
+        action = _citation(self.action)
+        obj = self.facts.get('object')
+        if (
+            not action
+            or action.holder is not None
+            or action.grant is not None
+            or not isinstance(obj, str)
+            or obj != str(action.position)
+            or self.facts.get('source') != obj
+            or self.facts.get('zone') != 'stack'
+            or (self.cause is not None and _citation(self.cause) != action)
+        ):
+            return self.objects
+        face = self.objects.get(obj, {})
+        mana = face.get('mana_cost')
+        if 'cmc' in face or not isinstance(mana, str) or '{X}' not in mana or face.get('card_faces'):
+            return self.objects
+        try:
+            x = supply(frozenset({'announcement.X'}), self.context()).get('announcement.X')
+            if type(x) is not int:
+                return self.objects
+            base = SelectedCost(base_mana=mana.replace('{X}', '{0}'), modes=(), additional=()).total_mana
+            if base is None:
+                return self.objects
+            current = announced_face(dict(face, cmc=base), x)
+        except (ValueError, OverflowError):
+            return self.objects
+        return {**self.objects, obj: current}
+
     def check(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
         """Return True only when all predicates hold on the same subject."""
-        if COMBAT_GROUPS.get(port.event, port.event) != self.event:
-            return False
+        entry = None
+        # A specialized entry is also a permanent entering. The reverse
+        # projection needs the entrant's effective characteristics.
+        if COMBAT_GROUPS.get(port.event, port.event) != self.event and (
+            producer or port.event != 'permanent-enters-battlefield' or self.event not in BATTLEFIELD_ENTRY_EVENTS
+        ):
+            from pipeline.transforms.strategy.conditional_edges import PermanentEntry
+
+            if producer or not isinstance(port, PermanentEntry):
+                return False
+            entry = port
         from pipeline.transforms.strategy.cel_predicates import compare_values, disjunction
         from pipeline.transforms.strategy.typed_guards import PredicateContext
 
@@ -394,8 +445,78 @@ class Observation:
         # group payload. Only the graph can count the distinct occurrences.
         results: list[bool | None] = []
         supplied = self.facts
+        if producer and port.event == 'ability-activated' and self.participants:
+            from pipeline.transforms.strategy.ability_contract import ActivatedAbility
+            from pipeline.transforms.strategy.ability_selection import is_targeting, slot_bounds
+
+            proof = self.participants
+            edge = proof.edge
+            if edge.object_id != holder or self.action not in (None, edge.source_id):
+                return False
+            if isinstance(edge.declaration, ActivatedAbility):
+                slots = edge.declaration.targets
+            elif (
+                edge.declaration is None
+                and edge.keyword_rule
+                and edge.kind == 'activated'
+                and edge.output is not None
+                and edge.output.event == self.event
+                and edge.targets is False
+                and not proof.assignments
+                and not proof.pools
+            ):
+                # An intrinsic, untargeted activation still binds its player.
+                # A supplied seat does not create a selection.
+                slots = []
+            else:
+                return False
+            if self.action is None:
+                results.append(None)
+            # The port has no graph for checking participant characteristics.
+            # Check only the declared bounds and the reported number selected.
+            count = 0
+            for slot in slots:
+                if not is_targeting(slot) or slot.mode not in (None, edge.mode):
+                    continue
+                group = proof.assignments.get(slot.id)
+                if group is None:
+                    results.append(None)
+                    continue
+                lower, upper = slot_bounds(slot)
+                if (lower is not None and len(group) < lower) or (upper is not None and len(group) > upper):
+                    return False
+                count += len(group)
+            if 'target_count' in supplied and None not in results:
+                results.append(compare_values('eq', supplied['target_count'], count, strict=True))
+        if entry:
+            entrant = _identity(supplied.get('object'))
+            results.append(entry.accepts_entry(self.event, self.objects.get(entrant, {}) if entrant else {}))
+        if producer and self.event == 'spell-cast' and 'target_count' in supplied:
+            from pipeline.transforms.strategy.conditional_edges import AuraCast
+
+            # CR 115.1b. Multiple enchant clauses restrict the same target.
+            if isinstance(port, AuraCast):
+                results.append(compare_values('eq', supplied['target_count'], 1, strict=True))
+        if self.event == 'became-target' and port.origin and supplied.get('kind') == 'player':
+            # A player cannot occupy a zone, even when the zone field is absent.
+            return False
         if port.event == 'creature-attacks':
             results.append(attack_evidence(supplied, declaration=True))
+            # CR 508.1f and 702.20. A proposed tap at declaration belongs
+            # to this attacker. Listening to a completed attack needs no tap.
+            if producer and not self.completed and 'tapped' in supplied and self.resolution is not None:
+                attacker = _identity(supplied.get('object'))
+                before = self.objects.get(attacker, {}) if attacker else {}
+                after = self.resolution.get(attacker, {}) if attacker else {}
+                results.extend(
+                    (
+                        compare_values('eq', before.get('tapped'), False, strict=True),
+                        compare_values('eq', after.get('tapped'), supplied['tapped'], strict=True),
+                        compare_values(
+                            'eq', compile_fragment('-kw:vigilance')(before), supplied['tapped'], strict=True
+                        ),
+                    )
+                )
         if port.event in COMBAT_GROUPS or port.event == 'creature-unblocked':
             if producer:
                 return False
@@ -412,6 +533,16 @@ class Observation:
             # Both fields identify the targeting action's controller. The
             # target's controller and a player changing targets are independent.
             results.append(compare_values('eq', facts['actor'], facts['targeting_controller'], strict=True))
+        if producer and self.event == 'became-target' and 'target_count' in facts:
+            from pipeline.transforms.strategy.targeting import AuraTarget
+
+            if isinstance(port, AuraTarget):
+                results.append(compare_values('eq', facts['target_count'], 1, strict=True))
+        if producer and port.is_battlefield_entry:
+            from pipeline.transforms.strategy.attachment_rules import AuraEntry
+
+            if isinstance(port, AuraEntry):
+                results.append(port.accepts_recipient(self))
         if self.event == 'card-enters-graveyard' and port.subject == 'self' and not port.origin and not producer:
             # A from-anywhere observation names the graveyard's owner. A
             # supplied former controller cannot override that assignment.
@@ -435,6 +566,10 @@ class Observation:
                 results.append(compare_values('eq', facts.get('victim_type'), 'player'))
             elif port.subject != 'any' or port.fragment:
                 results.append(compare_values('ne', facts.get('victim_type'), 'player'))
+        if producer and self.event == 'land-enters-battlefield' and port.subject == 'self' and port.origin == 'hand':
+            # The ordinary hand play is a special action (CR 305.1). A listener
+            # on land entry alone makes no assertion about how the land arrived.
+            results.append(compare_values('eq', facts.get('cast', False), False, strict=True))
         if producer and (port.is_battlefield_entry or self.event == 'life-total-set'):
             role = 'attack_target' if port.is_battlefield_entry else 'object'
             if any('event.trigger_destination' in g.names for g in port.guards):
@@ -480,12 +615,11 @@ class Observation:
         # Check the observed move even on a port with an implicit destination.
         # A replaced discard or sacrifice can still occur with a different destination.
         implied = RESULT_ZONE.get(self.event)
-        if (
-            implied
-            and self.event not in ('discard', 'permanent-sacrificed')
-            and facts.get('destination') not in (None, implied)
-        ):
-            return False
+        if implied and self.event not in ('discard', 'permanent-sacrificed'):
+            if facts.get('destination') not in (None, implied):
+                return False
+            # CEL sees the same destination on direct and derived ports.
+            facts['destination'] = implied
         destination = port.destination
         if destination and facts.get('destination') is None:
             # A producer declares its own move. A listener needs independent
@@ -499,7 +633,14 @@ class Observation:
         ):
             return False
         obj = facts.get('object')
-        if producer and port.subject == 'player' and self.event in ('search-library', 'library-shuffled'):
+        if (
+            producer
+            and port.subject == 'player'
+            and (
+                self.event in ('search-library', 'library-shuffled')
+                or (self.event == 'draw-a-card' and 'source_controller' in facts)
+            )
+        ):
             # A side alone cannot name a seat. The caster need not still control the spell.
             if obj in ('you', 'opponent'):
                 results.append(compare_values('eq', obj, facts.get('actor')))
@@ -525,6 +666,11 @@ class Observation:
                 if facts.get('owner', object_owner) != object_owner:
                     return False
                 facts['owner'] = facts['object_owner'] = object_owner
+        if producer and self.trigger and self.event in ('permanent-attached', 'permanent-enters-battlefield'):
+            from pipeline.transforms.strategy.attachment_roles import AuraPort
+
+            if isinstance(port, AuraPort):
+                results.append(port.matches(self, holder))
         if producer and port.origin == 'library':
             from pipeline.transforms.strategy.library_evidence import LibraryEndpoint
 
@@ -548,7 +694,8 @@ class Observation:
                 continue
             actual = facts.get(key)
             results.append(compare_values('eq', actual, required, strict=True))
-        snapshot = self.resolution if port.snapshot == 'resolution' else self.objects
+        objects = self._cast_objects() if self.event == 'spell-cast' and self.announcement else self.objects
+        snapshot = self.resolution if port.snapshot == 'resolution' else objects
         subject = (snapshot or {}).get(obj, {}) if isinstance(obj, str) else {}
         results.append(compile_fragment(port.fragment)(subject))
         # CR 702.9b. Only a proposed pair binds a blocker. A listener on the
@@ -579,7 +726,7 @@ class Observation:
                 incoming = replace(incoming, facts=self.trigger.controller_facts(self.resolution))
         context = PredicateContext(
             {**facts, 'source': facts.get('source') if producer else holder},
-            self.objects,
+            objects,
             self.resolution,
             self.cause,
             self.action,
@@ -595,5 +742,26 @@ class Observation:
                 and guard.names.intersection({'event.commander', 'event.controller'})
             ):
                 bound = self._dealer_facts(facts)
-            results.append(guard.check(bound, self.objects, self.resolution, context=context))
+            results.append(guard.check(bound, objects, self.resolution, context=context))
         return conjunction(results)
+
+
+def graveyard_listener_facts(facts: dict) -> dict:
+    """A self trigger from anywhere sees the owner as its actor (CR 400.3, 603.3a)."""
+    from pipeline.transforms.strategy.targeting import relative
+
+    owner = facts.get('object_owner', facts.get('owner'))
+    view = dict(facts, actor=owner)
+    if owner == 'opponent':
+        # A borrowed card's own "you" is relative to its owner in the graveyard.
+        for key in (
+            'actor',
+            'owner',
+            'object_owner',
+            'controller',
+            'object_controller',
+            'object_controller_before_move',
+        ):
+            if (seat := view.get(key)) and seat in ('you', 'opponent'):
+                view[key] = relative(seat, True)
+    return view

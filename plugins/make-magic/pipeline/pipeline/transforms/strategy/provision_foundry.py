@@ -6,7 +6,8 @@ trigger, resolve a spell, or emit an exile or cast without its required action.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import field_validator
@@ -16,12 +17,13 @@ from pipeline.transforms.strategy.cel_predicates import compare_values, conjunct
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
-from pipeline.transforms.strategy.provision_exile import CastOffer
+from pipeline.transforms.strategy.provision_exile import CastOffer, _Waiver
 from pipeline.transforms.strategy.result_references import ResultName
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability, Cost
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
     from pipeline.transforms.strategy.participant_assignments import Member
 
@@ -223,6 +225,8 @@ class PaymentResolution:
     destination: str | None
     exile_occurrence: str | None
     dependencies: tuple[str, ...] = ('casting-payment', 'delayed-trigger-resolution', 'optional-choice')
+    # Replacing any field must drop the original spell binding.
+    _paid_face: tuple[int, dict] | None = field(init=False, default=None, repr=False, compare=False)
 
 
 def _identity(left: ProductionIdentity, right: ProductionIdentity) -> bool | None:
@@ -288,7 +292,10 @@ def payment_resolution(
     )
     destination = 'exile' if applied is True else move.destination if applied is False else None
     occurrence = move.exile_occurrence if applied is True else None
-    return PaymentResolution(bound, source, payment.spell, linked, linked, applied, destination, occurrence)
+    receipt = PaymentResolution(bound, source, payment.spell, linked, linked, applied, destination, occurrence)
+    if type(spell.position) is int and spell.identity == str(spell.position) and spell.resolution is not None:
+        object.__setattr__(receipt, '_paid_face', (spell.position, deepcopy(dict(spell.resolution))))
+    return receipt
 
 
 @dataclass(frozen=True)
@@ -350,11 +357,15 @@ def cast_offer(
     occurrence: str | None,
     activated: bool | None,
     resolving: bool | None,
+    graph: CompiledGraph | None = None,
+    activator: str | None = None,
 ) -> LinkedCastOffer:
     """Check one proposed free cast against its exact holder and surviving exile.
 
     This permission adds no type, ownership, or mana-value filter to the linked
     group. Activation and additional spell costs remain separate dependencies.
+    For allocation pass the graph and the player activating this release. The
+    earlier spell's caster need not be the player who exercises the offer.
     """
     from pipeline.transforms.strategy.ability_contract import ActivatedAbility
 
@@ -377,4 +388,22 @@ def cast_offer(
             compare_values('eq', resolving, True),
         )
     )
-    return LinkedCastOffer(possible, True, bound=bound, activation_cost=bound.declaration.cost)
+    offer = LinkedCastOffer(possible, True, bound=bound, activation_cost=bound.declaration.cost)
+    # As with an immediate exile offer, a position alone cannot stand for a
+    # particular native spell. Discovery alone does not supply a waiver.
+    face = applied._paid_face
+    if (
+        graph is not None
+        and face is not None
+        and 0 <= face[0] < len(graph._cards)
+        and face[1] == graph._cards[face[0]]
+        and bound.belongs_to(graph)
+        and applied.bound.belongs_to(graph)
+        and any(
+            supplier and supplier.key == applied.bound.edge.created_by
+            for supplier in graph.dependencies(applied.bound.edge)
+        )
+    ):
+        actor = activator if activator and activator.strip() and activator != 'either' else None
+        object.__setattr__(offer, '_waiver', _Waiver(graph, actor, frozenset({str(face[0])})))
+    return offer

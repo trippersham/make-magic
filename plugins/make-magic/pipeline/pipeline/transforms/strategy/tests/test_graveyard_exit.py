@@ -185,3 +185,24 @@ def test_a_library_exile_cannot_supply_the_destination_of_a_graveyard_move():
     view = deck((card('Recovery', 'Sorcery', text), packet(action)))
     assert view.select(Selector(0, 'card-exiled', origin='library'))
     assert view.gaps and not view.select(Selector(0, 'recursion-from-graveyard'))
+
+
+@pytest.mark.parametrize(('destination', 'expected'), [('exile', 'supported'), ('battlefield', 'incompatible')])
+def test_exile_listener_has_the_same_destination_as_the_underlying_move(destination, expected):
+    from pipeline.transforms.strategy.tests.test_trigger_links import EXILE, activation
+
+    guard = {
+        'fragment': '',
+        'slot': 'object',
+        'snapshot': 'objects',
+        'condition': f'event.destination == "{destination}"',
+    }
+    graph = deck(
+        (card("Agatha's Soul Cauldron", 'Legendary Artifact', EXILE), packet(activation())),
+        (card('Devoted Druid', 'Creature — Elf Druid'), packet()),
+        watcher('card-exiled', actor='either', origin='graveyard', guards=[guard]),
+    )
+    (exile,) = graph.select(Selector(0, 'card-exiled'))
+    assert exile.output and exile.output.origin == 'graveyard'
+    link = observe(graph, Selector(0, 'card-exiled'), Selector(2, 'draw-a-card'), participant=1)
+    assert link.status == expected

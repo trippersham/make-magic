@@ -13,7 +13,7 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_proof import is_holder_placement
-from pipeline.transforms.strategy.bindings import Guard
+from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint, RequiredEvent
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.fragments import _CARD_TYPES, compile_fragment
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path
-    from pipeline.transforms.strategy.event_evidence import Ability
+    from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +51,26 @@ def inherited_grant(edge: Ability) -> ev.InheritedGrant | None:
     ):
         return effect.inherit
     return None
+
+
+def current_recipient(edge: Ability, pending: Observation) -> bool | None:
+    """A placement witnesses a possible route. Only current evidence qualifies the holder."""
+    if not inherited_grant(edge):
+        return True
+    if len(edge.requires) != 1 or edge.requires[0].window != 'on-holder':
+        return None
+    port = edge.requires[0].endpoint
+    # Admission establishes one exact kind and a positive presence test.
+    # Check both spellings when supplied so neither can rescue a contradiction.
+    facts = pending.facts
+    if len(port.guards) != 1 or port.event != 'counter-placed':
+        return None
+    checks = [port.guards[0].check(facts, pending.objects, pending.resolution)]
+    if 'counter_count' in facts:
+        checks.append(Guard(condition='event.counter_count > 0').check(facts, pending.objects))
+    if 'has_counter' in facts or 'counter_count' not in facts:
+        checks.append(Guard(condition='event.has_counter').check(facts, pending.objects))
+    return conjunction(checks)
 
 
 def _card_type(obj: p.EligibleObject, *, counter: Guard | None = None) -> str:
@@ -353,17 +373,25 @@ def inherited_activations(graph: ConditionalGraph) -> Iterator[InheritedActivati
             continue
         eligible = compile_fragment(rule.eligible.fragment)
         selected = compile_fragment(exile.output.fragment)
+        # Keyword actions come from shared definitions. Their costs can
+        # also project Events (returning an attacker leaves the battlefield).
+        # A loan identifies the ability, not permission to use it in this zone.
+        from pipeline.transforms.strategy.corpus_actions import expand
+
+        prices = {
+            price.key
+            for component in graph.abilities
+            if component.keyword_rule and component.payment_component
+            for price in expand(component)
+        }
         actions: dict[tuple, list[Ability]] = {}
         for edge in graph.abilities:
-            if (
-                edge.position == grant.position
-                or edge.holder
-                or edge.granted_by
-                or not edge.declaration
-                or edge.declaration.kind != 'activated'
-                or edge.result_index is None
-                or edge.action_id is None
-            ):
+            if edge.position == grant.position or edge.holder or edge.granted_by or edge.action_id is None:
+                continue
+            if edge.declaration:
+                if edge.declaration.kind != 'activated' or edge.result_index is None:
+                    continue
+            elif not (edge.kind == 'activated' and edge.keyword_rule and edge.output and edge.key not in prices):
                 continue
             card = graph._cards[edge.position]
             if eligible(card) is not True or selected(card) is not True:

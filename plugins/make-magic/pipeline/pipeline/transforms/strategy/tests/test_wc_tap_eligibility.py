@@ -10,6 +10,32 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import packet
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_linked_token_controller import CREATOR, LEVELER, leveler
 from pipeline.transforms.strategy.tests.test_wc_participant_contract import effect
+from pipeline.transforms.strategy.tests.test_wc_price_continuity import druid
+
+
+def check_holder():
+    graph = druid()
+    (tap,) = (e for e in graph.payment_components if e.position == 0 and e.output and e.output.event == 'became-tapped')
+    face = dict(graph.cards[0], keywords=[])
+
+    def bind(current, **fields):
+        facts = {'object': '0', 'actor': 'you', 'origin': 'battlefield', 'object_controller': 'you', 'tapped': False}
+        return graph.bind_pending(tap, Observation('became-tapped', facts | fields, {'0': current}))[0]
+
+    assert bind(face) is True
+    assert bind(face, entered_this_turn=False) is True
+    assert bind(face, entered_this_turn=True) is False
+    assert bind(face, entered_this_turn=None) is None
+    assert bind(face, entered_this_turn=1) is None
+    assert bind(face, entered_this_turn=None, tapped=True) is False
+    assert bind(dict(face, keywords=None), entered_this_turn=True) is None
+    assert bind(dict(face, type_line=None), entered_this_turn=True) is None
+    hasty = dict(face, keywords=['Haste'])
+    assert bind(hasty, entered_this_turn=True) is True
+    assert bind(hasty, entered_this_turn=True, object_controller='opponent') is False
+    assert bind(hasty, entered_this_turn=True, tapped=True) is False
+    assert bind(hasty, entered_this_turn=True, tapped=None) is None
+    assert bind(dict(face, type_line='Artifact'), entered_this_turn=True) is True
 
 
 def check_powerstones():
@@ -50,6 +76,7 @@ def check_powerstone(graph, tap):
 
 def test_tap_eligibility():
     if CANONICAL:
+        check_holder()
         check_powerstones()
     else:
         env = dict(os.environ, MAKE_MAGIC_AUTHOR_CONTRACT='canonical', MAKE_MAGIC_GRAPH_BUILDER='direct')

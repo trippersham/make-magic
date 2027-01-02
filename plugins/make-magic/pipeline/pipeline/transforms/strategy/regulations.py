@@ -437,6 +437,10 @@ def resolve(
         counts[id(decision)] = count
     if origin_prices and len(origin_prices) != 1:
         return False
+    # A hand cast in the ordinary window needs priority. A separately
+    # authorized cast during resolution supplies its own timing.
+    if isinstance(action, Cast) and action.origin == 'hand':
+        ordinary = conjunction((ordinary, action.priority))
     origins: list[bool | None] = [ordinary]
     windows = [timing]
     if any(d.action is not action for d in decisions):
@@ -479,7 +483,9 @@ def resolve(
         if isinstance(rule.disposition, terms.AllowOrigin):
             price = d.regulation.origin_price
             if origin_prices is None or (not origin_prices and price is None) or price in origin_prices:
-                origins.append(allowed)
+                # A standing zone grant changes only where the spell may
+                # be cast. Immediate casts use a separate resolution route.
+                origins.append(conjunction((allowed, action.priority)) if isinstance(action, Cast) else allowed)
         elif isinstance(rule.disposition, terms.AllowTiming):
             if timing is not None:
                 windows.append(allowed)

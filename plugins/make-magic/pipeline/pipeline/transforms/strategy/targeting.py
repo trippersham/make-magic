@@ -49,6 +49,10 @@ def relative(role: str, opposing: bool) -> str:
     return 'you' if role == 'opponent' else 'opponent'
 
 
+class AuraTarget(Endpoint):
+    """CR 115.1b. All enchant clauses restrict a single spell target."""
+
+
 def selections(source: Ability) -> Iterator[Endpoint]:
     """Two targeted keyword actions. Moving equipment or returning an Aura need not target."""
     if source.keyword_rule == 'equip' and source.output and source.output.event == 'permanent-attached':
@@ -60,11 +64,11 @@ def selections(source: Ability) -> Iterator[Endpoint]:
             return
         if guard.requirements.get('origin') == 'graveyard':
             # A card has no battlefield controller. Keep its type and token checks on the cast.
-            yield Endpoint(
+            yield AuraTarget(
                 event='became-target', subject='deck', fragment='', actor='you', origin='graveyard', guards=[guard]
             )
         else:
-            yield Endpoint(event='became-target', subject='deck', fragment='', actor='you', origin='battlefield')
+            yield AuraTarget(event='became-target', subject='deck', fragment='', actor='you', origin='battlefield')
 
 
 def _flag(port: Endpoint, name: str, value: bool) -> bool:

@@ -21,7 +21,11 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability, Extraction, Step, Trigger
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.ability_resolution import Supply
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.instructions import Effect
+    from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 
 class AuraSourceRecheck(p.Closed):
@@ -542,3 +546,83 @@ def departure_creator(
     ):
         raise ValueError('Aura departure cannot borrow another action return')
     return supply.receipt
+
+
+def sacrifice_control(ability: Ability, effect: Effect, name: str | None, *, departure: bool) -> Effect:
+    """The delayed trigger identifies the permanent. Its current controller sacrifices it."""
+    from pipeline.transforms.strategy.bindings import Guard
+
+    output = effect.output
+    if not output or output.event != 'permanent-sacrificed':
+        return effect
+    if not departure and not any(
+        isinstance(rule := getattr(sibling, 'rule', None), AuraOffTimingCleanup) and rule.sacrifice.origin == name
+        for sibling in ability.effects
+    ):
+        return effect
+    guard = Guard(condition='event.actor == event.object_controller')
+    port = output.model_copy(update={'actor': 'either', 'guards': [*output.guards, guard]})
+    return effect.model_copy(update={'output': port})
+
+
+def linked_return(graph: CompiledGraph, edge: Edge) -> Edge | None:
+    """Find the admitted return shared by the attachment and the delayed sacrifice."""
+    if (
+        not edge.from_results
+        or not edge.output
+        or edge.output.event not in ('permanent-attached', 'permanent-sacrificed')
+    ):
+        return None
+    suppliers = graph.dependency_roles(edge).get('subject', ())
+    if len(suppliers) != 1 or not (move := suppliers[0]) or not (result := move.printed_result):
+        return None
+    if any(
+        isinstance(bound.rule, AuraLinkedEnchant)
+        and bound.declaration is move.declaration
+        and bound.edge.source_id == move.source_id
+        and bound.edge.route_index == move.route_index
+        and bound.rule.returned.origin == result.result_id
+        for bound in graph.provisions
+    ):
+        return move
+    return None
+
+
+def returned_subject(move: Edge, context: PredicateContext | None, proposed: str | None) -> bool | None:
+    """A completed return binds one battlefield occurrence regardless of later type or control."""
+    if not context or not move.output:
+        return None
+    return conjunction(
+        (
+            None if context.completed_key is None else context.completed_key == move.key,
+            None if context.cause is None else context.cause == move.source_id,
+            None if context.action is None else context.action == move.source_id,
+            _same(context.event, move.output.event),
+            _same(context.facts.get('source'), move.object_id),
+            _same(context.facts.get('destination'), 'battlefield'),
+            _same(context.facts.get('object'), proposed),
+        )
+    )
+
+
+def pending_use(graph: CompiledGraph, edge: Edge, pending: Observation) -> bool | None:
+    """Check the current recipient separately from the creator receipt, when supplied."""
+    move = linked_return(graph, edge)
+    if not move:
+        return True
+    key = pending.facts.get('object')
+    if not isinstance(key, str) or not key:
+        return None
+    current = pending.resolution if pending.resolution is not None else pending.objects
+    row = current.get(key, {})
+    tests: list[bool | None] = []
+    if 'zone' in row:
+        tests.append(_same(row['zone'], 'battlefield'))
+    trigger = pending.trigger
+    if pending.event == 'permanent-attached':
+        tests.append(_creature(row.get('type_line')))
+    if trigger and edge.trigger:
+        tests.append(trigger.check(edge.trigger, holder=edge.object_id))
+        if pending.event == 'permanent-sacrificed' and trigger.trigger:
+            tests.append(returned_subject(move, trigger.trigger.context(), key))
+    return conjunction(tests)

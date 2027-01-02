@@ -1226,7 +1226,11 @@ class Routes(ABC):
                 for item in options
             )
         }
-        from pipeline.transforms.strategy.provision_auras import departure_creator, initial_enchant
+        from pipeline.transforms.strategy.provision_auras import (
+            departure_creator,
+            initial_enchant,
+            sacrifice_control,
+        )
 
         linked_upkeep = False
         holder = base.pop('_command_holder', None)
@@ -1598,6 +1602,7 @@ class Routes(ABC):
                         player_link=player_link,
                         exile_route=exile_route,
                     )
+                    effect = sacrifice_control(a, effect, value.result_id, departure=bool(base.get('_aura_departure')))
                 output = effect.output
                 if after and not output and not isinstance(value, ev.RuleResult):
                     raise ValueError('An ordered prerequisite requires an executable output')

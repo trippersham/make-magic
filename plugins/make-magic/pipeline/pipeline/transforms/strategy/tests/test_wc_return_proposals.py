@@ -117,3 +117,22 @@ def test_return_cannot_override_printed_tapped_state(proposal):
         else:
             assert outcome.observed is None
     assert 'tapped' not in move.facts
+
+
+def test_resolution_price_needs_one_surviving_target_from_the_original_pair(proposal):
+    from pipeline.transforms.strategy.replacement_rules import payment_permission
+
+    graph, edge, move = proposal
+    creature = graph.cards[1]
+    land = {'type_line': 'Land'}
+
+    def available(a, b):
+        current = replace(move, resolution={'a': a, 'b': b})
+        return payment_permission(graph, edge, current, (), ())[0]
+
+    assert available(creature, land) is True
+    assert available(land, creature) is True
+    assert available(land, land) is False
+    assert available(land, {}) is None
+    assert available({}, creature) is True
+    assert available(creature, creature) is True

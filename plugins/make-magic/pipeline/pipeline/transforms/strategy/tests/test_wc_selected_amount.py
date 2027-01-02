@@ -356,3 +356,44 @@ def test_population_trigger_cannot_count_from_a_conflicting_controller():
     with pytest.raises(ValueError):
         count('third')
     assert count('me') == 1
+
+
+@pytest.mark.parametrize('complete, expected', [(True, False), (False, None)])
+def test_no_card_is_different_from_an_unknown_mana_value(complete, expected):
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.participant_assignments import ParticipantEvidence
+
+    graph = example()
+    (loss,) = graph.select(Selector(0, 'life-loss-drain'))
+    players = (Member('b', 'player'),)
+    proof = ParticipantEvidence(
+        loss,
+        {'selected': (), 'opponents': players},
+        {'selected': CandidatePool((), complete), 'opponents': CandidatePool(players, True)},
+        'me',
+    )
+    proposed = Observation(
+        'life-loss-drain', {'object': 'b', 'actor': 'opponent', 'amount': 4}, {}, trigger=_hit(loss), participants=proof
+    )
+    assert graph.replace_pending(loss, proposed, ()).permitted is expected
+    assert not graph.replace_pending(loss, proposed, ()).observed
+
+
+@pytest.mark.parametrize(
+    ('zone', 'eligible'), [('battlefield', True), ('command', False), ('graveyard', False), (None, None)]
+)
+def test_damage_listener_checks_its_own_supplied_location(zone, eligible):
+    graph = example()
+    (loss,) = graph.select(Selector(0, 'life-loss-drain'))
+    hit = _hit(loss, dealer='ninja')
+    hit = replace(
+        hit,
+        objects={
+            'ninja': {'type_line': 'Creature — Ninja', 'zone': 'battlefield'},
+            '0': dict(graph.cards[0], zone=zone),
+        },
+    )
+    assert graph.damage_listener(loss, hit) is eligible
+    groups = graph.combat_triggers(loss, [hit])
+    assert bool(groups.triggers) is (eligible is True)
+    assert bool(groups.unresolved) is (eligible is None)

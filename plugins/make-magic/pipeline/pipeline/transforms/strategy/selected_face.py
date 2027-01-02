@@ -1,8 +1,13 @@
 """Bind a deck's explicit face choice to the original extraction lines (ADR 0028)."""
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
 
 @dataclass(frozen=True)
@@ -51,6 +56,16 @@ def _structured(card: dict, faces: list[dict], lines: list[str]) -> tuple[dict, 
 def card_at_rest(card: dict) -> dict:
     """Use the whole split card and the front of a double-faced card (CR 709.4, 712.8)."""
     faces = card.get('card_faces')
+    if not faces and card.get('layout') in (None, 'adventure'):
+        # CR 716. Outside an Adventure spell, only the normal characteristics apply.
+        types = _parts(card.get('type_line') or '')
+        if len(types) == 2 and types[1] in ('Instant — Adventure', 'Sorcery — Adventure'):
+            source = card_input(card)
+            names = _parts(source['name'])
+            if len(names) == 2 and 'Adventure' not in types[0].split():
+                normal = present_face(dict(card, selected_face=names[0]), source['lines'])
+                if normal:
+                    return normal[0]
     if card.get('layout') == 'split' or not faces:
         return card
     if card.get('layout') in ('modal_dfc', 'transform', 'adventure'):
@@ -102,3 +117,88 @@ def select_face(card: dict, lines: list[str]) -> tuple[dict, set[int]] | None:
         'oracle_text': '\n'.join(lines[start:stop]),
     }
     return effective, set(range(start + 1, stop + 1))
+
+
+def present_face(card: dict, lines: list[str]) -> tuple[dict, set[int]] | None:
+    """Price a selected flat spell only when the ordered prices align with both verified names."""
+    selection = select_face(card, lines)
+    if not selection or card.get('card_faces') or not isinstance(card.get('mana_cost'), str):
+        return selection
+    names = _parts(card_input(card)['name'])
+    prices = _parts(card['mana_cost'])
+    if len(names) != 2 or len(prices) != len(names):
+        return selection
+    from pipeline.transforms.strategy.casting_costs import mana_symbols
+
+    try:
+        for price in prices:
+            mana_symbols(price)
+    except ValueError:
+        return selection
+    face, _ = selection
+    face['mana_cost'] = prices[names.index(face['name'])]
+    return selection
+
+
+def bind_transform_value(card: dict, selected: dict, lines: list[str], edges: list['Ability']) -> None:
+    """CR 202.3b. A reviewed label alone cannot establish a transforming double-faced card."""
+    if not isinstance(card.get('_reviewed_back'), ReviewedBack) or card.get('layout') not in (None, 'transform'):
+        return
+    front = select_face(dict(card, selected_face=card['name']), lines)
+    if not front:
+        return
+    _, positions = front
+    if not any(
+        edge.line in positions
+        and (edge.ability_line or edge.line) in positions
+        and edge.kind == 'activated'
+        and edge.granted_by is None
+        and edge.holder is None
+        and edge.command_source is None
+        and edge.output
+        and edge.output.event == 'permanent-transformed'
+        and edge.output.subject == 'self'
+        for edge in edges
+    ):
+        return
+    # The single front cost must independently agree with the catalog value.
+    # The reverse face does not acquire that cost.
+    from pipeline.transforms.strategy.casting_costs import SelectedCost
+
+    mana = card.get('mana_cost')
+    if not isinstance(mana, str) or type(card.get('cmc')) not in (int, float):
+        return
+    try:
+        value = SelectedCost(base_mana=mana, modes=(), additional=()).total_mana
+    except ValueError:
+        return
+    if value is not None and value == card['cmc']:
+        selected['cmc'] = value
+
+
+def transform_in_place(graph: 'CompiledGraph', producer: 'Ability', pending: 'Observation') -> bool:
+    """CR 701.27c,g. Reject contrary evidence without reconstructing change history."""
+    holder = producer.object_id
+    before = pending.objects.get(holder, {})
+    current = (pending.resolution or {}).get(holder, {})
+    if any(pending.facts.get(key) not in (None, 'battlefield') for key in ('origin', 'zone', 'destination')):
+        return False
+    if any(view.get('zone') not in (None, 'battlefield') for view in (before, current)):
+        return False
+    # Only two battlefield snapshots establish a change before the effect.
+    # A printed face alone may instead describe the proposed result.
+    if before.get('zone') != 'battlefield' or current.get('zone') != 'battlefield':
+        return True
+    if producer.holder or producer.command_source or producer.granted_by or producer.kind != 'activated':
+        return True
+    if any(view.get('oracle_id') not in (None, producer.oracle_id) for view in (before, current)):
+        return False
+    card = graph.card_at_rest(producer.position)
+    review = card.get('_reviewed_back')
+    return not (
+        isinstance(review, ReviewedBack)
+        and card.get('layout') in (None, 'transform')
+        and before.get('oracle_id') == current.get('oracle_id') == producer.oracle_id
+        and before.get('name') == producer.card == card['name']
+        and current.get('name') == review.name
+    )

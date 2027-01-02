@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
-from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.fragments import PERMANENT, compile_fragment
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 if TYPE_CHECKING:
@@ -145,6 +145,29 @@ def member_evidence(port: Endpoint, member: Observation) -> tuple[bool | None, d
     return conjunction(tests), facts
 
 
+def listener_present(edge: Ability, occurrence: Observation) -> bool | None:
+    """Check an explicit source snapshot at the hit, independently of the dealer."""
+    from pipeline.transforms.strategy.ability_contract import TriggeredAbility
+    from pipeline.transforms.strategy.ability_events import SourcePresence
+
+    source = occurrence.objects.get(edge.object_id, {})
+    if 'zone' not in source:
+        return True  # No source-location restriction in this query.
+    conditions = [rule for rule in edge.restrictions if isinstance(rule, SourcePresence)]
+    if conditions:
+        return conjunction(rule.matches(source['zone']) for rule in conditions)
+    # CR 113.6. An ordinary permanent's own damage trigger functions on the
+    # battlefield. A delayed trigger is independent of the creating source.
+    if (
+        isinstance(edge.declaration, TriggeredAbility)
+        and edge.declaration.created_by is None
+        and not (edge.command_source or edge.granted_by)
+        and compile_fragment(PERMANENT)(source) is True
+    ):
+        return compare_values('eq', source['zone'], 'battlefield')
+    return True
+
+
 def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> CombatMatches:
     """Count concrete members or group those members by occurrence and player.
 
@@ -192,7 +215,7 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
         if not attack:
             from pipeline.transforms.strategy.damage_rules import hit_evidence
 
-            eligible = conjunction((eligible, hit_evidence(member)))
+            eligible = conjunction((eligible, hit_evidence(member), listener_present(edge, member)))
         if port.event in COMBAT_PROJECTIONS:
             # Ordinary single-Event checks also support partial observations.
             # Counting one such trigger needs the member's concrete identity.
@@ -246,7 +269,7 @@ def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry:
     from pipeline.transforms.strategy import ability_events as ev
     from pipeline.transforms.strategy.conditional_edges import event_accepts
     from pipeline.transforms.strategy.event_evidence import Observation
-    from pipeline.transforms.strategy.participant_assignments import _member_card
+    from pipeline.transforms.strategy.participant_assignments import _member_card, selected_target
     from pipeline.transforms.strategy.player_bindings import trigger_player
 
     result = edge.printed_result
@@ -322,6 +345,13 @@ def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry:
         compare_values('eq', facts.get('source'), edge.object_id),
         compare_values('eq', facts.get('destination', 'battlefield'), 'battlefield'),
     ]
+    if proof := entry.participants:
+        # The proposed entrant can qualify without being the card actually chosen.
+        # Replay the named use on this edge, including the attack controller.
+        checks.extend((selected_target(graph, edge, entry), proof.chooser(entry)))
+        for chosen in proof.assignments.get(result.subject.origin, ()):
+            if chosen.identity == entrant.identity and chosen.position is not None and entrant.position is not None:
+                checks.append(compare_values('eq', chosen.position, entrant.position, strict=True))
     if entry.cause is not None:
         checks.append(entry.cause == edge.source_id)
     if edge.tapped is not None and 'tapped' in facts:

@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.corpus_actions import derive
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_events import StatChangeResult
     from pipeline.transforms.strategy.card_rules import Branch
     from pipeline.transforms.strategy.event_evidence import Ability
 
@@ -321,6 +322,28 @@ def _attack(term: str) -> dict:
             'For each opponent except the defending player, you may create a copy attacking that opponent '
             'or a planeswalker they control. Exile the tokens at end of combat.'
         ],
+    )
+
+
+def prowess_change() -> StatChangeResult:
+    """CR 702.108a. Each trigger supplies one fixed change to its own holder."""
+    from pipeline.transforms.strategy import ability_events as ev
+
+    return ev.StatChangeResult.model_validate(
+        {
+            'event': _BOOST,
+            'subject': {'from': 'self', 'role': None, 'via': None},
+            'delta': {'power': 1, 'toughness': 1, 'per': None},
+            'requires': [{'kind': 'duration', 'clause': 'until end of turn', 'until': 'end-of-turn'}],
+            'conditions': [],
+            'guards': [],
+            'line': None,
+            'result_id': None,
+            'mode': None,
+            'payment': None,
+            'optional': False,
+            **ev.legacy_dependency_fields(),
+        }
     )
 
 

@@ -349,5 +349,20 @@ def propose(
         and bound.result_index in expected
     )
     complete = {proof.bound.result_index for proof in proofs} == expected
-    possible = conjunction((selection.possible, True if complete else None, *(p.possible for p in proofs)))
+    checks = [selection.possible, True if complete else None, *(proof.possible for proof in proofs)]
+    result = edge.printed_result
+    if context and isinstance(result, ev.SignedStatResult) and isinstance(result.subject, p.Ref):
+        from pipeline.transforms.strategy.ability_selection import is_targeting
+        from pipeline.transforms.strategy.participant_assignments import current_target, named_participant
+
+        # A resolution snapshot qualifies the stat change alone. The original
+        # selection and the amount already paid remain independently observable.
+        for slot in getattr(edge.declaration, 'targets', ()):
+            if slot.id == result.subject.origin and slot.mode in (None, edge.mode) and is_targeting(slot):
+                for member in assignments.get(slot.id, ()):
+                    if context.resolution is not None or member.resolution is not None:
+                        checks.append(
+                            current_target(graph, edge, context, assignments, actor, named_participant(slot), member)
+                        )
+    possible = conjunction(checks)
     return Proposal(possible, selection, proofs)

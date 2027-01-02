@@ -283,3 +283,54 @@ def test_static_quantity_can_be_zero_without_emitting_a_zero_hit(event):
         assert graph.trigger_quantity(edge, hit, counter).amount == value
         assert graph.damage_listener(edge, hit) is (value > 0)
         assert (graph.replace_pending(edge, counter, ()).observed is not None) is (value > 0)
+
+
+def test_pending_cast_damage_keeps_the_selected_recipient_and_payer():
+    """A pending result must use the same selection and payment as its quantity proof."""
+    from pipeline.transforms.strategy.participant_assignments import ParticipantEvidence
+
+    line = (
+        'Whenever you cast a red spell, this artifact deals damage to target opponent '
+        'equal to the amount of mana spent to cast that spell.'
+    )
+    slot = named('chosen', eligible=PLAYER, targeting=True)
+    effect = dict(RESULT, event='damage-dealt', source=ref('self'), recipient=ref('chosen'), amount=SPENT)
+    doc = packet(dict(TRIGGER, triggers=[trigger('spell-cast', fragment='c:r')], targets=[slot], effects=[effect]))
+    graph = deck((card('Relay', 'Artifact', line), doc))
+    (edge,) = graph.select(Selector(0, 'damage-dealt'))
+    paid = evidence.CastPaymentTotal('a', 'spell', 'me', 2)
+    cast = Observation(
+        'spell-cast',
+        {'object': 'spell', 'actor': 'you', 'caster': 'me', 'cast_id': 'a'},
+        {'spell': {'cmc': 6, 'colors': ['R']}},
+        action=edge.source_id,
+        cast_payment=paid,
+    )
+    selection = ParticipantEvidence(edge, {'chosen': (Member('B', 'player'),)}, {}, 'me')
+    hit = replace(
+        outcome(
+            edge,
+            cast,
+            object='B',
+            victim_type='player',
+            dealer=edge.object_id,
+            dealer_controller='you',
+            combat=False,
+            amount=2,
+        ),
+        participants=selection,
+    )
+
+    def possible(observation):
+        return graph.replace_pending(edge, observation, ()).permitted
+
+    assert possible(hit) is True
+    assert possible(replace(hit, trigger=replace(cast, cast_payment=None))) is None
+    assert possible(replace(hit, trigger=replace(cast, cast_payment=replace(paid, cast_id='b')))) is False
+    assert possible(replace(hit, trigger=replace(cast, cast_payment=replace(paid, mana_spent=0)))) is False
+    assert possible(replace(hit, participants=replace(selection, actor='B'))) is False
+    assert possible(replace(hit, participants=replace(selection, edge=replace(edge)))) is False
+    assert possible(replace(hit, facts=hit.facts | {'object': 'C'})) is False
+    assert graph.trigger_quantity(edge, cast, hit, actor='B').possible is False
+    assert graph.trigger_quantity(edge, cast, hit, assignments={}).possible is False
+    assert possible(hit) is True

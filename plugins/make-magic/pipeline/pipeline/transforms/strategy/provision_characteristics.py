@@ -7,7 +7,7 @@ Ordinary Events, including untap and haste grants, keep their existing results.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import Field, model_validator
@@ -20,8 +20,10 @@ from pipeline.transforms.strategy.fragments import compile_fragment, object_frag
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.card_rules import Endpoint
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
+    from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member
     from pipeline.transforms.strategy.typed_guards import PredicateContext
 
@@ -227,14 +229,15 @@ class CharacteristicProjection:
     conditional: Literal[True] = True
 
 
-def _same_occurrence(left: Member, right: Member, *, moved: bool = False) -> bool:
+def _same_occurrence(left: Member, right: Member, *, moved: bool = False, returned: bool = False) -> bool:
     """Printed positions cannot replace an occurrence's named identity."""
     if left.kind != right.kind:
         return False
     if left.position is not None and right.position is not None and left.position != right.position:
         return False
     if not moved:
-        for name in ('zone', 'controller', 'owner', 'token'):
+        # A battlefield occurrence keeps its identity through a change of control.
+        for name in ('zone', 'owner', 'token') if returned else ('zone', 'owner', 'token', 'controller'):
             before, after = getattr(left, name), getattr(right, name)
             if before is not None and after is not None and before != after:
                 return False
@@ -322,7 +325,7 @@ def project(
                 witness = matching[0]
                 tests.extend((witness.satisfied, covers((m.identity for m in witness.members), (member.identity,))))
                 tests.extend(
-                    _same_occurrence(observed, member)
+                    _same_occurrence(observed, member, returned=True)
                     for observed in witness.members
                     if observed.identity == member.identity
                 )
@@ -350,3 +353,131 @@ def project(
         tuple(dependencies),
         (*bound.declaration.conditions, *effect.conditions),
     )
+
+
+def _entry_type_line(entrant: dict, types: tuple[str, ...] | None) -> str | None:
+    """Replace only creature subtypes, retaining the other types on a mixed permanent."""
+    from pipeline.transforms.strategy.tribes import _CREATURE_TYPES_BY_LOWER, _MAX_SPAN
+
+    if not types or compile_fragment('t:creature')(entrant) is not True:
+        return None
+    if any(t.lower() not in _CREATURE_TYPES_BY_LOWER for t in types):
+        return None
+    head, _, tail = entrant['type_line'].partition('—')
+    words = tail.split()
+    kept = []
+    i = 0
+    while i < len(words):
+        for size in range(min(_MAX_SPAN, len(words) - i), 0, -1):
+            if ' '.join(words[i : i + size]).lower() in _CREATURE_TYPES_BY_LOWER:
+                i += size
+                break
+        else:
+            kept.append(words[i])
+            i += 1
+    return f'{head.rstrip()} — {" ".join((*kept, *types))}'
+
+
+def _returned_types(
+    graph: CompiledGraph, move: Edge, seen: Observation, bound: BoundProvision, entrant: dict
+) -> tuple[str, ...] | None:
+    """A completed return witnesses only its own named result on this route."""
+    from pipeline.transforms.strategy.participant_assignments import Member
+
+    effect = bound.declaration.effects[bound.result_index]
+    evidence = seen.participants
+    if (
+        seen.completed is not True
+        or not evidence
+        or evidence.edge is not move
+        or not graph._available(bound.edge)
+        or effect.payment
+        or effect.conditions
+        or effect.guards
+        or effect.check
+        or effect.requires
+    ):
+        return None
+    dependencies = graph.dependency_roles(bound.edge).get('after', ())
+    if len(dependencies) != 1 or dependencies[0] is not move:
+        return None
+    assert isinstance(bound.rule, Rule)
+    name, prior = _reference(bound.rule, bound.declaration, bound.result_index)
+    if prior != move.result_index:
+        return None
+    selected = [m for m in evidence.assignments.get(name, ()) if m.identity == seen.facts.get('object')]
+    if len(selected) != 1:
+        return None
+    body = replace(
+        selected[0], zone='battlefield', controller=move.controller_on_entry(evidence.actor), resolution=entrant
+    )
+    result = project(
+        graph,
+        bound,
+        body,
+        source=Member(move.object_id, 'object', move.position),
+        actor=evidence.actor,
+        assignments=evidence.assignments,
+        pools=evidence.pools,
+        context=seen.context(),
+        witnesses=(CharacteristicWitness(move, (body,), seen.completed),),
+    )
+    return result.delta.creature_types if result.delta else None
+
+
+def return_view(
+    graph: CompiledGraph, move: Edge, proposed: Observation, seen: Observation, listener: Endpoint
+) -> Observation:
+    """A linked characteristic setter applies as the card enters (CR 611.2e).
+
+    Only the listener sees the changed subtype. The returning card, the
+    selection and the successful receipt retain their copiable values.
+    """
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.fragments import _tokens
+    from pipeline.transforms.strategy.payment_receipts import same_evidence
+    from pipeline.transforms.strategy.tribes import _CREATURE_TYPES_BY_LOWER
+
+    result = move.printed_result
+    obj = seen.facts.get('object')
+    if not move.declaration or not result or not result.result_id or not isinstance(obj, str):
+        return seen
+    # A missing subtype assignment cannot obscure a plain artifact or land listener.
+    if not listener.guards and not any(
+        term.removeprefix('-').startswith(('t:', 'type:')) and term.partition(':')[2] in _CREATURE_TYPES_BY_LOWER
+        for term in _tokens(listener.fragment)
+    ):
+        return seen
+    # A declaration can identify a missing setter. Only a surviving bound
+    # provision can establish its value, even on an otherwise identical route.
+    linked = [
+        effect.rule
+        for effect in move.declaration.effects
+        if isinstance(effect, ev.RuleResult)
+        and isinstance(effect.rule, Rule)
+        and isinstance(effect.rule.subject, p.Ref)
+        and effect.rule.subject.origin == result.result_id
+        and any(isinstance(c, CharacteristicsCreatureTypes) for c in effect.rule.changes)
+    ]
+    if not linked:
+        return seen
+    snapshot = seen.resolution if seen.resolution is not None else seen.objects
+    entrant = snapshot.get(obj)
+    if not entrant:
+        return seen
+    candidates = [
+        b
+        for b in graph.provisions
+        if b.rule is linked[0]
+        and b.declaration is move.declaration
+        and b.edge.source_id == move.source_id
+        and b.edge.action_id == move.action_id
+        and b.edge.route_index == move.route_index
+        and b.edge.mode == move.mode
+        and b.edge.payment_id == move.payment_id
+    ]
+    types = None
+    if len(linked) == len(candidates) == 1 and same_evidence(proposed, replace(seen, completed=False)):
+        types = _returned_types(graph, move, seen, candidates[0], entrant)
+    view = {**snapshot, obj: {**entrant, 'type_line': _entry_type_line(entrant, types)}}
+    return replace(seen, resolution=view) if seen.resolution is not None else replace(seen, objects=view)

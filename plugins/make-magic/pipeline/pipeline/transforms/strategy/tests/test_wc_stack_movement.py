@@ -363,3 +363,46 @@ def test_a_countered_copy_does_not_supply_the_derived_graveyard_card():
     assert graph.replace_pending(move, graveyard, ()).permitted is False
     card_move = replace(graveyard, facts=dict(facts, copy=False, is_card=True))
     assert graph.replace_pending(move, card_move, ()).permitted is True
+
+
+@pytest.mark.parametrize(
+    ('identity', 'claim', 'allowed', 'listens'),
+    [
+        ('0', {}, True, True),
+        ('copy', {}, True, False),
+        ('copy', {'is_card': True, 'copy': False}, False, False),
+        ('0', {'is_card': False}, False, False),
+        ('trigger', {'is_card': True}, False, False),
+        ('unselected', {'is_card': True}, False, False),
+    ],
+)
+def test_one_stack_move_cannot_relabel_a_selected_member(identity, claim, allowed, listens):
+    from pipeline.transforms.strategy.participant_assignments import ParticipantEvidence
+
+    graph = sweep(listener('card-exiled', actor='either'))
+    (edge,) = graph.select(Selector(0, 'card-exiled'))
+    (watch,) = graph.select(Selector(1, 'draw-a-card'))
+    original = replace(OTHER_CAST, facts={'is_card': True, 'copy': False})
+    duplicate = replace(COPY, facts={'copy': True})
+    pool = CandidatePool((SELF, original, duplicate, TRIGGER), complete=True)
+    evidence = ParticipantEvidence(
+        edge, {'casts': (original, duplicate), 'pending': (TRIGGER,)}, {'casts': pool, 'pending': pool}, 'A'
+    )
+    facts = {'object': identity, 'kind': 'spell', 'origin': 'stack', 'stack_identity': 'resolving'}
+    outcome = graph.replace_pending(edge, Observation('card-exiled', facts | claim, {}, participants=evidence), ())
+    assert outcome.permitted is allowed
+    assert graph.matches_outcome(watch, outcome) is listens
+
+
+def test_counter_replacement_uses_the_counter_selection():
+    from pipeline.transforms.strategy.participant_assignments import ParticipantEvidence
+    from pipeline.transforms.strategy.tests.test_replacement_graph import FORCE, force
+
+    graph = deck((card('Force', 'Instant', FORCE), packet(force())), (card('Other', 'Instant'), packet()))
+    (counter,) = graph.select(Selector(0, 'spell-countered'))
+    (exile,) = graph.select(Selector(0, 'card-exiled'))
+    selected = Member('other', 'spell', 1, 'B', zone='stack', facts={'is_card': True})
+    group = ParticipantEvidence(counter, {'target': (selected,)}, {}, 'A')
+    facts = {'object': 'other', 'kind': 'spell', 'origin': 'stack', 'stack_identity': 'force', 'is_card': True}
+    proposal = Observation('card-exiled', facts, {'other': graph.cards[1]}, participants=group)
+    assert graph.bind_pending(exile, proposal)[0] is True

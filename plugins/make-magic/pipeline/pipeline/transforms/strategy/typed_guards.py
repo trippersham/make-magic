@@ -21,7 +21,7 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.action_values import ActionValues
-    from pipeline.transforms.strategy.event_evidence import SourceAbilityId
+    from pipeline.transforms.strategy.event_evidence import AbilityKey, SourceAbilityId
 
 
 class Closed(BaseModel):
@@ -71,6 +71,8 @@ class PredicateContext:
     # Observation can scope controller/commander to a damage dealer and rebind
     # source to a listener for typed reads. Keep the original Event roles here.
     event_facts: Mapping[str, Any] | None = None
+    # Host evidence only. A pending sibling shares its citation but cannot prove a return.
+    completed_key: AbilityKey | None = None
 
 
 type Slot = Literal[

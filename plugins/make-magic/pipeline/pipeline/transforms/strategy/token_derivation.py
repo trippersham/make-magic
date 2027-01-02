@@ -1,8 +1,7 @@
 """Bind verified token instructions to holders before the ordinary Event join.
 
-A token row stands for the output of one branch, with multiplicity. No copy
-closure is needed for token selection. Copying an eligible template supplies
-the same copiable values, regardless of how many times the action repeats.
+A token row stands for the output of one branch, with multiplicity. Distinct
+creation routes can share copiable values while retaining their own identities.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
-from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.fragments import _SUPERTYPES, compile_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.mana_rules import ManaProduction
 from pipeline.transforms.strategy.token_card import TokenCard, token_name
@@ -78,6 +77,7 @@ class Token:
     name: str | None = None
     unresolved_rule: bool = False
     card_id: str | None = None
+    mana_cost: str | None = None
 
     def subject(self) -> dict:
         """Only copiable characteristics may qualify filters on the new holder."""
@@ -87,6 +87,7 @@ class Token:
             'power': self.power,
             'toughness': self.toughness,
             'cmc': self.mana_value,
+            **({'mana_cost': self.mana_cost} if self.mana_cost is not None else {}),
             'colors': list(self.colors) if self.colors is not None else None,
         }
 
@@ -180,7 +181,7 @@ def token_mana_abilities(
             source = sources[route.source]
             mana = route.ability
             granted = route.source != token.maker
-            yield Ability(
+            producer = Ability(
                 source.card,
                 source.position,
                 source.line,
@@ -197,6 +198,95 @@ def token_mana_abilities(
                 is_mana_ability=True,
                 production=ManaProduction(symbol=mana.symbol, spell_filter=mana.spell_filter),
             )
+
+            if CANONICAL and granted:
+                # The producer key includes both the grant and its recipient. Each
+                # quoted definition supplies one activation in that scope.
+                action = (producer.key, 1)
+                producer = replace(producer, action_id=action, payment_id=action)
+            yield producer
+
+
+def token_mana_payments(producer: Ability) -> Iterator[Ability]:
+    """Project the granted price on the recipient without inheriting the mana result."""
+    from pipeline.transforms.strategy.ability_proof import payment_events, payment_quantity
+
+    assert producer.output and producer.cost and producer.payment_id
+    for index, port in enumerate(payment_events(producer.cost), 1):
+        yield replace(
+            producer,
+            branch=f'{producer.branch}-pay-{index}',
+            output=port.model_copy(update={'actor': producer.output.actor}),
+            payment_component=index,
+            production=None,
+            quantity=payment_quantity(None, index, port, None, producer.cost),
+        )
+
+
+def _intrinsic_keywords(refs: list[Ability], original: int | None) -> tuple[str, ...]:
+    # A printing's keyword index can include grants to other objects. Copy
+    # only keyword properties of the identified original (CR 707.2).
+    if original is None:
+        return ()
+    return tuple(
+        ref.property_name
+        for ref in refs
+        if ref.position == original
+        and ref.holder is None
+        and ref.granted_by is None
+        and ref.property_name
+        and ref.keyword_rule == ref.property_name
+    )
+
+
+def death_copy_type(exception: str, original: dict) -> str:
+    """CR 205.4b, 707.9. Replacing card types and subtypes preserves supertypes."""
+    head = original.get('type_line', '').partition('—')[0]
+    supers = [word for word in head.split() if word.casefold() in _SUPERTYPES]
+    return ' '.join([*supers, exception])
+
+
+def _copied_mana(source: Ability, victim: int, refs: list[Ability]) -> Iterator[Ability]:
+    """Keep a complete self-tap mana action separate from the added activation."""
+    from pipeline.transforms.strategy.ability_compiler import simple_mana
+    from pipeline.transforms.strategy.token_rules import Cost
+
+    for ref in refs:
+        if (
+            ref.position != victim
+            or ref.holder
+            or ref.granted_by
+            or not ref.production
+            or not ref.declaration
+            or len(ref.declaration.effects) != 1
+            or not simple_mana(ref.declaration, ref.printed_result)
+            or ref.conditions
+            or not ref.is_mana_ability
+            or ref.cost != Cost(tap=True)
+            or not ref.payment_id
+        ):
+            continue
+        prices = [
+            p
+            for p in refs
+            if p.payment_id == ref.payment_id
+            and p.payment_component
+            and p.declaration is ref.declaration
+            and p.source_id == ref.source_id
+            and p.output
+            and p.output.event == 'became-tapped'
+            and p.output.subject == 'self'
+        ]
+        if len(prices) != 1:
+            continue
+        result = replace(ref, holder=source.key)
+        action = (result.key, 1)
+        for part in (*prices, result):
+            # The copied action belongs to the token even when its creator
+            # and the original permanent are on different sides.
+            assert part.output and source.output
+            port = part.output.model_copy(update={'actor': source.output.actor, 'token': True})
+            yield replace(part, output=port, holder=source.key, action_id=action, payment_id=action)
 
 
 def _inherited(source: Ability, victim: int, refs: list[Ability]) -> list[Ability]:
@@ -221,6 +311,61 @@ def _inherited(source: Ability, victim: int, refs: list[Ability]) -> list[Abilit
             )
         )
     return result
+
+
+def granted_ward(refs: list[Ability], cards: list[dict]) -> Iterator[Ability]:
+    """Instantiate the shared Ward rule once per qualifying printed holder and issuer."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy import corpus_triggers
+    from pipeline.transforms.strategy.direct_graph import rule_edges
+
+    for grant in refs:
+        port = grant.output
+        if not port or port.granted_keyword != 'ward' or not port.grant_amount:
+            continue
+        result = grant.printed_result
+        if (
+            not isinstance(grant.declaration, ac.StaticAbility)
+            or grant.declaration.modifies
+            or not isinstance(result, ev.GrantResult)
+            or result.until != 'while-source-applies'
+            or port.subject != 'deck'
+            or port.actor != 'you'
+            or port.origin != 'battlefield'
+            or grant.holder
+            or grant.granted_by
+            or grant.requires
+            or grant.after
+            or grant.optional
+            or grant.restrictions
+        ):
+            continue
+        clause = f'Ward {{{port.grant_amount}}}'
+        row = corpus_triggers.resolve('Ward', clause, 1)
+        for position, card in enumerate(cards):
+            if not card.get('name'):
+                continue
+            facts = {
+                'source': grant.object_id,
+                'object': str(position),
+                'actor': 'you',
+                'token': False,
+                'origin': 'battlefield',
+            }
+            objects = {grant.object_id: cards[grant.position], str(position): card}
+            if Observation(port.event, facts, objects).check(port, holder=grant.object_id, producer=True) is not True:
+                continue
+            for edge in rule_edges(row, [grant.evidence], card, position, 1, keyword='ward'):
+                yield replace(
+                    edge,
+                    line=grant.line,
+                    branch=f'grant@{grant.key}-{edge.branch}',
+                    granted_by=grant.key,
+                    action_id=(grant.key, position),
+                    source_clause=clause,
+                    conditions=(*grant.conditions, *edge.conditions),
+                )
 
 
 def _granted_fabricate(refs: list[Ability], cards: list[dict], gaps: set[int]) -> list[Ability]:
@@ -255,6 +400,7 @@ def _granted_fabricate(refs: list[Ability], cards: list[dict], gaps: set[int]) -
                 card.get('oracle_id'),
                 trigger=trigger,
                 granted_by=grant.key,
+                keyword_rule=port.granted_keyword,
                 conditions=(
                     *grant.conditions,
                     f'{grant.card} must grant Fabricate {port.grant_amount} as {card["name"]} enters.',
@@ -341,7 +487,7 @@ def _derive(
     grants: list[Ability],
     gaps: set[int],
 ) -> tuple[list[Ability], list[Token]]:
-    """Derive one step of copy selection from original makers, then let the graph project entry."""
+    """Derive bounded selection routes from admitted makers, then let the graph project entry."""
     from pipeline.transforms.strategy.replacement_rules import copied_source
 
     catalog = definitions()
@@ -392,6 +538,11 @@ def _derive(
                 abilities.extend(_inherited(source, original, refs))
         intrinsic = (ManaRoute(source.key, rule.mana),) if rule and rule.mana else ()
         copied = cards[original] if original is not None else {}
+        keywords = _intrinsic_keywords(refs, original)
+        if original is not None and rule and rule.trigger == 'permanent-dies':
+            out = out.model_copy(update={'token_type': death_copy_type(out.token_type or '', copied)})
+            source = replace(source, output=out)
+            abilities.extend(_copied_mana(source, original, refs))
         colors = copied.get('colors', out.token_colors)
         card = None
         if lineage is None and (not source.rule or (rule and rule.type_line)):
@@ -417,7 +568,8 @@ def _derive(
             rules=tuple(rule.clauses if rule else ()) + tuple(added.clauses if added else ()),
             power=out.token_power,
             toughness=out.token_toughness,
-            keywords=card.keywords if card else (),
+            keywords=card.keywords if card else keywords,
+            mana_cost=copied.get('mana_cost'),
             original=original,
             mana=intrinsic,
             life=added.life if added else rule.life if rule else None,
@@ -437,35 +589,40 @@ def _derive(
             abilities.append(source)
             makers.append((source, token))
 
-    for selection, rule in selections:
-        for maker, token in makers:
-            out = maker.output
-            assert out
-            # Enumerate possibilities under the stated mode and payment. Keep
-            # those prerequisites on the resulting branch for every consumer.
-            obj = Candidate(token.subject(), token.actor, True)
-            match = selection_result(selection, [obj], paid=True, mode=selection.mode)
-            if match is None:
-                gaps.add(selection.position)
-            if match is not True:
-                continue
-            produced = replace(
-                selection,
-                branch=f'{selection.branch}@{maker.key}',
-                template=maker.key,
-                output=out.model_copy(
-                    update={'actor': 'you', 'origin': None, 'ordinal': None, 'guards': [], 'fragment': ''}
-                ),
-                quantity=1,
-                conditions=(
-                    *selection.conditions,
-                    *maker.conditions,
-                    template_condition(maker.card, maker.branch),
-                ),
-            )
-            abilities.append(produced)
-            tokens.append(
-                replace(
+    # A second, distinct selection can choose an existing copy. Preserve
+    # its maker key without recursively expanding repeated activations.
+    def select(originals: list[tuple[Ability, Token]]) -> list[tuple[Ability, Token]]:
+        copies = []
+        for selection, rule in selections:
+            for maker, token in originals:
+                if maker.template and maker.source_id == selection.source_id:
+                    continue
+                out = maker.output
+                assert out
+                # Enumerate possibilities under the stated mode and payment. Keep
+                # those prerequisites on the resulting branch for every consumer.
+                obj = Candidate(token.subject(), token.actor, True)
+                match = selection_result(selection, [obj], paid=True, mode=selection.mode)
+                if match is None:
+                    gaps.add(selection.position)
+                if match is not True:
+                    continue
+                produced = replace(
+                    selection,
+                    branch=f'{selection.branch}@{maker.key}',
+                    template=maker.key,
+                    output=out.model_copy(
+                        update={'actor': 'you', 'origin': None, 'ordinal': None, 'guards': [], 'fragment': ''}
+                    ),
+                    quantity=1,
+                    conditions=(
+                        *selection.conditions,
+                        *maker.conditions,
+                        template_condition(maker.card, maker.branch),
+                    ),
+                )
+                abilities.append(produced)
+                copy = replace(
                     token,
                     maker=produced.key,
                     quantity=1,
@@ -475,5 +632,11 @@ def _derive(
                     mana=tuple(ManaRoute(produced.key, r.ability) for r in token.mana if r.source == maker.key)
                     + _granted(token, grants),
                 )
-            )
+                tokens.append(copy)
+                copies.append((produced, copy))
+        return copies
+
+    copies = select(makers)
+    if CANONICAL and copies and len(selections) > 1:
+        select(copies)
     return abilities, tokens

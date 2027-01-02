@@ -506,3 +506,32 @@ def test_native_myriad_retains_an_independent_creation_snapshot():
     assert check(entry) is False
     entry.facts['object'] = 'T'
     assert check(entry) is True
+
+
+@pytest.mark.parametrize('printed', ['trample', 'flying'])
+def test_copy_keeps_bearers_printed_keyword_without_the_equipment_grant(printed):
+    source, _ = body()
+    source['oracle_text'] = printed.title()
+    grant = gear()
+    bearer = source, packet(keywords=[keyword(printed, printed.title(), 1)])
+    graph = deck(grant, bearer, body('Other'))
+    copy = next(t for t in graph.tokens if t.maker == maker(graph).key)
+    sibling = next(t for t in graph.tokens if t.maker == maker(graph, 2).key)
+    assert copy.keywords == (printed,)
+    assert not sibling.keywords
+
+
+@pytest.mark.parametrize(('prior', 'changed'), [('2', True), ('1', False), ('2', True)])
+def test_a_legal_equip_needs_a_different_bearer_to_create_an_attachment(prior, changed):
+    graph = deck(gear(), body(), body('Other'))
+    (edge,) = graph.select(Selector(0, 'permanent-attached'))
+    objects = {
+        '0': dict(graph.cards[0], attached_to=prior, zone='battlefield', controller='Ada'),
+        '1': dict(graph.cards[1], zone='battlefield', controller='Ada'),
+        '2': graph.cards[2],
+    }
+    facts = {'object': '1', 'actor': 'you', 'origin': 'battlefield', 'source': '0', 'attachment': '0'}
+    pending = Observation('permanent-attached', facts, objects)
+    outcome = graph.replace_pending(edge, pending, ())
+    assert outcome.permitted is True
+    assert (outcome.observed is not None) is changed

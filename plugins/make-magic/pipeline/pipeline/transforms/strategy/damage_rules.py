@@ -15,7 +15,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import cel_predicates as cel
 from pipeline.transforms.strategy import replacement_rules as rules
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
-from pipeline.transforms.strategy.combat_events import _identity
+from pipeline.transforms.strategy.combat_events import _identity, listener_present
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 
@@ -290,18 +290,44 @@ def _placement(hit: Observation, cause: Ability | None, kind: str, placer: str |
     )
 
 
-def _surviving(hit: Observation, producer: Ability | None, as_wither: bool) -> tuple[Observation, list[Observation]]:
+def _counter_balance(hit: Observation, kind: str) -> int | None:
+    """Read a single kind and its count together, on this hit or on its recipient.
+
+    Printed loyalty and defense are starting values. Only an explicit current
+    balance can establish how many counters actually leave the permanent.
+    """
+    card = hit.objects[hit.facts['object']]
+    counts: set[int] = set()
+    for evidence in (hit.facts, card):
+        if evidence.get('counter_kind') != kind:
+            continue
+        for field in ('counter_count', 'counters'):
+            if field in evidence:
+                n = evidence[field]
+                if type(n) is not int or n < 0:
+                    return None
+                counts.add(n)
+    return next(iter(counts)) if len(counts) == 1 else None
+
+
+def _surviving(
+    hit: Observation, producer: Ability | None, as_wither: bool
+) -> tuple[Observation, list[Observation], bool]:
     """Derive each supported CR 120.3 consequence once, even with overlapping properties."""
     facts = hit.facts
     victim = facts['victim_type']
     amount = facts['amount']
     dealer_side = facts.get('dealer_controller')
     conversion = as_wither or facts.get('wither') or facts.get('infect')
-    if victim == 'creature':
+    # CR 120.3. The declared victim type qualifies the hit. The same
+    # permanent can also be a creature, planeswalker or battle.
+    card = hit.objects[facts['object']] if victim != 'player' else None
+    creature = card is not None and compile_fragment('t:creature')(card)
+    if creature:
         facts = dict(facts, marked=0 if conversion else amount)
     dealt = replace(hit, facts=facts, completed=True, pending_damage=False)
     outputs = []
-    if victim == 'creature' and conversion:
+    if creature and conversion:
         outputs.append(_placement(dealt, producer, '-1/-1', dealer_side))
     elif victim == 'player':
         if facts.get('infect'):
@@ -321,10 +347,33 @@ def _surviving(hit: Observation, producer: Ability | None, as_wither: bool) -> t
             outputs.append(
                 _child(dealt, 'life-loss-drain', producer, object=facts['object'], actor=facts['actor'], amount=amount)
             )
+    unknown = False
+    if card is not None:
+        for role, kind in (('planeswalker', 'loyalty'), ('battle', 'defense')):
+            if not compile_fragment('t:' + role)(card):
+                continue
+            balance = _counter_balance(dealt, kind)
+            if balance is None:
+                unknown = True
+            elif balance:
+                outputs.append(
+                    _child(
+                        dealt,
+                        'counter-removed',
+                        producer,
+                        object=facts['object'],
+                        actor=facts['actor'],
+                        object_controller=facts.get('object_controller'),
+                        token=facts.get('token'),
+                        origin='battlefield',
+                        counter_kind=kind,
+                        amount=min(balance, amount),
+                    )
+                )
     if facts.get('lifelink'):
         beneficiary = facts['dealer_owner'] if facts.get('dealer_uncontrolled') is True else dealer_side
         outputs.append(_child(dealt, 'lifegain', producer, object=beneficiary, actor=beneficiary, amount=amount))
-    return dealt, outputs
+    return dealt, outputs, unknown
 
 
 def resolve_damage(
@@ -445,11 +494,13 @@ def resolve_damage(
             results.append(receipt)
             if change.result:
                 assert change.result.counter_kind
-                emit(_placement(receipt, modifier, change.result.counter_kind, 'you'))
+                placer = rules.modifier_controller(modifier, hit)
+                emit(_placement(receipt, modifier, change.result.counter_kind, placer))
             hit = _amount(hit, n - saved)
         elif isinstance(change, ev.Substitute):
             assert isinstance(change.result, ev.ReplacementPlacement) and change.result.counter_kind
-            emit(_placement(hit, modifier, change.result.counter_kind, 'you'))
+            placer = rules.modifier_controller(modifier, hit)
+            emit(_placement(hit, modifier, change.result.counter_kind, placer))
             substituted = True
             break
         elif isinstance(change, ev.AsWither):
@@ -460,9 +511,10 @@ def resolve_damage(
             hit = _amount(hit, cel.scale(n, change.factor))
 
     observed = None
+    incomplete = False
     if not substituted and hit.facts['amount'] > 0:
         hit = replace(hit, facts=dict(hit.facts, preventable=preventable))
-        observed, consequences = _surviving(hit, producer, as_wither)
+        observed, consequences, incomplete = _surviving(hit, producer, as_wither)
         for child in consequences:
             emit(child)
     return rules.ReplacementOutcome(
@@ -482,6 +534,7 @@ def resolve_damage(
         else 'unchanged',
         prevented,
         tuple(results),
+        unresolved_result='counter-removed' if incomplete else None,
     )
 
 
@@ -505,6 +558,7 @@ def listens(graph: CompiledGraph, listener: Ability, occurrence: Observation, *,
             checks.append(isinstance(seen, PreventionReceipt) and seen.cause == listener.trigger_source_id)
     else:
         checks.append(hit_evidence(occurrence, literal=literal))
+        checks.append(listener_present(listener, occurrence))
         if port.subject != 'any' and (not literal or seen.facts.get('victim_type') is not None):
             checks.append(
                 compare_values('eq' if port.subject == 'player' else 'ne', seen.facts.get('victim_type'), 'player')
@@ -559,7 +613,10 @@ def matches(graph: CompiledGraph, listener: Ability, outcome: rules.ReplacementO
         return False
     if port.event == 'damage-prevented' and not _portions(graph, outcome):
         return False
-    checks: list[bool | None] = [None] if outcome.status == 'unknown' else []
+    # An unknown balance leaves the removal open without obscuring the
+    # resolved hit, its status or any independent consequence.
+    unresolved = outcome.unresolved_result == port.event and port.subject != 'player'
+    checks: list[bool | None] = [None] if outcome.status == 'unknown' or unresolved else []
     for receipt in (outcome.observed, *outcome.consequences):
         if receipt is None or not receipt.completed:
             continue
@@ -569,7 +626,7 @@ def matches(graph: CompiledGraph, listener: Ability, outcome: rules.ReplacementO
         seen = receipt
         if seen.event != port.event:
             continue
-        if seen.event == 'counter-placed':
+        if seen.event in ('counter-placed', 'counter-removed'):
             on_player = 'origin' not in seen.facts
             if on_player != (port.subject == 'player'):
                 continue

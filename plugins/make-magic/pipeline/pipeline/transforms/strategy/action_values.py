@@ -51,6 +51,11 @@ def _cast(graph: CompiledGraph, edge: Ability) -> Ability:
     return cast
 
 
+def _identity_field(edge: Ability) -> str:
+    """A fixed-price search and one with X use the same action identity."""
+    return 'activation_id' if isinstance(edge.declaration, ac.ActivatedAbility) else 'cast_id'
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class ActionValues:
     """One occurrence and its chosen price. Only a variable component supplies X."""
@@ -159,7 +164,7 @@ class ActionValues:
 
     @property
     def identity_field(self) -> str:
-        return 'activation_id' if isinstance(self.edge.declaration, ac.ActivatedAbility) else 'cast_id'
+        return _identity_field(self.edge)
 
     def matches_actor(self, context: PredicateContext) -> bool:
         """A named caster can coexist with a relative searcher. Neither supplies the other's identity."""
@@ -271,21 +276,64 @@ def _reads_x(edge: Ability) -> bool:
     )
 
 
-def _named_find(edge: Ability) -> bool:
-    """A single named find supplies the object of a later entry, with or without X."""
-    from pipeline.transforms.strategy.ability_events import SearchResult
+def _named_find(edge: Ability, *, consumer: Ability | None = None) -> bool:
+    """Bind one verified card per proposal, independently of the search's upper bound."""
+    from pipeline.transforms.strategy.ability_events import EntryResult, SearchResult
+    from pipeline.transforms.strategy.ability_participants import Ref
 
+    if _reads_x(edge):
+        return True
     result = edge.printed_result
-    return _reads_x(edge) or bool(
+    if not (
         CANONICAL
         and isinstance(result, SearchResult)
         and result.result_id
-        and result.maximum == 1
+        and result.maximum is not None
         and result.found
-        and result.found.destination == 'battlefield'
+        and result.found.destination in (None, 'battlefield')
         and edge.output
         and edge.output.event == 'search-library'
+    ):
+        return False
+    if result.maximum == 1:
+        return result.found.destination == 'battlefield'
+    # The entry can supply the destination itself. Only its direct found
+    # role consumes this member, never a sibling or an entire group.
+    if consumer is None:
+        return True
+    entry = consumer.printed_result
+    return (
+        isinstance(entry, EntryResult)
+        and isinstance(entry.subject, Ref)
+        and entry.subject.role == 'found'
+        and entry.subject.via is None
     )
+
+
+def _found_card(edge: Ability, occurrence: Observation) -> bool | None:
+    """A search for one card cannot bind a group or a card in another player's library."""
+    from pipeline.transforms.strategy.ability_events import SearchResult
+    from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+
+    result = edge.printed_result
+    if not isinstance(result, SearchResult) or not result.found or occurrence.event != 'search-library':
+        return True
+    facts = occurrence.facts
+    checks: list[bool | None] = []
+    if result.maximum is not None and 'quantity' in facts:
+        checks.append(compare_values('lte', facts['quantity'], result.maximum, strict=True))
+        checks.append(compare_values('gt', facts['quantity'], 0, strict=True))
+    # Lowering admits only searches of the searcher's own library. Compare
+    # side with side and a named seat only with a bound searcher's seat.
+    evidence = occurrence.participants
+    seat = evidence.actor if evidence and evidence.edge is edge else facts.get('source_controller')
+    for name in ('object_owner', 'owner', 'origin_player'):
+        if name not in facts:
+            continue
+        owner = facts[name]
+        expected = facts.get('actor') if owner in ('you', 'opponent') else seat
+        checks.append(compare_values('eq', owner, expected if expected != 'either' else None))
+    return conjunction(checks)
 
 
 def _needs_target_x(graph: CompiledGraph, edge: Ability, action: ac.TriggeredAbility) -> bool:
@@ -345,6 +393,8 @@ def bind_selection(
                 return False, replace(occurrence, selection=None)
         elif occurrence.cast_payment not in (None, evidence.payment):
             return (False if valid is False else None), replace(occurrence, selection=None)
+    if CANONICAL and valid is True and occurrence.event == 'search-library':
+        valid = _found_card(edge, occurrence)
     if valid is not True:
         return valid, replace(occurrence, selection=None)
     if (
@@ -356,8 +406,7 @@ def bind_selection(
     facts = occurrence.facts
     member, actor = facts.get('object'), facts.get('actor')
     snapshot = (occurrence.resolution or {}).get(member) if isinstance(member, str) else None
-    key = evidence.identity_field if isinstance(evidence, ActionValues) else 'cast_id'
-    identity = facts.get(key)
+    identity = facts.get(_identity_field(edge))
     if _named_find(edge):
         if not actor or not member or (_reads_x(edge) and (not evidence or not identity)):
             return True, replace(occurrence, selection=None)
@@ -375,7 +424,7 @@ def bind_selection(
         return True, replace(occurrence, selection=witness)
     if edge.from_results:
         sources = graph.dependency_roles(edge).get('subject', ())
-        searches = [source for source in sources if source and _named_find(source)]
+        searches = [source for source in sources if source and _named_find(source, consumer=edge)]
         if searches:
             receipt = occurrence.selection
             if (
@@ -387,13 +436,13 @@ def bind_selection(
             ):
                 return None, occurrence
             # A verified search excludes a different card or a different
-            # cast. Missing or unverifiable evidence still proves neither.
-            if (member and member != receipt.member) or (identity and identity != receipt.identity):
+            # use. Missing or unverifiable evidence still proves neither.
+            if (member and member != receipt.member) or (
+                identity and receipt.identity and identity != receipt.identity
+            ):
                 return False, occurrence
             if edge.output and edge.output.is_battlefield_entry:
                 if facts.get('cast') is True or facts.get('played') is True:
-                    return False, occurrence
-                if edge.tapped is None and facts.get('tapped') is True:
                     return False, occurrence
                 if (
                     edge.output.actor in ('you', 'opponent')
@@ -410,6 +459,15 @@ def bind_selection(
                 )
                 or (identity, actor, member) != (receipt.identity, receipt.actor, receipt.member)
                 or not _same_snapshot(snapshot, receipt.snapshot)
+                # With no resolution snapshot the search checked the supplied
+                # object. Reusing its identifier cannot substitute a new card.
+                or (
+                    snapshot is None
+                    and receipt._proposal is not None
+                    and not _same_snapshot(
+                        occurrence.objects.get(receipt.member), receipt._proposal.objects.get(receipt.member)
+                    )
+                )
             ):
                 return None, occurrence
     return True, occurrence

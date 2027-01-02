@@ -1,10 +1,16 @@
 """Static facts about an ability and the mana it can produce (CR 106.12, 605)."""
 
-from typing import Literal
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from pipeline.transforms.strategy.cel_predicates import compare_values
 from pipeline.transforms.strategy.fragments import compile_fragment
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.event_evidence import Observation
 
 type SourceKind = Literal['activated', 'loyalty', 'triggered', 'delayed', 'spell', 'upkeep-payment']
 type Symbol = Literal['W', 'U', 'B', 'R', 'G', 'C', 'any-color', 'produced-type']
@@ -16,6 +22,20 @@ class ManaProduction(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
     symbol: Symbol
     spell_filter: str = ''
+
+    def accepts(self, symbol: object, trigger: Observation | None) -> bool | None:
+        """Check a proposed unit against its producer, including a copied mana type."""
+        if symbol is None:
+            return None
+        if symbol not in ('W', 'U', 'B', 'R', 'G', 'C'):
+            return False
+        if self.symbol == 'any-color':
+            return symbol != 'C'
+        if self.symbol == 'produced-type':
+            if not trigger or trigger.event != 'mana-produced':
+                return None
+            return compare_values('eq', symbol, trigger.facts.get('mana_symbol'))
+        return symbol == self.symbol
 
     @field_validator('spell_filter')
     @classmethod

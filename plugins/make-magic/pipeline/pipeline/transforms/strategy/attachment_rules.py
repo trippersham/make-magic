@@ -5,7 +5,8 @@ from collections.abc import Iterable, Mapping
 
 from pipeline.transforms.strategy.bindings import conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
-from pipeline.transforms.strategy.corpus_properties import enchant_eligible, property_fragment
+from pipeline.transforms.strategy.combat_events import _identity
+from pipeline.transforms.strategy.corpus_properties import enchant_eligible, enchant_guard, property_fragment
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, ActionId, Observation, SourceAbilityId
 from pipeline.transforms.strategy.fragments import compile_fragment
 
@@ -101,6 +102,58 @@ class AttachmentRules:
         """An Aura entering alongside an attach result needs its own recipient evidence."""
         return ability.action_id in self._attach_actions and compile_fragment('t:aura')(card) is True
 
+    def battlefield_recipient(self, holder: str) -> bool | None:
+        """Player and graveyard selectors have separate eligibility rules."""
+        clauses = self._enchant.get(holder)
+        if not clauses:
+            return None
+        return any(
+            (guard := enchant_guard(clause)) is not None and guard.requirements.get('origin') != 'graveyard'
+            for clause in clauses
+        )
+
+    def native_entry(self, holder: str, port: Endpoint) -> Endpoint:
+        """Keep the Aura's admitted restrictions on its own native supply."""
+        if not self.battlefield_recipient(holder):
+            return port
+        entry = port if isinstance(port, AuraEntry) else AuraEntry.model_validate(port.model_dump())
+        entry._holder = holder
+        entry._rules = self
+        return entry
+
+    def entry_pair(self, entry: Observation, holder: str, *, targeted: bool) -> bool | None:
+        """CR 303.4. Recheck the proposed pair at resolution. A return need not target its recipient."""
+        facts = entry.facts
+        entrant = _identity(facts.get('object'))
+        recipient = _identity(facts.get('recipient', facts.get('attached_to')))
+        if not entrant or not recipient:
+            return None
+        if entrant == recipient or facts.get('attached_to') not in (None, recipient):
+            return False
+        current = entry.resolution or {}
+        aura = current.get(entrant)
+        subject = current.get(recipient)
+        if aura is None or subject is None:
+            return None
+        if subject.get('zone', 'battlefield') != 'battlefield':
+            return False if subject.get('zone') else None
+        controller = facts.get('actor')
+        other = facts.get('recipient_controller', subject.get('controller'))
+        if (
+            other in ('you', 'opponent')
+            and subject.get('controller') in ('you', 'opponent')
+            and subject['controller'] != other
+        ):
+            return False
+        relative = None
+        if controller in ('you', 'opponent') and other in ('you', 'opponent'):
+            relative = 'you' if controller == other else 'opponent'
+        allowed = self.legal(holder, aura, subject, recipient_id=recipient, actor=relative, token=None)
+        if not targeted:
+            return allowed
+        target = self.target_legal(recipient, source=aura, controller='you', object_controller=relative or 'either')
+        return conjunction((allowed, target))
+
     def targeted_allowed(self, recipient_id: str) -> bool:
         """CR 702.18a. Shroud bars targeting but does not break an existing attachment."""
         return recipient_id not in self._shroud
@@ -150,7 +203,7 @@ class AttachmentRules:
         *,
         origin: str,
         actor: str | None,
-        token: bool,
+        token: bool | None,
     ) -> bool | None:
         """Apply every restriction to one proposed recipient in the supplied zone."""
         checks: list[bool | None] = []
@@ -173,7 +226,7 @@ class AttachmentRules:
         *,
         recipient_id: str,
         actor: str | None,
-        token: bool,
+        token: bool | None,
     ) -> bool | None:
         """Check the pair independently of the moving action. None as recipient denotes a player.
 
@@ -297,3 +350,19 @@ class AttachmentRules:
             else:
                 accepted.append(action)
         return (True, tuple(accepted)) if accepted else (None if unknown else False, ())
+
+
+class AuraEntry(Endpoint):
+    """A runtime native port carries the same graph rules as attachment discovery."""
+
+    _holder: str
+    _rules: AttachmentRules
+
+    def accepts_recipient(self, entry: Observation) -> bool | None:
+        facts = entry.facts
+        # A discovery path can offer native entry without proposing an attachment.
+        if facts.get('origin') != 'stack' and 'recipient' not in facts and 'attached_to' not in facts:
+            return True
+        if facts.get('object') not in (None, self._holder):
+            return False
+        return self._rules.entry_pair(entry, self._holder, targeted=True)

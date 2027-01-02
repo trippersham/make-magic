@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from pipeline.transforms.strategy import ability_participants as p
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
     from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member
+    from pipeline.transforms.strategy.regulations import Cast
 
 
 class ExileCast(p.Closed):
@@ -85,10 +86,34 @@ class CastRequest:
 
 
 @dataclass(frozen=True)
+class _Waiver:
+    """Only graph faces in the selected subset can use this resolution's price."""
+
+    graph: CompiledGraph
+    actor: str | None
+    subjects: frozenset[str]
+
+
+@dataclass(frozen=True)
 class CastOffer:
     possible: bool | None
     mana_cost_waived: bool
     additional_costs_waived: Literal[False] = False
+    # Changing the verdict with dataclasses.replace must discard the binding.
+    _waiver: _Waiver | None = field(init=False, default=None, repr=False, compare=False)
+
+    def waives(self, graph: CompiledGraph, action: Cast) -> bool | None:
+        """Check a proposed immediate cast independently of any other origin grant."""
+        proof = self._waiver
+        if proof is None or proof.graph is not graph or action.subject not in proof.subjects:
+            return False
+        return conjunction(
+            (
+                self.possible,
+                compare_values('eq', action.actor, proof.actor),
+                compare_values('eq', action.origin, 'exile'),
+            )
+        )
 
 
 def offers(
@@ -125,6 +150,7 @@ def offers(
     known = {m.identity: m for m in members if m.identity}
     allowed = [assignment.possible]
     chosen = set()
+    subjects = set()
     for request in choices:
         allowed.extend(
             (
@@ -139,8 +165,17 @@ def offers(
         if not (member := known.get(request.identity)):
             allowed.append(False if all(m.identity for m in members) else None)
             continue
-        # An occurrence ID binds the proposal to the chosen card. When catalog
-        # evidence accompanies it, a spell face cannot belong to a different card.
+        # Only an exact native spell can carry the waiver into allocation.
+        # A position supplies characteristics, never a new occurrence ID.
+        position = member.position
+        if (
+            type(position) is int
+            and 0 <= position < len(graph._cards)
+            and request.identity == str(position)
+            and request.spell == graph._cards[position]
+        ):
+            subjects.add(request.identity)
+        # Other face proposals can still be evaluated for eligibility.
         card_id = (member.resolution or {}).get('oracle_id')
         spell_id = (request.spell or {}).get('oracle_id')
         if card_id or spell_id:
@@ -151,7 +186,10 @@ def offers(
                 compile_fragment(rule.spell_filter)(request.spell or {}),
             )
         )
-    return CastOffer(conjunction(allowed), rule.mana_cost == 'waived')
+    offer = CastOffer(conjunction(allowed), rule.mana_cost == 'waived')
+    if offer.mana_cost_waived and rule.window == 'resolution':
+        object.__setattr__(offer, '_waiver', _Waiver(graph, actor, frozenset(subjects)))
+    return offer
 
 
 def holder_trigger(ability: Ability, edges: list[Edge], lines: list[str]) -> tuple[str, str] | None:

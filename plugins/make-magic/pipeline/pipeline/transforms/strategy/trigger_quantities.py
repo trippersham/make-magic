@@ -13,7 +13,7 @@ from pipeline.transforms.strategy.cel_predicates import compare_values, conjunct
 from pipeline.transforms.strategy.combat_events import _identity as player_identity
 from pipeline.transforms.strategy.damage_rules import PreventionReceipt, listens
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
-from pipeline.transforms.strategy.participant_assignments import _side
+from pipeline.transforms.strategy.participant_assignments import _side, selected_target
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
@@ -127,6 +127,18 @@ def evaluate(
         and isinstance(effect, (ev.DamageResult, ev.PlacementResult, ev.CountedResult, ev.TokenResult))
     ):
         raise ValueError('Expected a result with a trigger quantity')
+    # Direct queries can supply the selection separately. During replacement
+    # the result already carries it. Both paths must describe the same action.
+    bound = result.participants
+    if bound is not None:
+        if (
+            bound.edge is not edge
+            or (assignments is not None and assignments != bound.assignments)
+            or (pools is not None and pools != bound.pools)
+            or (actor is not None and actor != bound.actor)
+        ):
+            return QuantityEvidence(edge, incoming, result, False, None)
+        assignments, pools, actor = bound.assignments, bound.pools, bound.actor
     valid, amount = _supply(graph, edge, incoming, actor) if incoming else (None, None)
     recipient = result.facts.get('object')
     checks = [
@@ -177,6 +189,8 @@ def evaluate(
         checks.append(compare_values('eq', recipient, edge.object_id))
     elif isinstance(subject, p.Ref) and isinstance(recipient, str):
         uses[edge.result_index, role] = (recipient,)
+    if bound is not None:
+        checks.append(selected_target(graph, edge, result))
     if uses:
         binding = graph.participants(
             edge,

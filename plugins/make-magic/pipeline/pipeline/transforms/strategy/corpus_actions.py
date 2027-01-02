@@ -9,6 +9,7 @@ does not perform that action.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -16,7 +17,8 @@ from pipeline.transforms.strategy.casting_costs import mana_symbols
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import Branch, Endpoint
-    from pipeline.transforms.strategy.event_evidence import Ability
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Ability, Observation
 
 
 EVENTS: dict[str, str] = {
@@ -138,6 +140,39 @@ def resolve(term: str, clause: str, line: int) -> dict:
 # CR 701.46a, 701.37a, 701.50a/d, 701.44a, 701.47a, 701.66a. The counter type
 # follows from the action even if the printed line has no reminder text.
 _PLUS_ONE = ('adapt', 'became-monstrous', 'connive', 'explore', 'amass-orcs', 'earthbend')
+
+
+def station_charges(
+    graph: CompiledGraph, effect: Ability, pending: Observation, payments: Sequence[Observation]
+) -> int | None:
+    """CR 702.184a and 608.2h. The tap names the creature, not its power at resolution."""
+    from pipeline.transforms.strategy.payment_selection import unit_object
+
+    if len(payments) != 1 or not effect.payment_id:
+        return None
+    tap = payments[0]
+    if tap.event != 'became-tapped' or tap.producer_key is None:
+        return None
+    for cost in graph.payment_components:
+        if cost.payment_id == effect.payment_id and cost.key == tap.producer_key:
+            identity = unit_object(cost, tap)
+            break
+    else:
+        return None
+    if not identity:
+        return None
+    current = (pending.resolution or {}).get(identity, {})
+    zone = current.get('zone')
+    if zone == 'battlefield':
+        power = current.get('power')
+    elif zone in ('graveyard', 'exile', 'hand', 'library', 'stack'):
+        # After departure only the result's last battlefield snapshot can
+        # supply this value. Neither a new object nor the tap price can.
+        last = pending.objects.get(identity, {})
+        power = last.get('power') if last.get('zone', 'battlefield') == 'battlefield' else None
+    else:
+        return None
+    return max(0, power) if type(power) is int else None
 
 
 def counter_kind(branch: Branch | Ability) -> str | None:

@@ -66,6 +66,20 @@ def local_dependency(edge: Edge, edges: Sequence[Edge]) -> tuple[str, Edge | Non
     from pipeline.transforms.strategy.provision_prices import GrantedKeywordPrice
     from pipeline.transforms.strategy.provision_values import QuantityValue, StatValue
 
+    if CANONICAL and edge.keyword_rule == 'foretell' and edge.output and edge.output.event == 'spell-cast':
+        # The special action and later spell have separate prices, but the
+        # card in exile must come from this holder's own setup (CR 702.143a).
+        setup = [
+            op
+            for op in edges
+            if op.source_id == edge.source_id
+            and op.object_id == edge.object_id
+            and op.payment_component
+            and op.output
+            and op.output.event == 'card-exiled'
+            and op.output.origin == 'hand'
+        ]
+        return 'setup', setup[0] if len(setup) == 1 else None
     if not CANONICAL or not isinstance(effect := edge.printed_result, ev.RuleResult):
         return None
     rule = effect.rule
