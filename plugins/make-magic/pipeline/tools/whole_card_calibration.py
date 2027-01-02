@@ -20,7 +20,7 @@ from tools.whole_card_grading import Label, Report, calibrate
 from tools.whole_card_inventory import Panel, sealed
 
 type Digest = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
-type Method = Literal['reference', 'compiler', 'graph']
+type Method = Literal['reference', 'compiler', 'graph', 'migration']
 
 
 class _Strict(BaseModel):
@@ -47,7 +47,8 @@ class Replay(_Strict):
 
 
 class Capture(_Strict):
-    version: Literal['candidate-controls-v1']
+    version: Literal['candidate-controls-v2']
+    production: Digest
     author: Digest
     extraction: int
     derivation: int
@@ -70,7 +71,13 @@ def _contrast(row: Replay, document: dict, challenge: dict) -> None:
         raise ValueError(f'{row.id} failed to distinguish the edit')
     if len(change.diagnostics) != len(change.locations):
         raise ValueError(f'{row.id} requires attributed diagnostics')
-    if change.diagnostics:
+    if change.diagnostics == ['migration']:
+        # A rejected archived edit supplies no downstream answer. Only the edited
+        # location can establish that this particular change was caught.
+        if change.locations != [row.path] or change.evidence or change.gaps:
+            raise ValueError(f'{row.id} requires a local migration failure without graph credit')
+        method = 'migration'
+    elif change.diagnostics:
         method = 'compiler'
     elif change.gaps or change.evidence.keys() != before.evidence.keys():
         raise ValueError(f'{row.id} lost a question')
@@ -112,6 +119,8 @@ def current(root: Path, study: Report, panel: Panel, case: str | None) -> Report
     if sealed(root, manifest['study']) != study:
         raise ValueError('Candidate controls belong to another study')
     capture = Capture.model_validate(sealed(root, manifest['capture']))
+    if capture.production != manifest['production']:
+        raise ValueError('Candidate controls must match the implementation captured during measurement')
     if (capture.author, capture.extraction, capture.derivation) != (
         vocabulary.author_contract(),
         vocabulary.EXTRACTION_VERSION,

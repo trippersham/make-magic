@@ -2,7 +2,7 @@
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy.ability_compiler import _cost
-from pipeline.transforms.strategy.ability_events import RequiredEvent, RuleResult, SpellResult
+from pipeline.transforms.strategy.ability_events import RegulateResult, RequiredEvent, RuleResult, SpellResult
 from pipeline.transforms.strategy.ability_participants import Spell
 from pipeline.transforms.strategy.card_rules import payment_bindings
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
@@ -43,6 +43,14 @@ def _spell(spell: Spell) -> tuple[str, Spell]:
 def _regulation(result: RuleResult, body: str) -> None:
     """Keep the cast as a proposal. Its grant and sacrifice share a single declaration."""
     rule = result.rule
+    if isinstance(result, RegulateResult) and not isinstance(result.regulate.disposition, AllowOrigin):
+        raise RuleViolation(
+            'An additional sacrifice pays for permission to cast from a zone',
+            code='sacrifice-permission',
+            suffix='/effects/0/regulate/disposition/kind',
+            expected='Bind the payment to the allow-origin grant and preserve its timing, limits and eligibility.',
+            observed=result.regulate.disposition.kind,
+        )
     if (
         not isinstance(rule, CastRule)
         or not isinstance(rule.disposition, AllowOrigin)

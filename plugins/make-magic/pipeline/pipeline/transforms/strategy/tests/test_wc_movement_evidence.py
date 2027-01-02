@@ -69,7 +69,7 @@ def test_authority() -> None:
             Extraction.model_validate(old)
 
 
-@pytest.mark.skipif(not CANONICAL, reason='Requires direct v35')
+@pytest.mark.skipif(not CANONICAL, reason='Requires the canonical author')
 def test_whole_activation_controls_split_second() -> None:
     split = dict(BASE, keyword={'name': 'split-second', 'clause': 'Split second'})
     interruption = card('Interruption', 'Instant', 'Split second'), packet(keywords=[split])
@@ -100,7 +100,7 @@ def test_whole_activation_controls_split_second() -> None:
         assert resolve(graph, action, [bound], ordinary=True) is expected
 
 
-@pytest.mark.skipif(not CANONICAL, reason='Requires direct v35')
+@pytest.mark.skipif(not CANONICAL, reason='Requires the canonical author')
 def test_only_a_transfer_uses_the_selected_library() -> None:
     for name in ('selected', 'renamed'):
         slot = library_slot(id=name, top=1)
@@ -112,14 +112,14 @@ def test_only_a_transfer_uses_the_selected_library() -> None:
             assert Extraction.model_validate_json(doc.model_dump_json(by_alias=True)) == doc
 
 
-@pytest.mark.skipif(not CANONICAL, reason='Requires direct v35')
+@pytest.mark.skipif(not CANONICAL, reason='Requires the canonical author')
 def test_unknown_origin_cannot_prove_a_mana_ability() -> None:
     for zone, expected in [('library', True), (None, None), ('graveyard', False), ('library', True)]:
         exile = effect(event='card-exiled', subject=dict(OBJ, zone=zone, destination='exile'))
         assert packet(activation(GREEN, exile)).abilities[0].moves_library is expected
 
 
-@pytest.mark.skipif(not CANONICAL, reason='Requires direct v35')
+@pytest.mark.skipif(not CANONICAL, reason='Requires the canonical author')
 def test_a_search_only_moves_the_card_on_its_bound_route() -> None:
     for name in ('found_card', 'chosen'):
         search = effect(
@@ -145,7 +145,7 @@ def test_a_search_only_moves_the_card_on_its_bound_route() -> None:
                 assert graph.dependencies(moved) == (found,)
 
 
-@pytest.mark.skipif(not CANONICAL, reason='Requires direct v35')
+@pytest.mark.skipif(not CANONICAL, reason='Requires the canonical author')
 def test_moving_into_the_library_and_milling_are_also_disqualifying() -> None:
     put = effect(
         event='recursion-from-graveyard', subject=dict(OBJ, zone='graveyard'), destination='library', tapped=None
@@ -162,7 +162,7 @@ def test_moving_into_the_library_and_milling_are_also_disqualifying() -> None:
         assert mana.is_mana_ability is False
 
 
-@pytest.mark.skipif(not CANONICAL, reason='Requires direct v35')
+@pytest.mark.skipif(not CANONICAL, reason='Requires the canonical author')
 def test_author_never_guesses_classification():
     from pipeline.transforms.strategy.card_extraction import ability_prompt, card_input
     from pipeline.transforms.strategy.direct_graph import compile_card
@@ -175,3 +175,87 @@ def test_author_never_guesses_classification():
     assert 'sacrifice_guards' not in issue.expected + issue.observed
     assert issue.pointer == '/abilities/0/cost'
     assert 'events' in issue.observed
+
+
+def exile_offer():
+    from pipeline.transforms.strategy.ability_migration import (
+        migrate_evidence,
+        migrate_operations,
+        migrate_requirements,
+    )
+    from pipeline.transforms.strategy.tests.test_wc_bargain import KEYWORD
+    from pipeline.transforms.strategy.tests.test_wc_immediate_exile import search_action
+
+    owner, search = search_action()
+    raw = dict(EMPTY, abilities=[search], keywords=[KEYWORD])
+    data, _ = migrate_evidence(migrate_operations(migrate_requirements(raw)))
+    return owner, data
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical destination proof')
+def test_destination_only_guard_uses_event_facts_without_a_card_snapshot():
+    from pipeline.transforms.strategy.benchmark_continuity import snapshot
+    from pipeline.transforms.strategy.tests.test_wc_immediate_destination import HAND, RETURN
+
+    owner, data = exile_offer()
+
+    def compile_with(*guards):
+        data['abilities'][0]['effects'][-1]['guards'] = list(guards)
+        return deck((owner, Extraction.model_validate(data)))
+
+    initial = compile_with(HAND)
+    assert not initial.gaps
+    at_resolution = dict(HAND, snapshot='resolution')
+    for guards in [[at_resolution], [at_resolution, HAND], [HAND, at_resolution]]:
+        graph = compile_with(*guards)
+        assert not graph.gaps and len(graph.regulations) == 1
+        assert snapshot(graph.traverse()) == snapshot(initial.traverse())
+        (fallback,) = graph.select(RETURN)
+        assert fallback.printed_result is not None
+        assert [g.model_dump() for g in fallback.printed_result.guards] == guards
+        for g in fallback.printed_result.guards:
+            proof = g.as_guard()
+            assert proof.check({'destination': 'hand'}, {}) is True
+            assert proof.check({'destination': 'library'}, {}) is False
+            assert proof.check({}, {}) is None
+    for change in [
+        {'fragment': 't:creature'},
+        {'slot': 'source'},
+        {'condition': 'event.destination == "library"'},
+        {'condition': 'event.destination == "hand" && event.token'},
+    ]:
+        blocked = compile_with(HAND, at_resolution | change)
+        assert blocked.gaps and not blocked.regulations
+    assert not compile_with(at_resolution).gaps
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical casting offer')
+@pytest.mark.parametrize(
+    'eligibility, supported',
+    [
+        ('actor == controller && mana_value <= 4', True),
+        ('actor == controller', False),
+        ('actor == controller || mana_value <= 4', False),
+    ],
+)
+def test_complete_offer_citation_still_requires_the_cast_operands(eligibility, supported):
+    from pipeline.transforms.strategy.provision_regulation import CastRule
+
+    owner, data = exile_offer()
+    grant = data['abilities'][0]['effects'][3]
+    rule = grant['regulate']
+    source = rule['clause']
+    clause = source.replace('its mana value is 3', "that spell's mana value is 4")
+    owner['oracle_text'] = owner['oracle_text'].replace(source, clause)
+    rule.update(clause=clause, eligibility=eligibility)
+    payment, command = clause.split(', ')
+    grant['conditions'] = [payment, command]
+    graph = deck((owner, Extraction.model_validate(data)))
+    if not supported:
+        assert graph.gaps and not graph.regulations
+        return
+    assert not graph.gaps
+    (offer,) = graph.regulations
+    assert offer.edge.conditions == (payment, command)
+    assert isinstance(offer.rule, CastRule) and offer.rule.eligibility == eligibility
+    assert graph.requires(offer.edge) == graph.select(Selector(0, 'card-exiled'))

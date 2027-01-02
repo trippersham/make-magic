@@ -198,6 +198,13 @@ def count_references(slot: p.Declaration) -> tuple[p.NamedValue, ...]:
     return () if value is None or isinstance(value, int) else (value,)
 
 
+def target_uses_effective_x(slot: p.Declaration) -> bool:
+    """An action's resolution value cannot prove a targeting bound."""
+    return is_targeting(slot) and any(
+        (ref.origin, ref.property) == ('action', 'effective_x') for ref in count_references(slot)
+    )
+
+
 def selection_slots(
     slot: p.Declaration, options: list[Supply], scope: Scope, line: int, gap: Callable[[int, RuleViolation], None]
 ) -> list[Supply]:

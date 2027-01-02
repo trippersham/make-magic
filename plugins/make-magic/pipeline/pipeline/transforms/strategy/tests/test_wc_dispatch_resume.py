@@ -9,10 +9,10 @@ from hashlib import file_digest
 import pytest
 
 from pipeline.transforms.strategy.structured_author import CodexAuthor, Delivery
-from pipeline.transforms.strategy.tests.test_wc_admission import OK as PROBE
 from pipeline.transforms.strategy.tests.test_wc_capture import HEADER, OK, log
 from pipeline.transforms.strategy.tests.test_wc_cli import study_args
 from pipeline.transforms.strategy.tests.test_wc_judgment import register_study
+from pipeline.transforms.strategy.tests.test_wc_release import REPLY
 from pipeline.transforms.strategy.tests.test_wc_requests import fixtures, settings
 from tools import codex_receipt, whole_card_contract
 from tools import whole_card_dispatch as dispatch
@@ -218,7 +218,7 @@ def test_cli_keeps_first_delivery_and_excludes_timeout_from_receipts(tmp_path, m
     def request(self, prompt, *, schema):
         calls.append(prompt)
         number = len(calls)
-        raw = PROBE.raw if number == 1 else OK.raw
+        raw = json.dumps(REPLY).encode() if number == 1 else OK.raw
         trace = log(prompt, body=raw).replace('000000000001', f'{number:012d}', 1)
         return Delivery(raw, trace, None if number == 3 else 0)
 
@@ -231,12 +231,15 @@ def test_cli_keeps_first_delivery_and_excludes_timeout_from_receipts(tmp_path, m
     register_study(work, monkeypatch, invoke)
     invoke('contract', '--wheel')
     assert invoke('contract', '--provider', '--live')['retained']
-    capture = ('capture', '--cohort', 'development', '--live')
+    capture = ('capture', '--cohort', 'development', '--live', '--limit', '4')
     with pytest.raises(CaptureError):
         invoke(*capture)
     assert len(calls) == 3
     ledger = Capture(work / 'capture.db')
     monkeypatch.setenv(REVIEW, digest(ledger.path))
+    for expected in (5, 9):
+        assert invoke(*capture)['delivered'] == expected
+        monkeypatch.setenv(REVIEW, digest(ledger.path))
     result = invoke(*capture)
     assert result['delivered'] == 11 and result['interrupted'] == 1 and result['untouched'] == 0
     receipts = invoke('receipts', '--cohort', 'development')

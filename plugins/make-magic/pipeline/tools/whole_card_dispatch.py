@@ -3,7 +3,7 @@
 import os
 from collections import Counter
 from collections.abc import Callable, Iterable
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import gettempdir
 
@@ -15,16 +15,23 @@ from tools.whole_card_inventory import RESERVE, record, require_storage
 from tools.whole_card_requests import (
     IN_FLIGHT,
     Bundle,
+    Cohorts,
     Protocol,
     Sources,
     approved_author,
     approved_pair,
+    cohorts,
     freeze,
     read_plan,
     schedule,
 )
 
 _REVIEW = 'MAKE_MAGIC_REVIEWED_CAPTURE_SHA256'
+
+
+def _receipt(reply: Response) -> str:
+    """Bind the exact session and first bytes without publishing either."""
+    return sha256(reply.session.encode() + b'\0' + reply.raw).hexdigest()
 
 
 def require_probe(work: Path, config: Protocol, candidate: Bundle) -> None:
@@ -54,6 +61,8 @@ def require_probe(work: Path, config: Protocol, candidate: Bundle) -> None:
         or not reply
         or reply.tokens != probe.get('tokens')
         or not ready(reply, model=config.model, effort=config.effort, seen=set())
+        # Historical reports lack this field. Live capture compares the full fresh audit.
+        or ('receipt' in probe and probe['receipt'] != _receipt(reply))
     ):
         raise CaptureError('Unverified campaign probe')
 
@@ -71,12 +80,23 @@ def verified_plan(work: Path, data: Sources, config: Protocol, evidence: Path | 
     if protocol != config:
         raise ValueError('Changed campaign protocol')
     base, candidate = read_plan(work, data, config, control=control)
+    if plan := cohorts(evidence, pair, data):
+        plan.candidate.check(candidate, 'candidate')
+        require_probe(work / 'baseline', config, base)
+        require_qualification(work)
     require_probe(work, config, candidate)
     return base, candidate
 
 
 def execute(
-    root: Path, data: Sources, base: Bundle, config: Protocol, *, limit: int | None = None, evidence: Path | None = None
+    root: Path,
+    data: Sources,
+    base: Bundle,
+    config: Protocol,
+    *,
+    limit: int | None = None,
+    evidence: Path | None = None,
+    cohort: str = 'development',
 ) -> dict[str, int]:
     """Resume the paired schedule. A limit bounds new calls, never historical checks.
 
@@ -84,21 +104,36 @@ def execute(
     MAKE_MAGIC_REVIEWED_CAPTURE_SHA256. Review again after any ledger change.
     Remaining includes interrupted slots. Only untouched slots may proceed under review.
     """
-    if limit is not None and limit < 1:
+    if evidence is not None and (type(limit) is not int or not 1 <= limit <= 4):
+        raise ValueError('Paired capture requires a limit of one to four new slots')
+    if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError('limit must be positive')
     if not (root / 'requests.json').is_file():
         raise CaptureError('Dry run required before capture')
     approved, candidate = verified_plan(root, data, config, evidence)
     if base != approved or candidate != freeze(data):
         raise ValueError('changed control or candidate installation')
-    return _dispatch(root, config, lambda: schedule(data, approved, candidate, config), limit)
+    plan = cohorts(evidence, approved_pair(evidence, root), data) if evidence is not None else None
+    subjects = None
+    if plan is None:
+        if cohort != 'development':
+            raise ValueError('Unregistered cohort')
+    else:
+        if cohort == 'pressure':
+            subjects = set(plan.pressure)
+        elif cohort == 'gold':
+            assert evidence is not None
+            require_clearance(root, plan, evidence, config)
+        else:
+            raise ValueError('Expected a registered cohort')
+    return _dispatch(root, config, lambda: schedule(data, approved, candidate, config), limit, subjects=subjects)
 
 
 def other_sessions(work: Path, storage: Path, *, strict: bool = False) -> set[str]:
     """Read all other ledgers in this campaign, even if a proposal failed."""
     sessions = set()
     repairs = work / 'repairs'
-    siblings = [work, work / 'provider']
+    siblings = [work, work / 'provider', work / 'baseline' / 'provider']
     if repairs.exists():
         siblings.extend(path for path in repairs.iterdir() if path.is_dir())
     for directory in siblings:
@@ -106,7 +141,7 @@ def other_sessions(work: Path, storage: Path, *, strict: bool = False) -> set[st
             continue
         ledger = Capture(directory / 'capture.db')
         # Losing a sibling directory must never release a reserved session.
-        expected = directory == work / 'provider' and (work / 'probe.json').exists()
+        expected = directory.name == 'provider' and (directory.parent / 'probe.json').exists()
         if expected or ledger.path.exists() or (directory / 'started').exists() or directory.parent == repairs:
             for session in ledger.sessions():
                 if strict and session in sessions:
@@ -143,6 +178,7 @@ def _dispatch(
     limit: int | None,
     *,
     campaign: Path | None = None,
+    subjects: set[str] | None = None,
 ) -> dict[str, int]:
     require_storage(root, IN_FLIGHT)
     binary = identify_cli()
@@ -211,11 +247,18 @@ def _dispatch(
                 accept(pair, reply)
     if review is not None and not interrupted:
         raise CaptureError('No interrupted capture to review')
+    # Audit the entire ledger first. A smaller dispatch cohort must not
+    # release prior sessions or create a second first attempt.
+    selected = {pair for pair in prior if subjects is None or pair[1] in subjects}
+    if subjects is not None and (not subjects or subjects != {k for _, k in selected}):
+        raise ValueError('Expected a nonempty, registered cohort of authored cards')
+    if subjects is not None and any(history for pair, history in prior.items() if pair not in selected):
+        raise CaptureError('A delivery outside the pressure cohort has already started')
     calls = 0
     for arm, key, wire in requests():
-        if (arm, key) in delivered or (arm, key) in interrupted:
+        if (arm, key) not in selected or (arm, key) in delivered or (arm, key) in interrupted:
             continue
-        if (root / 'PAUSE').exists() or calls == limit:
+        if (work / 'PAUSE').exists() or (root / 'PAUSE').exists() or calls == limit:
             break
         require_storage(Path(gettempdir()), IN_FLIGHT)
         reply = ledger.capture(arm, key, wire, send)
@@ -223,12 +266,14 @@ def _dispatch(
         if interrupted:
             prior[arm, key].append(reply)
         calls += 1
-    result = {'delivered': len(delivered), 'tokens': sum(delivered.values()), 'remaining': len(prior) - len(delivered)}
+    sent = selected.intersection(delivered)
+    result = {'delivered': len(sent), 'tokens': sum(delivered[k] for k in sent), 'remaining': len(selected - sent)}
     if interrupted:
         # Recheck every claim. A reviewed interruption is still a missing delivery.
         if ledger.reconcile(requests(), settings=settings, reserved=other_sessions(work, root, strict=True)) != prior:
             raise CaptureError('Changed capture during reviewed dispatch')
-        result.update(interrupted=len(interrupted), untouched=result['remaining'] - len(interrupted))
+        blocked = selected & interrupted
+        result.update(interrupted=len(blocked), untouched=result['remaining'] - len(blocked))
     elif len(delivered) == len(prior):
         ledger.audit(requests(), reserved=other_sessions(work, root))
     return result
@@ -246,7 +291,7 @@ def report(root: Path, data: Sources, config: Protocol, *, arm: str, evidence: P
     return {'counts': dict(Counter(row['status'] for row in rows)), 'rows': rows}
 
 
-def probe(root: Path, data: dict, config: Protocol) -> dict:
+def probe(root: Path, data: dict, config: Protocol, *, campaign: Path | None = None) -> dict:
     """Send one ordinary, disjoint full card. A valid envelope alone is insufficient."""
 
     cards = {'smoke': data}
@@ -257,13 +302,13 @@ def probe(root: Path, data: dict, config: Protocol) -> dict:
     slot = ('provider', key, wire)
     storage = root / 'provider'
     storage.mkdir(mode=0o700, exist_ok=True)
-    result = _dispatch(storage, config, lambda: (slot,), 1, campaign=root)
+    result = _dispatch(storage, config, lambda: (slot,), 1, campaign=campaign or root)
     if result['remaining']:
         raise CaptureError('provider probe paused')
-    return audit_probe(root, data, config)
+    return audit_probe(root, data, config, campaign=campaign)
 
 
-def audit_probe(root: Path, data: dict, config: Protocol) -> dict:
+def audit_probe(root: Path, data: dict, config: Protocol, *, campaign: Path | None = None) -> dict:
     from tools.whole_card_admission import assess
 
     cards = {'smoke': data}
@@ -272,10 +317,86 @@ def audit_probe(root: Path, data: dict, config: Protocol) -> dict:
     slot = ('provider', key, wire)
     storage = root / 'provider'
     reply = Capture(storage / 'capture.db').audit(
-        [slot], reserved=other_sessions(root, storage), settings=(config.model, config.effort)
+        [slot], reserved=other_sessions(campaign or root, storage, strict=True), settings=(config.model, config.effort)
     )[('provider', key)]
     result = {'delivered': 1, 'tokens': reply.tokens, 'remaining': 0}
     evidence = assess(data, reply, model=config.model, effort=config.effort, seen=set())
     if evidence.status != 'admitted' or not evidence.retained:
         raise CaptureError(f'No clean graph witness ({evidence.status})')
-    return {**result, 'retained': len(evidence.retained), 'schema': bundle.contract, 'prompt': bundle.hashes[key]}
+    return {
+        **result,
+        'retained': len(evidence.retained),
+        'schema': bundle.contract,
+        'prompt': bundle.hashes[key],
+        'receipt': _receipt(reply),
+    }
+
+
+def qualification(work: Path) -> dict[str, str]:
+    """Both installed probes, including failed attempts, precede the first campaign slot."""
+    hashes = {}
+    for folder in (work / 'baseline', work):
+        for name in ('probe.json', 'contract.json', 'probe-input.json', 'provider/cli.json', 'provider/capture.db'):
+            path = folder / name
+            if not path.is_file():
+                raise CaptureError(f'Missing provider proof {path.relative_to(work)}')
+            with path.open('rb') as source:
+                hashes[str(path.relative_to(work))] = file_digest(source, 'sha256').hexdigest()
+    for name in ('requests.json', 'paired.json', 'scoring.json'):
+        path = work / name
+        hashes[name] = sha256(path.read_bytes()).hexdigest()
+    if (work / 'provider/cli.json').read_bytes() != (work / 'baseline/provider/cli.json').read_bytes():
+        raise CaptureError('Different provider installations')
+    other_sessions(work, work, strict=True)
+    return hashes
+
+
+def require_qualification(work: Path) -> None:
+    from tools.whole_card_inventory import sealed
+
+    pin = os.environ.get('MAKE_MAGIC_QUALIFIED_SHA256')
+    if not pin or qualification(work) != sealed(work, {'path': 'qualification.json', 'sha256': pin}):
+        raise CaptureError('Missing or changed provider qualification')
+
+
+def require_clearance(work: Path, plan: Cohorts, evidence: Path, config: Protocol) -> None:
+    """The independent pressure decision binds all four slots, even withheld ones."""
+    from tools.whole_card_inventory import sealed
+
+    pin = os.environ.get('MAKE_MAGIC_CLEARANCE_SHA256')
+    if not pin:
+        raise CaptureError('Missing reviewed pressure decision')
+    decision = sealed(work, {'path': 'clearance.json', 'sha256': pin})
+    if decision.get('proceed') is not True or not decision.get('reviewer') or decision.get('losses') != []:
+        raise CaptureError('No clearance after pressure review')
+    if decision.get('qualification') != os.environ.get('MAKE_MAGIC_QUALIFIED_SHA256'):
+        raise CaptureError('Pressure review belongs to a different study')
+    judged = work / 'judged-pressure.json'
+    if not judged.is_file() or decision.get('judged') != sha256(judged.read_bytes()).hexdigest():
+        raise CaptureError('Missing or changed pressure judgments')
+    report = study_object(judged.read_bytes())
+    if (
+        report.get('rubric') != study_object((work / 'scoring.json').read_bytes())['sha256']
+        or report.get('judgments') != sha256((work / 'judgments-pressure.json').read_bytes()).hexdigest()
+        or set(report.get('scores', {})) != {'graph', 'extraction'}
+    ):
+        raise CaptureError('Pressure judgments do not match the registered study')
+    if decision.get('slots') != slot_history(work, plan.pressure):
+        raise CaptureError('Changed pressure evidence')
+
+    from tools.whole_card_judgment import recheck_pressure
+
+    recheck_pressure(work, evidence, config, plan, report, decision.get('dispositions', {}))
+
+
+def slot_history(work: Path, keys: list[str]) -> dict[str, dict[str, str]]:
+    ledger = Capture(work / 'capture.db')
+    result: dict[str, dict[str, str]] = {}
+    for arm in ('baseline-1', 'candidate-1', 'baseline-2', 'candidate-2'):
+        result[arm] = {}
+        for key in keys:
+            attempts = ledger.history(arm, key)
+            if not attempts or not (reply := attempts[-1]) or reply.status in ('quota', 'nondelivery'):
+                raise CaptureError('Incomplete pressure slot')
+            result[arm][key] = _receipt(reply)
+    return result

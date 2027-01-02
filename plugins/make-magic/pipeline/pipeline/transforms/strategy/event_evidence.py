@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.transforms.strategy.bindings import Guard, conjunction
@@ -13,10 +14,12 @@ from pipeline.transforms.strategy.card_rules import (
     RequiredEvent,
     StackResponse,
     TargetPlayer,
+    graveyard_exile,
 )
 from pipeline.transforms.strategy.casting_costs import CastingCost
 from pipeline.transforms.strategy.combat_events import COMBAT_GROUPS, _identity, attack_evidence, member_evidence
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind
 from pipeline.transforms.strategy.token_rules import Cost, Mana, TokenSpec
 
@@ -149,20 +152,22 @@ class Ability:
     # A single alternative price can remove restrictions on several exact results.
     bracketed: tuple[AbilityKey, ...] = ()
 
-    @property
+    @cached_property
     def exile_port(self) -> Endpoint | None:
         """Observe a declared graveyard exit by destination without creating a second action."""
         move = self.output
-        if (
-            not move
-            or move.event != 'recursion-from-graveyard'
-            or move.origin != 'graveyard'
-            or move.destination != 'exile'
-            or self.unresolved_actor
-        ):
+        if not move or not graveyard_exile(move.event, move.origin, move.destination) or self.unresolved_actor:
             return None
         # Exile is implicit on this Event. Keep the source zone, object filter and actor.
         return move.model_copy(update={'event': 'card-exiled', 'destination': None})
+
+    def result_port(self, event: str | None) -> Endpoint | None:
+        """Look up a name for this one result, without admitting a separate action."""
+        if self.output and event in (None, self.output.event):
+            return self.output
+        if CANONICAL and event == 'card-exiled':
+            return self.exile_port
+        return None
 
     @property
     def printed_result(self) -> ability_events.Effect | None:
@@ -398,6 +403,14 @@ class Observation:
         if self.payment_roles:
             supplied = self.payment_roles.project(supplied)
         facts = {**supplied, 'listener': holder}
+        if (
+            self.event == 'became-target'
+            and facts.get('actor') is not None
+            and facts.get('targeting_controller') is not None
+        ):
+            # Both fields identify the targeting action's controller. The
+            # target's controller and a player changing targets are independent.
+            results.append(compare_values('eq', facts['actor'], facts['targeting_controller'], strict=True))
         if self.event == 'card-enters-graveyard' and port.subject == 'self' and not port.origin and not producer:
             # A from-anywhere observation names the graveyard's owner. A
             # supplied former controller cannot override that assignment.

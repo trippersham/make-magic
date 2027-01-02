@@ -41,6 +41,12 @@ RESULT_ZONE: dict[str, Zone] = {
     'card-exiled': 'exile',
 }
 
+
+def graveyard_exile(event: str | None, origin: str | None, destination: str | None) -> bool:
+    """The same movement can be observed by departure and by arrival."""
+    return event == 'recursion-from-graveyard' and origin == 'graveyard' and destination == 'exile'
+
+
 # The actor of these Events is the observed permanent's controller. Targeting,
 # placing counters and receiving damage can involve a separate actor.
 _HOLDER_EVENTS = frozenset(

@@ -83,12 +83,11 @@ def _movement(ability: ac.Ability, effect: ev.Effect, edges: list[Ability] | Non
             # Bind through the compiler's exact result. An equal declaration from
             # another packet or another result on this action cannot supply it.
             answers = {
-                bound_library_move(edge.output)
+                bound_library_move(port)
                 for edge in edges
                 if edge.declaration is ability
                 and edge.printed_result is effect
-                and edge.output
-                and edge.output.event == effect.event
+                and (port := edge.result_port(effect.event))
             }
             # A verified setup option binds this entry to the opening hand.
             # Ordinary self entries have no implicit zone of departure.

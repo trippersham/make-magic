@@ -374,10 +374,20 @@ class Keyword(Citation):
 
 # References can only point backward. Give the author all inputs, selections
 # and prices before asking it to declare their dependent results.
-type Results = Annotated[
-    list[Effect],
+type _Results[T] = Annotated[
+    list[T],
     Field(min_length=1, max_length=64, description='Keep each printed result, including gaps, after its suppliers.'),
 ]
+
+
+if TYPE_CHECKING or not CANONICAL:
+    type Results = _Results[Effect]
+    ActivationResults = Results
+else:
+    from pipeline.transforms.strategy.provision_schema import ActivatedRegulation, SharedRegulation, StaticRegulation
+
+    type Results = _Results[ev.EffectOf[SharedRegulation]]
+    type ActivationResults = _Results[ev.EffectOf[ActivatedRegulation]]
 
 
 class Shared[LibraryMove: bool | None](Citation):
@@ -488,7 +498,7 @@ class ActivatedAbility(Selecting[bool], _AbilityKind[Literal['activated']]):
         def sacrifice_guards(self) -> Guards:
             return self.cost.sacrifice_guards
 
-    effects: Results
+    effects: ActivationResults
 
 
 class TriggeredAbility(Selecting[bool | None], _AbilityKind[Literal['triggered']]):
@@ -530,13 +540,15 @@ class StaticAbility(Shared[bool | None], _AbilityKind[Literal['static']]):
 
     if TYPE_CHECKING or not CANONICAL:
         modifies: Trigger | None = Field(description='Incoming Event modified by this ability, if applicable.')
+        effects: Results
     else:
+        effects: _Results[ev.EffectOf[StaticRegulation] | ev.EntryState | ev.EntryCounters]
 
         @property
         def modifies(self) -> Trigger | None:
             """Project the one incoming selector from the operation that owns it."""
             for effect in self.effects:
-                if isinstance(effect, ev.EntryCopyResult):
+                if isinstance(effect, (ev.EntryCopyResult, ev.EntryState, ev.EntryCounters)):
                     return Trigger.model_validate(
                         {'match': effect.replace.match.model_dump(by_alias=True), 'role': None, 'same_as': None}
                     )
@@ -546,15 +558,22 @@ class StaticAbility(Shared[bool | None], _AbilityKind[Literal['static']]):
 
         @model_validator(mode='after')
         def one_incoming_entry(self) -> Self:
-            copies = [e for e in self.effects if isinstance(e, ev.EntryCopyResult)]
-            if len(copies) > 1 or (
-                len(self.effects) > 1
-                and any(isinstance(e, ev.EntryResult) and ev.own_tapped_entry(e) for e in self.effects)
-            ):
+            results = [e for e in self.effects if not isinstance(e, ev.MissingResult)]
+            entries = [
+                e
+                for e in results
+                if isinstance(e, (ev.EntryCopyResult, ev.EntryState, ev.EntryCounters))
+                or (isinstance(e, ev.EntryResult) and ev.own_tapped_entry(e))
+            ]
+            if len(entries) > 1:
                 raise ValueError('An intrinsic tapped entry or entry copy requires a unique incoming entry')
+            if entries and not isinstance(entry := entries[0], ev.EntryCopyResult):
+                for result in results:
+                    if result is entry:
+                        continue
+                    if type(entry) is not ev.EntryResult or not ev.accompanies_entry(result, entry):
+                        raise ValueError('A sibling must place counters on the entrant or require that entry')
             return self
-
-    effects: Results
 
 
 class StaticParticipant(NamedParticipant):

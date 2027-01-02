@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +24,7 @@ from pipeline.transforms.strategy.structured_author import checked_document
 from tools.verify_mechanics import study_object
 from tools.whole_card_admission import Admission, Finding, Retained, Status
 from tools.whole_card_inventory import Panel, inventory, sealed
-from tools.whole_card_references import promoted_documents
+from tools.whole_card_references import replay_documents
 
 type Pin = dict[str, str]
 type Row = dict[str, Any]
@@ -82,6 +82,8 @@ class Replay:
     review_digest: str | None = None
     face_digests: dict[str, dict[str, str]] | None = None
 
+    held_frames: dict[str, Frame] = field(default_factory=dict)
+
     def report(self) -> Row:
         """Emit deterministic operational evidence separately from reviewed questions and answers."""
         return {
@@ -95,6 +97,7 @@ class Replay:
             'derivation': machine_vocab.DERIVATION_VERSION,
             'certified': {key: frame.report() for key, frame in self.certified.items()},
             'held': self.held,
+            **({'held_frames': {k: f.report() for k, f in self.held_frames.items()}} if self.held_frames else {}),
             'linked': self.linked.report(),
         }
 
@@ -119,7 +122,9 @@ def _inspect(card: Row, name: str, record: CardRecord, events: set[str]) -> Face
         return Face(name, graph, failure=_failure('inspect' if graph is None else 'traverse', error))
 
 
-def _frame(card: Row, raw: Row, schema: Row, events: set[str], *, back: ReviewedBack | None = None) -> Frame:
+def _frame(
+    card: Row, raw: Row, schema: Row, events: set[str], *, back: ReviewedBack | None = None, historical: bool = True
+) -> Frame:
     data = card_input(card)
     names = [face['name'] for face in card.get('card_faces') or ()]
     if not names:
@@ -132,7 +137,7 @@ def _frame(card: Row, raw: Row, schema: Row, events: set[str], *, back: Reviewed
     omissions = ()
     try:
         # migrate_targets also migrates archived guards. Recheck the complete current wire document.
-        current = migrate_targets(raw)
+        current = migrate_targets(raw) if historical else raw
         stage = 'schema'
         text = checked_document(json.dumps(current, allow_nan=False).encode(), schema)
         stage = 'typed'
@@ -200,8 +205,10 @@ def replay(
         raise ValueError('changed inventory')
     files = sealed(root, {'path': 'inventory.json', 'sha256': panel.digest})
     documents = sealed(root, files['documents'])
+    linked = sealed(root, linked_document)
+    historical, held = True, set(panel.held)
     if review is not None:
-        documents.update(promoted_documents(root, panel, review))
+        documents, historical, held = replay_documents(root, panel, review, documents, linked)
     support = sealed(root, files['linked'])
     cards: dict[str, Row] = {}
     for pin in catalogs:
@@ -226,17 +233,21 @@ def replay(
         campaign = study_object((root / 'campaign.json').read_bytes())
         questions = sealed(root, {'path': campaign['questions']['path'], 'sha256': sealed(root, review)['questions']})
         backs = {key: reviewed_back(root, key, cards[key], questions, pins) for key, pins in face_supplements.items()}
-    linked = sealed(root, linked_document)
     schema = Extraction.model_json_schema()
     events = set(load_assets().events)
+    frames = {
+        key: _frame(cards[key], document, schema, events, back=backs.get(key), historical=historical)
+        for key, document in documents.items()
+    }
     return Replay(
-        {key: _frame(cards[key], documents[key], schema, events, back=backs.get(key)) for key in documents},
-        {key: panel.inputs[key]['oracle_id'] for key in panel.held if key not in documents},
-        _frame(cards['linked'], linked, schema, events),
+        {key: frame for key, frame in frames.items() if key not in held},
+        {key: card['oracle_id'] for key, card in panel.inputs.items() if key in held},
+        _frame(cards['linked'], linked, schema, events, historical=historical),
         panel.digest,
         tuple(pin['sha256'] for pin in catalogs),
         linked_document['sha256'],
         review['sha256'] if review is not None else None,
+        held_frames={key: frame for key, frame in frames.items() if key in held},
         face_digests={
             key: {role: pin['sha256'] for role, pin in pins.items()} for key, pins in (face_supplements or {}).items()
         },

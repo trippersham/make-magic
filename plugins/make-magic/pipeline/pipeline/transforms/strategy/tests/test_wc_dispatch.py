@@ -168,7 +168,8 @@ def test_live_contract_requires_graph_witness_and_never_retries_bad_json(tmp_pat
 def test_live_contract_replays_exact_witness_and_rejects_changed_input(tmp_path, run, monkeypatch):
     import json
 
-    from pipeline.transforms.strategy.tests.test_wc_admission import DRAW, REPLY
+    from pipeline.transforms.strategy.tests.test_wc_admission import DRAW
+    from pipeline.transforms.strategy.tests.test_wc_release import REPLY
     from tools import whole_card_dispatch as d
 
     data, _, config, calls = run

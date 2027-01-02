@@ -332,3 +332,70 @@ def test_withdrawing_folded_evidence_withholds_split_second_approval(monkeypatch
         altered.setattr(movement, 'activation_movement', withdraw)
         _check_activation(_under_split_second(text, action), 1, None, ports)
     _check_activation(_under_split_second(text, action), 1, True, ports)
+
+
+def test_one_graveyard_exit_has_both_observations_for_either_declaration() -> None:
+    from pipeline.transforms.strategy.benchmark_continuity import snapshot
+    from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+    from pipeline.transforms.strategy.tests.test_wc_participant_contract import spell
+
+    holder = card('Exit', 'Sorcery', 'Exile target card from a graveyard.')
+    target = named('pick', targeting=True, eligible=dict(OBJ, controller='either', zone='graveyard', token=False))
+    explicit = effect(event='recursion-from-graveyard', subject=ref('pick'), destination='exile', tapped=None)
+    direct = effect(event='card-exiled', subject=ref('pick'))
+    snapshots = []
+    for result in (explicit, direct, explicit):
+        graph = deck((holder, packet(spell([target], result))))
+        assert not graph.gaps
+        (exit_edge,) = graph.select(Selector(0, 'recursion-from-graveyard'))
+        assert exit_edge.output and exit_edge.output.destination == 'exile'
+        assert [(edge is exit_edge, port.origin) for edge, port in graph.supplies if port.event == 'card-exiled'] == [
+            (True, 'graveyard')
+        ]
+        snapshots.append(snapshot(graph.traverse()))
+    assert snapshots[0] == snapshots[1] == snapshots[2]
+
+
+@pytest.mark.parametrize('zone', ['library', 'hand', None])
+def test_exile_alone_does_not_establish_a_graveyard_origin(zone: str | None) -> None:
+    subject = dict(OBJ, zone=zone, token=False)
+    exile = effect(event='card-exiled', subject=subject)
+    graph = deck((card('Exit', 'Artifact', '{T}: Add {G}. Exile a card.'), packet(activation(GREEN, exile))))
+    assert not graph.gaps
+    (edge,) = graph.select(Selector(0, 'card-exiled'))
+    assert edge.output and edge.output.origin == zone
+    assert not graph.select(Selector(0, 'recursion-from-graveyard'))
+
+
+@pytest.mark.parametrize('explicit', [True, False])
+def test_neither_spelling_of_exile_can_reverse_a_printed_hand_return(explicit):
+    from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+    from pipeline.transforms.strategy.tests.test_wc_participant_contract import spell
+
+    target = named('pick', targeting=True, eligible=dict(OBJ, controller='you', zone='graveyard', token=False))
+    move = effect(event='card-exiled', subject=ref('pick'))
+    if explicit:
+        move.update(event='recursion-from-graveyard', destination='exile', tapped=None)
+    for verb, accepted in [('Exile', True), ('Return', False), ('Exile', True)]:
+        destination = '' if accepted else ' to your hand'
+        source = card('Recover', 'Instant', f'{verb} target creature card from your graveyard{destination}.')
+        graph = deck((source, packet(spell([target], move))))
+        assert bool(graph.gaps) is not accepted
+        assert bool(graph.select(Selector(0, 'card-exiled'))) is accepted
+
+
+def test_a_known_departure_zone_restricts_the_bound_card_even_if_the_slot_omits_it():
+    from pipeline.transforms.strategy.participant_assignments import Member
+    from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+    from pipeline.transforms.strategy.tests.test_wc_participant_contract import spell
+
+    target = named('pick', targeting=True, eligible=dict(OBJ, controller='either', token=False))
+    move = effect(event='recursion-from-graveyard', subject=ref('pick'), destination='exile', tapped=None)
+    source = card('Exile', 'Sorcery', 'Exile target card from a graveyard.')
+    graph = deck((source, packet(spell([target], move))), (card('Piece', 'Creature'), packet()))
+    assert not graph.gaps
+    (exit_edge,) = graph.select(Selector(0, 'card-exiled'))
+    for zone, ok in [('graveyard', True), ('hand', False), (None, None), ('graveyard', True)]:
+        member = Member('item', 'object', 1, zone=zone, owner='Ada', token=False)
+        selected = graph.participants(exit_edge, {'pick': (member,)}, actor='Ada', uses={(0, 'subject'): ('item',)})
+        assert selected.possible is ok

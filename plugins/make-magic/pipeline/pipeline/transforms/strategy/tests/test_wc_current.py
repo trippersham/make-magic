@@ -53,7 +53,8 @@ def setup_study(root, monkeypatch, change=None):
     }
     challenge = {'a/test': {'path': '/field', 'document': mutation['document'], 'method': 'graph', 'diagnostics': []}}
     capture = {
-        'version': 'candidate-controls-v1',
+        'version': 'candidate-controls-v2',
+        'production': calibration.production_digest(),
         'extraction': mv.EXTRACTION_VERSION,
         'derivation': mv.DERIVATION_VERSION,
         'author': mv.author_contract(),
@@ -91,6 +92,7 @@ def test_current_replay_can_recover_a_blocked_control_without_altering_the_basel
 @pytest.mark.parametrize(
     'change',
     [
+        lambda suite, row: suite.pop('production'),
         lambda suite, row: suite.update(author='f' * 64),
         lambda suite, row: suite['controls'].append(deepcopy(row)),
         lambda suite, row: row.update(source='B'),
@@ -124,4 +126,45 @@ def test_requires_the_reviewed_control_pin(tmp_path, monkeypatch, pin):
     assert original != pin
     monkeypatch.setenv('MAKE_MAGIC_CONTROLS_SHA256', pin)
     with pytest.raises(ValueError, match='control pin'):
+        main([*args, '--all'])
+
+
+def test_unrepresentable_mutation_proves_migration_rejection_only(tmp_path, monkeypatch, capsys):
+    def changed(_, item):
+        item.update(method='migration')
+        item['changed'].update(diagnostics=['migration'], locations=[item['path']], evidence={})
+
+    args = setup_study(tmp_path, monkeypatch, changed)
+
+    pin = os.environ['MAKE_MAGIC_CONTROLS_SHA256']
+    packet = json.loads((tmp_path / 'controls' / f'{pin}.json').read_bytes())
+    challenge = packet['challenges']['a/test']
+    challenge.update(method='migration', diagnostics=['migration'])
+    raw = json.dumps(packet).encode()
+    pin = sha256(raw).hexdigest()
+    (tmp_path / 'controls' / f'{pin}.json').write_bytes(raw)
+    monkeypatch.setenv('MAKE_MAGIC_CONTROLS_SHA256', pin)
+    main([*args, '--all'])
+    actual = json.loads(capsys.readouterr().out)
+    assert actual['methods'] == {'a/test': 'migration'}
+    capture = calibration.Capture.model_validate(json.loads((tmp_path / 'proof.json').read_bytes()))
+    row = capture.controls[0]
+    for update in ({'locations': ['/other']}, {'evidence': {'invented': True}}, {'gaps': [1]}):
+        mutant = row.model_copy(deep=True)
+        mutant.changed = mutant.changed.model_copy(update=update)
+        with pytest.raises(ValueError):
+            calibration._contrast(mutant, {}, challenge)
+
+
+def test_reissuing_manifest_cannot_rebind_old_results_to_a_different_graph(tmp_path, monkeypatch):
+    args = setup_study(tmp_path, monkeypatch)
+    pin = os.environ['MAKE_MAGIC_CONTROLS_SHA256']
+    manifest = json.loads((tmp_path / 'controls' / f'{pin}.json').read_bytes())
+    monkeypatch.setattr(calibration, 'production_digest', lambda: '3' * 64)
+    manifest['production'] = calibration.production_digest()
+    raw = json.dumps(manifest).encode()
+    digest = sha256(raw).hexdigest()
+    (tmp_path / 'controls' / f'{digest}.json').write_bytes(raw)
+    monkeypatch.setenv('MAKE_MAGIC_CONTROLS_SHA256', digest)
+    with pytest.raises(ValueError, match='captured'):
         main([*args, '--all'])

@@ -72,9 +72,19 @@ def require_search(ability: Ability, exile: ev.ObjectResult) -> ev.ObjectResult:
 
 def _offer_citation(rule: terms.CastRule, binding: terms.ExiledCard, quote: str) -> bool:
     """A repeated condition must belong to the grant and have its own executable proof."""
-    if quote == 'If this spell was bargained':
-        return binding.payment == 'bargain' and rule.clause.startswith(quote + ', ')
-    if not rule.eligibility or not quote.startswith('if ') or not rule.clause.removesuffix('.').endswith(' ' + quote):
+    payment = 'If this spell was bargained'
+    bargained = binding.payment == 'bargain' and rule.clause.startswith(payment + ', ')
+    if quote == payment:
+        return bargained
+    # A citation can include the command of the already bound grant. Apply
+    # exactly the same operand checks as for its trailing condition alone.
+    clause = rule.clause.removesuffix('.')
+    if CANONICAL and bargained and quote == clause.removeprefix(payment + ', '):
+        _, boundary, restriction = quote.partition(' if ')
+        if not boundary:
+            return False
+        quote = 'if ' + restriction
+    if not rule.eligibility or not quote.startswith('if ') or not clause.endswith(' ' + quote):
         return False
     # This receipt can cite the offered spell, never another controller's
     # permanent or an independent conjunct. Confirm the operand is actually
@@ -88,15 +98,30 @@ def _offer_citation(rule: terms.CastRule, binding: terms.ExiledCard, quote: str)
     )
 
 
+def _hand_condition(quote: str) -> str:
+    """A validated return instruction and its trailing condition cite one dependency."""
+    command, boundary, condition = quote.removesuffix('.').rpartition(' if ')
+    return 'if ' + condition if boundary and '.' not in command else quote.removesuffix('.')
+
+
 def _cited(effect: ev.Effect, binding: terms.ExiledCard, source: str, citation: str, seen: set[str]) -> bool:
     """Require complete, unique spans on this operation. Preserve the submitted citations."""
     quote = citation_body(citation, source)
-    if citation not in source or not quote or quote in seen or source.count(quote) != 1:
+    if citation not in source or not quote or source.count(quote) != 1:
         return False
-    seen.add(quote)
     before, _, after = source.partition(quote)
     if (before and not before.endswith(' ')) or (after and after[0] not in ',.'):
         return False
+    if CANONICAL and isinstance(effect, ev.ObjectResult) and effect.event == 'card-moved-from-exile':
+        condition = _hand_condition(quote)
+        if condition != quote:
+            if (before and not before.endswith('. ')) or source.count(condition) != 1:
+                return False
+            before += quote.removesuffix(condition)
+            quote = condition
+    if quote in seen:
+        return False
+    seen.add(quote)
     if isinstance(effect, ev.RuleResult) and isinstance(effect.rule, terms.CastRule):
         return _offer_citation(effect.rule, binding, quote)
     if isinstance(effect, ev.ObjectResult) and effect.event == 'card-exiled':
@@ -109,17 +134,25 @@ def _cited(effect: ev.Effect, binding: terms.ExiledCard, source: str, citation: 
     return False
 
 
-def project_movement(result: ev.Effect) -> ev.Effect:
+def _hand_guard(guard: p.Guard) -> Guard:
+    """The destination comes from the movement. No fragment reads a card snapshot."""
+    return Guard.equals('destination', 'hand', snapshot=guard.snapshot if CANONICAL else 'objects')
+
+
+def project_movement(result: ev.Effect, evidence: dict) -> tuple[ev.Effect, dict]:
     """Project only a bound fallback's exact destination onto its hand endpoint.
 
     The declaration retains every guard. The scoped movement receipt also
     requires destination, so a missing fact stays unknown in bound_move.
     """
-    if isinstance(result, ev.ObjectResult) and result.event == 'card-moved-from-exile' and result.guards:
-        hand = Guard.equals('destination', 'hand')
-        if all(g.as_guard().same_constraints(hand) for g in result.guards):
-            return result.model_copy(update={'guards': []})
-    return result
+    if isinstance(result, ev.ObjectResult) and result.event == 'card-moved-from-exile':
+        # Only this verified movement contributes the normalized condition.
+        # Preserve the full submitted span on the original declaration.
+        if CANONICAL and result.conditions:
+            evidence = dict(evidence, conditions=[_hand_condition(c) for c in result.conditions])
+        if result.guards and all(g.as_guard().same_constraints(_hand_guard(g)) for g in result.guards):
+            result = result.model_copy(update={'guards': []})
+    return result, evidence
 
 
 _OFFER = 'Offer the earlier exile of the found card on this spell'
@@ -226,8 +259,8 @@ def _search_failures(search: ev.SearchResult) -> Iterator[RuleViolation]:
 def _guard_failures(effect: ev.Effect) -> Iterator[RuleViolation]:
     """Compare scope and CEL separately so one mismatch cannot conceal another."""
     fallback = isinstance(effect, ev.ObjectResult) and effect.event == 'card-moved-from-exile'
-    required = Guard.equals('destination', 'hand') if fallback else Guard()
     for i, guard in enumerate(effect.guards):
+        required = _hand_guard(guard) if fallback else Guard()
         fields = [key for key in ('slot', 'snapshot', 'fragment') if getattr(guard, key) != getattr(required, key)]
         if not required.model_copy(update={'condition': guard.condition}).same_constraints(required):
             fields.append('condition')

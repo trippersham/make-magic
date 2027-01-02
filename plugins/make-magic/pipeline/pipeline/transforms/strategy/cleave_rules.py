@@ -186,8 +186,12 @@ def bind_success(edge: Ability, abilities: Sequence[Ability]) -> list[Ability]:
         if e is search and not any(g.same_constraints(owner) for g in search.output.guards):
             port = search.output.model_copy(update={'guards': [*search.output.guards, owner]})
             e = replace(e, output=port)
-        elif (e is reveal or e is move) and not e.after:
-            e = replace(e, after=(search.branch,))
+        elif e is reveal or e is move:
+            if e is reveal and e.output and e.output.actor == 'either':
+                # Use the resolving searcher on the public port as in Cleave._operations.
+                e = replace(e, output=e.output.model_copy(update={'actor': search.output.actor}))
+            if not e.after:
+                e = replace(e, after=(search.branch,))
         bound.append(e)
     return bound
 

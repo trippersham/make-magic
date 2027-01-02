@@ -1,5 +1,7 @@
 """Read independent reference decisions without grading the original cohort or running a graph."""
 
+from __future__ import annotations
+
 import json
 from hashlib import sha256
 from pathlib import Path
@@ -77,13 +79,21 @@ def references(root: Path, panel: Panel, index: dict, pin: dict[str, str]) -> di
     return report
 
 
-def promoted_documents(root: Path, panel: Panel, pin: dict[str, str]) -> dict[str, dict[str, Any]]:
-    """Use the exact reviewed payloads, never the original incomplete drafts."""
+def replay_documents(
+    root: Path, panel: Panel, pin: dict[str, str], originals: dict[str, dict], linked: dict
+) -> tuple[dict[str, dict], bool, set[str]]:
+    """Return exact documents, whether to migrate historical wire and the IDs still held."""
     report, ledger = _review(root, panel, pin, None)
-    return {key: ledger.documents[key] for key in report['promoted']}
+    if isinstance(ledger, _Release):
+        if linked != ledger.linked.document:
+            raise ValueError('changed linked definition')
+        _authenticated(linked, ledger.linked.sha256)
+        return ledger.documents, False, set(report['held'])
+    promoted = {key: ledger.documents[key] for key in report['promoted']}
+    return {**originals, **promoted}, True, set(report['held'])
 
 
-def _review(root: Path, panel: Panel, pin: dict[str, str], index: dict | None) -> tuple[dict, _Ledger]:
+def _review(root: Path, panel: Panel, pin: dict[str, str], index: dict | None) -> tuple[dict, _Ledger | _Release]:
     campaign = study_object((root / 'campaign.json').read_bytes())
     if (
         campaign.get('version') != 'campaign-v1'
@@ -96,9 +106,16 @@ def _review(root: Path, panel: Panel, pin: dict[str, str], index: dict | None) -
     if index is not None and frozen != index:
         raise ValueError('reference questions changed')
 
-    ledger = _Ledger.model_validate(sealed(root, pin))
+    versioned = sealed(root, pin)
+    ledger = (
+        _Release.model_validate(versioned)
+        if versioned.get('format') == 'reviewed-references-v2'
+        else _Ledger.model_validate(versioned)
+    )
     if ledger.inventory != panel.digest or ledger.questions != questions['sha256']:
         raise ValueError('review belongs to a different inventory or question set')
+    if isinstance(ledger, _Release):
+        return _assess(root, panel, pin, frozen, ledger), ledger
     expected: dict[str, set[str]] = {key: set() for key in panel.held}
     if ledger.documents.keys() != expected.keys() or ledger.reviews.keys() != expected.keys():
         raise ValueError('documents and reviews must cover exactly the held subjects')
@@ -114,9 +131,7 @@ def _review(root: Path, panel: Panel, pin: dict[str, str], index: dict | None) -
         if not ids or review.decisions.keys() != ids:
             raise ValueError(f'{key} missing, extra or crossed decisions')
         document = ledger.documents[key]
-        raw = json.dumps(document, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
-        if sha256(raw).hexdigest() != review.sha256:
-            raise ValueError(f'{key} reviewed document digest mismatch')
+        raw = _authenticated(document, review.sha256)
         for uid, decision in review.decisions.items():
             if any(not _resolves(document, path) for path in decision.paths):
                 raise ValueError(f'{key} {uid} cites a missing field')
@@ -151,3 +166,116 @@ def _review(root: Path, panel: Panel, pin: dict[str, str], index: dict | None) -
             'held': len(held),
         },
     }, ledger
+
+
+class _Finding(_Record):
+    status: Literal['supported', 'gap', 'disputed', 'context']
+    evidence: Label
+    reason: Label
+
+
+class _ReviewedCard(_Record):
+    source_reviewer: Label
+    reviewer: Label
+    oracle_id: Label
+    sha256: Label
+    decisions: dict[Label, _Finding]
+    extras: list[Label]
+
+
+class _Linked(_Record):
+    oracle_id: Label
+    sha256: Label
+    document: dict[str, Any]
+    reviewer: Label
+    evidence: Label
+
+
+class _Release(_Record):
+    """Every subject is rechecked. A linked face never becomes a deck position."""
+
+    format: Literal['reviewed-references-v2']
+    inventory: Label
+    questions: Label
+    scope: dict[str, str]
+    documents: dict[str, dict[str, Any]]
+    reviews: dict[str, _ReviewedCard]
+    linked: _Linked
+
+
+class _Scope(_Record):
+    audit: list[Label]
+    context: list[Label]
+
+
+def _assess(root: Path, panel: Panel, pin: dict[str, str], index: dict, release: _Release) -> dict:
+    """A valid document may still omit facts, make an extra claim or have unresolved evidence."""
+    scope = _Scope.model_validate(sealed(root, release.scope))
+    if len(scope.audit) + len(scope.context) != len(index) or set(scope.audit + scope.context) != index.keys():
+        raise ValueError('missing, repeated or unregistered question in scope')
+    context = set(scope.context)
+    expected: dict[str, set[str]] = {key: set() for key in panel.inputs}
+    for uid, q in index.items():
+        expected[q['key']].add(uid)
+    if release.documents.keys() != expected.keys() or release.reviews.keys() != expected.keys():
+        raise ValueError('requires independent review of every subject')
+
+    schema = Extraction.model_json_schema()
+    linked = release.linked
+    if linked.oracle_id != panel.linked or _wire(_authenticated(linked.document, linked.sha256), schema) != 'valid':
+        raise ValueError('linked definition changed or invalid')
+    reviews = {}
+    certified, held = [], []
+    for key, ids in expected.items():
+        review = release.reviews[key]
+        if (
+            not ids
+            or ids != review.decisions.keys()
+            or review.oracle_id != panel.inputs[key]['oracle_id']
+            or review.source_reviewer == review.reviewer
+        ):
+            raise ValueError(f'{key} missing or crossed independent review')
+        decisions = {uid: fact.status for uid, fact in review.decisions.items()}
+        if any((status == 'context') != (uid in context) for uid, status in decisions.items()):
+            raise ValueError(f'{key} cannot reclassify an obligation during review')
+        wire = _wire(_authenticated(release.documents[key], review.sha256), schema)
+        reviews[key] = {
+            'reviewer': review.reviewer,
+            'sha256': review.sha256,
+            'decisions': decisions,
+            'wire': wire,
+            'extras': review.extras,
+        }
+        complete = (
+            wire == 'valid'
+            and not review.extras
+            and bool(ids - context)
+            and all(decisions[uid] == 'supported' for uid in ids - context)
+        )
+        (certified if complete else held).append(key)
+    return {
+        'format': release.format,
+        'inventory': panel.digest,
+        'questions': release.questions,
+        'review': pin['sha256'],
+        'scope': release.scope['sha256'],
+        'linked': linked.sha256,
+        'oracle_ids': {key: card['oracle_id'] for key, card in panel.inputs.items()},
+        'certified': certified,
+        'held': held,
+        'reviews': reviews,
+        'counts': {
+            'subjects': len(expected),
+            'certified': len(certified),
+            'held': len(held),
+            'audit': len(scope.audit),
+            'context': len(context),
+        },
+    }
+
+
+def _authenticated(document: dict, expected: str) -> bytes:
+    raw = json.dumps(document, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+    if sha256(raw).hexdigest() != expected:
+        raise ValueError('reviewed document digest mismatch')
+    return raw

@@ -217,6 +217,32 @@ def test_prior_export_and_creator_never_supply_local_success(subject: str | None
         assert graph.dependency_roles(counter) == {'trigger': (exile,), 'subject': (target,)}
         assert not graph.requires(counter)
         assert any(p.source == exile and p.target == counter and p.position == 1 for p in graph.traverse().paths)
+        facts = {
+            'object': 'a',
+            'source': '0',
+            'origin': 'graveyard',
+            'destination': 'exile',
+            'actor': 'you',
+            'token': False,
+        }
+        objects = {'a': graph.cards[1]}
+        assert exile.output
+        # None is a selector wildcard. A proposed occurrence needs a concrete Event.
+        for invalid in (None, 'card-revealed'):
+            malformed: Row = {'event': invalid}
+            proposed = Observation(facts=facts, objects=objects, resolution=objects, **malformed)
+            rejected = graph.replace_pending(exile, proposed, ())
+            assert rejected.permitted is False
+            assert graph.matches_outcome(counter, rejected) is False
+        for event in (exile.output.event, 'card-exiled'):
+            move_event = Observation(event, facts, objects, resolution=objects)
+            completed = graph.replace_pending(exile, move_event, ())
+            assert completed.observed and completed.observed.completed
+            assert graph.matches_outcome(counter, completed) is True
+            wrong = replace(move_event, facts=facts | {'origin': 'hand'})
+            assert graph.replace_pending(exile, wrong, ()).permitted is False
+            other = replace(completed.observed, producer_key=counter.key)
+            assert graph.matches_outcome(counter, replace(completed, observed=other)) is False
 
 
 @pytest.mark.parametrize('role', [None, 'action'])

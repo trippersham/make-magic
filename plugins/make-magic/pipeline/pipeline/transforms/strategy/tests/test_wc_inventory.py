@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.whole_card_inventory import inventory, require_storage
+from tools.whole_card_inventory import RESERVE, inventory, require_storage
 
 
 def card(identity):
@@ -81,7 +81,7 @@ def test_one_stale_byte_invalidates_even_if_same_data(tmp_path):
 def test_reserve_is_after_outstanding_writes(tmp_path: Path, monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.setattr('shutil.disk_usage', lambda _: SimpleNamespace(free=2600 * 1024**2 + 4096))
+    monkeypatch.setattr('shutil.disk_usage', lambda _: SimpleNamespace(free=RESERVE + 4096))
     require_storage(tmp_path, 4096)
     with pytest.raises(ValueError, match='space'):
         require_storage(tmp_path, 4097)

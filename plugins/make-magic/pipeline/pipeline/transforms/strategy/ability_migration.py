@@ -315,7 +315,7 @@ def migrate_values(payload: dict) -> dict:
 
 
 def migrate_requirements(payload: dict) -> dict:
-    """Move decoded v34 action and result evidence into v35 for offline replay.
+    """Move decoded v34 action and result evidence into the canonical contract for offline replay.
 
     First authenticate the source and validate the complete archived response
     under its own contract. Never change the author profile to accept old replies.
@@ -464,6 +464,7 @@ def _entry_terms(action: dict, path: str) -> None:
     """Move a proved qualifier to the exact entry it changes. A different selector requires review."""
     from pipeline.transforms.strategy import ability_events as ev
 
+    missing_selector = 'modifies' in action and action['modifies'] is None
     incoming = action.pop('modifies', None)
     for effect in action.get('effects', []):
         rule = effect.get('provision', {})
@@ -488,16 +489,40 @@ def _entry_terms(action: dict, path: str) -> None:
                     raise ValueError(f'Unbound copy at {path}/modifies')
                 effect['replace'] = effect.pop('provision') | {'match': incoming['match']}
                 incoming = None
-    if incoming is not None:
-        if len(action['effects']) == 1:
-            result = action['effects'][0]
-            if (
-                result.get('tapped') is True
-                and incoming == ev.entry_supplier(result['event'])
-                and ev.own_tapped_entry(ev.EntryResult.model_validate(result))
-            ):
-                return
-        raise ValueError(f'Unresolved incoming selector at {path}/modifies')
+    results = action['effects']
+    # Do not reconstruct a missing historical selector from a sibling's tapped state.
+    # Canonical documents omit the key altogether and need no migration.
+    if (
+        missing_selector
+        and action.get('kind') == 'static'
+        and any(e.get('event') == 'counter-placed' for e in results)
+        and any(e.get('tapped') is True and ev.own_tapped_entry(ev.EntryResult.model_validate(e)) for e in results)
+    ):
+        raise ValueError(f'Missing incoming selector at {path}/modifies')
+    if incoming is None:
+        return
+    for result in results:
+        if (
+            result.get('tapped') is True
+            and incoming == ev.entry_supplier(result['event'])
+            and ev.own_tapped_entry(ev.EntryResult.model_validate(result))
+        ):
+            return
+    if (
+        len(results) == 1
+        and 'replace' not in results[0]
+        and incoming['same_as'] is None
+        and incoming['role'] in (None, 'subject')
+    ):
+        result = results[0]
+        shape = ev.EntryCounters if result.get('event') == 'counter-placed' else ev.EntryState
+        try:
+            shape.model_validate({**result, 'replace': {'match': incoming['match']}})
+        except ValueError as exc:
+            raise ValueError(f'Unresolved incoming selector at {path}/modifies') from exc
+        result['replace'] = {'match': incoming['match']}
+        return
+    raise ValueError(f'Unresolved incoming selector at {path}/modifies')
 
 
 def _action_values(action: dict, path: str) -> None:
@@ -824,7 +849,11 @@ def _land_result(action: dict, effect: dict, lines: list[str]) -> None:
     clause = action['source_clause'] or _printed(lines[line - 1])
     if not clause or clause not in lines[line - 1]:
         raise ValueError('Unverified permission citation')
-    obj = Object.model_validate(effect['subject'])
+    subject = effect['subject']
+    if isinstance(subject, dict) and 'from' in subject:
+        term = 'land grant' if play else 'continuous display'
+        raise ValueError(f'A reference cannot establish a {term}')
+    obj = Object.model_validate(subject)
     if obj.destination or obj.snapshot != 'objects' or obj.token is True:
         raise ValueError('Unverified land or library selection')
     if not play:

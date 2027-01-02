@@ -7,7 +7,8 @@ from hashlib import sha256
 import pytest
 
 from pipeline.transforms.strategy.tests.test_wc_grading import bench, trial
-from pipeline.transforms.strategy.tests.test_wc_references import REPLY, digest, store
+from pipeline.transforms.strategy.tests.test_wc_references import digest, store
+from pipeline.transforms.strategy.tests.test_wc_release import REPLY
 from tools.whole_card_grading import grade
 from tools.whole_card_judgment import scorer_digest
 

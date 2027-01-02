@@ -14,7 +14,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import Scope, Supply
 from pipeline.transforms.strategy.attachment_roles import attached_role
-from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.card_rules import Endpoint, graveyard_exile
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.source_citations import citation_body, cites_only
@@ -120,7 +120,9 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
         if result.optional is not True:
             raise _upkeep_error('effects/0/optional', f'Use true for {command!r}.', result.optional)
         # The offer may retain the exact timing already verified on the action.
-        if result.conditions not in ([command], [command + suffix]):
+        if result.conditions not in ([command], [command + suffix]) and not (
+            CANONICAL and result.conditions == [clause]
+        ):
             raise _upkeep_error(
                 'effects/0/conditions', f'Cite {command!r} with or without the schedule.', result.conditions
             )
@@ -371,11 +373,16 @@ def resolve_trigger(
         for result in scope.resolve(ref.model_copy(update={'origin': name}), {'object'}):
             key = result.receipt
             receipt = evidence.get(key) if key else None
+            events = {result.event}
+            if CANONICAL and graveyard_exile(
+                result.event, result.fields.get('origin'), result.fields.get('destination')
+            ):
+                events.add('card-exiled')
             if (
                 not key
                 or result.selection
                 or result.role != role
-                or result.event != entry.match.event
+                or entry.match.event not in events
                 or not receipt
                 or receipt.slot is not None
                 or receipt.effect is None
@@ -406,7 +413,7 @@ def resolve_trigger(
             # Their provenance cannot witness a physical object.
             if isinstance(effect, (ev.SpellResult, ev.ActivationResult, ev.CounterResult)):
                 raise ValueError(f'Trigger needs an object result for {name}')
-            if effect.result_id != name or getattr(effect, 'event', None) != result.event:
+            if effect.result_id != name or getattr(effect, 'event', None) not in events:
                 raise ValueError(f'Trigger receipt does not identify {name}')
             if creator and (owner.id != creator.origin or (effect.line or owner.line) != action.line):
                 raise RuleViolation(
@@ -431,13 +438,13 @@ def result_key(source: Ability, branch: str) -> ResultKey:
 
 
 def matches_trigger(source: Ability, target: Ability, producer: Endpoint, branches: tuple[str, ...]) -> bool:
-    """Only the original output can witness the link. The graph still checks both ports."""
+    """Only a port on the exact creating result can witness the link."""
     if target.trigger and not target.trigger.accepts_grant(producer):
         return False
     if not branches:
         return True
     return (
-        producer is source.output
+        producer is source.result_port(producer.event)
         and target.trigger is not None
         and producer.event == target.trigger.event
         and any(result_key(source, source.branch) == result_key(target, branch) for branch in branches)

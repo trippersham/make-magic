@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -54,6 +54,58 @@ class Bundle(BaseModel):
                 raise ValueError(f'{key} changed prompt')
             if not prompt.endswith('\nCard data:\n' + json.dumps(cards[key], ensure_ascii=False)):
                 raise ValueError(f'{key} source does not match prompt')
+
+
+class Author(BaseModel):
+    """The complete schema plus both versions identify the declared author."""
+
+    model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
+    contract: str = Field(pattern='^[0-9a-f]{64}$')
+    extraction: int = Field(gt=0)
+    derivation: int = Field(gt=0)
+
+    def check(self, bundle: Bundle, title: str) -> None:
+        if (bundle.contract, bundle.extraction, bundle.derivation) != (self.contract, self.extraction, self.derivation):
+            raise ValueError(f'Changed {title} author')
+
+
+class Cohorts(BaseModel):
+    """One sealed schedule. Its pressure subset uses the same first delivery as the full panel."""
+
+    model_config = ConfigDict(extra='forbid', strict=True)
+    version: Literal['paired-v2']
+    baseline: Author
+    candidate: Author
+    pressure: list[str] = Field(min_length=1)
+    gold: list[str] = Field(min_length=1)
+    held: dict[str, Annotated[list[str], Field(min_length=1)]]
+
+    def check(self, cards: Sources) -> None:
+        if list(cards) != self.gold or not self.held.keys() <= cards.keys():
+            raise ValueError('Changed cohort membership or order')
+        if len(set(self.pressure)) != len(self.pressure) or not set(self.pressure) <= cards.keys():
+            raise ValueError('Missing, repeated or unknown pressure cohort member')
+        if any(not cards[key]['lines'] for key in self.pressure):
+            raise ValueError('Only authored cards may enter the pressure cohort')
+
+    def check_reviews(self, report: dict) -> None:
+        # Block dispatch on surprise holds. Never discard a challenge or silently
+        # certify it because the independent reviewer accepted the remainder.
+        if set(report['held']) != self.held.keys():
+            raise ValueError('Reference holds changed after registration')
+        for key, expected in self.held.items():
+            review = report['reviews'][key]
+            blocked = [k for k, status in review['decisions'].items() if status in ('disputed', 'gap')]
+            if review['wire'] != 'valid' or not blocked or sorted(expected) != sorted(blocked):
+                raise ValueError('Review does not match the registered held questions')
+
+
+def cohorts(root: Path, pair: dict, cards: Sources) -> Cohorts | None:
+    if 'cohorts' not in pair:
+        return None
+    plan = Cohorts.model_validate(sealed(root, pair['cohorts']))
+    plan.check(cards)
+    return plan
 
 
 def _sources(cards: Sources) -> dict[str, str]:
@@ -162,7 +214,7 @@ def approved_pair(root: Path, work: Path) -> dict:
     pair = study_object(raw)
     if not {'study', 'delivery', 'control'} <= pair.keys():
         raise ValueError('Missing approved delivery and control pins')
-    for entry in ('study', 'delivery', 'control'):
+    for entry in ('study', 'delivery', 'control', *({'cohorts'} & pair.keys())):
         if (root / pair[entry]['path']).resolve().is_relative_to(work.resolve()):
             raise ValueError('Campaign evidence must be outside the workspace')
     return pair
@@ -177,9 +229,15 @@ def approved_author(root: Path, pair: dict, cards: Sources) -> tuple[Bundle, Pro
     anchor = delivery['baseline']
     baseline = load_bundle(root / anchor['path'], anchor['sha256'])
     verify_control(baseline, cards, pins)
-    if (baseline.extraction, baseline.derivation) != (29, 46):
-        raise ValueError('Expected the v29/d46 control')
-    return baseline, Protocol.model_validate(delivery['protocol']), sealed(root, delivery['probe'])
+    config = Protocol.model_validate(delivery['protocol'])
+    plan = cohorts(root, pair, cards)
+    if plan is not None:
+        plan.baseline.check(baseline, 'control')
+        if config.repeats != 2:
+            raise ValueError('The paired campaign requires two repeats per arm')
+    elif (baseline.extraction, baseline.derivation) != (29, 46):
+        raise ValueError('Expected the v29/d46 control for the historical study')
+    return baseline, config, sealed(root, delivery['probe'])
 
 
 def check_candidate(base: Bundle, candidate: Bundle) -> None:

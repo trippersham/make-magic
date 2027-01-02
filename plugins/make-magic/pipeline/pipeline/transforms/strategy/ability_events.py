@@ -351,7 +351,7 @@ class DamageMatch(_FlexibleMatch, _Event[Literal['damage-dealt', 'damage-prevent
 
 
 if TYPE_CHECKING or CANONICAL:
-    from pipeline.transforms.strategy.keyword_names import NumberedName, PlainGrantName
+    from pipeline.transforms.strategy.keyword_names import NumberedGrantName, PlainGrantName
 
     class KeywordGrant(Closed):
         """Keep the exact slug even when the shared rules cannot expand the keyword."""
@@ -361,7 +361,7 @@ if TYPE_CHECKING or CANONICAL:
     class NumberedGrant(Closed):
         """Supply the printed number, including a generic mana cost for ward."""
 
-        keyword: Literal[NumberedName, 'ward']
+        keyword: Literal[NumberedGrantName, 'ward']
         amount: PositiveInt
 
 
@@ -806,8 +806,9 @@ class EntryResult(Outcome, _Event[Entry]):
 
     if CANONICAL:
         __doc__ = """Declare an entry, including the tapped state on that entry.
-        For a static enters-tapped clause on this permanent use self, tapped true, optional false.
+        For this permanent entering tapped use self and tapped true. Preserve any printed election.
         This changes its pending entry. Do not produce a tap or a second entry.
+        A sibling placement must affect this entrant or require success of this named entry.
         """
 
     subject: Object | ObjectRef = Field(description='Object entering the battlefield.')
@@ -815,15 +816,16 @@ class EntryResult(Outcome, _Event[Entry]):
 
 
 def own_tapped_entry(result: EntryResult) -> bool:
-    """Only an intrinsic change to this permanent describes its own pending entry."""
-    ref = result.subject
-    return (
-        isinstance(ref, Ref)
-        and ref.origin == 'self'
-        and ref.role in (None, 'subject')
-        and ref.via is None
-        and result.tapped is True
-        and result.optional is False
+    """An unknown election still identifies the entrant. The result retains its own optionality."""
+    return entrant_reference(result.subject, 'self') and result.tapped is True
+
+
+def accompanies_entry(result: object, entry: EntryResult) -> bool:
+    """Keep the same entrant, or require success of the exact elected entry."""
+    if not isinstance(result, PlacementResult) or result.event != 'counter-placed':
+        return False
+    return entrant_reference(result.subject, 'self') or (
+        entry.result_id is not None and any(a.origin == entry.result_id for a in result.after)
     )
 
 
@@ -1008,6 +1010,59 @@ class PlacementResult(Outcome, _Event[Placement]):
     counter_kind: Text | None = Field(description='Printed kind of counter.')
     quantity: Line | Incoming | None = Field(description='Number of counters or the supplying trigger amount.')
     placer: Player | PlayerRef | None = Field(description='Player placing counters, or null for the default actor.')
+
+
+class IncomingEntry(Closed):
+    """Select the pending entry once. A later placement is a separate operation."""
+
+    match: EventMatch[Entry] = Field(description='Filter the entering permanent and its controller here.')
+
+
+class EntryState(EntryResult):
+    """Change which permanents enter tapped or untapped. Use trigger for the matched entrant.
+
+    For this permanent entering tapped, use the ordinary self entry instead.
+    """
+
+    subject: DirectRef = Field(description='Reference the matched entrant.')  # pyright: ignore[reportIncompatibleVariableOverride]
+    tapped: bool = Field(description='True for tapped, false for untapped.')  # pyright: ignore[reportIncompatibleVariableOverride]
+    replace: IncomingEntry
+
+    @model_validator(mode='after')
+    def same_entry(self) -> Self:
+        if (
+            self.event != self.replace.match.event
+            or self.replace.match.subject == 'self'
+            or not entrant_reference(self.subject, 'trigger')
+        ):
+            raise ValueError('Change the tapped state of the same matched entrant')
+        return self
+
+
+def entrant_reference(subject: object, supplier: str) -> bool:
+    return (
+        isinstance(subject, Ref)
+        and subject.origin == supplier
+        and subject.via is None
+        and subject.role in (None, 'subject')
+    )
+
+
+class EntryCounters(PlacementResult):
+    """Place counters as part of a static entry. Name the entering holder with self,
+    or the matching entrant with trigger. An ordinary placement after entry has no replace.
+    """
+
+    event: Literal['counter-placed']  # pyright: ignore[reportIncompatibleVariableOverride]
+    subject: DirectRef = Field(description='Reference the matched entrant.')  # pyright: ignore[reportIncompatibleVariableOverride]
+    replace: IncomingEntry
+
+    @model_validator(mode='after')
+    def same_entry(self) -> Self:
+        supplier = 'self' if self.replace.match.subject == 'self' else 'trigger'
+        if not entrant_reference(self.subject, supplier):
+            raise ValueError('Place counters on the same matched entrant')
+        return self
 
 
 class AttachmentResult(Outcome, _Event[Literal['permanent-attached']]):
@@ -1545,10 +1600,10 @@ class RuleResult(_NonEvent):
         raise NotImplementedError
 
 
-class RegulateResult(RuleResult):
+class RegulateResult[Terms: provision_schema.Regulation](RuleResult):
     """Specify the terms of a proposed action, independently of taking that action."""
 
-    regulate: provision_schema.Regulation = Field(
+    regulate: Terms = Field(
         description='Select one operation and disposition. Bind the grant to its own printed clause.'
     )
 
@@ -1784,13 +1839,13 @@ class ProvisionResult(RuleResult):
 
 
 if TYPE_CHECKING or CANONICAL:
-    type Effect = (
+    type EffectOf[Terms: provision_schema.Regulation] = (
         EventResult
         | ResponseOnly
         | KeywordEffect
         | MissingResult
         | ReplacementResult
-        | RegulateResult
+        | RegulateResult[Terms]
         | DisplayResult
         | ParticipantChangeResult
         | OperationResult
@@ -1809,6 +1864,7 @@ if TYPE_CHECKING or CANONICAL:
         | EntryQualification
         | PaymentReplacementResult
     )
+    type Effect = EffectOf[provision_schema.Regulation]
 else:
     type Effect = (
         EventResult

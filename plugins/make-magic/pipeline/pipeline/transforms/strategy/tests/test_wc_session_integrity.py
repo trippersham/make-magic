@@ -3,6 +3,7 @@
 import pytest
 
 from pipeline.transforms.strategy import direct_graph
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.structured_author import CodexAuthor, Delivery
 from pipeline.transforms.strategy.tests.test_extraction_repair import CLEAN, DATA, FAILED
 from pipeline.transforms.strategy.tests.test_wc_capture import HEADER, log
@@ -10,6 +11,17 @@ from tools import whole_card_dispatch as dispatch
 from tools.mechanical_capture import Capture, CaptureError
 from tools.whole_card_repair import propose
 from tools.whole_card_requests import Protocol, freeze, prepare
+
+if CANONICAL:
+    from pipeline.transforms.strategy.tests.test_ability_author import EFFECT
+    from pipeline.transforms.strategy.tests.test_extraction_repair import wire
+    from pipeline.transforms.strategy.tests.test_wc_participant_contract import effect, spell
+
+    def draw(line, name=None):
+        return dict(spell([], effect(EFFECT, line=line, result_id=name)), line=line)
+
+    FAILED = wire(draw(1, 'seen'), draw(2, 'seen'), draw(3))
+    CLEAN = wire(draw(1), draw(2), draw(3))
 
 CARDS = {'a': DATA}
 CONFIG = Protocol(model='fixture', effort='high', timeout=90, repeats=2)

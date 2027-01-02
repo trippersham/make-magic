@@ -9,17 +9,17 @@ import pytest
 from pipeline.transforms.strategy import direct_graph
 from pipeline.transforms.strategy.structured_author import CodexAuthor, Delivery
 from pipeline.transforms.strategy.tests.test_extraction_repair import draw, wire
-from pipeline.transforms.strategy.tests.test_wc_admission import OK
 from pipeline.transforms.strategy.tests.test_wc_capture import log
 from pipeline.transforms.strategy.tests.test_wc_cli import study_args
 from pipeline.transforms.strategy.tests.test_wc_judgment import register_study
+from pipeline.transforms.strategy.tests.test_wc_release import REPLY
 from tools import codex_receipt, whole_card_contract, whole_card_dispatch
 from tools.mechanical_capture import CaptureError
 from tools.whole_card import main
 from tools.whole_card_requests import freeze
 
 DRY = ['prepare', '--dry-run']
-LIVE = ['capture', '--cohort', 'development', '--live']
+LIVE = ['capture', '--cohort', 'development', '--live', '--limit', '4']
 TRIAL = ['contract', '--provider', '--live']
 
 
@@ -55,7 +55,7 @@ def test_losing_probe_evidence_cannot_release_a_colliding_session(monkeypatch, c
         pin = {'executable': 'offline', 'version': 'fixture'}
         for module in (codex_receipt, whole_card_dispatch):
             monkeypatch.setattr(module, 'identify_cli', lambda: pin)
-        replies = [(10, OK.raw), (1, OK.raw), (10, wire(draw(1), draw(2)))]
+        replies = [(10, json.dumps(REPLY).encode()), (1, json.dumps(REPLY).encode()), (10, wire(draw(1), draw(2)))]
 
         def request(self, prompt, *, schema):
             assert replies, 'unexpected dispatch'
@@ -121,7 +121,7 @@ def test_judgment_binds_both_repeats_per_arm_and_refuses_reused_evidence(tmp_pat
     sessions = count(1)
 
     def request(self, prompt, *, schema):
-        raw = OK.raw
+        raw = json.dumps(REPLY).encode()
         session = next(sessions)
         return Delivery(raw, log(prompt, body=raw).replace('000000000001', f'{session:012d}', 1), 0)
 
@@ -135,7 +135,7 @@ def test_judgment_binds_both_repeats_per_arm_and_refuses_reused_evidence(tmp_pat
     pin = register_study(work, monkeypatch, invoke)
     invoke('contract', '--wheel')
     invoke(*TRIAL)
-    assert invoke(*LIVE)['delivered'] == 12
+    assert [invoke(*LIVE)['delivered'] for _ in range(3)] == [4, 8, 12]
     opts = ['--cohort', 'development']
     ledger = invoke('receipts', *opts)
     assert len({digest for group in ledger.values() for digest in group.values()}) == 12

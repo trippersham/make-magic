@@ -36,27 +36,31 @@ class Terms[Operation, Disposition](Closed):
     disposition: Disposition = Field(description='Terms for this operation only. Cite the printed clause here.')
 
 
-type CastTerms = (
+# The operation identifies the proposed action. Its supplier determines
+# which prices and linked receipts can exist on this declaration.
+type StaticPrice = (
     provision_prices.AlternativeManaPayment
     | provision_prices.GrantedKeywordPrice
     | provision_prices.GenericPriceReduction[provision_prices.CommanderPriceCount]
-    | provision_exile.ExileCast
-    | provision_foundry.LinkedPaidExileOffer
 )
-type ActivationTerms = (
-    provision_permissions.ActivationManaAnyColor
-    | provision_prices.GenericPriceReduction[provision_prices.ControlledPriceCount]
-)
-type Regulation = (
+type SharedRegulation = (
     provision_land.LandRule
     | provision_regulation.CastRule
     | provision_regulation.ActivationRule
-    | Terms[Literal['cast'], CastTerms]
-    | Terms[Literal['activate'], ActivationTerms]
+    | Terms[Literal['cast'], provision_exile.ExileCast]
+    | Terms[Literal['activate'], provision_permissions.ActivationManaAnyColor]
     | Terms[Literal['attack'], provision_permissions.AttackAlone]
     | Terms[Literal['block'], provision_permissions.BlockingProhibition]
     | Terms[Literal['assign-combat-damage'], provision_permissions.CombatAssignmentProhibition]
 )
+
+type StaticRegulation = SharedRegulation | Terms[Literal['cast'], StaticPrice]
+type ActivatedRegulation = (
+    SharedRegulation
+    | Terms[Literal['cast'], provision_foundry.LinkedPaidExileOffer]
+    | Terms[Literal['activate'], provision_prices.GenericPriceReduction[provision_prices.ControlledPriceCount]]
+)
+type Regulation = StaticRegulation | ActivatedRegulation
 
 type Operation = (
     provision_exchange.ExchangeControl | provision_exile.Emblem | provision_meld.Meld | provision_windows.NextTurnSkip

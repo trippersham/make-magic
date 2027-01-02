@@ -64,7 +64,8 @@ def bind_upkeep(edge: Ability, creator: Ability) -> Ability:
     # Keep the submitted citations on the declaration and expose the window once.
     from pipeline.transforms.strategy.trigger_links import UPKEEP_WINDOW
 
-    offer = (text.removesuffix(f' {UPKEEP_WINDOW}.') for text in draw.conditions)
+    recipient = 'Its controller ' if linked else 'You '
+    offer = (text.removeprefix(recipient).removesuffix(f' {UPKEEP_WINDOW}.') for text in draw.conditions)
     return replace(
         edge,
         next_upkeep_from=creator.branch,

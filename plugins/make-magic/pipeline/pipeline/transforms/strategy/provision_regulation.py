@@ -205,8 +205,11 @@ class AllowImmediate(Closed):
         the option. Leave optional null on the rule and cite the granting
         clause on the resolving Ability. Preserve additional costs and prohibitions.
         For exiled-card, exile the single search result with role found. Require
-        that exile to succeed for both the offer and any fallback. Put any keyword
-        price on the binding and leave the effect's payment null.
+        that exile to succeed for both the offer and any fallback. On the fallback
+        set subject.from to that same exile result. Requiring success alone leaves
+        the card unidentified. Put a keyword price for the offer in binding.payment.
+        Leave the effect's payment null. Preserve limits on the offered spell in
+        eligibility, even when its mana cost is waived.
         For linked-exile, library identifies an Ability and its exile on this holder.
         Set payment on the binding and effect to the result exiling the triggering
         spell. Omit a separate success requirement. Exclude that card from the offer.
@@ -306,6 +309,18 @@ class Rule(Closed):
 
 class CastRule(Rule):
     """Regulate a proposed cast. Test the chosen face and origin. A permission grants only its stated exception."""
+
+    if CANONICAL:
+        __doc__ = """Regulate a proposed cast. Test the chosen face and origin.
+        Choose the disposition by what supplies the spell.
+        Use allow-origin for permission to cast from a zone. Link a required
+        payment on the granting effect. Keep timing and limits on the grant.
+        Use allow-immediate when a resolving ability offers a specific cast.
+        A linked-paid-exile-offer requires an activation and a separate mana
+        ability that put paid spells into its linked exile group.
+        An alternative-mana-payment replaces this source spell's own price
+        through a static ability. A generic-price-reduction only lowers a price.
+        """
 
     model_config = ConfigDict(
         {

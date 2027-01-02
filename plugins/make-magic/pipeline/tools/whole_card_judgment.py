@@ -15,8 +15,8 @@ from tools.codex_receipt import ready
 from tools.mechanical_capture import Capture
 from tools.whole_card_dispatch import other_sessions, verified_plan
 from tools.whole_card_grading import Check, Label, Layer, Observations, Report, compare, grade
-from tools.whole_card_inventory import Panel, record, sealed
-from tools.whole_card_requests import Protocol, schedule
+from tools.whole_card_inventory import Panel, inventory, record, sealed
+from tools.whole_card_requests import Cohorts, Protocol, schedule
 
 type Digest = Annotated[str, Field(pattern='^[0-9a-f]{64}$')]
 
@@ -256,7 +256,15 @@ def _scorecard(book: Rubric, subjects: list[str], review: Review, result: Report
     }
 
 
-def score(book: Rubric, layer: Layer, subjects: list[str], receipts: dict[str, str], packet: Report) -> Report:
+def score(
+    book: Rubric,
+    layer: Layer,
+    subjects: list[str],
+    receipts: dict[str, str],
+    packet: Report,
+    *,
+    held: dict[str, list[str]] | None = None,
+) -> Report:
     """Attach the reviewed scorecard after controls, audit and extras have determined completion.
 
     Top-level ratios retain semantic-v1 definitions. The scorecard uses every frozen positive.
@@ -266,6 +274,14 @@ def score(book: Rubric, layer: Layer, subjects: list[str], receipts: dict[str, s
     actual = review.observations
     eligible = set(subjects)
     checks = {c.id: c for c in book.checks}
+    holds = {key: ids for key, ids in (held or {}).items() if key in eligible}
+    if holds:
+        # A reference dispute is neither a supported claim nor evidence against an author.
+        unresolved = {q for ids in holds.values() for q in ids}
+        if any(f.status != 'unresolved' for uid, f in review.findings.items() if uid in unresolved) or any(
+            o.status != 'unknown' and unresolved.intersection(checks[o.id].questions) for o in actual.observations
+        ):
+            raise ValueError('A held reference requires unresolved findings and unknown observations')
     roster = {c.source for c in book.checks}
     if not receipts.keys() <= roster or not eligible <= roster:
         raise ValueError('Unexpected source')
@@ -296,6 +312,9 @@ def score(book: Rubric, layer: Layer, subjects: list[str], receipts: dict[str, s
     unchecked = set(data['delivered']) - set(review.extras_checked)
     result['unchecked_extras'] = sorted(unchecked)
     result['complete'] = sorted(set(result['complete']) - unchecked - set(result['audit']['incomplete_sources']))
+    if holds:
+        result['reference_holds'] = holds
+        result['complete'] = sorted(set(result['complete']) - holds.keys())
     result['reviewer'] = review.reviewer
     result['scorecard'] = _scorecard(book, subjects, review, result)
     return result
@@ -367,6 +386,8 @@ def judge_campaign(
     *,
     registration: str,
     judgments: Report,
+    subjects: list[str] | None = None,
+    held: dict[str, list[str]] | None = None,
 ) -> Report:
     """Compare paired slots only, keeping both repeats and the original cohort visible."""
     packets = _Judgments.model_validate(judgments)
@@ -377,6 +398,15 @@ def judge_campaign(
     ):
         raise ValueError('Registration or delivery arms differ')
     cohorts = {'all': list(panel.inputs), 'original': list(panel.certified), 'promoted': list(panel.held)}
+    if subjects is not None:
+        if (
+            not subjects
+            or len(subjects) != len(set(subjects))
+            or not set(subjects) <= panel.inputs.keys()
+            or any(not set(group) <= set(subjects) for group in ledger.values())
+        ):
+            raise ValueError('Unexpected subjects in reviewed cohort')
+        cohorts = {label: [k for k in subjects if k in members] for label, members in cohorts.items()}
     comparisons = [(name.replace('candidate-', 'baseline-'), name) for name in ledger if name.startswith('candidate-')]
     for side in ['baseline', 'candidate']:
         comparisons.extend(
@@ -390,7 +420,7 @@ def judge_campaign(
             if not keys:
                 continue
             arms = {
-                name: score(rubric, layer, keys, values, getattr(packets, layer)[name].model_dump())
+                name: score(rubric, layer, keys, values, getattr(packets, layer)[name].model_dump(), held=held)
                 for name, values in ledger.items()
             }
             changes = {f'{a}/{b}': compare(arms[a], arms[b]) for a, b in comparisons}
@@ -412,3 +442,44 @@ def judge_campaign(
             checked[cohort] = {'reports': arms, 'changes': changes}
         report[layer] = checked
     return report
+
+
+def recheck_pressure(
+    work: Path, root: Path, config: Protocol, plan: Cohorts, report: Report, dispositions: Report
+) -> None:
+    """A partial review cannot certify later answers. Recompute from the current receipts."""
+    panel = inventory(root)
+    receipts = deliveries(root, work, panel, config)
+    pressure = {k: {key: r for key, r in group.items() if key in plan.pressure} for k, group in receipts.items()}
+    book = Registration.model_validate(sealed(root, {'path': 'judgment-plan.json', 'sha256': report['rubric']}))
+    verdict = sealed(work, {'path': 'judgments-pressure.json', 'sha256': report['judgments']})
+    scores = judge_campaign(
+        panel, book, pressure, registration=report['rubric'], judgments=verdict, subjects=plan.pressure, held=plan.held
+    )
+    if scores != report['scores']:
+        raise ValueError('Pressure report differs from current evidence')
+    require_dispositions(scores, dispositions)
+
+
+def require_dispositions(scores: Report, dispositions: Report) -> None:
+    """Force an independent explanation of each missing witness before broader dispatch."""
+    adverse = set()
+    for layer, cohorts in scores.items():
+        for arm, report in cohorts['all']['reports'].items():
+            if report['unchecked_extras'] or report['unjudged']:
+                raise ValueError(f'Incomplete review of extra emissions for {layer}/{arm}')
+        for pair, delta in cohorts['all']['changes'].items():
+            for kind in ('lost_witnesses', 'lost_audit'):
+                adverse.update(f'{layer}/{pair}/{kind}/{uid}' for uid in delta['scorecard'][kind])
+            for kind in ('broken_exclusions', 'new_false_positives'):
+                adverse.update(f'{layer}/{pair}/{kind}/{uid}' for uid in delta[kind])
+    if not isinstance(dispositions, dict) or adverse != dispositions.keys():
+        raise ValueError('Unreconciled pressure losses or exclusions')
+    for key, row in dispositions.items():
+        if (
+            not isinstance(row, dict)
+            or row.get('outcome') not in ('equivalent', 'corrected-error', 'no-verified-regression')
+            or not isinstance(row.get('evidence'), str)
+            or not row['evidence'].strip()
+        ):
+            raise ValueError(f'Unresolved pressure loss {key}')

@@ -145,3 +145,51 @@ def test_redirect_lightning_only_charges_the_elected_alternative():
     assert assess(graph, 'RRR', 3, choice=mana, extras=[loss]).permitted is False
     assert assess(graph, 'R', 1, choice=mana).permitted is False
     assert assess(graph, 'R', 1, extras=[replace(loss, announcement=life)]).permitted is True
+
+
+def test_paid_origin_and_price_reduction_are_distinct_proposals():
+    from pipeline.transforms.strategy.direct_graph import compile_card
+    from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ, packet
+    from pipeline.transforms.strategy.tests.test_direct_price import TEXT, TIMING
+
+    source_card = card('Exploration Broodship', 'Artifact — Spacecraft', TEXT)
+    cost = dict(
+        COST,
+        events=[
+            {
+                'event': 'permanent-sacrificed',
+                'subject': dict(OBJ, fragment='t:land', zone='battlefield', controller='you'),
+                'quantity': 1,
+            }
+        ],
+    )
+    payment = {'id': 'price', 'line': 1, 'optional': False, 'cost': cost}
+    clause = {
+        'clause': TEXT,
+        'duration': 'while-source-applies',
+        'timing': 'actor == turn_player',
+        'eligibility': 'actor == controller && actor == origin_player && permanent_spell',
+        'limit': {'scope': 'grant', 'maximum': 1, 'reset': 'turn'},
+        'disposition': {'kind': 'allow-origin', 'origin': 'graveyard'},
+    }
+    discount = {
+        'disposition': {
+            'kind': 'generic-price-reduction',
+            'clause': TEXT,
+            'per': {'kind': 'commander-casts', 'player': 'you', 'origin': 'command', 'period': 'game'},
+        }
+    }
+
+    def evaluate(terms):
+        grant = effect(payment='price', regulate=dict(operation='cast', **terms))
+        issuer = dict(STATIC, conditions=[TIMING], payments=[payment], effects=[grant])
+        return compile_card(packet(issuer), [TEXT], source_card, 0)
+
+    active = evaluate(clause)
+    assert not active.gaps and active.abilities
+    failure = evaluate(discount)
+    assert not failure.abilities
+    (diagnostic,) = failure.diagnostics
+    assert diagnostic.pointer == '/abilities/0/effects/0/regulate/disposition/kind'
+    assert 'allow-origin' in diagnostic.expected and 'generic-price-reduction' in diagnostic.observed
+    assert evaluate(clause).abilities == active.abilities

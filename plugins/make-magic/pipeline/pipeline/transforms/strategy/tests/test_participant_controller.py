@@ -56,3 +56,39 @@ def test_selecting_action_cannot_supply_the_target_controller(monkeypatch):
     assert read(object_controller='you', controller='opponent', targeting_controller='opponent') is True
     assert read(object_controller='opponent', controller='you') is False
     assert read(targeting_controller='you', controller='you') is None
+
+
+@pytest.mark.parametrize('kind', ['spell', 'ability'])
+@pytest.mark.parametrize('redirected', [True, False])
+def test_targeting_actor_is_the_controller_of_the_cause(kind, redirected):
+    """Battle Mammoth cares who controls the targeting action, even after redirection."""
+    from pipeline.transforms.strategy.bindings import Guard
+    from pipeline.transforms.strategy.card_rules import Endpoint
+    from pipeline.transforms.strategy.event_evidence import Observation
+
+    trigger = Endpoint(
+        event='became-target',
+        subject='any',
+        actor='opponent',
+        fragment='',
+        guards=[Guard.equals('object_controller', 'you')],
+    )
+    facts = {
+        'object': 'body',
+        'actor': 'opponent',
+        'targeting_kind': kind,
+        'object_controller': 'you',
+        'targeting_controller': 'opponent',
+        'redirected': redirected,
+    }
+
+    def read(**change):
+        return Observation('became-target', facts | change, {}).check(trigger, holder='holder')
+
+    assert read() is True
+    assert read(object_controller='opponent') is False
+    assert read(actor=None) is None
+    assert read(actor='you') is False
+    assert read(targeting_controller=None) is True
+    assert read(targeting_controller='you') is False
+    assert read() is True

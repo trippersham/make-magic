@@ -832,7 +832,8 @@ def _qualifies(
                 support = conjunction((support, None))
         if path.targeting and path.target.keyword_rule == 'ward' and controlling == 'opponent':
             # A token the opponent creates reads "opponent" from its own side.
-            facts = {**facts, 'actor': relative(actor, True)}
+            relative_actor = relative(actor, True)
+            facts = {**facts, 'actor': relative_actor, 'targeting_controller': relative_actor}
         # A delayed trigger may refer to the earlier target while its own
         # result selects a different object. Only bind the trigger's object
         # after rechecking the original selection, including protection.
@@ -1244,6 +1245,14 @@ class CompiledGraph:
             for actual, verified in zip(components, expected, strict=True)
         )
 
+    def is_token_identity(self, identity: object) -> bool:
+        """Only a known creation route can establish a graph token's identity."""
+        return (
+            isinstance(identity, str)
+            and identity.startswith('token:')
+            and any(identity == f'token:{t.maker}' for t in self.tokens)
+        )
+
     def card_at_rest(self, position: int) -> dict:
         """The casting choice must not change the same card in a library or hand."""
         if type(position) is not int or not 0 <= position < len(self._cards):
@@ -1343,7 +1352,7 @@ class CompiledGraph:
 
     def select(self, query: Selector) -> tuple[Ability, ...]:
         """Inspect declared results, including partial evidence. Only supplies can reach listeners."""
-        return tuple(a for a in self.abilities if query.matches(a))
+        return tuple(a for a in self.abilities if query.matches(a, a.result_port(query.event)))
 
     def check_restrictions(self, edge: Ability, facts: RestrictionFacts) -> RestrictionCheck:
         """Check the restrictions on this exact operation, independently of resolution."""
@@ -1588,6 +1597,12 @@ class CompiledGraph:
         if not producer.output or pending.completed:
             return False, pending
         obj = pending.facts.get('object')
+        if self.is_token_identity(obj):
+            # Keep the same participant on a secondary projection, including
+            # death and sacrifice. A token can die but is never a card (CR 111.6).
+            if pending.facts.get('token') is False:
+                return False, pending
+            pending = replace(pending, facts=pending.facts | {'token': True})
         if pending.event == 'token-created' and producer.output.token_type:
             if not isinstance(obj, str) or not obj:
                 return None, pending
@@ -2519,7 +2534,7 @@ class _Receipts:
         if ability.action_id is None or receipt.source.action_id != ability.action_id:
             return False
         condition = ability.counted_exile
-        if condition and (not receipt.source.output or receipt.source.output.event != 'card-exiled'):
+        if condition and not receipt.source.result_port('card-exiled'):
             return False
         filters = (*ability.after_filters, Guard(fragment=condition)) if condition else ability.after_filters
         unknown = False

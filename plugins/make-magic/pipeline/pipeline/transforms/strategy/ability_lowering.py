@@ -1027,21 +1027,30 @@ def lower(
                 value.destination,
             ):
                 raise ValueError('Graveyard return conflicts with the selected route')
-            if value.destination == 'exile':
-                # A price, quoted ability or unrelated exile cannot change
-                # the destination of a printed graveyard return.
-                commands = _commands(text, kind).replace(', ', '. ').split('. ')
-                if any('return ' in c and 'graveyard' in c for c in commands) or not any(
-                    {'exile', 'exiles'}.intersection(c.split())
-                    and ('graveyard' in c or 'exile that card' in c or 'exile it' in c)
-                    for c in commands
-                ):
-                    raise ValueError('An exit into exile needs a printed exile instruction')
             fields.update(origin='graveyard', destination=value.destination)
             if isinstance(value, ev.ControlledReturnToPlay):
                 # A graveyard card has no controller. The entry has its own declared actor.
                 fields['actor'] = value.entry_controller
             extra['tapped'] = value.tapped
+        elif CANONICAL and event == 'card-exiled' and fields.get('origin') == 'graveyard':
+            # A known graveyard exit supplies both observations on one edge.
+            # Supply.transferred has checked the implicit exile destination.
+            event = 'recursion-from-graveyard'
+            fields['destination'] = 'exile'
+        if event == 'recursion-from-graveyard' and fields.get('destination') == 'exile':
+            from pipeline.transforms.strategy.result_table import mode_line
+
+            # A price, quoted ability or unrelated exile cannot change
+            # the destination of a printed graveyard return.
+            # A separate mode has no activation cost or trigger prefix.
+            prefix = 'mode' if CANONICAL and value.mode and mode_line(text) else kind
+            commands = _commands(text, prefix).replace(', ', '. ').split('. ')
+            if any('return ' in c and 'graveyard' in c for c in commands) or not any(
+                {'exile', 'exiles'}.intersection(c.split())
+                and ('graveyard' in c or 'exile that card' in c or 'exile it' in c)
+                for c in commands
+            ):
+                raise ValueError('An exit into exile needs a printed exile instruction')
         if isinstance(value, ev.AttackingEntryResult):
             scope.attack_destination(value.attacking, 'creature-attacks')
             if not isinstance(subject, p.Ref) or not all(s.selection for s in suppliers):

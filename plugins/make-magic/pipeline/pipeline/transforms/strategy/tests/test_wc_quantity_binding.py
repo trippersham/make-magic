@@ -447,3 +447,55 @@ def test_investigate_quantity_requires_the_original_creation_and_recovers_on_res
         assert not reduced.provisions
     assert graph.dependency_roles(value.edge)['quantity'] == (clue,)
     assert replace(graph, abilities=(*others, clue)).provisions == (value,)
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_exile_observations_cannot_change_the_selected_cards(explicit):
+    """Move the existing X selection to a graveyard. Only the two chosen creatures can move."""
+    action = upgrade(spell())
+    action['participants'][0]['eligible'].update(zone='graveyard', token=False, controller='either')
+    if explicit:
+        action['effects'][0].update(event='recursion-from-graveyard', destination='exile', tapped=None)
+    source = card(
+        'Inquiry',
+        'Instant',
+        'Exile X target creature cards from graveyards, then investigate X times.',
+        mana_cost='{X}{W}{U}',
+    )
+    graph = deck((source, packet(action)), (card('Target', 'Creature'), packet()))
+    assert not graph.gaps
+    (move,) = graph.select(Selector(0, 'card-exiled'))
+    use = action_values(graph, move, identity='first', actor='you', chosen_x=2)
+    members = tuple(Member(k, 'object', 1, zone='graveyard', token=False, owner='you') for k in ('a', 'b'))
+    context = values.ValueContext(move.source_id, action=use, resolves=True)
+    proof = values.propose(graph, move, context, {'victims': members})
+    assert proof.possible and proof.selection.evidence
+    objects: dict[str, dict] = dict.fromkeys(('a', 'b', 'other'), graph.cards[1])
+    facts = {
+        'actor': 'you',
+        'cast_id': 'first',
+        'object': 'a',
+        'origin': 'graveyard',
+        'destination': 'exile',
+        'token': False,
+    }
+    pending = Observation(
+        'recursion-from-graveyard',
+        facts,
+        objects,
+        resolution=objects,
+        announcement=use,
+        participants=proof.selection.evidence,
+    )
+    for proposal, allowed in [
+        (pending, True),
+        (replace(pending, facts=facts | {'object': 'other'}), False),
+        (replace(pending, participants=None), None),
+        (replace(pending, announcement=None), None),
+        (replace(pending, resolution={'a': {'type_line': 'Land'}}), False),
+        (replace(pending, facts=facts | {'object': 'b'}), True),
+    ]:
+        for event in ('recursion-from-graveyard', 'card-exiled'):
+            outcome = graph.replace_pending(move, replace(proposal, event=event), ())
+            assert outcome.permitted is allowed
+            assert (outcome.observed is not None) is (allowed is True)

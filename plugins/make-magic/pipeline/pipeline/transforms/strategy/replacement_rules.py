@@ -1176,7 +1176,12 @@ def bind_pending(
         return None, pending
     port = producer.output
     if port and port.event != pending.event:
-        port = placement_alias(producer)
+        # A destination query proposes the very same move. Bind the whole
+        # departure first so both names keep its selection and restrictions.
+        if pending.event and producer.result_port(pending.event):
+            pending = replace(pending, event=port.event)
+        else:
+            port = placement_alias(producer)
     facts = dict(pending.facts)
     source_id: str | None = producer.object_id
     result = producer.printed_result
@@ -1253,30 +1258,31 @@ def bind_pending(
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
         None if producer.unresolved_actor else True,
     ]
-    if port.event == 'token-created':
-        if producer.tapped is not None:
-            if facts.get('tapped') is None:
-                facts['tapped'] = producer.tapped
-            else:
-                checks.append(compare_values('eq', facts['tapped'], producer.tapped, strict=True))
-        # A shared selection supplies the original. The creator still controls the new token.
-        # Entrant copies bind both participants through their own payment evidence.
-        if isinstance(result, ev.TokenResult) and (
-            producer.template or not isinstance(result.subject, participants.Ref)
-        ):
-            from pipeline.transforms.strategy.participant_assignments import (
-                linked_token_target,
-                token_controller,
-            )
+    if producer.tapped is not None and (port.event == 'token-created' or (CANONICAL and port.is_battlefield_entry)):
+        if facts.get('tapped') is None:
+            facts['tapped'] = producer.tapped
+        else:
+            checks.append(compare_values('eq', facts['tapped'], producer.tapped, strict=True))
+    # A shared selection supplies the original. The creator still controls the new token.
+    # Entrant copies bind both participants through their own payment evidence.
+    if (
+        port.event == 'token-created'
+        and isinstance(result, ev.TokenResult)
+        and (producer.template or not isinstance(result.subject, participants.Ref))
+    ):
+        from pipeline.transforms.strategy.participant_assignments import (
+            linked_token_target,
+            token_controller,
+        )
 
-            checks.append(token_controller(producer, pending))
-            if producer.template:
-                checks.append(_copy_original(graph, producer, pending))
-            if (
-                isinstance(result.subject, participants.LinkedToken)
-                and result.subject.controller.via == 'controller-before-move'
-            ):
-                checks.append(linked_token_target(graph, producer, pending))
+        checks.append(token_controller(producer, pending))
+        if producer.template:
+            checks.append(_copy_original(graph, producer, pending))
+        if (
+            isinstance(result.subject, participants.LinkedToken)
+            and result.subject.controller.via == 'controller-before-move'
+        ):
+            checks.append(linked_token_target(graph, producer, pending))
     if graph._cards[producer.position].get('aftermath'):
         checks.append(aftermath_rules.target_evidence(graph, producer, pending))
     if port.event == 'spell-cast' and pending.cast_payment is not None:
@@ -1382,14 +1388,14 @@ def bind_pending(
     from pipeline.transforms.strategy import ninjutsu
     from pipeline.transforms.strategy.action_values import bind_selection
 
-    if port.event == 'card-exiled':
+    if producer.result_port('card-exiled'):
         from pipeline.transforms.strategy.participant_assignments import exile_target
 
         checks.append(exile_target(graph, producer, occurrence))
-    if isinstance(result, ev.ControlledReturnToPlay):
-        from pipeline.transforms.strategy.participant_assignments import cast_return_target
+    if isinstance(result, ev.ReturnToPlay):
+        from pipeline.transforms.strategy.participant_assignments import return_target
 
-        checks.append(cast_return_target(graph, producer, occurrence))
+        checks.append(return_target(graph, producer, occurrence))
     if producer.keyword_rule in ninjutsu.VARIANTS:
         checks.append(ninjutsu.bound_part(graph, producer, occurrence))
     return bind_selection(graph, producer, occurrence, conjunction(checks))
@@ -1743,7 +1749,8 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
 
         if proven != outcome or not same_evidence(proven.observed, seen):
             return False
-    if not matches_trigger(source, listener, port, listener.trigger_from):
+    witness = source.result_port(need.event)
+    if not matches_trigger(source, listener, witness or port, listener.trigger_from):
         return False
     if (port.subject == 'player') != (need.subject == 'player'):
         return False
@@ -1754,7 +1761,7 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
             # A prohibition on the substitute cannot revive the displaced move (CR 614.6).
             return None if need.event == substitute else False
         alias = placement_alias(source)
-        if need.event in candidate_events(port) or (alias and need.event == alias.event):
+        if witness or need.event in candidate_events(port) or (alias and need.event == alias.event):
             return None
         if need.event == outcome.unresolved_result:
             return None
@@ -1804,7 +1811,9 @@ def _matches_survivor(
         seen, eligible = _entry_view(seen, need)
     elif seen.event != need.event:
         alias = placement_alias(source)
-        if alias and {alias.event, port.event} == {seen.event, need.event}:
+        if (alias and {alias.event, port.event} == {seen.event, need.event}) or (
+            seen.event == port.event and source.result_port(need.event)
+        ):
             seen = replace(seen, event=need.event)
         elif seen.event == port.event and need.event in candidate_events(port):
             # A secondary port has the same participant. Keep entry and type

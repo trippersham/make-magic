@@ -1,14 +1,22 @@
 """A complete, cited upkeep command can supply the window for its own draw."""
 
+import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 
 import pytest
 
+from pipeline.transforms.strategy.ability_compiler import resolve_card
+from pipeline.transforms.strategy.ability_contract import Extraction
 from pipeline.transforms.strategy.benchmark_continuity import compare_graphs
+from pipeline.transforms.strategy.card_extraction import card_input
 from pipeline.transforms.strategy.delayed_draws import Upkeep
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.participant_assignments import Member
-from pipeline.transforms.strategy.tests.test_ability_compiler import card, packet, ref, trigger, watcher
+from pipeline.transforms.strategy.tests.test_ability_compiler import EMPTY, card, packet, ref, trigger, watcher
 from pipeline.transforms.strategy.tests.test_delayed_diagnostics import OFFERED, OWN, actions
 from pipeline.transforms.strategy.tests.test_delayed_draws import OFFER, WHEN
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
@@ -145,3 +153,52 @@ def test_equivalent_timing_cannot_hide_a_different_controller():
     assert [changed.paths[i].participant for i in report.assignments.gained] == [('player', 'you')]
     restored = compare_graphs(before, graph.traverse(upkeep=upkeep))
     assert not restored.paths.lost and not restored.paths.gained
+
+
+def _offer(citation):
+    from tools.whole_card_migration import _upgrade
+
+    caster = f'You draw a card {WHEN}.'
+    source = card('Arcane Denial', 'Instant', f'Counter target spell. {OFFERED}\n{caster}')
+    cast, later, own = actions()
+    own.update(source_clause=caster)
+    own['effects'][0]['quantity'] = 1
+    later['effects'][0]['conditions'] = [citation]
+    lines = card_input(source)['lines']
+    wire = dict(EMPTY, abilities=[cast, later, own])
+    if CANONICAL:
+        wire, _ = _upgrade(wire, lines)
+    doc = Extraction.model_validate_json(json.dumps(wire))
+    return source, doc
+
+
+def _canonical_offers():
+    assert CANONICAL
+    for clause in [OFFERED.removeprefix('Its controller '), OFFERED]:
+        graph = deck(_offer(clause))
+        assert not graph.gaps
+        offered, fixed = graph.delayed_draws(resolution(graph))
+        assert offered.matches('opponent') is True and offered.matches('you') is False
+        assert fixed.matches('you') is True
+        assert offered.ability.printed_result and offered.ability.printed_result.conditions == [clause]
+        assert graph.propose_counts((offered.ability, True, 2)).possible is True
+        assert graph.propose_counts((offered.ability, True, 3)).possible is False
+
+
+def test_full_offer_belongs_only_to_the_canonical_contract():
+    if CANONICAL:
+        _canonical_offers()
+        return
+    source, doc = _offer(OFFERED)
+    reader = resolve_card(doc, card_input(source)['lines'], source_name=source['name'])
+    assert [issue.reason for issue in reader.diagnostics] == ['Invalid delayed draw effects/0/conditions']
+    assert [e.line for e in deck((source, doc)).select(Selector(0, 'draw-a-card'))] == [2]
+    short = deck(_offer(OFFERED.removeprefix('Its controller ')))
+    assert [e.line for e in short.select(Selector(0, 'draw-a-card'))] == [1, 2]
+    env = dict(os.environ, MAKE_MAGIC_AUTHOR_CONTRACT='canonical', MAKE_MAGIC_GRAPH_BUILDER='direct')
+    env['PYTHONPATH'] = os.pathsep.join(sys.path)
+    subprocess.run([sys.executable, '-B', __file__], env=env, check=True, timeout=60)
+
+
+if __name__ == '__main__':
+    _canonical_offers()

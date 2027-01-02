@@ -164,3 +164,40 @@ def test_activated_creation_keeps_the_two_prices_separate(monkeypatch):
     assert create.holder == parents.maker and create.cost == Cost(tap=True)
     assert draw.holder == create.key and draw.cost == Cost(mana='{2}', sacrifice_self=True)
     assert create.payment_id == (parents.maker, 1) and draw.payment_id == (child.maker, 1)
+
+
+@pytest.mark.parametrize('event', ['permanent-dies', 'permanent-sacrificed'])
+def test_bound_token_cannot_supply_a_card_arrival(monkeypatch, event):
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    direct(monkeypatch)
+    g = deck(saga(), removal(), watcher('card-enters-graveyard', actor='either'))
+    assert not g.gaps
+    (listener,) = g.select(Selector(2, 'draw-a-card'))
+    if event == 'permanent-dies':
+        (source,) = g.select(Selector(1, event))
+        (maker,) = (t.maker for t in g.tokens if t.type_line.endswith('Dragon'))
+    else:
+        (source,) = g.select(Selector(0, event))
+        maker = source.holder
+    assert maker
+    obj = f'token:{maker}'
+    facts = {
+        'object': obj,
+        'actor': 'you',
+        'source': source.object_id,
+        'object_controller': 'you',
+        'origin': 'battlefield',
+    }
+    subject = {obj: g._subjects[maker]}
+
+    def check(**extra):
+        outcome = g.replace_pending(source, Observation(event, facts | extra, subject), ())
+        return outcome.permitted, g.matches_outcome(listener, outcome)
+
+    assert check(token=True) == (True, False)
+    assert check() == (True, False)
+    assert check(token=False)[0] is False
+    assert check(token=True) == (True, False)

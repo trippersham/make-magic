@@ -305,3 +305,37 @@ def test_route_identity_is_local_but_its_partition_is_evidence(damage):
     trial('rename')
     trial(damage)
     trial('restore')
+
+
+@pytest.mark.parametrize('explicit', [(), (1, 2)])
+def test_search_and_reveal_agree_on_the_resolving_player(explicit):
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.tests.test_ability_compiler import watcher
+
+    graph = deck(linked(*explicit), watcher('card-revealed', actor='opponent'))
+    assert not graph.gaps
+    (rule,) = graph.discover_regulations(proposal())
+    assert isinstance(rule, Cleave)
+    (listener,) = graph.select(Selector(1, 'draw-a-card'))
+    facts = {
+        'source': '0',
+        'source_controller': 'you',
+        'object': 'L',
+        'object_owner': 'you',
+        'origin': 'library',
+        'token': False,
+    }
+    view = {'L': {'type_line': 'Basic Land — Forest'}}
+    ok, found = graph.bind_pending(rule.search, Observation('search-library', dict(facts, actor='you'), view, view))
+    assert ok is True
+
+    def reveal(**extra):
+        shown = replace(found, event='card-revealed', producer_key=rule.reveal.key, facts=facts | extra)
+        outcome = graph.replace_pending(rule.reveal, shown, ())
+        return outcome.permitted, graph.matches_outcome(listener, outcome)
+
+    assert reveal(actor='you') == (True, False)
+    assert reveal(actor='opponent')[0] is False
+    assert reveal()[0] is None
+    assert reveal(actor='you') == (True, False)
+    assert check(graph, rule, LAND, elected=True, revealed=()) is True

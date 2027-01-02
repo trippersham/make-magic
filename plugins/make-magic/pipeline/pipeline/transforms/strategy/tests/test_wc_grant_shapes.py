@@ -68,7 +68,7 @@ def check_wire() -> None:
     for name in ('haste', 'first-flight', 'crew-chief', 'fabricates', 'firebending2'):
         check(grant({'keyword': name}), True)
         check(grant({'keyword': name, 'amount': 3}), False)
-    for name in ('fabricate', 'crew', 'firebending'):
+    for name in ('fabricate', 'crew', 'firebending', 'toxic'):
         check(grant({'keyword': name}), False)
         check(grant({'keyword': name, 'amount': 1}), True)
     for value in (0, -1, True, None, '1', 1.5):
@@ -219,6 +219,52 @@ def check_inheritance() -> None:
         assert route.recipient.participant == ('printed', 2)
         assert isinstance(issuer.printed_result, GrantResult) and issuer.printed_result.inherit
         assert issuer.printed_result.inherit.model_dump(mode='json') == INHERIT
+
+    # Agatha's Soul Cauldron grants to every qualifying creature, without targeting.
+    recipients = named('recipients', eligible=holder, count={'kind': 'each'})
+    bound = grant({'inherit': INHERIT}, subject=ref('recipients'))
+
+    def from_group(slot):
+        action = dict(STATIC, participants=[slot], effects=[bound])
+        return deck((source, packet(action, exile, response)), donor, ally)
+
+    for broken in [
+        dict(recipients, count={'kind': 'exact', 'amount': 1}),
+        dict(recipients, eligible=dict(holder, controller='opponent')),
+        dict(recipients, eligible=dict(holder, guards=[])),
+        dict(recipients, eligible=dict(holder, guards=[guard('event.has_counter && event.counter_kind == "charge"')])),
+        dict(recipients, id='someone_else'),
+    ]:
+        bad = from_group(broken)
+        assert bad.gaps and not bad.traverse().inherited_activations
+    restored = from_group(recipients)
+    assert not restored.gaps
+    (inherited,) = restored.traverse().inherited_activations
+    assert inherited.recipient.participant == route.recipient.participant
+    assert inherited.donor.cost == route.donor.cost
+    assert inherited.grant.output == route.grant.output
+    assert inherited.grant.requires == route.grant.requires
+    assert inherited.exile.position == route.exile.position
+
+
+def test_legacy_each_does_not_start_supplying_an_inherited_activation(monkeypatch):
+    from pipeline.transforms.strategy.tests.test_inherited_activations import draw, relic
+
+    if CANONICAL:
+        check_inheritance()
+        return
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    source, doc = relic()
+    donor = draw('Archivist')
+    ally = card('Ally', 'Creature'), packet()
+    assert len(deck((source, doc), donor, ally).traverse().inherited_activations) == 1
+    data = doc.model_dump(mode='json', by_alias=True)
+    ability = data['abilities'][0]
+    grant = ability['effects'][0]
+    ability['targets'] = [named('allies', eligible=grant['subject'], count={'kind': 'each'})]
+    grant['subject'] = ref('allies')
+    group = Extraction.model_validate(data)
+    assert not deck((source, group), donor, ally).traverse().inherited_activations
 
 
 def test_grant_shapes() -> None:

@@ -53,7 +53,7 @@ def inherited_grant(edge: Ability) -> ev.InheritedGrant | None:
     return None
 
 
-def _card_type(obj: p.Object, *, counter: Guard | None = None) -> str:
+def _card_type(obj: p.EligibleObject, *, counter: Guard | None = None) -> str:
     """Only the recipient's proven counter predicate can qualify a type selector."""
     word = obj.fragment.casefold().removeprefix('t:')
     if (
@@ -67,13 +67,32 @@ def _card_type(obj: p.Object, *, counter: Guard | None = None) -> str:
     return word
 
 
-def _recipient_counter(value: ev.GrantResult) -> Guard | None:
+def _recipient(action: ac.StaticAbility, value: ev.GrantResult) -> p.EligibleObject | None:
+    """An unqualified 'each' group denotes the same domain as an inline selector."""
+    subject = value.subject
+    if isinstance(subject, p.Object):
+        return subject
+    if not (CANONICAL and isinstance(subject, p.Ref) and isinstance(action, ac.StaticSelection)):
+        return None
+    if subject.via or subject.role not in (None, 'subject'):
+        return None
+    for slot in action.targets:
+        if (
+            slot.id == subject.origin
+            and isinstance(slot.eligible, p.Object)
+            and slot.count.kind == 'each'
+            and not (slot.mode or slot.group_by or slot.distinct_from)
+        ):
+            return slot.eligible
+    return None
+
+
+def _recipient_counter(value: ev.GrantResult, holder: p.EligibleObject | None) -> Guard | None:
     """Project an exact positive counter test onto the holder's placement witness.
 
     A placement can support presence, never a higher threshold or an unrelated
     predicate. The original CEL remains on the declared recipient.
     """
-    holder = value.subject
     if value.requires or len(value.conditions) > 1 or not isinstance(holder, p.Object) or len(holder.guards) != 1:
         return None
     guard = holder.guards[0].as_guard()
@@ -154,8 +173,8 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
             ),
         )
     eligible = rule.eligible
-    holder = value.subject
-    counter = _recipient_counter(value)
+    holder = _recipient(action, value)
+    counter = _recipient_counter(value, holder)
     explicit = (
         len(value.requires) == 1
         and isinstance(value.requires[0], ev.RequiredEvent)
@@ -168,6 +187,7 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
         or not isinstance(holder, p.Object)
         or holder.zone != 'battlefield'
         or holder.token is not None
+        or not isinstance(holder.controller, str)
         or holder.controller != 'you'
         or not (counter or (explicit and not holder.guards))
     ):
@@ -195,7 +215,7 @@ def admit_grant(action: ac.Ability, value: ev.GrantResult, extras: dict) -> Inhe
             observed=(
                 f'{path}.eligible={eligible.model_dump_json(include=fields)}, '
                 f'{path}.eligible.guards count={len(eligible.guards)}, '
-                f'subject={holder.model_dump_json(include=fields)}, '
+                f'subject={(holder or value.subject).model_dump_json(include=fields)}, '
                 f'subject.guards count={len(holder.guards) if isinstance(holder, p.Object) else "n/a"}, '
                 f'{requires}'
             ),
@@ -282,8 +302,7 @@ def _exile(edge: Ability, edges: list[Ability] | tuple[Ability, ...]) -> Ability
         a
         for a in edges
         if a.object_id == edge.object_id
-        and a.output
-        and a.output.event == 'card-exiled'
+        and a.result_port('card-exiled')
         and a.declaration
         and not a.holder
         and not a.granted_by
@@ -292,7 +311,7 @@ def _exile(edge: Ability, edges: list[Ability] | tuple[Ability, ...]) -> Ability
     if len(options) != 1:
         return None
     move = options[0]
-    out = move.output
+    out = move.result_port('card-exiled')
     if (
         not out
         or out.token is True

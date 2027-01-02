@@ -53,6 +53,7 @@ from pipeline.transforms.strategy.ability_selection import (
     single_target,
     slot_bounds,
     slot_options,
+    target_uses_effective_x,
 )
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.bindings import Guard
@@ -64,6 +65,7 @@ from pipeline.transforms.strategy.card_rules import (
     Extraction,
     PaymentBindings,
     VerifiedPrice,
+    graveyard_exile,
     verify_payment,
 )
 from pipeline.transforms.strategy.casting_costs import CastingCost, casting_scope
@@ -120,6 +122,18 @@ class Receipt(p.Closed):
             return False
         group = player_group(ability, ability.effects[self.effect])
         return bool(group and group.guards)
+
+
+def _moves_selection(output: Endpoint) -> bool:
+    """A controller reference must distinguish the selection before and after a move."""
+    return output.event in (
+        'card-exiled',
+        'permanent-destroyed',
+        'permanent-returned',
+        'permanent-sacrificed',
+        'permanent-dies',
+        'permanent-leaves-battlefield',
+    ) or (CANONICAL and graveyard_exile(output.event, output.origin, output.destination))
 
 
 def target_relative(evidence: dict[str, Receipt], branch: str, references: tuple[str, ...]) -> bool:
@@ -1330,9 +1344,21 @@ class Routes(ABC):
                     slot.mode and slot.mode not in modes
                 ):
                     raise ValueError('Invalid selection count or mode')
-                for bound in count_references(slot):
-                    if CANONICAL and is_targeting(slot) and (bound.origin, bound.property) == ('action', 'effective_x'):
+                if CANONICAL and target_uses_effective_x(slot):
+                    if not isinstance(a, ac.TriggeredAbility):
                         raise ValueError('A target count locks chosen_x before resolution')
+                    field = (
+                        'maximum'
+                        if isinstance(slot, p.NamedSlot) and isinstance(slot.count, p.ManaValueBudget)
+                        else 'amount'
+                    )
+                    self.gap(
+                        modes[slot.mode].line if slot.mode else a.line,
+                        'The trigger has no bound X for its target group',
+                        pointer=f'/abilities/{index}/participants/{target_index}/count/{field}',
+                        code='trigger-target-x-unsupported',
+                    )
+                for bound in count_references(slot):
                     if bound.origin == 'result':
                         prior = scope.names.get(bound.property)
                         if not prior or any(
@@ -1559,8 +1585,10 @@ class Routes(ABC):
                     exile_route = (index, ordinal) in self.movements
                     if failure := self.movements.get((index, ordinal)):
                         raise failure
+                    if exile_route:
+                        projected, extras = immediate_exile.project_movement(projected, extras)
                     effect, links = lower(
-                        immediate_exile.project_movement(projected) if exile_route else projected,
+                        projected,
                         assignment,
                         extras,
                         self.tokens,
@@ -1594,14 +1622,7 @@ class Routes(ABC):
                 # Propagate an alias to its original selected participant, independent
                 # of later zone transitions and of the result's local spelling.
                 selectors = tuple(dict.fromkeys(root for link in links for root in roots.get(link, ())))
-                if output and output.event in (
-                    'card-exiled',
-                    'permanent-destroyed',
-                    'permanent-returned',
-                    'permanent-sacrificed',
-                    'permanent-dies',
-                    'permanent-leaves-battlefield',
-                ):
+                if output and _moves_selection(output):
                     moved.update(selectors)
                 roots[key] = selectors
                 if value.optional is True and value.result_id:

@@ -271,6 +271,33 @@ def _reads_x(edge: Ability) -> bool:
     )
 
 
+def _needs_target_x(graph: CompiledGraph, edge: Ability, action: ac.TriggeredAbility) -> bool:
+    """Follow the selected roles of this result, without blocking independent siblings."""
+    from pipeline.transforms.strategy import ability_participants as p
+    from pipeline.transforms.strategy.ability_selection import target_uses_effective_x
+
+    groups = {s.id for s in action.targets if s.mode in (None, edge.mode) and target_uses_effective_x(s)}
+    if not groups:
+        return False
+    pending = [edge]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current.key in seen:
+            continue
+        seen.add(current.key)
+        if current.selection_id in groups:
+            return True
+        # A player or stack reference need not have a separate targeting port.
+        result = current.printed_result
+        if result and any(
+            isinstance(ref, p.Ref) and isinstance(ref.origin, str) and ref.origin in groups for _, ref in result
+        ):
+            return True
+        pending.extend(s for s in graph.dependencies(current) if s and s.action_id == edge.action_id)
+    return False
+
+
 def bind_selection(
     graph: CompiledGraph, edge: Ability, occurrence: Observation, valid: bool | None
 ) -> tuple[bool | None, Observation]:
@@ -290,6 +317,12 @@ def bind_selection(
             return (False if valid is False else None), replace(occurrence, selection=None)
     if valid is not True:
         return valid, replace(occurrence, selection=None)
+    if (
+        CANONICAL
+        and isinstance(edge.declaration, ac.TriggeredAbility)
+        and _needs_target_x(graph, edge, edge.declaration)
+    ):
+        return None, replace(occurrence, selection=None)
     facts = occurrence.facts
     member, actor = facts.get('object'), facts.get('actor')
     snapshot = (occurrence.resolution or {}).get(member) if isinstance(member, str) else None

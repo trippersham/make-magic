@@ -9,7 +9,15 @@ from pathlib import Path
 from tools.verify_mechanics import study_object
 from tools.whole_card_grading import calibrate, verify_replays
 from tools.whole_card_inventory import inventory, question_index, record, sealed
-from tools.whole_card_requests import approved_author, approved_pair, check_candidate, freeze, prepare, read_plan
+from tools.whole_card_requests import (
+    approved_author,
+    approved_pair,
+    check_candidate,
+    cohorts,
+    freeze,
+    prepare,
+    read_plan,
+)
 
 
 def _checkpoint(path: Path, value: dict, *, resume: bool) -> None:
@@ -34,6 +42,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     stages = parser.add_subparsers(dest='stage', required=True)
     stages.add_parser('inventory')
+    stages.add_parser('migration', allow_abbrev=False).add_argument('--all', action='store_true', required=True)
     stages.add_parser('references', allow_abbrev=False).add_argument('--all', action='store_true', required=True)
     stages.add_parser('behavior', allow_abbrev=False).add_argument('--all', action='store_true', required=True)
     scope = stages.add_parser('calibrate', allow_abbrev=False).add_mutually_exclusive_group(required=True)
@@ -41,12 +50,18 @@ def main(argv: list[str] | None = None) -> None:
     scope.add_argument('--case')
     scope.add_argument('--all', action='store_true')
     stages.add_parser('prepare', allow_abbrev=False).add_argument('--dry-run', required=True, action='store_true')
-    for command in ('register', 'receipts', 'judge'):
-        stages.add_parser(command, allow_abbrev=False).add_argument('--cohort', choices=['development'], required=True)
+    for command in ('register', 'receipts', 'judge', 'reconcile'):
+        stages.add_parser(command, allow_abbrev=False).add_argument(
+            '--cohort', choices=['development', 'pressure', 'gold'], required=True
+        )
+    planned = stages.add_parser('paired', allow_abbrev=False)
+    planned.add_argument('--live', action='store_true', required=True)
+    planned.add_argument('--cohort', choices=['pressure', 'gold'], required=True)
+    planned.add_argument('--limit', type=int, choices=range(1, 5), required=True)
     capture = stages.add_parser('capture', allow_abbrev=False)
     capture.add_argument('--live', action='store_true', required=True)
     capture.add_argument('--cohort', choices=['development'], required=True)
-    capture.add_argument('--limit', type=int)
+    capture.add_argument('--limit', type=int, required=True, choices=range(1, 5))
     audit = stages.add_parser('admissions', allow_abbrev=False)
     audit.add_argument('--arm', choices=['candidate', 'baseline'], required=True)
     contract = stages.add_parser('contract', allow_abbrev=False)
@@ -54,10 +69,19 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument('--wheel', action='store_true')
     mode.add_argument('--provider', action='store_true')
     contract.add_argument('--live', action='store_true')
+    contract.add_argument('--arm', choices=['baseline', 'candidate'], default='candidate')
+    stages.add_parser('qualify', allow_abbrev=False)
     args = parser.parse_args(argv)
+    if args.stage == 'paired':
+        args.stage = 'capture'
     if args.stage == 'contract' and args.live != args.provider:
         parser.error('only a provider probe requires --live')
     root, work = args.evidence, args.workspace
+    if args.stage == 'migration':
+        from tools.whole_card_migration import replay_archive
+
+        print(json.dumps(replay_archive(root, work)))
+        return
     raw = (root / 'campaign.json').read_bytes()
     study = study_object(raw)
     panel = inventory(root)
@@ -66,22 +90,48 @@ def main(argv: list[str] | None = None) -> None:
     index = question_index(panel, root, study['questions'], tuple(study['ids']))
     resume = args.stage in ('capture', 'admissions') or (work / 'requests.json').exists() or (work / 'started').exists()
     _checkpoint(work / 'campaign.json', {'sha256': sha256(raw).hexdigest()}, resume=resume)
-    if args.stage in ('contract', 'prepare', 'capture', 'admissions', 'register', 'receipts', 'judge'):
+    if args.stage in (
+        'contract',
+        'prepare',
+        'capture',
+        'admissions',
+        'register',
+        'receipts',
+        'judge',
+        'reconcile',
+        'qualify',
+    ):
         # The immutable study seals the selected producer independently of its transport bundle.
         paired = approved_pair(root, work)
         if paired['study']['sha256'] != sha256(raw).hexdigest():
             raise ValueError('Missing approved delivery and control pins')
         _checkpoint(work / 'paired.json', paired, resume=resume)
         original, protocol, card = approved_author(root, paired, panel.inputs)
+        plan = cohorts(root, paired, panel.inputs)
+        control_probe = args.stage == 'contract' and args.arm == 'baseline'
+        if control_probe and (not plan or not resume):
+            raise ValueError('Prepare a registered pair before verifying the baseline installation')
         if resume:
             _, candidate = read_plan(work, panel.inputs, protocol, control=original)
-            if args.stage in ('contract', 'prepare') and candidate != freeze(panel.inputs):
+            if args.stage in ('contract', 'prepare') and not control_probe and candidate != freeze(panel.inputs):
                 raise ValueError('Wrong candidate installation')
         else:
             candidate = freeze(panel.inputs)
             check_candidate(original, candidate)
+        if plan:
+            plan.candidate.check(candidate, 'candidate')
+            if getattr(args, 'cohort', None) == 'development' and args.stage != 'register':
+                raise ValueError('Use the registered pressure or gold cohort')
+        elif getattr(args, 'cohort', 'development') != 'development' or args.stage in ('reconcile', 'qualify'):
+            raise ValueError('Missing cohort registration')
         if card['oracle_id'] in {v['oracle_id'] for v in panel.inputs.values()}:
             raise ValueError('contract probe overlaps the study')
+        if plan and args.stage in ('contract', 'qualify'):
+            from tools.whole_card_trials import trial
+
+            result = trial(root, work, paired, panel, protocol, original, candidate, card, args)
+            print(json.dumps(result))
+            return
         if args.stage == 'capture' or (
             args.stage == 'contract'
             and args.provider
@@ -90,16 +140,20 @@ def main(argv: list[str] | None = None) -> None:
             from tools.whole_card_dispatch import require_probe
 
             require_probe(work, protocol, candidate)
-        if args.stage in ('register', 'receipts', 'judge', 'capture'):
+        if args.stage in ('register', 'receipts', 'judge', 'capture', 'reconcile'):
             from tools.whole_card_judgment import register
             from tools.whole_card_references import references
 
+            if plan and args.stage == 'register' and args.cohort != 'development':
+                raise ValueError('Register both scheduled cohorts before either dispatch')
             review_pin = os.getenv('MAKE_MAGIC_REFERENCES_SHA256', '')
             rubric_pin = os.getenv('MAKE_MAGIC_RUBRIC_SHA256', '')
             if not review_pin or not rubric_pin or not resume:
                 raise ValueError('Prepare the plan and supply independent reference and rubric pins')
             checked_references = references(root, panel, index, {'path': 'references.json', 'sha256': review_pin})
-            if checked_references['held']:
+            if plan:
+                plan.check_reviews(checked_references)
+            elif checked_references['held']:
                 raise ValueError('Remaining reference holds')
             book = register(root, work, index, pin=rubric_pin, references=review_pin, create=args.stage == 'register')
 
@@ -109,26 +163,55 @@ def main(argv: list[str] | None = None) -> None:
                     'questions': len(index),
                     'checks': {'extraction': len(book.extraction.checks), 'graph': len(book.graph.checks)},
                 }
-            elif args.stage in ('receipts', 'judge'):
+            elif args.stage in ('receipts', 'judge', 'reconcile'):
                 from tools.whole_card_judgment import deliveries, judge_campaign
 
                 ledger = deliveries(root, work, panel, protocol)
-                if args.stage == 'receipts':
+                if plan and args.cohort == 'pressure':
+                    ledger = {
+                        name: {k: v for k, v in group.items() if k in plan.pressure} for name, group in ledger.items()
+                    }
+                if args.stage == 'reconcile':
+                    from tools.whole_card_trials import reconcile
+
+                    assert plan
+                    result = reconcile(work, plan, ledger, args.cohort)
+                elif args.stage == 'receipts':
                     result = ledger
                 else:
                     verdict_pin = os.getenv('MAKE_MAGIC_JUDGMENTS_SHA256', '')
                     if not verdict_pin:
                         raise ValueError('Supply an independently reviewed judgments pin')
-                    verdict = sealed(work, {'path': 'judgments.json', 'sha256': verdict_pin})
-                    scored = judge_campaign(panel, book, ledger, registration=rubric_pin, judgments=verdict)
+                    verdict = sealed(
+                        work,
+                        {'path': f'judgments-{args.cohort}.json' if plan else 'judgments.json', 'sha256': verdict_pin},
+                    )
+                    selected = plan.pressure if plan and args.cohort == 'pressure' else list(panel.inputs)
+                    scored = judge_campaign(
+                        panel,
+                        book,
+                        ledger,
+                        registration=rubric_pin,
+                        judgments=verdict,
+                        subjects=selected,
+                        held=plan.held if plan else None,
+                    )
                     result = {'rubric': rubric_pin, 'judgments': verdict_pin, 'scores': scored}
-                    record(work / 'judged.json', result)
+                    if plan:
+                        result['reference_holds'] = {k: v for k, v in plan.held.items() if k in selected}
+                    record(work / (f'judged-{args.cohort}.json' if plan else 'judged.json'), result)
             else:
                 from tools.whole_card_contract import check_contract
                 from tools.whole_card_dispatch import audit_probe, execute
 
-                stamp = check_contract(wheel=False)
-                if study_object((work / 'contract.json').read_bytes()) != {**stamp, 'wheel': True}:
+                if plan:
+                    from tools.whole_card_trials import verify_installation
+
+                    verify_installation(work, candidate)
+                    stamp = {}
+                else:
+                    stamp = check_contract(wheel=False)
+                if not plan and study_object((work / 'contract.json').read_bytes()) != {**stamp, 'wheel': True}:
                     raise ValueError('Wrong contract for delivery')
                 from tools.codex_receipt import identify_cli
 
@@ -137,7 +220,9 @@ def main(argv: list[str] | None = None) -> None:
                 checked = audit_probe(work, card, protocol)
                 if checked != study_object((work / 'probe.json').read_bytes()):
                     raise ValueError('Unverified provider trial')
-                result = execute(work, panel.inputs, original, protocol, limit=args.limit, evidence=root)
+                result = execute(
+                    work, panel.inputs, original, protocol, limit=args.limit, evidence=root, cohort=args.cohort
+                )
         elif args.stage == 'contract':
             from tools.whole_card_contract import check_contract
 
@@ -158,6 +243,13 @@ def main(argv: list[str] | None = None) -> None:
         else:
             from tools.whole_card_dispatch import report
 
+            if plan:
+                from tools.whole_card_trials import verify_installation
+
+                if args.arm == 'baseline':
+                    verify_installation(work / 'baseline', original)
+                else:
+                    verify_installation(work, candidate)
             result = report(work, panel.inputs, protocol, arm=args.arm, evidence=root)
     elif args.stage == 'references':
         from tools.whole_card_references import references

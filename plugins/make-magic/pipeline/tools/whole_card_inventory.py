@@ -1,6 +1,8 @@
 """Join the sealed reference panel and challenge set without promoting drafts."""
 
 import json
+import os
+import re
 import shutil
 from dataclasses import dataclass
 from hashlib import sha256
@@ -11,7 +13,11 @@ from pipeline.transforms.strategy import card_extraction, machine_vocab
 from pipeline.transforms.strategy.card_extraction import fingerprint
 from tools.verify_mechanics import source_rows, study_object
 
-RESERVE = 2600 * 1024**2
+# Keep preflight and the ledger on the same floor for the life of the process.
+_floor = os.getenv('MAKE_MAGIC_STUDY_RESERVE_MIB', '2600')
+if not re.fullmatch(r'[1-9][0-9]{3,8}', _floor) or int(_floor) < 1024:
+    raise ValueError('Invalid MAKE_MAGIC_STUDY_RESERVE_MIB')
+RESERVE = int(_floor) * 1024**2
 
 
 def validate_source(card: dict) -> None:

@@ -23,6 +23,7 @@ from pipeline.transforms.strategy.cel_predicates import conjunction as _all
 from pipeline.transforms.strategy.cel_predicates import disjunction as _any
 from pipeline.transforms.strategy.combat_events import _identity
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.joint_selection import JointParticipant, operands
 from pipeline.transforms.strategy.joint_selection import evaluate as evaluate_joint
 from pipeline.transforms.strategy.library_selection import evaluate_library
@@ -294,7 +295,7 @@ def exile_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> b
     from pipeline.transforms.strategy.action_values import ActionValues
 
     action, result = edge.declaration, edge.printed_result
-    if not isinstance(action, ac.Selecting) or not isinstance(result, ev.ObjectResult):
+    if not isinstance(action, ac.Selecting) or not isinstance(result, (ev.ObjectResult, ev.ReturnToZone)):
         return True
     ref = result.subject
     if not isinstance(ref, p.Ref) or ref.via:
@@ -331,34 +332,44 @@ def exile_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> b
     return _current_target(graph, edge, pending, evidence, named_participant(slot), member)
 
 
-def cast_return_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
-    """Join a self-cast trigger to the one target it returns under your control."""
+def return_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
+    """Bind one proposed return to its selected occurrence, even when several cards were chosen."""
     trigger, result, action = edge.trigger, edge.printed_result, edge.declaration
     if (
-        not trigger
-        or (trigger.event, trigger.subject, trigger.actor) != ('spell-cast', 'self', 'you')
-        or not isinstance(action, ac.TriggeredAbility)
-        or not isinstance(result, ev.ControlledReturnToPlay)
+        not isinstance(action, ac.Selecting)
+        or not isinstance(result, ev.ReturnToPlay)
         or not isinstance(result.subject, p.Ref)
         or not isinstance(result.subject.origin, str)
         or result.subject.via
-        or not edge.single_target
     ):
+        return True
+    self_cast = (
+        trigger is not None
+        and (trigger.event, trigger.subject, trigger.actor) == ('spell-cast', 'self', 'you')
+        and isinstance(action, ac.TriggeredAbility)
+        and isinstance(result, ev.ControlledReturnToPlay)
+        and edge.single_target
+    )
+    evidence = pending.participants
+    # A self-cast requires the caster and target together. Other routes can
+    # be inspected without a selection, but must honor one when supplied.
+    if not self_cast and (not CANONICAL or evidence is None):
         return True
     slots = {s.id: s for s in action.targets if s.mode in (None, edge.mode)}
     slot = slots.get(result.subject.origin)
     if not slot or not (target := named_participant(slot)).targeting:
         return True
 
-    incoming = pending.trigger
-    tests = [incoming.check(trigger, holder=edge.object_id) if incoming else None]
+    tests: list[bool | None] = []
+    incoming = pending.trigger if self_cast else None
+    if self_cast:
+        tests.append(incoming.check(trigger, holder=edge.object_id) if incoming and trigger else None)
     if incoming:
         tests.append(incoming.action in (None, edge.source_id))
         for key in ('cast_id', 'caster'):
             if pending.facts.get(key) is not None:
                 tests.append(compare_values('eq', pending.facts[key], incoming.facts.get(key)))
 
-    evidence = pending.participants
     if not evidence or edge.result_index is None:
         return _all((*tests, None))
     if evidence.edge is not edge or (set(evidence.assignments) | set(evidence.pools)) - slots.keys():
@@ -370,15 +381,14 @@ def cast_return_target(graph: CompiledGraph, edge: Ability, pending: Observation
     if not actor:
         return _all((*tests, None))
     # A concrete selection needs the caster's seat, independently of entry control.
-    if actor != 'you':
+    if self_cast and actor != 'you':
         caster = incoming.facts.get('caster') if incoming else None
         tests.append(compare_values('eq', actor, _identity(caster)))
     selected = evidence.assignments.get(target.id)
     if selected is None:
         return _all((*tests, None))
-    if len(selected) != 1:
+    if self_cast and len(selected) != 1:
         return False
-    member = selected[0]
     identity = _identity(pending.facts.get('object'))
     if not identity:
         tests.append(None)
@@ -391,6 +401,10 @@ def cast_return_target(graph: CompiledGraph, edge: Ability, pending: Observation
         uses={(edge.result_index, 'subject'): (identity,)} if identity else None,
     )
     tests.append(assignment.possible)
+    # A sole target still supplies owner evidence when the proposed identity is missing.
+    member = selected[0] if len(selected) == 1 else next((m for m in selected if m.identity == identity), None)
+    if member is None:
+        return _all((*tests, None))
     # Changing controllers on entry never changes the owner of the chosen card.
     owner = pending.facts.get('object_owner', pending.facts.get('owner'))
     if owner in ('you', 'opponent'):
@@ -676,7 +690,7 @@ def _attachment_uses(
         return snapshot if snapshot is not None else _member_card(graph, member)
 
     def canonical(member: Member) -> str:
-        if any(member.identity == f'token:{holder}' for holder in graph._subjects):
+        if graph.is_token_identity(member.identity):
             return member.identity or ''
         return str(member.position) if member.position is not None else member.identity or ''
 
@@ -920,6 +934,7 @@ def evaluate_participants(
             slot.targeting
             and member.zone == 'graveyard'
             and isinstance(edge.declaration, ac.SpellAbility)
+            and (not CANONICAL or member.identity is not None)
             and member.identity in (edge.object_id, stack_identity)
         ):
             return False
@@ -1082,6 +1097,12 @@ def evaluate_participants(
                 tests.append(
                     evaluate_joint(decl.joint_condition, effective(left[0], snapshot), effective(selected[0], snapshot))
                 )
+        if CANONICAL and isinstance(action, ac.TriggeredAbility):
+            from pipeline.transforms.strategy.ability_selection import target_uses_effective_x
+
+            # Even an empty set of partitions cannot establish a missing group bound.
+            if target_uses_effective_x(decl):
+                tests.append(None)
         results[name] = _all(tests)
         if results[name] is not True:
             reasons.append(f'Participant {name} is {"incompatible" if results[name] is False else "unresolved"}')
@@ -1131,6 +1152,11 @@ def evaluate_participants(
             role_tests.append(None)
         else:
             role_tests.append(covers((m.identity for m in selected), proposed))
+            if CANONICAL and isinstance(result, ev.ReturnToZone):
+                # The operation itself establishes where this selected card starts.
+                role_tests.extend(
+                    compare_values('eq', member.zone, 'graveyard') for member in selected if member.identity in proposed
+                )
             if isinstance(result, ev.CounterResult):
                 # Protection does not remove a member from an exhaustive selection.
                 pool = pools.get(name)

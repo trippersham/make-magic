@@ -68,3 +68,31 @@ def test_pregame_entry_identifies_its_required_result_without_a_payment():
     assert not exile['optional'] and not exile['payment']
     assert exile['requires'] == [{'succeeded': entry['result_id']}]
     assert migration.migrate_evidence(wire) == (wire, ())
+
+
+@pytest.mark.parametrize(
+    'name,line,conditions',
+    [
+        ('Mosswort Bridge', 'This land enters tapped.', []),
+        (
+            'Watery Grave',
+            'As this land enters, you may pay 2 life. If you don\u2019t, it enters tapped.',
+            ['If you don\u2019t'],
+        ),
+    ],
+)
+def test_static_entry_identifies_the_supplier_without_asserting_a_choice(name, line, conditions):
+    raw = tapped()
+    result = raw['abilities'][0]['effects'][0]
+    result.update(optional=None, conditions=conditions)
+    wire = issue(raw)
+    retained = wire['abilities'][0]['effects'][0]
+    assert retained['optional'] is None and retained['conditions'] == conditions
+    assert migration.migrate_evidence(wire) == (wire, ())
+    graph = deck((card(name, 'Land', line), Extraction.model_validate(wire)))
+    (entry,) = graph.abilities
+    assert entry.trigger and entry.output and entry.trigger.event == entry.output.event == 'land-enters-battlefield'
+    assert entry.tapped is True and entry.optional is None
+    raw['abilities'][0]['modifies']['match']['actor'] = 'opponent'
+    with pytest.raises(ValueError, match='/modifies'):
+        issue(raw)

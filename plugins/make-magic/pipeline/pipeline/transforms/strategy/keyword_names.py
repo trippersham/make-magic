@@ -30,5 +30,6 @@ def _plain_pattern(*reserved: str) -> str:
 
 
 _NUMBERED = get_args(NumberedName)
-PlainGrantName = Annotated[str, Field(pattern=_plain_pattern(*_NUMBERED))]
+NumberedGrantName = Literal[NumberedName, 'toxic']
+PlainGrantName = Annotated[str, Field(pattern=_plain_pattern(*get_args(NumberedGrantName)))]
 PlainPrintedName = Annotated[str, Field(pattern=_plain_pattern(*_NUMBERED, 'cycling', 'populate', 'companion'))]

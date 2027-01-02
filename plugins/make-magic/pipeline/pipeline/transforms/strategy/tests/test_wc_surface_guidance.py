@@ -44,6 +44,11 @@ def check_keyword_guidance(definitions):
 def check_rule_guidance(schema):
     prompt = card_extraction.ability_prompt(card_extraction.card_input(SOURCE))
     assert 'modifies null' not in prompt and 'The provision' not in prompt
+    # Paying for a permission and following a result are separate from
+    # changing the price and merely requiring that a movement succeeded.
+    for name, keys in [('CastRule', ('allow-origin', 'payment')), ('AllowImmediate', ('fallback', 'subject.from'))]:
+        words = schema['$defs'][name]['description']
+        assert all(key in words for key in keys) and ' '.join(words.split()) in ' '.join(prompt.split())
     assert 'effects[].change' in prompt and 'effects[].operation' in prompt
     for retired in ('provision', 'consequence', 'modifies', 'after', 'check', 'moves_library', 'sacrifice_guards'):
         bad = deepcopy(schema)

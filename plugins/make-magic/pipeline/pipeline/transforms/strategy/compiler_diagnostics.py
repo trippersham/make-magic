@@ -13,6 +13,7 @@ from typing import Literal
 GRAPH_LIMITATIONS = frozenset(
     {
         'joint-assignment-required',
+        'trigger-target-x-unsupported',
         'joint-result-unsupported',
         'copy-template-unsupported',
         'delayed-upkeep-unsupported',
