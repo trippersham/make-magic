@@ -280,6 +280,47 @@ def test_modal_header_with_no_independent_event(tmp_path, mana):
     assert [a.ability_line for a in g.abilities] == [1, 1]
 
 
+@pytest.mark.parametrize('restricted', [False, True])
+def test_modal_sacrifice_filter_only_qualifies_its_result(tmp_path, restricted):
+    from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify, verify_payments
+
+    text = (
+        'Sacrifice a permanent: Choose one —\n'
+        '• If the sacrificed permanent was an artifact, draw a card.\n• You gain 1 life.'
+    )
+    draw = {'line': 2, 'mode': 'draw', 'output': end('draw-a-card', 'player')}
+    if restricted:
+        draw['sacrifice_filter'] = 't:artifact'
+    gain = {'line': 3, 'mode': 'gain', 'output': end('lifegain', 'player')}
+    row = {'line': 1, 'kind': 'activated', 'cost': {'sacrifice': ''}, 'effects': [draw, gain]}
+    graph = read(tmp_path, [card('Modes', 'Artifact', text)], Author(Modes=[row]))
+    group = [(1, 'permanent-sacrificed'), (2, 'draw-a-card'), (3, 'lifegain')]
+    assert not verify_payments(graph, 0, [group])
+    for line, event in group:
+        tests = [
+            Probe(port='sacrifice', want=want, facts={'object': 'paid'}, objects={'paid': {'type_line': kind}})
+            for kind, want in [('Land', line != 2 or not restricted), ('Artifact', True)]
+        ]
+        claim = Obligation(
+            id=event, why='Only the draw requires an artifact', line=line, match={'output': event}, tests=tests
+        )
+        assert not verify(graph, 0, claim)
+
+
+def test_local_filter_cannot_escape_the_shared_sacrifice_type(tmp_path):
+    text = 'Sacrifice a creature: Choose one —\n• Draw a card.\n• You gain 1 life.'
+    draw = {
+        'line': 2,
+        'mode': 'draw',
+        'output': end('draw-a-card', 'player'),
+        'sacrifice_filter': 't:artifact) or (t:land',
+    }
+    gain = {'line': 3, 'mode': 'gain', 'output': end('lifegain', 'player')}
+    row = {'line': 1, 'kind': 'activated', 'cost': {'sacrifice': 't:creature'}, 'effects': [draw, gain]}
+    with pytest.raises(ValueError, match='fragment'):
+        read(tmp_path, [card('Modes', 'Artifact', text)], Author(Modes=[row]))
+
+
 def test_tap_and_discard_need_distinct_objects(tmp_path):
     cards = [
         card('Key', 'Artifact', '{T}, Discard a card: Draw a card.'),
@@ -310,6 +351,29 @@ def test_nonmana_symbols_cannot_mask_a_payment(tmp_path, symbol):
     c = card('Study', 'Artifact', '{T}: Draw a card.')
     with pytest.raises(ValueError):
         read(tmp_path, [c], Author(Study=[action(end('draw-a-card', 'player'), cost={'mana': symbol})]))
+
+
+@pytest.mark.parametrize(
+    'token,kind,want,failure',
+    [
+        (True, 'Creature', False, None),
+        (False, 'Creature', True, None),
+        (None, 'Creature', False, 'unknown'),
+        (None, 'Land', False, None),
+    ],
+)
+def test_sacrifice_probe_checks_token_status(tmp_path, token, kind, want, failure):
+    from pipeline.transforms.strategy.semantic_verification import Obligation, Probe, verify
+
+    source = card('Outlet', 'Artifact', 'Sacrifice a nontoken creature: Draw a card.')
+    draw = action(end('draw-a-card', 'player'), cost={'sacrifice': 't:creature'}, sacrifice_token=False)
+    graph = read(tmp_path, [source], Author(Outlet=[draw]))
+    facts = {'object': 'paid'}
+    if token is not None:
+        facts['token'] = token
+    probe = Probe(port='sacrifice', want=want, facts=facts, objects={'paid': {'type_line': kind}})
+    claim = Obligation(id='draw', why='Nontoken only', line=1, match={'output': 'draw-a-card'}, tests=[probe])
+    assert [f.kind for f in verify(graph, 0, claim)] == ([failure] if failure else [])
 
 
 def test_payment_restriction_reaches_both_listeners_and_token_consumers(tmp_path):

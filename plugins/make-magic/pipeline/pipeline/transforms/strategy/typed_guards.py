@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args
 
 from cel_expr_python import cel
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError
 
 from pipeline.transforms.strategy.counter_evidence import COUNTER_KEYS, balance
 from pipeline.transforms.strategy.graph_builder import CANONICAL
@@ -116,6 +116,28 @@ type Zone = Literal['battlefield', 'hand', 'library', 'graveyard', 'exile', 'sta
 type TargetingKind = Literal['spell', 'ability']
 
 
+@cache
+def activation_keywords() -> tuple[str, ...]:
+    """Load activation IDs lazily because the reviewed rules themselves use guards."""
+    from pipeline.transforms.strategy.corpus_rules import keywords, routes, slug
+    from pipeline.transforms.strategy.keyword_rules import _numbered_rules
+
+    activations = {slug(term) for term in keywords() if 'ability-activated' in routes()[term]}
+    activations.update(
+        name for name, rule in _numbered_rules().items() if rule.get('instruction', {}).get('kind') == 'activated'
+    )
+    return tuple(sorted(activations))
+
+
+def _activation_keyword(value: str) -> str:
+    if value not in activation_keywords():
+        raise ValueError('Unknown activation keyword')
+    return value
+
+
+type ActivationKeyword = Annotated[str, AfterValidator(_activation_keyword)]
+
+
 # These fields describe the subject, even when the Event carries a group.
 # A payment member can supply its own state, never the action or another role.
 _PER_OBJECT = object()
@@ -176,7 +198,7 @@ class _Event(Closed):
     counter_kind: Annotated[str, _PER_OBJECT]
     destination: Zone
     kind: Annotated[str, _PER_OBJECT]
-    keyword: str
+    keyword: ActivationKeyword
     mana_symbol: str
     object_name: Annotated[str, _PER_OBJECT]
     origin: Annotated[Zone, _PER_OBJECT]
@@ -364,6 +386,7 @@ def _declarations() -> dict[str, _Leaf]:
     # snapshot values for exact ordering before crossing the CEL boundary.
     kinds[_Characteristic] = (cel.Type.INT, 'number')
     kinds[Zone] = (cel.Type.STRING, 'zone')
+    kinds[ActivationKeyword] = (cel.Type.STRING, 'activation keyword')
     kinds[TargetingKind] = (cel.Type.STRING, 'targeting kind')
     leaves = {}
     for group, model in groups.items():
@@ -377,7 +400,12 @@ def _declarations() -> dict[str, _Leaf]:
 
 
 _FIELDS = _declarations()
-CHOICES = {'zone': get_args(Zone.__value__), 'targeting kind': get_args(TargetingKind.__value__)}
+type ChoiceValues = tuple[str, ...] | Callable[[], tuple[str, ...]]
+CHOICES: dict[str, ChoiceValues] = {
+    'zone': get_args(Zone.__value__),
+    'targeting kind': get_args(TargetingKind.__value__),
+    'activation keyword': activation_keywords,
+}
 
 
 def _live(name: str) -> bool:
@@ -428,7 +456,9 @@ def guidance() -> str:
     for label, names in grouped.items():
         lines.append(f'- Guard ({label}) — ' + ', '.join(names))
         if label in CHOICES:
-            lines.append(f'  Allowed {label} values — ' + ', '.join(CHOICES[label]))
+            values = CHOICES[label]
+            allowed = values() if callable(values) else values
+            lines.append(f'  Allowed {label} values — ' + ', '.join(allowed))
     return '\n'.join(lines)
 
 

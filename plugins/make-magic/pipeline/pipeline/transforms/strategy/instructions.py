@@ -32,6 +32,7 @@ from pipeline.transforms.strategy.casting_costs import (
     additional_payment,
     casting_scope,
 )
+from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.guard_migration import StoredGuard
 from pipeline.transforms.strategy.keyword_rules import KeywordUse, cycling_receipt, missed_keyword
 from pipeline.transforms.strategy.mana_rules import ManaProduction, SourceKind, Symbol, classify
@@ -499,6 +500,8 @@ class Action(_Input):
             if e.sacrifice_filter:
                 if cost is None or cost.sacrifice is None:
                     raise ValueError('A conditional result needs a sacrifice')
+                # The local fragment must stand alone before grouping it with the shared selector.
+                compile_fragment(e.sacrifice_filter)
                 combined = f'({cost.sacrifice}) ({e.sacrifice_filter})' if cost.sacrifice else e.sacrifice_filter
                 cost = Cost.model_validate({**cost.model_dump(), 'sacrifice': combined})
             if e.symbol == 'produced-type' and event != 'mana-produced':
@@ -659,6 +662,9 @@ def derive_events(
                 omissions.add(n)
     omissions.update(earthbend.omissions(actions, lines or [], ignored))
     scope = casting_scope(lines or [])
+    # A separate trigger can survive a missing casting cost. It cannot
+    # establish that the spell had no additional cost.
+    omissions.update(set(scope.values()).intersection(ignored))
     casts = set()
     # Shared row references must not license an action divorced from its roll.
     row_headers = {row: h for h in range(1, len(lines or []) + 1) for row in roll_ranges(lines or [], h)}
@@ -738,7 +744,7 @@ def project(
 ) -> Extraction:
     """Only expand typed source instructions. Legacy captures are already normalized."""
     if isinstance(raw, Extraction):
-        return raw
+        return raw.with_modal_gaps(lines)
     return qualify(raw.compile(lines, source_name=source_name, require_responses=require_responses), lines)
 
 
@@ -746,7 +752,7 @@ def qualify(result: Extraction, lines: list[str]) -> Extraction:
     """Apply the same source qualifications at admission and offline replay."""
     if any(b.line > len(lines) for b in result.branches):
         raise ValueError('Instruction outside numbered source lines')
-    result = check_coverage({'lines': lines}, result)
+    result = check_coverage({'lines': lines}, result).with_modal_gaps(lines)
     # A missing sibling can change CR 605 eligibility in either direction.
     # Withhold the classification for the whole activation, including its costs.
     disputed = {

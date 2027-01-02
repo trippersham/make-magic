@@ -11,7 +11,8 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy.bindings import conjunction
-from pipeline.transforms.strategy.card_rules import RequiredEvent
+from pipeline.transforms.strategy.card_rules import RequiredEvent, result_price_matches
+from pipeline.transforms.strategy.cel_predicates import compare_values
 from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, candidate_events, event_accepts
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, ActionId, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
@@ -115,7 +116,11 @@ def _observe(a: Ability, probe: Probe, projection: str | None) -> bool | None:
     if probe.port == 'sacrifice':
         if not a.cost or a.cost.sacrifice is None:
             return None
-        return compile_fragment(a.cost.sacrifice)(subject)
+        eligible = compile_fragment(a.cost.sacrifice)(subject)
+        if a.cost.sacrifice_token is None:
+            return eligible
+        token = compare_values('eq', facts.get('token'), a.cost.sacrifice_token, strict=True)
+        return conjunction((eligible, token))
     if probe.port == 'selection':
         candidate = Candidate(subject, facts.get('actor'), facts.get('token'))
         return selection_result(a, [candidate], paid=True, mode=a.mode)
@@ -203,12 +208,7 @@ def verify_payments(
         # each selection. A narrower sacrifice filter may refine a result.
         if not row.casting or row.casting.kind != 'spree':
             first = prices.setdefault(row.payment_id, row.cost)
-            if first != row.cost and not (
-                first.sacrifice is not None
-                and row.cost.sacrifice is not None
-                and first.model_copy(update={'sacrifice': row.cost.sacrifice}) == row.cost
-                and row.cost.sacrifice.startswith(f'({first.sacrifice}) (')
-            ):
+            if first != row.cost and (row.payment_component or not result_price_matches(first, row.cost)):
                 return (Finding('contradiction', 'One payment has inconsistent prices'),)
         groups.setdefault(row.payment_id, []).append((row.line, port.event))
     want = Counter(tuple(sorted(group)) for group in expected)

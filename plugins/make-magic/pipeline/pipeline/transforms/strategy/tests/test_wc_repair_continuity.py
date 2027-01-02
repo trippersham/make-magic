@@ -258,3 +258,54 @@ def test_shared_choice_keeps_the_exact_supplier_through_renames():
     for restored in (before, packet(dict(SPELL, effects=renamed))):
         review = extraction_repair.review_evidence(data, before, restored)
         assert not review.after.gaps and not review.lost_abilities and not review.review_required
+
+
+def test_restoring_a_draw_keeps_the_cave_check_bound_to_the_land_that_entered(tmp_path):
+    from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+    from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ, archived_packet, live_reply
+    from pipeline.transforms.strategy.tests.test_wc_validation import Replies
+
+    source = card(
+        'Spelunking',
+        'Enchantment',
+        'When this enchantment enters, draw a card. You may put a land card from your hand onto the battlefield. '
+        'If you put a Cave onto the battlefield this way, you gain 4 life.',
+    )
+    land: dict = dict(
+        RESULT,
+        result_id='land_entry',
+        event='land-enters-battlefield',
+        subject=dict(OBJ, fragment='t:land', zone='hand', destination='battlefield', controller='you'),
+        tapped=None,
+    )
+    guard = {'fragment': 't:cave', 'condition': None, 'slot': 'object', 'snapshot': 'resolution'}
+    gain = dict(
+        RESULT,
+        event='lifegain',
+        quantity=4,
+        subject=ref('you'),
+        after=[ref('land_entry')],
+        check=[{'participant': ref('land_entry'), 'guard': guard}],
+    )
+    action = dict(TRIGGER, triggers=[trigger('permanent-enters-battlefield', subject='self')])
+    before = archived_packet(dict(action, effects=[land, gain]))
+    after = archived_packet(dict(action, effects=[DRAW, land, gain]))
+    data = card_input(source)
+    review = extraction_repair.review_evidence(data, before, after)
+    assert review.before.gaps == {1} and not review.after.gaps
+    assert not review.lost_abilities and not review.review_required
+
+    def publish(doc, force=False):
+        return materialize_card_edges(
+            [source], backend=Replies(live_reply(doc)), model_id='offline', store_dir=tmp_path, force=force
+        )[source['oracle_id']]
+
+    assert publish(before).packet == before
+    assert publish(after, force=True).packet == after
+    alternate = dict(land, subject=dict(land['subject'], fragment='t:forest'))
+    changed = archived_packet(dict(action, effects=[DRAW, dict(land, result_id='other'), alternate, gain]))
+    transfer = extraction_repair.review_evidence(data, after, changed)
+    assert not transfer.after.gaps
+    assert [edge.output.event for edge in transfer.lost_abilities if edge.output] == ['lifegain']
+    with pytest.raises(ValueError, match='Evidence loss'):
+        publish(changed, force=True)

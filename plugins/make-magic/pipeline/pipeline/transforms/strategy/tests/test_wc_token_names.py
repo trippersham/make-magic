@@ -14,6 +14,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     SPELL,
     SPIRIT,
     Cost,
+    archived_packet,
     card,
     live_reply,
     packet,
@@ -357,3 +358,19 @@ def test_invalid_selection_use_preserves_only_a_unique_earlier_supplier(read_fro
     assert review.before.gaps == review.after.gaps == {1}
     assert review.review_required is (read_from in ('ambiguous', 'future'))
     assert not review_evidence(data, original, original).review_required
+
+
+def test_restored_draw_does_not_move_the_spirit_definition_or_redirect_haste(monkeypatch):
+    from pipeline.transforms.strategy.tests.test_repair_evidence import propose
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    text = 'Draw a card. Create two 1/1 colorless Spirit creature tokens. They gain haste until end of turn.'
+    source = card('Maker', 'Sorcery', text)
+    tokens = [{'definition': 'spirit', 'token': SPIRIT}]
+    before = archived_packet(dict(SPELL, effects=[MAKE, HASTE]), tokens=tokens)
+    after = archived_packet(dict(SPELL, effects=[DRAW, MAKE, HASTE]), tokens=tokens)
+    proposal = propose(source, before, after)
+    assert proposal.before.gaps == {1} and not proposal.after.gaps
+    assert not proposal.changed_tokens and not proposal.lost_abilities and not proposal.review_required
+    data = card_input(source)
+    _check_refresh(saved(data, live_reply(before).encode()), after, data)

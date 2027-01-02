@@ -288,3 +288,44 @@ def test_history_preserves_incompatible_types_and_never_guesses_an_announcement(
     quoted = read('mana_value', 'eq', 'X')
     assert quoted.check({'object': 'a', 'mana_value': 4, 'announced_x': 4}, {'a': {'cmc': 4}}) is None
     assert quoted.condition == 'history.mana_value == "X"'
+
+
+def test_fractional_power_bound_preserves_exact_order_and_missing_evidence():
+    power = {'from': 'candidate', 'property': 'power', 'snapshot': 'objects'}
+    bound = {'from': 'literal', 'value': 1.5}
+    wire = archived(
+        {'left': power, 'op': 'lte', 'right': bound},
+        {'fact': 'lands_controlled', 'op': 'min', 'value': 2**53 + 1},
+    )
+    guard = Guard.model_validate(migrate_guards(wire)).as_guard()
+    assert guard.program and ('candidate.objects.power', '<=', 1.5) in guard.program.mandatory
+    facts = {'object': 'a', 'lands_controlled': 2**53 + 1}
+    assert guard.check(facts, {'a': {'power': '1.5'}}) is True
+    assert guard.check(facts, {'a': {'power': 1}}) is True
+    assert guard.check(facts, {'a': {'power': 2}}) is False
+    assert guard.check(facts, {}) is None
+    assert guard.check(dict(facts, lands_controlled=2**53), {'a': {'power': 1.5}}) is False
+
+
+def test_fractional_literal_on_left_reads_only_the_named_resolution_snapshot():
+    power = {'from': 'candidate', 'property': 'power', 'snapshot': 'resolution'}
+    wire = archived({'left': {'from': 'literal', 'value': -1.5}, 'op': 'lt', 'right': power})
+    guard = Guard.model_validate(migrate_guards(wire)).as_guard()
+    facts = {'object': 'a'}
+    objects = {'a': {'power': 2}}
+    assert guard.check(facts, objects) is None
+    assert guard.check(facts, objects, {'a': {'power': -1.5}}) is False
+    assert guard.check(facts, objects, {'a': {'power': -1.25}}) is True
+
+
+def test_fractional_characteristic_bounds_do_not_relax_integer_or_identity_fields():
+    for field in ('event.count', 'candidate.identity'):
+        with pytest.raises(ValidationError):
+            Guard.model_validate(
+                {
+                    'slot': 'object',
+                    'fragment': '',
+                    'condition': f'candidate.objects.power <= 1.5 || {field} < 1.5',
+                    'snapshot': 'objects',
+                }
+            )

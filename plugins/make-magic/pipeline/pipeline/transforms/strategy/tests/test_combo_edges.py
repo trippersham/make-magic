@@ -590,6 +590,29 @@ def _fixture_otag_index() -> dict[str, set[str]]:
 class TestPopulateComboEdgesDriver:
     """Task 5.3a: the deterministic Phase-A population driver."""
 
+    @pytest.mark.parametrize('rebuild', [False, True])
+    def test_combo_build_leaves_unrelated_incompatible_cards_alone(self, tmp_path, monkeypatch, rebuild):
+        from pipeline.transforms import build
+        from pipeline.transforms.strategy import combo, combo_edges, machine_vocab
+        from pipeline.transforms.strategy.tests.test_wc_contract_versions import DRAW, SOURCE, materialize
+
+        monkeypatch.setattr(machine_vocab, '_DEFAULT_STORE_DIR', tmp_path)
+        monkeypatch.setattr(build.driver, 'build_all', lambda: {})
+        monkeypatch.setattr(combo, 'load_combos_from_lake', lambda _: _fixture_combos())
+        monkeypatch.setattr(combo_edges, 'build_otag_index_from_lake', lambda _: _fixture_otag_index())
+        if rebuild:
+            assert populate_combo_edges().authored > 0
+        materialize(tmp_path, SOURCE, DRAW)
+        path = machine_vocab.card_record_path(tmp_path, SOURCE['oracle_id'])
+        saved = path.read_bytes()
+        monkeypatch.setattr(machine_vocab, 'author_contract', lambda: 'different-contract')
+
+        build.run(ingest=False)
+        assert populate_combo_edges().skipped > 0
+        assert path.read_bytes() == saved
+        with pytest.raises(machine_vocab.IncompatibleRecord):
+            load_store(tmp_path)
+
     def test_populates_store_from_fixture_combos(self, tmp_path: Path) -> None:
         """The driver writes combo edges to an initially empty store."""
         combos = _fixture_combos()

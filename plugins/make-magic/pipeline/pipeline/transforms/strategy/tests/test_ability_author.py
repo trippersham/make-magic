@@ -101,6 +101,98 @@ def test_complete_source_warm_reload_and_failed_correction(tmp_path):
     assert first == read() and backend.calls == 3
 
 
+@pytest.fixture
+def reader(tmp_path, monkeypatch):
+    """Use the default graph and supply no provider reply on a warm read."""
+    from pipeline.transforms.strategy.tests.test_wc_validation import Replies
+
+    monkeypatch.delenv('MAKE_MAGIC_GRAPH_BUILDER', raising=False)
+
+    def read(source, *answers, force=False):
+        backend = Replies(*(json.dumps(answer) for answer in answers))
+        return author.materialize_card_edges(
+            [source], model_id='test', backend=backend, store_dir=tmp_path, force=force
+        )[source['oracle_id']]
+
+    return read
+
+
+@pytest.mark.parametrize('quantity', [None, 1], ids=['omitted', 'changed'])
+def test_reader_refresh_preserves_each_result_on_a_covered_line(tmp_path, reader, quantity):
+    from pipeline.transforms.strategy.engine_report import identify_engines
+    from pipeline.transforms.strategy.machine_vocab import card_record_path
+
+    source = dict(SOURCE, oracle_text='Draw a card. You gain 3 life.')
+
+    def answer(amount):
+        effects: list[dict] = [dict(EFFECT, quantity=1)]
+        if amount is not None:
+            effects.append(dict(EFFECT, event='lifegain', quantity=amount))
+        return dict(REPLY, abilities=[dict(SPELL, effects=effects)])
+
+    reader(source, answer(None))
+    complete = reader(source, answer(3), force=True)
+    path = card_record_path(tmp_path, source['oracle_id'])
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match='Evidence loss'):
+        reader(source, answer(quantity), force=True)
+    assert path.read_bytes() == before
+    assert reader(source) == complete
+    graph = identify_engines({'cards': [source]}, store_dir=tmp_path).conditional
+    assert not graph.incomplete
+    assert [(a.output.event, a.quantity) for a in graph.abilities if a.output] == [('draw-a-card', 1), ('lifegain', 3)]
+
+
+def test_reader_refresh_keeps_non_elf_attackers_out_of_the_draw_trigger(tmp_path, reader):
+    from pipeline.transforms.strategy.engine_report import identify_engines
+    from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, TRIGGER, card, trigger
+
+    source = card('Listener', 'Enchantment', 'Whenever an Elf you control attacks, draw a card.')
+    attackers = [card('Archer', 'Creature — Elf'), card('Soldier', 'Creature — Human')]
+    for creature in attackers:
+        reader(creature)
+
+    def answer(fragment):
+        attack = trigger('creature-attacks', fragment=fragment)
+        return dict(REPLY, abilities=[dict(TRIGGER, triggers=[attack], effects=[DRAW])])
+
+    original = reader(source, answer('t:elf'))
+    assert reader(source, answer('t:elf'), force=True) == original
+    with pytest.raises(ValueError, match='trigger'):
+        reader(source, answer(''), force=True)
+    graph = identify_engines({'cards': [source, *attackers]}, store_dir=tmp_path).conditional
+    assert not graph.incomplete
+    assert [p.subject for p in graph.paths if p.event == 'creature-attacks'] == ['Archer']
+
+
+@pytest.mark.parametrize(
+    'stamp,force', [('author_contract', True), ('extraction_version', True), ('extraction_version', False)]
+)
+def test_reader_refresh_rejects_incomplete_replacement_for_a_stale_record(tmp_path, reader, stamp, force):
+    from pipeline.transforms.strategy.machine_vocab import card_record_path
+
+    complete = reader(SOURCE, REPLY)
+    path = card_record_path(tmp_path, SOURCE['oracle_id'])
+    old = json.loads(path.read_bytes())
+    old[stamp] = old[stamp] - 1 if stamp == 'extraction_version' else '0' * 64
+    path.write_text(json.dumps(old))
+    before = path.read_bytes()
+    incomplete = dict(REPLY, abilities=[], unsupported=[{'line': 1, 'reason': 'unknown'}])
+    with pytest.raises(ValueError, match='Incomplete evidence'):
+        reader(SOURCE, incomplete, force=force)
+    assert path.read_bytes() == before
+    assert reader(SOURCE, REPLY, force=force) == complete
+
+
+def test_reader_refresh_can_resolve_a_gap_on_reminder_text(reader):
+    source = dict(SOURCE, oracle_text='Draw two cards.\n(Reminder text.)')
+    first = reader(source, dict(REPLY, unsupported=[{'line': 2, 'reason': 'unknown'}])).extraction
+    assert first.unsupported == [2]
+    fixed = reader(source, dict(REPLY, ignored=[2]), force=True).extraction
+    assert fixed == reader(source).extraction and fixed.branches == first.branches
+    assert fixed.ignored == [2] and not fixed.unsupported
+
+
 def test_plain_text_author_cannot_author_new_extractions(tmp_path):
     class Legacy:
         def synthesize(self, prompt):

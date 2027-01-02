@@ -22,13 +22,13 @@ LAND = end('land-enters-battlefield', 'deck', 't:basic t:land', origin='library'
 TREASURE = end('token-created', 'created', token_type='Artifact — Treasure')
 
 
-def read_cast(path, text, *instructions, name='Spell', base='{1}', unsupported=(), type_line='Instant'):
+def read_cast(path, text, *instructions, name='Spell', base='{1}', unsupported=(), ignored=(), type_line='Instant'):
     """Get the validated branches after a warm read. The reader gets one response."""
 
     class Receipt(Author):
         def synthesize(self, prompt):
             packet = json.loads(super().synthesize(prompt))
-            return json.dumps({**packet, 'unsupported': unsupported})
+            return json.dumps({**packet, 'unsupported': unsupported, 'ignored': ignored})
 
     source = card(name, type_line, text, mana_cost=base)
     author = Receipt(**{name: list(instructions)})
@@ -444,3 +444,11 @@ def test_null_mode_needs_an_explicit_gap_and_a_real_distinct_citation(tmp_path, 
     }
     with pytest.raises(ValueError):
         read_cast(tmp_path, text, row, unsupported=gaps)
+
+
+def test_ignored_additional_cost_stays_visible_alongside_a_separate_trigger(tmp_path):
+    text = 'As an additional cost to cast this spell, sacrifice a creature.\nWhen this creature enters, draw a card.'
+    trigger = action(DRAW, line=2, trigger=end('creature-enters-battlefield', 'self'))
+    result = read_cast(tmp_path, text, trigger, ignored=[1], type_line='Creature')
+    assert result.unsupported == [1] and not result.ignored
+    assert any(b.line == 2 and b.output and b.output.event == 'draw-a-card' for b in result.branches)

@@ -92,6 +92,34 @@ def test_reader_cannot_downgrade_a_newer_record(tmp_path, case):
     check_misplaced(tmp_path, card, json.dumps(foreign).encode())
 
 
+@pytest.mark.parametrize('force', [False, True])
+def test_direct_regenerates_only_an_older_empty_native_record(tmp_path, monkeypatch, force):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    native = materialize(tmp_path, NATIVE)
+    path = machine_vocab.card_record_path(tmp_path, NATIVE['oracle_id'])
+    older = dict(json.loads(path.read_bytes()), extraction_version=native.extraction_version - 1)
+    path.write_text(json.dumps(older))
+    if CANONICAL:
+        # A versioned experiment directory cannot accept a misplaced record.
+        with pytest.raises(machine_vocab.ForeignRecord):
+            materialize(tmp_path, NATIVE, force=force)
+        assert path.read_text() == json.dumps(older)
+        return
+    result = card_extraction.materialize_card_edges(
+        [NATIVE, SOURCE], model_id='offline', backend=Replies(DRAW), store_dir=tmp_path, force=force
+    )
+    assert result[NATIVE['oracle_id']] == machine_vocab.read_card(path) == native
+    assert result[SOURCE['oracle_id']].model_id == 'offline'
+    check_graph(tmp_path)
+
+    for bad in (dict(older, model_id='offline'), dict(older, extraction=dict(older['extraction'], ignored=[1]))):
+        raw = json.dumps(bad).encode()
+        path.write_bytes(raw)
+        with pytest.raises(machine_vocab.IncompatibleRecord, match='version'):
+            materialize(tmp_path, NATIVE, force=force)
+        assert path.read_bytes() == raw
+
+
 def canonical_process(operation, root, *, builder='direct'):
     """Isolate the author and its default home before the first import."""
     env = dict(os.environ, HOME=str(root), MAKE_MAGIC_AUTHOR_CONTRACT='canonical', MAKE_MAGIC_GRAPH_BUILDER=builder)

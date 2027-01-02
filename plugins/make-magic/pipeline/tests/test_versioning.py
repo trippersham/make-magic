@@ -120,3 +120,10 @@ def test_pipeline_scripts_share_cel_resolution_cutoff() -> None:
             assert uv.get('exclude-newer-package', {}).get('cel-expr-python') == expected, script
             checked.append(script.name)
     assert {'collection', 'simulate'} <= set(checked)
+
+
+def test_pydantic_floor_supports_conditional_field_serialization() -> None:
+    """Historical card and token records depend on Field(exclude_if=...)."""
+    dependencies = tomllib.loads(_PYPROJECT.read_text())['project']['dependencies']
+    (version,) = [dep.removeprefix('pydantic>=') for dep in dependencies if dep.startswith('pydantic>=')]
+    assert tuple(map(int, version.split('.'))) >= (2, 12)

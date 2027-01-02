@@ -34,6 +34,20 @@ def _unique(entries: list[tuple[str, str]]) -> ReferenceLabels:
     return ReferenceLabels({name: label for name, label in entries if counts[name] == 1 and label})
 
 
+def _outcomes(action: Declaration, *, cite: bool = True) -> Iterator[tuple[tuple, Effect]]:
+    """Number only repeated outcomes on the same citation and mode.
+
+    An independent draw can move a token maker or an entry in the list.
+    Two creations on the same line still need distinct identities.
+    """
+    owner = action.kind, action.line, action.source_clause if cite else None, action.occurrence
+    counts = Counter()
+    for effect in action.effects:
+        site = effect.line or action.line, owner, effect.mode, getattr(effect, 'event', type(effect).__name__)
+        counts[site] += 1
+        yield (*site, counts[site]), effect
+
+
 class _References:
     """Separate the actions, exported results and selections on one holder."""
 
@@ -44,9 +58,9 @@ class _References:
             owner = (action.kind, action.line, action.source_clause, action.occurrence)
             if action.id:
                 owners.append((action.id, f'@{owner}/action'))
-            for i, effect in enumerate(action.effects):
+            for site, effect in _outcomes(action):
                 if effect.result_id:
-                    results.append((effect.result_id, f'@{owner}/result/{i}'))
+                    results.append((effect.result_id, f'@result/{site}'))
         self.actions = _unique(owners)
         self.results = _unique(results)
 
@@ -95,11 +109,15 @@ class _References:
 
     def local(self, edge: Ability, branches: dict[str, Ability]) -> ReferenceLabels:
         """Extend the graph's local labels only through the consuming edge's bound suppliers."""
-        from pipeline.transforms.strategy.benchmark_continuity import participant_labels, selection_labels
+        from pipeline.transforms.strategy.benchmark_continuity import selection_labels
 
         # A partial compilation can lack a supplier. Leave its reference literal
         # so the graph comparison can report the broken dependency.
-        labels = participant_labels(edge)
+        assert edge.declaration
+        labels = _unique(
+            [(effect.result_id, f'@result/{site}') for site, effect in _outcomes(edge.declaration) if effect.result_id]
+        )
+        labels.names.update(selection_labels(edge))
         # A child can use its issuer as a participant. Resolve the same
         # ordered parent as traversal, never another action with that name.
         parents = [
@@ -169,10 +187,9 @@ def _token_labels(packet: Extraction) -> dict[str, str]:
     counts = Counter(t.definition for t in packet.tokens)
     sites: dict[str, list[str]] = {}
     for action in packet.abilities:
-        owner = (action.kind, action.line, action.source_clause, action.occurrence)
-        for i, effect in enumerate(action.effects):
+        for site, effect in _outcomes(action):
             if isinstance(effect, TokenResult) and effect.definition and counts[effect.definition] == 1:
-                sites.setdefault(effect.definition, []).append(f'{owner}/{i}/{effect.line}/{effect.mode}')
+                sites.setdefault(effect.definition, []).append(str(site))
     labels = {name: f'@token/{sorted(uses)}' for name, uses in sites.items()}
     unique = Counter(labels.values())
     return {name: label for name, label in labels.items() if unique[label] == 1}
@@ -314,6 +331,7 @@ class EvidenceReview:
             self.new_gaps
             or self.new_ignored
             or self.lost_triggers
+            or self.lost_outcomes
             or self.changed_tokens
             or self.new_author_omissions
             or self.lost_abilities
@@ -327,6 +345,28 @@ class EvidenceReview:
     def new_ignored(self) -> set[int]:
         """Lines newly excluded from compiler coverage."""
         return set(self.packet.ignored) - set(self.original_packet.ignored)
+
+    @property
+    def lost_outcomes(self) -> set[int]:
+        """A rejected result can vanish while a sibling still covers the line.
+
+        Compare the declared operations on gapped lines even if the compiler
+        produced no edge. Allow repairs to correct a rejected operand. The
+        graph comparison checks every admitted supplier and restriction.
+        """
+
+        def sites(packet: Extraction) -> Counter:
+            return Counter(
+                site
+                for action in packet.abilities
+                # The citation may itself be rejected. Compare operation
+                # multiplicity here and preserve admitted identities separately.
+                for site, effect in _outcomes(action, cite=False)
+                if not isinstance(effect, MissingResult)
+                and (action.line in self.before.gaps or site[0] in self.before.gaps)
+            )
+
+        return {site[0] for site in sites(self.original_packet) - sites(self.packet)}
 
     @property
     def lost_triggers(self) -> set[int]:

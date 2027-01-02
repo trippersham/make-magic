@@ -1195,19 +1195,41 @@ class Extraction(_Record):
         covered.update(self.headers)
         return set(range(1, len(lines) + 1)) - covered
 
+    def with_modal_gaps(self, lines: list[str]) -> Self:
+        """An ignored header cannot establish the price or trigger of a claimed bullet."""
+        if not self.ignored:
+            return self
+        claimed = {b.line for b in self.branches}
+        missing = set()
+        header = None
+        for number, text in enumerate(lines, 1):
+            if not mode_line(text):
+                header = number
+            elif number in claimed and header is not None and header in self.ignored:
+                missing.add(header)
+        if not missing:
+            return self
+        return self.model_copy(
+            update={
+                'ignored': [n for n in self.ignored if n not in missing],
+                'unsupported': [*self.unsupported, *sorted(missing)],
+            }
+        )
+
     def supported_branches(
         self, lines: list[str], *, independent_effects: bool = False, verified: frozenset[int] | None = None
     ) -> list[Branch]:
         """A shared gap blocks every mode unless only another trigger is missing."""
         branches = self.branches
-        if verified is None and independent_effects and self.unsupported:
+        gaps = set(self.with_modal_gaps(lines).unsupported)
+        if verified is None and independent_effects and gaps:
             from pipeline.transforms.strategy.ability_proof import archived_prices
 
-            branches, verified = archived_prices(branches, lines, set(self.unsupported))
+            branches, verified = archived_prices(branches, lines, gaps)
         return _supported(
             branches,
             lines,
-            set(self.unsupported),
+            gaps,
             independent_effects=independent_effects,
             verified=verified or frozenset(),
             partial=lambda branch: branch.incomplete_alternatives,
@@ -1225,6 +1247,41 @@ class Extraction(_Record):
             if not 1 <= line <= len(lines):
                 raise ValueError(f'Missing source line {line}')
         validate_sources(self.branches, lines, events, set(self.headers), set(self.ignored), set(self.unsupported))
+
+
+def result_price_matches(price: Cost, result: Cost) -> bool:
+    """Only the selected sacrifice may be narrowed on a dependent result."""
+    return price == result or (
+        price.sacrifice is not None
+        and result.sacrifice is not None
+        and price.model_copy(update={'sacrifice': result.sacrifice}) == result
+        and (not price.sacrifice or result.sacrifice.startswith(f'({price.sacrifice}) ('))
+    )
+
+
+def _modal_price[T: (Branch, Ability)](branch: T, edges: list[T]) -> Cost | None:
+    """Compare modes on the owning action's price, keeping result filters on their branches."""
+    if not branch.cost or branch.cost.sacrifice is None or branch.payment_component:
+        return branch.cost
+    action = branch.action if isinstance(branch, Branch) else branch.action_id
+    payment = branch.payment if isinstance(branch, Branch) else branch.payment_id
+    if not action or action != payment:
+        return branch.cost
+    for edge in edges:
+        if (
+            edge.line != branch.ability_line
+            or not edge.payment_component
+            or not edge.cost
+            or not edge.output
+            or edge.output.event != 'permanent-sacrificed'
+            or edge.output.subject != 'deck'
+        ):
+            continue
+        owner = edge.action if isinstance(edge, Branch) else edge.action_id
+        receipt = edge.payment if isinstance(edge, Branch) else edge.payment_id
+        if owner == receipt == action and result_price_matches(edge.cost, branch.cost):
+            return edge.cost
+    return branch.cost
 
 
 def validate_sources[T: (Branch, Ability)](
@@ -1266,9 +1323,10 @@ def validate_sources[T: (Branch, Ability)](
                 raise ValueError('Two different choices cannot share a mode identifier')
             if '//' in lines[header - 1 : branch.line]:
                 raise ValueError('Mode header cannot cross face boundaries')
-            if header in ignored or any(b.cost and b.cost != branch.cost for b in edges if b.line == header):
+            price = _modal_price(branch, edges)
+            if header in ignored or any(b.cost and b.cost != price for b in edges if b.line == header):
                 raise ValueError('Missing or inconsistent modal payment')
-            if modes.setdefault(header, branch.cost) != branch.cost:
+            if modes.setdefault(header, price) != price:
                 raise ValueError('Inconsistent payment across modes')
             if lines[header - 1].partition(' | ')[0] != lines[branch.line - 1].partition(' | ')[0] and any(
                 ' | ' in lines[i - 1] for i in (header, branch.line)

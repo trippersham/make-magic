@@ -21,12 +21,15 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     SPIRIT,
     TRIGGER,
     Cost,
+    archived_packet,
     card,
     live_reply,
     packet,
     ref,
     trigger,
 )
+from pipeline.transforms.strategy.tests.test_cost_events import BASE as PRICE
+from pipeline.transforms.strategy.tests.test_cost_events import TAP
 from pipeline.transforms.strategy.tests.test_extraction_repair import saved
 from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
 from pipeline.transforms.strategy.tests.test_trigger_damage_source import COMBAT, LINE, combat_response
@@ -203,3 +206,50 @@ def test_changed_token_definitions_do_not_disappear_with_their_rejected_trigger(
 
     proposal = propose(source, doc([nested]), doc([]))
     assert proposal.changed_tokens == {'spirit'}
+
+
+@pytest.mark.parametrize(
+    'owner',
+    [
+        SPELL,
+        dict(ACT, moves_library=True, cost=dict(PRICE, events=[TAP])),
+        dict(TRIGGER, triggers=[trigger('creature-attacks', subject='self')]),
+    ],
+)
+def test_deleting_a_rejected_draw_cannot_clear_review_with_a_surviving_sibling(owner):
+    prefix = {'spell': '', 'activated': '{T}: ', 'triggered': 'Whenever this creature attacks, '}[owner['kind']]
+    source = card('Key', 'Sorcery' if owner == SPELL else 'Creature', prefix + 'Draw a card. Then draw two cards.')
+    first = dict(DRAW, result_id='first')
+    second = dict(DRAW, quantity=2, after=[ref('absent')])
+    original = archived_packet(dict(owner, effects=[first, second]))
+    proposal = propose(source, original, archived_packet(dict(owner, effects=[first])))
+    assert proposal.before.gaps == {1} and not proposal.after.gaps
+    assert not proposal.lost_abilities and not proposal.lost_triggers
+    assert proposal.review_required and proposal.lost_outcomes == {1}
+
+    corrected = archived_packet(dict(owner, effects=[first, dict(second, after=[ref('first')])]))
+    repaired = propose(source, original, corrected)
+    assert not repaired.after.gaps and not repaired.review_required
+
+
+def test_rejected_ability_cannot_be_replaced_by_an_extra_draw_on_another_occurrence(tmp_path):
+    from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+    from pipeline.transforms.strategy.tests.test_wc_validation import Replies
+
+    source = card('Key', 'Sorcery', 'Draw a card. Then draw two cards.')
+    first = dict(SPELL, effects=[DRAW])
+    second = dict(SPELL, occurrence=2, effects=[dict(DRAW, quantity=2, after=[ref('absent')])])
+    reply = archived_packet(dict(first, effects=[DRAW, dict(DRAW, quantity=2)]))
+    original = archived_packet(first, second)
+    backend = Replies(live_reply(original), live_reply(reply))
+
+    def read(force=False):
+        return materialize_card_edges([source], model_id='offline', store_dir=tmp_path, backend=backend, force=force)[
+            source['oracle_id']
+        ]
+
+    stored = read()
+    assert stored.packet == original
+    with pytest.raises(ValueError, match='Evidence loss'):
+        read(force=True)
+    assert read() == stored

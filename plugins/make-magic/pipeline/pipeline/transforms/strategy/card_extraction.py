@@ -647,16 +647,25 @@ def _admit_response(data: dict, answer: Extraction | Envelope, path: Path) -> Ex
     return result
 
 
-def _check_refresh(previous: CardRecord, result: ability_contract.Extraction, data: dict) -> None:
+def _check_refresh(
+    previous: CardRecord, result: ability_contract.Extraction, data: dict, *, reader: Extraction | None = None
+) -> None:
     """A forced delivery is a proposal. Only a lossless one may replace the same source."""
     from pipeline.transforms.strategy.extraction_repair import review_evidence
 
     if not isinstance(previous.packet, ability_contract.Extraction):
         raise machine_vocab.IncompatibleRecord('Cannot compare archived instructions. Use an isolated store.')
     review = review_evidence(data, previous.packet, result)
-    if review.after.gaps or (review.before.abilities and not review.after.abilities):
+    if reader is None:
+        incomplete = review.after.gaps or (review.before.abilities and not review.after.abilities)
+    else:
+        incomplete = reader.unsupported or (not reader.branches and previous.has_results)
+    if incomplete:
         raise ValueError('Incomplete evidence cannot replace the current record')
-    if review.review_required:
+    # The reader can clear a gap by marking reminder text ignored. Protect admitted
+    # results without imposing the direct builder's review of every new omission.
+    needs_review = review.review_required if reader is None else bool(review.lost_abilities)
+    if needs_review:
         reason = 'Changed trigger' if review.lost_triggers else 'Evidence loss'
         raise ValueError(
             f'{reason} on unchanged source. Review the new answer in an isolated store before replacement.'
@@ -692,7 +701,16 @@ def _materialize(
     digest = prompt_digest(prompt) if prompt is not None else None
     current_source = record is not None and same_source(record, data)
     if record is not None:
-        if direct and record.extraction_version != machine_vocab.EXTRACTION_VERSION:
+        # Only a native no-text result has no author evidence to compare.
+        # read_card has already refused foreign versions and schema stamps.
+        native_empty = (
+            not lines
+            and not record.lines
+            and record.model_id == 'native'
+            and not record.replayed_branches
+            and record.packet == Extraction(branches=[], unsupported=[])
+        )
+        if direct and record.extraction_version != machine_vocab.EXTRACTION_VERSION and not native_empty:
             raise machine_vocab.IncompatibleRecord(
                 f'An incompatible extraction version ({record.extraction_version}) cannot attest to the '
                 f'current v{machine_vocab.EXTRACTION_VERSION} prompt. Use an isolated store.'
@@ -758,12 +776,14 @@ def _materialize(
         else:
             validated = record.extraction
             validated.validate_source(lines, set(load_assets().events) | EXTRA_EVENTS)
-            if (
-                previous is not None
-                and current_source
-                and (validated.unsupported or (not validated.branches and previous.has_results))
+            if previous is not None and current_source:
+                _check_refresh(previous, result, data, reader=validated)
+            elif validated.unsupported and (
+                incompatible or (previous is not None and previous.fingerprint == record.fingerprint)
             ):
-                raise ValueError('Incomplete evidence cannot replace the current record')
+                # A schema or version change can prevent comparison. Require a
+                # complete answer before replacing the old bytes in this store.
+                raise ValueError('Incomplete evidence cannot replace an incompatible record')
 
     # Publish all branches together, including removal of obsolete branches. A
     # rejected correction cannot discard the last complete record.

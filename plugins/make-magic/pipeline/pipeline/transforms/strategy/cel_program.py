@@ -8,7 +8,7 @@ establish it.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from pathlib import Path
@@ -125,7 +125,7 @@ class _Bindings:
 
     env: cel.Env
     domains: dict[str, str]
-    choices: Mapping[str, tuple[str, ...]]
+    choices: Mapping[str, fields.ChoiceValues]
     identities: set[str]
     adapters: dict[str, TypeAdapter]
 
@@ -228,7 +228,7 @@ def _validate(node: Any, names: set[str], bindings: _Bindings) -> str:
     if call.function == '_?_:_':
         if args[1] != args[2] and (bindings.identities | {'participant'}).intersection(args[1:]):
             raise ValueError('CEL alternatives must identify the same kind of participant')
-        if bindings.adapters and args[1] != args[2] and any(d in bindings.choices for d in args[1:]):
+        if args[1] != args[2] and any(d in bindings.choices for d in args[1:]):
             raise ValueError('CEL alternatives must use the same choice domain')
         return args[1]
     if call.function in _RELATIONS or call.function == '@in':
@@ -239,11 +239,10 @@ def _validate(node: Any, names: set[str], bindings: _Bindings) -> str:
                 raise ValueError(f'Compare {domain} only with another {domain}')
             if args[1 - i] == 'literal':
                 other = call.args[1 - i]
-                choices = other.list_expr.elements if other.HasField('list_expr') else [other]
-                if bindings.adapters:
-                    choices = _alternatives(other)
-                if any(value.const_expr.string_value not in bindings.choices[domain] for value in choices):
-                    raise ValueError(f'Expected {domain} from {bindings.choices[domain]}')
+                values = bindings.choices[domain]
+                allowed = values() if callable(values) else values
+                if any(value.const_expr.string_value not in allowed for value in _alternatives(other)):
+                    raise ValueError(f'Expected {domain} from {allowed}')
         if 'bool' in args and call.function not in {'_==_', '_!=_', '@in'}:
             raise ValueError('Boolean values cannot be ordered')
         if 'participant' in args and call.function not in {'_==_', '_!=_', '@in'}:
@@ -317,7 +316,7 @@ def _mandatory(node: Any) -> tuple[frozenset[tuple[str, str, object]], bool]:
 
 
 def _exact_order(
-    expression: cel.Expression, data: dict[str, Any], env: cel.Env | None
+    expression: cel.Expression, data: dict[str, Any], env: cel.Env | None, fractions: tuple[tuple[int, float], ...]
 ) -> tuple[cel.Expression, dict[str, Any]]:
     """Preserve the order of fractional characteristics and wide integers.
 
@@ -325,26 +324,27 @@ def _exact_order(
     integer ranks preserve equality and order exactly. Include literal bounds
     from the checked program. Never change the cached program or the evidence.
     """
-    if not any(
+    if not fractions and not any(
         type(value) is float or (type(value) is int and not -(2**63) <= value < 2**63) for value in data.values()
     ):
         return expression, data
     checked = _unpack(expression, 'CheckedExpr')
     pending = [checked.expr]
+    bounds = dict(fractions)
     literals = []
     while pending:
         node = pending.pop()
         if node.const_expr.HasField('int64_value'):
-            literals.append(node.const_expr)
+            literals.append((node.const_expr, bounds.get(node.id, node.const_expr.int64_value)))
         pending.extend(node.call_expr.args)
         pending.extend(node.list_expr.elements)
     numbers = {v for v in data.values() if type(v) in (int, float)}
-    numbers.update(n.int64_value for n in literals)
+    numbers.update(value for _, value in literals)
     ranks = {n: i for i, n in enumerate(sorted(numbers))}
     evidence = {k: ranks[v] if type(v) in (int, float) else v for k, v in data.items()}
     if literals:
-        for literal in literals:
-            literal.int64_value = ranks[literal.int64_value]
+        for literal, value in literals:
+            literal.int64_value = ranks[value]
         packet = any_pb2.Any()
         packet.Pack(checked)
         expression = (env or _environment()).deserialize(packet.SerializeToString())
@@ -359,6 +359,7 @@ class Program:
     names: frozenset[str]
     mandatory: frozenset[tuple[str, str, object]]
     exact: bool
+    fractions: tuple[tuple[int, float], ...] = ()
 
     def requires_same(self, first: str, second: str, *, different: bool = False) -> bool:
         op = '!=' if different else '=='
@@ -397,7 +398,7 @@ class Program:
 
     def _evaluate(self, data: dict[str, Any], env: cel.Env | None = None) -> bool | None:
         """Evaluate only validated evidence, leaving missing names unbound."""
-        expression, data = _exact_order(self.expression, data, env)
+        expression, data = _exact_order(self.expression, data, env, self.fractions)
         result = expression.eval(data=data)
         if result.type() == cel.Type.BOOL:
             return result.plain_value() is True
@@ -411,12 +412,52 @@ class Program:
         raise ValueError(f'CEL condition evaluation failed: {result}')
 
 
+def _guard_bindings(replay: bool) -> _Bindings:
+    return _Bindings(_environment(replay), fields.domains(replay=replay), fields.CHOICES, _IDENTITIES, {})
+
+
 @lru_cache(maxsize=1024)
 def compile_condition(source: str, *, replay: bool = False) -> Program:
     """Validate every branch, including branches skipped at evaluation time."""
-    return _compile(
-        source, _Bindings(_environment(replay), fields.domains(replay=replay), fields.CHOICES, _IDENTITIES, {})
-    )
+    return _compile(source, _guard_bindings(replay))
+
+
+@lru_cache(maxsize=1024)
+def search_condition(source: str) -> Program | None:
+    """Project independent conjuncts onto the searching player, leaving the find intact.
+
+    Only split logical AND. A mixed disjunction or conditional still needs
+    its original evidence. X can bound a find or independently gate a search.
+    """
+    original = compile_condition(source, replay=True)
+    candidate = {n for n in original.names if n.startswith('candidate.') or n == 'event.object_name'}
+    if not candidate:
+        return original
+    checked = _unpack(original.expression, 'CheckedExpr')
+    bindings = _guard_bindings(True)
+    retained: set[str] = set()
+
+    def keep(node: Any) -> bool:
+        if node.call_expr.function == '_&&_':
+            left, right = node.call_expr.args
+            first, second = keep(left), keep(right)
+            if first != second:
+                node.CopyFrom(left if first else right)
+            return first or second
+        names: set[str] = set()
+        _validate(node, names, bindings)
+        if names & candidate and names <= candidate | {'announcement.X', 'action.chosen_x', 'action.effective_x'}:
+            return False
+        retained.update(names)
+        return True
+
+    if not keep(checked.expr):
+        return None
+    packet = any_pb2.Any()
+    packet.Pack(checked)
+    expression = bindings.env.deserialize(packet.SerializeToString())
+    claims, exact = _mandatory(checked.expr)
+    return Program(expression, frozenset(retained), claims, exact)
 
 
 @lru_cache(maxsize=1024)
@@ -492,13 +533,41 @@ def _counter_reads(checked: Any, env: cel.Env) -> cel.Expression:
     return env.deserialize(packet.SerializeToString())
 
 
-def checked_expression(source: str, env: cel.Env, validate_parse: Callable[[Any], object]) -> cel.Expression:
+def _comparison_literals(root: Any) -> Iterator[tuple[Any, Any]]:
+    """Visit direct comparisons in either order, before and after CEL resolves the field."""
+    pending = [root]
+    while pending:
+        call = pending.pop().call_expr
+        pending.extend(call.args)
+        if call.function in _RELATIONS:
+            for i, arg in enumerate(call.args):
+                if arg.HasField('const_expr'):
+                    yield arg, call.args[1 - i]
+
+
+def checked_expression(
+    source: str, env: cel.Env, validate_parse: Callable[[Any], object], *, fractions: dict[int, float] | None = None
+) -> cel.Expression:
     """Share the native parser and Boolean result check across closed CEL profiles."""
     if not source.strip() or len(source.encode()) > _MAX_BYTES or '\x00' in source:
         raise ValueError('Use one nonempty CEL condition of at most 2048 bytes')
     try:
         parsed = env.compile(source, disable_check=True)
-        validate_parse(_unpack(parsed, 'ParsedExpr').expr)
+        tree = _unpack(parsed, 'ParsedExpr')
+        validate_parse(tree.expr)
+        if fractions is not None:
+            # CEL checks characteristics as integers. Reserve an integer slot
+            # for each fractional v28 bound in the adapter's round-trip spelling.
+            # Only touch parser-located literals and keep all offsets stable.
+            for literal, peer in _comparison_literals(tree.expr):
+                if not literal.const_expr.HasField('double_value') or not peer.HasField('select_expr'):
+                    continue
+                value = literal.const_expr.double_value
+                start = tree.source_info.positions[literal.id]
+                text = repr(value)
+                if not value.is_integer() and source.startswith(text, start):
+                    fractions[literal.id] = value
+                    source = source[:start] + '0'.ljust(len(text)) + source[start + len(text) :]
         expression = env.compile(source)
     except RuntimeError as exc:
         raise ValueError(f'Invalid CEL condition: {exc}') from exc
@@ -508,7 +577,10 @@ def checked_expression(source: str, env: cel.Env, validate_parse: Callable[[Any]
 
 
 def _compile(source: str, bindings: _Bindings) -> Program:
-    expression = checked_expression(source, bindings.env, _bounded)
+    fractions: dict[int, float] = {}
+    expression = checked_expression(
+        source, bindings.env, _bounded, fractions=fractions if not bindings.adapters else None
+    )
     checked = _unpack(expression, 'CheckedExpr')
     if CANONICAL and any(ref.name == 'holder.counters' for ref in checked.reference_map.values()):
         expression = _counter_reads(checked, bindings.env)
@@ -517,8 +589,20 @@ def _compile(source: str, bindings: _Bindings) -> Program:
     _validate(root, names, bindings)
     if not names:
         raise ValueError('A CEL condition must reference bound evidence')
+    if fractions:
+        # Proofs must see the original bound. Only evaluation uses ranks.
+        remaining = fractions.copy()
+        for literal, peer in _comparison_literals(root):
+            if (
+                literal.id in remaining
+                and literal.const_expr.HasField('int64_value')
+                and bindings.domains.get(peer.ident_expr.name) == 'number'
+            ):
+                literal.const_expr.double_value = remaining.pop(literal.id)
+        if remaining:
+            raise ValueError('A fractional comparison requires a bound characteristic')
     claims, exact = _mandatory(root)
-    return Program(expression, frozenset(names), claims, exact)
+    return Program(expression, frozenset(names), claims, exact, tuple(fractions.items()))
 
 
 # Explicit Pydantic context for verified packets from before extraction v25.

@@ -44,7 +44,10 @@ def check_guard() -> None:
         else:
             admitted[name] = domain
     assert printed == admitted
-    assert printed['event.keyword'] == 'text'
+    assert printed['event.keyword'] == 'activation keyword'
+    allowed = typed_guards.activation_keywords()
+    assert {'cycling', 'crew', 'equip', 'ninjutsu', 'commander-ninjutsu'} <= set(allowed)
+    assert ', '.join(allowed) in spec['description']
     for source in spec['examples']:
         Guard(fragment='', slot='object', snapshot='objects', condition=source)
     for source in ('event.object == event.actor', 'event.destination == "command"', 'left.objects.colors'):
