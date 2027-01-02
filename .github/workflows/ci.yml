@@ -66,6 +66,9 @@ jobs:
 
   base-guard:
     name: base guard
+    permissions:
+      contents: read
+      pull-requests: read
     # Stale-base guard (design §10a A3). PR events only — `base_ref` is set there and
     # empty on push. A native stack parent lives in the PR base ref, not in body text,
     # so this is a gh-API check: the base must be `main` or the head of a still-open
@@ -84,8 +87,9 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           REPO: ${{ github.repository }}
         run: |
-          gh pr list --repo "$REPO" --state open --json headRefName \
-            --jq '.[].headRefName' > open-heads.txt
+          # A parent can be on any page. A namesake branch in a fork cannot be the base.
+          gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            --jq '.[] | select(.head.repo.id == .base.repo.id) | .head.ref' > open-heads.txt
           python3 scripts/check_base.py --base "$BASE_REF" --open-heads-file open-heads.txt
 
   ci-ok:
