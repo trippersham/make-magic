@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from pipeline.transforms.strategy.event_evidence import Observation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
@@ -21,6 +22,7 @@ from pipeline.transforms.strategy.tests.test_ability_contract import accepted
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_guard_traversal import authored_guard
 from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+from pipeline.transforms.strategy.tests.test_wc_action_permissions import migrate
 
 
 @pytest.fixture(autouse=True)
@@ -28,7 +30,7 @@ def direct(monkeypatch):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
 
 
-def build(*, owned=True, controlled=True):
+def return_action(*, owned=True, controlled=True):
     zone = 'your graveyard' if owned else 'a graveyard'
     controller = ' under your control' if controlled and not owned else ''
     offer = f'you may return target Angel or Human creature card from {zone} to the battlefield{controller}.'
@@ -61,8 +63,14 @@ def build(*, owned=True, controlled=True):
         targets=[target],
         effects=[move],
     )
+    return text, action
+
+
+def build(*, owned=True, controlled=True):
+    text, action = return_action(owned=owned, controlled=controlled)
+    raw = dict(EMPTY, abilities=[action])
     graph = deck(
-        (card('Caller', 'Creature', text), accepted(dict(EMPTY, abilities=[action]))),
+        (card('Caller', 'Creature', text), accepted(migrate(raw) if CANONICAL else raw)),
         (card('Wing', 'Creature — Angel'), packet()),
         (card('Scout', 'Creature — Human'), packet()),
     )
@@ -161,7 +169,16 @@ def test_cast_target_and_return_must_qualify_together(position):
     check(replace(valid, participants=None), None)
     check(replace(valid, participants=replace(proof, edge=replace(edge))), False)
     check(replace(valid, participants=replace(proof, assignments={})), None)
-    check(replace(valid, participants=replace(proof, assignments={'unrelated': (selected,)})), False)
+    unknown = replace(valid, participants=replace(proof, assignments={'unrelated': (selected,)}))
+    if CANONICAL:
+        # An undeclared slot is an invalid query. A valid slot holding the wrong card
+        # remains an ordinary negative interaction above.
+        with pytest.raises(ValueError, match='out-of-scope participant declaration'):
+            graph.bind_pending(edge, unknown)
+        with pytest.raises(ValueError, match='out-of-scope participant declaration'):
+            graph.replace_pending(edge, unknown, ())
+    else:
+        check(unknown, False)
     check(selection(), False)
     check(selection(replace(selected, identity=None)), None)
     check(selection(selected, actor=''), None)

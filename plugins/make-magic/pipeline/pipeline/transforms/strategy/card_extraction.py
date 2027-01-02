@@ -183,6 +183,7 @@ def _action_examples() -> str:
         ability_contract.CompanionKeyword,
         provision_x.Rule,
         provision_exchange.ExchangeControl,
+        *((provision_exchange.ExchangeLife,) if CANONICAL else ()),
         provision_copies.CopyTargets,
         provision_copies.ReturnOriginal,
     ):
@@ -307,6 +308,8 @@ def _operation_guidance() -> dict[str, str]:
             'use pending with disposition multiply for token-created or damage-dealt. '
             'Use factor 2 for double or twice and 3 for triple or three times. '
             'Use a source guard for the dealer. The actor selects the recipient side. '
+            f'For copy-entry, {describe(ability_events.EntryCopy, "changes")} '
+            f'{describe(ability_events.EntryCopy, "entry")} '
             'For other changes,'
         ),
         'keyword_parameters': _keyword_parameters(),
@@ -433,9 +436,11 @@ def ability_prompt(data: dict[str, Any]) -> str:
         author_routes = {
             'property:double-damage': 'replace.pending.multiply',
             'property:triple-damage': 'replace.pending.multiply',
-            'provision.exchange-control': 'operation.exchange-control',
         }
         for reference in references:
+            if reference.get('via') == ['provision.exchange-control']:
+                reference['via'] = ['operation.exchange-control', 'operation.exchange-life']
+                reference['limit'] = 'Control between two distinct targets or life totals of two target players.'
             for key in ('via', 'ports'):
                 if key in reference:
                     reference[key] = [author_routes.get(item, item) for item in reference[key]]

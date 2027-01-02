@@ -7,6 +7,7 @@ import pytest
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
+from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
 from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, card, packet
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_wc_land import BROOD, STATION, extra
@@ -90,3 +91,27 @@ def test_departure_needs_last_battlefield_power_on_the_result(ships):
     assert check({'paid': {'power': 4}}) is None
     assert check(None) is None
     assert check(departed) is True
+
+
+def test_station_follows_the_selected_member_through_departure(ships):
+    charge, pending, tap = proposal(ships)
+    (price,) = ships.select(Selector(0, 'became-tapped'))
+    member = Member('paid', 'object', controller='you', zone='battlefield', facts={'tapped': False})
+    # Supply identity only through the selection. Neither the tap's two power
+    # nor the five power of a different creature is last known information.
+    receipt = replace(tap, facts={'actor': 'you', 'activation_id': 'use'})
+
+    def resolve(selected, event):
+        proof = ParticipantEvidence(price, {'object': (selected,)}, {}, 'you')
+        return ships.replace_pending(charge, event, (), payments=(replace(receipt, participants=proof),))
+
+    current = resolve(member, pending)
+    assert current.observed and current.observed.facts['amount'] == 3
+    other = resolve(replace(member, identity='other'), pending)
+    assert other.observed and other.observed.facts['amount'] == 5
+    gone = replace(pending, resolution={'paid': {'zone': 'exile', 'power': 9}})
+    last = {'paid': {'zone': 'battlefield', 'power': 4}}
+    for missing in ({}, {'other': last['paid']}, {'paid': {'zone': 'hand', 'power': 4}}):
+        assert resolve(member, replace(gone, objects=missing)).permitted is None
+    departed = resolve(member, replace(gone, objects=last))
+    assert departed.observed and departed.observed.facts['amount'] == 4

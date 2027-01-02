@@ -39,7 +39,7 @@ from pipeline.transforms.strategy.event_evidence import Ability, ability_key, af
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.participant_assignments import named_participant
 from pipeline.transforms.strategy.provision_copies import CopyTargets
-from pipeline.transforms.strategy.provision_exchange import ExchangeControl
+from pipeline.transforms.strategy.provision_exchange import ExchangeControl, ExchangeLife
 from pipeline.transforms.strategy.result_references import ReferenceLabels
 from pipeline.transforms.strategy.token_derivation import template_condition
 
@@ -128,6 +128,8 @@ def participant_uses(value: object) -> Iterable[tuple[str, str]]:
             yield ('right', value.right)
             if value.retarget:
                 yield ('retarget', value.retarget)
+        elif isinstance(value, ExchangeLife):
+            yield ('players', value.players)
         elif isinstance(value, CopyTargets) and isinstance(value.targets, list):
             for name in value.targets:
                 yield ('targets', name)
@@ -608,7 +610,7 @@ class _Index:
                 row.pop(field, None)
         # Historical snapshots predate replacement edges. A missing edge
         # equals the explicit absence of one. Keep every actual constraint.
-        for field in ('replacement', 'payment_component', 'prevention_from'):
+        for field in ('replacement', 'payment_component', 'prevention_from', 'printed_number'):
             if row.get(field) is None:
                 row.pop(field, None)
         if row.get('linked_face') is False:

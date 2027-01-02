@@ -293,6 +293,7 @@ def _eligible(
     target_rules: AttachmentRules | None = None,
     retargeting: bool = False,
     at_resolution: bool = False,
+    at_selection: bool = False,
     stack_identity: str | None = None,
 ) -> bool | None:
     if option.kind != member.kind:
@@ -312,6 +313,10 @@ def _eligible(
     facts.update(object_controller=member.controller, object_owner=member.owner)
     objects = dict(context.objects) if context else {}
     holder, candidate = _member_face(graph, member)
+    if at_selection and member.identity in objects:
+        # Selection sees the supplied view of this occurrence. Copying later
+        # uses its own definition, never temporary characteristics from here.
+        candidate = objects[member.identity]
     if retargeting and member.resolution is not None:
         # A newly selected target must be legal now. An incomplete
         # snapshot cannot borrow missing properties from its printed face.

@@ -545,7 +545,10 @@ def _derive(
         if original is not None and rule and rule.trigger == 'permanent-dies':
             out = out.model_copy(update={'token_type': death_copy_type(out.token_type or '', copied)})
             source = replace(source, output=out)
-            abilities.extend(_copied_mana(source, original, refs))
+            from pipeline.transforms.strategy.death_copy import DeathCopy
+
+            if not CANONICAL or not isinstance(out, DeathCopy):
+                abilities.extend(_copied_mana(source, original, refs))
         colors = copied.get('colors', out.token_colors)
         card = None
         if lineage is None and (not source.rule or (rule and rule.type_line)):

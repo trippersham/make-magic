@@ -630,12 +630,14 @@ class PaymentBindings(NamedTuple):
     discard_fragment: str = ''
     discard_hand: bool = False
     variable_sacrifice: bool = False
-    tap_count: int | None = None
+    tap_count: int | Literal['any'] | None = None
 
     @property
     def needs_port_filter(self) -> bool:
         """The plain Cost fields cannot express these participant restrictions."""
-        return bool(self.discard_fragment or self.discard_hand or self.tap_count == 2 or self.variable_sacrifice)
+        return bool(
+            self.discard_fragment or self.discard_hand or self.tap_count in (2, 'any') or self.variable_sacrifice
+        )
 
 
 def _counter_cost(clause: str, count: int | None = None, *, placing: bool = False) -> tuple[str, str] | None:
@@ -904,6 +906,23 @@ def verify_payment(
             field = 'discard'
         elif part == f'Pay {cost.life} life':
             field = 'life'
+        elif CANONICAL and part.startswith('Pay ') and cost.remove_from == 'you':
+            from pipeline.transforms.strategy.payment_selectors import _number
+
+            # Oracle uses repeated symbols for small amounts and a count before a single symbol.
+            symbols = part.removeprefix('Pay ')
+            if re.fullmatch(r'(?:\{E\})+', symbols):
+                count = symbols.count('{E}')
+            else:
+                word, _, unit = symbols.partition(' ')
+                if unit != '{E}':
+                    return None
+                count = _number(word)
+            if count != cost.remove_count:
+                return None
+            remaining.discard('remove_from')
+            remaining.discard('remove_count')
+            field = 'remove_counter'
         elif part in ('Exile this card from your hand', 'Exile this card from your graveyard'):
             field = 'exile_self_from_hand' if part.endswith('hand') else 'exile_self_from_graveyard'
         elif part.startswith('Exile ') and part.endswith(' from your graveyard'):

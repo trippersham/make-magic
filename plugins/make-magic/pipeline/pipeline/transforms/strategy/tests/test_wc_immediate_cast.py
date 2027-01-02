@@ -9,7 +9,14 @@ from pipeline.transforms.strategy.event_evidence import CastPaymentTotal, Observ
 from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.provision_regulation import CastRule
 from pipeline.transforms.strategy.regulations import Cast, resolve
-from pipeline.transforms.strategy.tests.test_ability_compiler import RESULT, TRIGGER, card, packet, trigger
+from pipeline.transforms.strategy.tests.test_ability_compiler import (
+    RESULT,
+    TRIGGER,
+    archived_packet,
+    card,
+    packet,
+    trigger,
+)
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_wc_regulate_routes import cast, source
 
@@ -43,7 +50,7 @@ def setup_offer(**changes):
         effects=[dict(RESULT, provision=RULE)],
     )
     graph = deck(
-        (card('Courier', 'Creature', 'When this creature enters, ' + CLAUSE), packet(action)),
+        (card('Courier', 'Creature', 'When this creature enters, ' + CLAUSE), archived_packet(action)),
         (dict(card('Leader', 'Legendary Creature', '', mana_cost='{4}{G}'), cmc=5, role='commander'), packet()),
     )
     assert not graph.gaps
@@ -259,10 +266,10 @@ def test_grant_waives_only_the_base_cost_and_generic_reductions_cannot_remove_co
         'line': 1,
         'optional': False,
         'sacrifice_guards': [],
-        'cost': Cost(mana='{2}{G}', events=(), loyalty=None, crew_power=None, additional=None),
+        'cost': Cost.mana_price('{2}{G}').model_dump(by_alias=True),
     }
     item = dict(card('Additional', 'Sorcery', text, mana_cost='{1}{U}'), cmc=2)
-    graph = deck(issuer(), (item, packet(dict(SPELL, line=2, additional=extra, effects=[DRAW]))))
+    graph = deck(issuer(), (item, archived_packet(dict(SPELL, line=2, additional=extra, effects=[DRAW]))))
     assert not graph.gaps
     assert _linked_payment(graph, permanent=False, extra=3, amount=3).possible is True
     assert _linked_payment(graph, permanent=False).possible is False

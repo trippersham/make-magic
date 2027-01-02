@@ -213,6 +213,8 @@ def _activate(term: str, price: str) -> dict:
     cost: dict = {'mana': price} if price else {'tap_permanent': 't:creature'}
     conditions = ['Activate only as a sorcery.']
     if term == 'Station':
+        if CANONICAL:
+            cost['tap_count'] = 1
         conditions.append('Tap another untapped creature you control.')
         effects = [
             _result(_port(_COUNTER), "Put charge counters equal to the tapped creature's power on this permanent.")

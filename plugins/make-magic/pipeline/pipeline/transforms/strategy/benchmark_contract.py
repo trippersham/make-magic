@@ -73,11 +73,12 @@ def _price(ability: Ability) -> str:
         return {VariableLife: 'l', VariableSacrifice: 'f', RepeatedExile: 'h', PaymentChoice: 'v'}[
             type(cost.additional)
         ]
-    # Zero loyalty, zero crew power and unrestricted selections are real prices.
+    # Basic and Linked record Crew as one price, including its selected taps.
+    crew = ability.printed_number is not None and ability.printed_number.name == 'crew'
     kinds = {
         'm': cost.mana is not None,
         't': cost.tap,
-        'p': cost.tap_permanent is not None,
+        'p': cost.tap_permanent is not None and not crew,
         'f': cost.sacrifice is not None,
         's': cost.sacrifice_self,
         'd': bool(cost.discard),
@@ -90,7 +91,7 @@ def _price(ability: Ability) -> str:
         'g': cost.exile_self_from_graveyard,
         'x': cost.exile_self_from_hand,
         'u': cost.unattach is not None,
-        'w': cost.crew_power is not None,
+        'w': crew or cost.crew_power is not None,
         'j': cost.loyalty is not None,
     }
     result = ''.join(sorted(code for code, present in kinds.items() if present))

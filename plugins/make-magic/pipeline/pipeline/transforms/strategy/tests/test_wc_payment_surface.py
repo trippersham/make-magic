@@ -54,6 +54,15 @@ def test_every_payment_reaches_its_own_component() -> None:
         ({'event': 'discard', 'subject': card, 'quantity': 2}, 'discard', 2, {}),
         ({'event': 'life-loss-drain', 'subject': ref('you'), 'quantity': 2}, 'life', 2, {}),
     ]
+    if CANONICAL:
+        cases.append(
+            (
+                {'event': 'counter-removed', 'subject': ref('you'), 'quantity': 2, 'counter_kind': 'energy'},
+                'remove_counter',
+                'energy',
+                {'remove_count': 2, 'remove_from': 'you'},
+            )
+        )
     schema = costs.Cost.model_json_schema()
     witnessed = set()
     for event, port, amount, details in cases:
@@ -140,6 +149,17 @@ _UNITS = [
     ),
     ('Pay 1 life', {'event': 'life-loss-drain', 'subject': ref('you'), 'quantity': 1}, 'you', {}, 'actor', 'opponent'),
 ]
+if CANONICAL:
+    _UNITS.append(
+        (
+            'Pay {E}',
+            {'event': 'counter-removed', 'subject': ref('you'), 'counter_kind': 'energy', 'quantity': 1},
+            'you',
+            {'counter_kind': 'energy', 'counter_count': 1, 'amount': 1},
+            'counter_count',
+            0,
+        )
+    )
 
 
 @pytest.mark.skipif(not CANONICAL, reason='Uses the canonical activation contract')

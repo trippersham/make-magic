@@ -63,7 +63,11 @@ type ActivatedRegulation = (
 type Regulation = StaticRegulation | ActivatedRegulation
 
 type Operation = (
-    provision_exchange.ExchangeControl | provision_exile.Emblem | provision_meld.Meld | provision_windows.NextTurnSkip
+    provision_exchange.ExchangeControl
+    | provision_exchange.ExchangeLife
+    | provision_exile.Emblem
+    | provision_meld.Meld
+    | provision_windows.NextTurnSkip
 )
 
 if TYPE_CHECKING or CANONICAL:
@@ -107,7 +111,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
     """Resolve semantic references after the provider has enforced the closed union."""
     if isinstance(rule, (provision_land.LandRule, provision_land.DisplayRule)):
         return provision_land.validate(rule, ability, index, lines)
-    if isinstance(rule, provision_exchange.ExchangeControl):
+    if isinstance(rule, (provision_exchange.ExchangeControl, provision_exchange.ExchangeLife)):
         return provision_exchange.validate(rule, ability, index)
     if isinstance(rule, provision_x.Rule):
         return provision_x.validate(rule, ability, index, lines)

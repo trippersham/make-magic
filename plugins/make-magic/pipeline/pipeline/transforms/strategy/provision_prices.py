@@ -350,7 +350,7 @@ def quote(
             )
             mana = (action.card or {}).get('mana_cost')
             if isinstance(mana, str) and mana:
-                cost = ac.Cost(mana=mana, events=(), loyalty=None, crew_power=None, additional=None)
+                cost = ac.Cost.mana_price(mana)
             else:
                 possible = conjunction((possible, None))
     if other_elections and isinstance(rule, (AlternativeManaPayment, GrantedKeywordPrice)):

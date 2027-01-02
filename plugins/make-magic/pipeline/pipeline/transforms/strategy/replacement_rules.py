@@ -209,7 +209,21 @@ def _pending_citation(claim: ev.PendingReplacement, command: str) -> None:
         elif not _scale(command, change.factor):
             raise ValueError('Preserve the printed multiplier')
     if isinstance(change, (ev.Prevent, ev.Substitute)) and (result := change.result):
-        if isinstance(result, ev.ReplacementPlacement):
+        if isinstance(result, ev.ReplacementRemoval):
+            # CR 122.1c. The guard proves eligibility. It cannot supply the removal instruction.
+            kind = result.counter_kind
+            if not command.removesuffix('.').endswith(f' and remove a {kind.casefold()} counter from it'):
+                raise ValueError('Cite removal of one matching counter from the damage recipient')
+            if not any(
+                g.slot == 'object'
+                and g.snapshot == 'objects'
+                and g.requirements.get('counter_kind') == kind
+                and g.program
+                and ('event.counter_count', '>', 0) in g.program.mandatory
+                for g in port.guards
+            ):
+                raise ValueError('Require a positive balance of the removed kind on the damage recipient')
+        elif isinstance(result, ev.ReplacementPlacement):
             if (
                 not result.counter_kind
                 or result.counter_kind.casefold() + ' counter' not in command
@@ -987,6 +1001,19 @@ def match_modifier(
             bound = replace(bound, facts={**bound.facts, 'actor': actor})
     zone = _counter_zone(port, bound) if port.event == 'counter-placed' else True
     verdict = conjunction((amount, zone, entry, _card_witness(bound), bound.check(pending, holder=modifier.object_id)))
+    if (
+        damage
+        and verdict is not False
+        and isinstance(change := _disposition(modifier), ev.Prevent)
+        and isinstance(change.result, ev.ReplacementRemoval)
+    ):
+        from pipeline.transforms.strategy.damage_rules import counter_balance
+
+        if player:
+            return False
+        # An inconsistent recipient snapshot cannot prove the guard, even on a direct eligibility query.
+        balance = counter_balance(bound, change.result.counter_kind)
+        verdict = conjunction((verdict, compare_values('gt', balance, 0)))
     # Supplying a verified temporary modifier asserts its resolution and
     # current window for this proposal alone. Other conditions stay open.
     if modifier.conditions and not evidence.duration and not evidence.declaration.guards:
@@ -1101,6 +1128,9 @@ def copy_entry(
         return ModifiedOccurrence(producer, producer, ()) if claim.optional else None
     if original is None:
         return None
+    if CANONICAL and (claim.changes or claim.creature_changes or claim.entry):
+        # Only CompiledGraph.copy_entry can bind the typed projection to a holder.
+        return None
     if original.get('zone', 'battlefield') != 'battlefield':
         return None
     selected = claim.original
@@ -1131,6 +1161,37 @@ class ReplacementOutcome:
     prevented: int | None = None
     consequences: tuple[Observation, ...] = ()
     unresolved_result: str | None = None
+
+    def precedes_spell_resolution(self, cast_id: str | None) -> bool | None:
+        """Does this spell's own cast trigger precede resolution of the specified cast?
+
+        The bound proposal identifies the trigger even if its effect is declined
+        or countered. Neither the trigger nor the spell is assumed to resolve.
+        """
+        from pipeline.transforms.strategy.combat_events import _identity
+
+        edge, proposal = self.producer, self.proposed
+        if edge is None:
+            return None
+        trigger = edge.trigger
+        if edge.kind != 'triggered' or not trigger or (trigger.event, trigger.subject) != ('spell-cast', 'self'):
+            return False
+        cast = proposal.trigger
+        if not cast or not proposal.producer_key or not proposal.action or not proposal.cause:
+            return None
+        identity = _identity(cast.facts.get('cast_id'))
+        return conjunction(
+            (
+                proposal.producer_key == edge.key,
+                proposal.action == proposal.cause == edge.source_id,
+                proposal.participants is None or proposal.participants.edge is edge,
+                cast.action in (None, edge.source_id),
+                cast.check(trigger, holder=edge.object_id),
+                compare_values('eq', identity, _identity(cast_id)),
+                compare_values('eq', identity, proposal.facts.get('cast_id', identity)),
+                compare_values('ne', identity, _identity(proposal.facts.get('stack_identity'))),
+            )
+        )
 
     def excludes_resolution(self, stack_identity: str | None) -> bool | None:
         """CR 701.6a. Does this response rule out this particular stack object's result?
@@ -1599,6 +1660,18 @@ def bind_pending(
         stack,
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
     ]
+    if producer.requires_creature_tap:
+        # Priority and control apply at activation, independently of later resolution.
+        if producer.payment_component or port.event == 'ability-activated':
+            for name, expected in (('source_controller', port.actor), ('priority', True)):
+                if name in facts:
+                    checks.append(compare_values('eq', facts[name], expected, strict=True))
+        if port.event == 'ability-activated':
+            if facts.get('keyword') not in (None, producer.keyword_rule):
+                return False, pending
+            facts['keyword'] = producer.keyword_rule
+        else:
+            facts.pop('keyword', None)
     if producer.granted_by and producer.kind == 'activated' and port.subject == 'self':
         from pipeline.transforms.strategy.ability_inheritance import inherited_grant
 
@@ -2308,6 +2381,11 @@ def payment_permission(
             if possible is False:
                 return False, ()
         if not contributions:
+            if component.requires_creature_tap:
+                # A conditional route can be discovered without selecting a
+                # creature. A completed activation still needs its own tap.
+                possible = None
+                continue
             if not bans:
                 continue
             # A ban cannot require a payment Event the announced route excludes.

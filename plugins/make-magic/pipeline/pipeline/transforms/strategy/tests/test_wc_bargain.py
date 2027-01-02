@@ -8,7 +8,7 @@ from pipeline.transforms.strategy.bargain_rules import paid
 from pipeline.transforms.strategy.event_evidence import CastPaymentTotal, Observation
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.keyword_rules import KeywordUse
-from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, DRAW, SPELL, card, packet
+from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, DRAW, SPELL, archived_packet, card, packet
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 
 BARGAIN = 'Bargain (You may sacrifice an artifact, enchantment, or token as you cast this spell.)'
@@ -23,7 +23,7 @@ def direct(monkeypatch):
 
 def study(text=BARGAIN, citation=KEYWORD):
     source = card('Study', 'Sorcery', text + '\nDraw a card.', mana_cost='{1}{B}')
-    return source, packet(dict(SPELL, line=2, effects=[DRAW]), keywords=[citation])
+    return source, archived_packet(dict(SPELL, line=2, effects=[DRAW]), keywords=[citation])
 
 
 def test_decline_preserves_the_keyword_ordinary_cast_and_independent_draw():

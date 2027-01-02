@@ -116,7 +116,7 @@ def test_reader_rollback_leaves_the_direct_experiment_intact(tmp_path):
     drawn, native = publish(control)
     result = canonical_process('isolate', tmp_path)
     assert result.returncode == 0, result.stderr
-    check_isolation(control, experiment, 'cards-v37')
+    check_isolation(control, experiment, 'cards-v38')
     assert materialize(control, SOURCE) == drawn
     assert materialize(control, NATIVE) == native
     check_graph(control)
@@ -148,6 +148,6 @@ if __name__ == '__main__':
     else:
         typed, plain = publish(experiment)
         check_isolation(experiment, root / 'control', 'cards')
-        assert (typed.extraction_version, plain.extraction_version, machine_vocab.DERIVATION_VERSION) == (37, 37, 58)
+        assert (typed.extraction_version, plain.extraction_version, machine_vocab.DERIVATION_VERSION) == (38, 38, 59)
         with pytest.raises(ValueError, match='direct'):
             _ = typed.extraction

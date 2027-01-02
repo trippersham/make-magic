@@ -1,23 +1,25 @@
-"""Bind a control exchange and its independent target choice to one admitted route."""
+"""Bind both sides of an exchange to one admitted route."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import ConfigDict, Field
 
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
+from pipeline.transforms.strategy.cel_predicates import adjust, compare_values, conjunction, disjunction
 from pipeline.transforms.strategy.combat_events import _identity
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
+    from pipeline.transforms.strategy.casting_payments import Unit
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
-    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.event_evidence import AbilityKey, Observation
     from pipeline.transforms.strategy.participant_assignments import Member
     from pipeline.transforms.strategy.typed_guards import PredicateContext
 
@@ -47,15 +49,51 @@ class ExchangeControl(p.Closed):
     )
 
 
-def validate(rule: ExchangeControl, ability: Ability, index: int) -> None:
+class ExchangeLife(p.Closed):
+    """Exchange life totals in one operation. Name one selection of exactly two target players."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {'kind': 'exchange-life', 'clause': 'Two target players exchange life totals.', 'players': 'pair'}
+            ]
+        }
+    )
+    kind: Literal['exchange-life']
+    clause: p.Text = Field(description='Cite the reciprocal exchange of life totals.')
+    players: p.ResultName = Field(description='Name the selection of exactly two players on this mode.')
+
+
+def validate(rule: ExchangeControl | ExchangeLife, ability: Ability, index: int) -> None:
     """Both operands must resolve to unique, simultaneous targets on this action."""
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy.ability_selection import slot_bounds
 
-    if not isinstance(ability, ac.Selecting) or rule.left == rule.right:
-        raise ValueError('An exchange needs two distinct selections')
+    if not isinstance(ability, ac.Selecting):
+        raise ValueError('An exchange needs a selection')
     mode = ability.effects[index].mode
     slots = [s for s in ability.targets if s.mode in (None, mode)]
+    if isinstance(rule, ExchangeLife):
+        if (
+            'two target players exchange life totals' not in rule.clause.casefold()
+            or ability.effects[index] in ability.effects[:index]
+        ):
+            raise ValueError('Cite one printed life exchange on this route')
+        if (
+            isinstance(ability, ac.StaticAbility)
+            or len(slots) != 1
+            or not isinstance(slot := slots[0], p.NamedParticipant)
+            or slot.id != rule.players
+            or not slot.targeting
+            or slot.group_by
+            or not isinstance(slot.eligible, p.Player)
+            or slot.eligible.player != 'either'
+            or slot_bounds(slot) != (2, 2)
+        ):
+            raise ValueError('Life exchange needs exactly two target players on this mode')
+        return
+    if rule.left == rule.right:
+        raise ValueError('An exchange needs two distinct selections')
     if len(slots) != 2 or {s.id for s in slots} != {rule.left, rule.right}:
         raise ValueError('Exchange needs the two targets of this mode')
     spells = set()
@@ -78,6 +116,161 @@ def validate(rule: ExchangeControl, ability: Ability, index: int) -> None:
 
 
 type Selections = dict[str, tuple[Member, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class LifeExchangeOutcome:
+    """One proposal owns both changes. Retain its inputs to recheck a listener on a partial graph."""
+
+    bound: BoundProvision
+    selected: Selections
+    actor: str | None
+    stack_identity: str | None
+    modifiers: tuple[Edge, ...]
+    payments: tuple[Observation, ...]
+    units: tuple[Unit, ...] | None
+    window: RestrictionFacts | None
+    permitted: bool | None = None
+    applied: tuple[AbilityKey, ...] = ()
+    consequences: tuple[Observation, ...] = ()
+
+    @property
+    def producer(self) -> Edge:
+        return self.bound.edge
+
+    def matches(self, graph: CompiledGraph, listener: Edge) -> bool | None:
+        """Replay the joint proof before matching either ordinary occurrence."""
+        from pipeline.transforms.strategy.payment_receipts import same_evidence
+
+        need = listener.trigger
+        if (
+            not need
+            or need.event not in ('lifegain', 'life-loss-drain')
+            or need.subject != 'player'
+            or listener.trigger_from
+        ):
+            return False
+        proven = resolve_life(
+            self.bound,
+            graph,
+            self.selected,
+            actor=self.actor,
+            stack_identity=self.stack_identity,
+            modifiers=self.modifiers,
+            payments=self.payments,
+            units=self.units,
+            window=self.window,
+        )
+        if proven.permitted is not True:
+            return proven.permitted
+        if (
+            self.permitted is not True
+            or self.applied != proven.applied
+            or not same_evidence(proven.consequences, self.consequences)
+        ):
+            return False
+        return disjunction(
+            replace(change, action=listener.source_id).check(need, holder=listener.object_id)
+            for change in proven.consequences
+        )
+
+
+def resolve_life(
+    bound: BoundProvision,
+    graph: CompiledGraph,
+    selected: Selections,
+    *,
+    actor: str | None,
+    stack_identity: str | None,
+    modifiers: Sequence[Edge],
+    payments: Sequence[Observation] = (),
+    units: Sequence[Unit] | None = None,
+    window: RestrictionFacts | None = None,
+) -> LifeExchangeOutcome:
+    """CR 701.12. Read both pre-exchange totals from the selected players at resolution.
+
+    Actor identifies the controller among the seats. Activation prices and
+    their window use the controller's "you" frame. A resolving spell is a
+    supplied premise. Equal life totals require neither a gain nor a loss.
+    """
+    from pipeline.transforms.strategy import replacement_rules as rules
+    from pipeline.transforms.strategy.ability_contract import ActivatedAbility
+    from pipeline.transforms.strategy.casting_payments import assess_activation
+    from pipeline.transforms.strategy.event_evidence import Observation
+
+    rule, edge = bound.rule, bound.edge
+    if not isinstance(rule, ExchangeLife) or not bound.belongs_to(graph):
+        raise ValueError('Expected an admitted life exchange on this graph')
+    if any(not any(m is candidate for candidate in graph.modifiers) for m in modifiers):
+        raise ValueError('Each modifier must belong to this graph')
+    outcome = LifeExchangeOutcome(
+        bound,
+        selected,
+        actor,
+        stack_identity,
+        tuple(modifiers),
+        tuple(payments),
+        tuple(units) if units is not None else None,
+        window,
+    )
+    if not graph._available(edge) or any(not graph._available(m) for m in modifiers):
+        return outcome
+    proposal = graph.participants(edge, selected, actor=actor, stack_identity=stack_identity)
+    if proposal.possible is False or not rules.distinct_modifiers(modifiers):
+        return replace(outcome, permitted=False)
+    if edge.requires or edge.conditions or edge.after:
+        return outcome
+    if isinstance(bound.declaration, ActivatedAbility):
+        if not window or not edge.payment_id or not edge.cost:
+            return outcome
+        if edge.cost != bound.declaration.cost.as_cost():
+            return replace(outcome, permitted=False)
+        use = {'activation_id': stack_identity, 'source': edge.object_id}
+        activation = Observation(
+            'ability-activated', dict(use, actor='you', object=edge.object_id), {}, action=edge.source_id
+        )
+        allowed = assess_activation(
+            graph, edge, activation, units, window=window, payments=payments, modifiers=modifiers
+        )
+        if allowed is not True:
+            return replace(outcome, permitted=allowed)
+    elif edge.kind == 'spell' and not edge.payment_id and not edge.restrictions:
+        if payments or units is not None or window:
+            return replace(outcome, permitted=False)
+        use = {'cast_id': stack_identity, 'source': edge.object_id}
+    else:
+        return outcome
+    if proposal.possible is None or not _identity(actor) or not _identity(stack_identity):
+        return outcome
+    totals = []
+    for member in selected[rule.players]:
+        player = _identity(member.identity)
+        life = (member.resolution or {}).get('life')
+        if not player or type(life) is not int:
+            return outcome
+        totals.append((life, player))
+    (low, gainer), (high, loser) = sorted(totals)
+    if low == high:
+        return replace(outcome, permitted=True)
+    amount = adjust(high, -low)
+    pending = []
+    for event, player in (('lifegain', gainer), ('life-loss-drain', loser)):
+        facts = dict(use, object=player, actor='you' if player == actor else 'opponent', amount=amount)
+        pending.append(
+            Observation(event, facts, {}, cause=edge.source_id, action=edge.source_id, producer_key=edge.key)
+        )
+
+    # A prohibition on either change precludes replacements on both.
+    checks = [rules._prohibition(modifiers, change, None) for change in pending]
+    allowed = conjunction(verdict for verdict, _ in checks)
+    if allowed is not True:
+        return replace(outcome, permitted=allowed, applied=tuple(key for _, blocked in checks for key in blocked))
+    changes = [rules.apply_pending(None, change, modifiers) for change in pending]
+    seen = tuple(change.observed for change in changes if change.observed)
+    if len(seen) != 2:
+        return outcome
+    applied = tuple(key for change in changes for key in change.applied)
+    return replace(outcome, permitted=True, applied=applied, consequences=seen)
 
 
 @dataclass(frozen=True, slots=True)

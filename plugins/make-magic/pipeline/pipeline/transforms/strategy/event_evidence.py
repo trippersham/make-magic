@@ -90,6 +90,7 @@ class Ability:
     kind: SourceKind | None = None
     is_mana_ability: bool | None = None
     keyword_rule: str | None = None
+    printed_number: ability_contract.NumberedKeyword | None = None
     property_name: str | None = None
     investigate: bool = False
     ability_line: int | None = None
@@ -99,6 +100,8 @@ class Ability:
     template: AbilityKey | None = None
     # A granted instruction belongs to the recipient. Its cited line belongs to the grantor.
     granted_by: AbilityKey | None = None
+    # A re-bound action needs the copy operation even if a projected graph loses its proof.
+    copy_origin: AbilityKey | None = None
     counter_kind: str | None = None
     # A token's local action numbers have a separate scope from those of its maker.
     payment_id: ActionId | None = None
@@ -268,6 +271,11 @@ class Ability:
         if self.command_source:
             return {}
         return tokens[self.holder] if self.holder else cards[self.position]
+
+    @property
+    def requires_creature_tap(self) -> bool:
+        """A selected creature pays this keyword independently of a tap symbol on its holder."""
+        return CANONICAL and self.keyword_rule in ('crew', 'station')
 
     @property
     def spends_holder(self) -> bool:

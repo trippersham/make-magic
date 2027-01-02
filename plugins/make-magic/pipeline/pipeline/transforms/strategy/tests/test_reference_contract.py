@@ -265,7 +265,8 @@ def test_each_reference_position_has_a_reviewed_relationship_domain():
         },
         'subject': {
             **dict.fromkeys(
-                ('TapSymbol', 'RemoveCounter', 'PlaceCounter', 'SacrificeSelf', 'ExileSelf', 'PayLife'), direct
+                ('TapSymbol', 'RemoveCounter', 'PlaceCounter', 'SacrificeSelf', 'ExileSelf', 'PayLife', 'PayEnergy'),
+                direct,
             ),
             'ReplacementPlacement': direct,
             'ShuffleInto': player,

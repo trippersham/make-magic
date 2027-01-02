@@ -70,9 +70,14 @@ def quantity(edge: Ability, proposal: Observation) -> int | None:
         return 1
     proof = edge.payment_evidence
     if proposal.event == 'became-tapped':
-        # An admitted uncounted selected tap or one Convoke contribution
-        # supplies one permanent unless the verified price requires a pair.
-        return proof.tap_count if proof and proof.tap_count else 1
+        # The selected count is independent of the group's power. An omitted
+        # count (including a single Convoke contribution) still means one.
+        taps = proof.tap_count if proof else None
+        if taps == 'any':
+            if proposal.participants:
+                return len(proposal.participants.assignments.get('object', ()))
+            return 2 if proposal.facts.get('second') is not None else 1
+        return taps or 1
     # Admission corroborates the singular article when the declaration omits a count.
     if proof and proposal.event == 'permanent-returned':
         return proof.return_count or 1
@@ -475,6 +480,20 @@ def _views(group: tuple[Member, ...], proposal: Observation) -> tuple[Observatio
     return tuple(result)
 
 
+def _crew_power(edge: Ability, group: tuple[Member, ...], proposal: Observation) -> bool | None:
+    """CR 702.122a. Compare the exact signed sum at payment, without reading later snapshots."""
+    number = edge.printed_number
+    if not number or number.name != 'crew':
+        return None
+    total = 0
+    for member in group:
+        power = proposal.objects.get(member.identity, {}).get('power') if member.identity else None
+        if type(power) is not int:
+            return None
+        total += power
+    return compare_values('gte', total, number.value, strict=True)
+
+
 def bind(edge: Ability, proposal: Observation) -> tuple[bool | None, Observation]:
     """Require distinct eligible members. Keep named restrictions on their original roles."""
     from pipeline.transforms.strategy.payment_evidence import cast_bound
@@ -489,7 +508,10 @@ def bind(edge: Ability, proposal: Observation) -> tuple[bool | None, Observation
     if count is not None and (count < 1 or len(group) > count):
         return False, proposal
     facts = dict(proposal.facts)
+    tapping = port.event == 'became-tapped'
     if len(group) < 2:
+        if edge.requires_creature_tap and facts.get('second') is not None:
+            return False, proposal
         # Only a paid partner can supply the second role. Leave it absent
         # so CEL can still prove an independent arm of a disjunction.
         for slot in _SECOND.values():
@@ -502,15 +524,14 @@ def bind(edge: Ability, proposal: Observation) -> tuple[bool | None, Observation
     if assignment:
         checks.append(compare_values('eq', assignment.actor, actor, strict=True))
         pool = assignment.pools.get('object')
-        if port.event == 'permanent-sacrificed' and pool and pool.complete:
-            # A complete pool can rule out a sacrifice, but never selects a payer.
+        if (port.event == 'permanent-sacrificed' or edge.requires_creature_tap) and pool and pool.complete:
+            # A complete pool can rule out a payment, but never selects a payer.
             candidates = [m.identity for m in pool.members if m.kind == 'object']
             if count is not None and len(candidates) < count:
                 return False, proposal
             checks.append(covers(candidates, (m.identity for m in group)))
     if port.event != 'card-exiled' and facts.get('controller') is not None:
         checks.append(compare_values('eq', facts['controller'], actor, strict=True))
-    tapping = port.event == 'became-tapped'
     card_payment = port.event in ('card-exiled', 'discard')
     # A spell on the stack cannot also supply a card or permanent for its own price.
     used = {edge.object_id} if cast_bound(edge) else set()
@@ -537,6 +558,12 @@ def bind(edge: Ability, proposal: Observation) -> tuple[bool | None, Observation
             checks.append(compare_values('eq', member.zone, port.origin or 'battlefield', strict=True))
         if tapping:
             checks.append(compare_values('eq', member.facts.get('tapped'), False, strict=True))
+            if obj and edge.requires_creature_tap:
+                # A member cannot override contradictory pre-tap evidence for that occurrence.
+                subject = proposal.objects.get(obj, {})
+                for key, expected in (('zone', 'battlefield'), ('tapped', False), ('controller', actor)):
+                    if key in subject:
+                        checks.append(compare_values('eq', subject[key], expected, strict=True))
         if assignment:
             checks.append(_project(member, i, facts, card_payment=card_payment))
     if not card_payment and facts.get('controller') is None:
@@ -546,7 +573,10 @@ def bind(edge: Ability, proposal: Observation) -> tuple[bool | None, Observation
     # proposal owns named roles. Only the shared type restriction follows each
     # additional member of an X sacrifice, with independent evidence.
     selector = port
-    if not card_payment and port.event != 'permanent-returned':
+    if tapping and edge.payment_evidence and edge.payment_evidence.tap_count == 'any':
+        # Every selected creature must pass the same source exclusion.
+        checks.append(_crew_power(edge, group, proposal))
+    elif not card_payment and port.event != 'permanent-returned':
         shared = (
             port.event == 'permanent-sacrificed'
             and edge.payment_evidence is not None

@@ -10,13 +10,16 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, Field
 
 from pipeline.transforms.strategy.casting_costs import mana_symbols
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.token_rules import Cost, RuleId, definitions, verification
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Keyword, StaticAbility
     from pipeline.transforms.strategy.instructions import Action
+    from pipeline.transforms.strategy.provision_regulation import ActivationLimit
 
 _DATA = Path(__file__).parent / 'data'
+_TURN_CAP = 'Activate only once each turn.'
 
 # A comma can also separate the objects of a grant. Only accept a list of
 # standalone abilities. Neighbors neither supply Events nor modify the rule.
@@ -75,6 +78,8 @@ def missed_keyword(text: str) -> bool:
         return True
     for item in _ability(text).split(', '):
         name, _, value = item.partition(' ')
+        if CANONICAL and name == 'crew':
+            value = value.removesuffix('. ' + _TURN_CAP.casefold())
         if not value.isdecimal() or name == 'cycling':
             continue
         if (name == 'fabricate' or name in _numbered_rules()) and _printed(text, item):
@@ -134,7 +139,7 @@ class KeywordUse(BaseModel):
             return self.clause.casefold()
         return f'{self.name} {self.value}' if self.value is not None else ''
 
-    def resolve(self, line: int, lines: list[str] | None) -> dict:
+    def resolve(self, line: int, lines: list[str] | None, *, limit: ActivationLimit | None = None) -> dict:
         """Use a verified effect template or the existing token mechanism for a keyword action."""
         if not lines or not 1 <= line <= len(lines):
             raise ValueError('A keyword needs a numbered source line')
@@ -155,6 +160,11 @@ class KeywordUse(BaseModel):
         if self.mana is not None or self.land_type is not None:
             raise ValueError('Only cycling accepts a mana or land type parameter')
         claim = self.name if self.value is None else f'{self.name} {self.value}'
+        if limit:
+            # Verify the whole restricted ability with the same receipt and reminder boundaries.
+            if self.name != 'crew' or limit.maximum != 1 or limit.clause != _TURN_CAP:
+                raise ValueError('Unsupported activation limit on a numbered keyword')
+            claim += '. ' + limit.clause.casefold()
         if not _printed(lines[line - 1], claim):
             raise ValueError('The keyword does not match the printed ability')
         if self.name == 'populate':
@@ -171,8 +181,11 @@ class KeywordUse(BaseModel):
         rule = _numbered_rules().get(self.name)
         if not rule:
             raise ValueError(f'Unsupported keyword: {self.name}')
-        if 'cost_parameter' in rule:
-            return {'line': line, 'cost': {rule['cost_parameter']: self.value}, **rule['instruction']}
+        if self.name == 'crew':
+            # Archived instructions encode the threshold in the price. The direct
+            # graph keeps the numbered keyword independently of the tap count.
+            cost = rule['cost'] if CANONICAL else {'crew_power': self.value}
+            return {'line': line, 'cost': cost, **rule['instruction']}
         return {
             'line': line,
             'kind': rule['kind'],

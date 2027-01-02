@@ -15,6 +15,8 @@ from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COUNTS
 from pipeline.transforms.strategy.event_evidence import Ability, SourceAbilityId
+from pipeline.transforms.strategy.graph_builder import CANONICAL
+from pipeline.transforms.strategy.provision_characteristics import CharacteristicsBase
 from pipeline.transforms.strategy.provision_land import LandRule
 from pipeline.transforms.strategy.provision_regulation import Rule as ActionRule
 from pipeline.transforms.strategy.source_citations import citation_body
@@ -362,6 +364,9 @@ class RestrictionCheck:
     edge: Ability
     possible: bool | None
     at_trigger: bool | None
+    # A charge-only query can qualify the type grant. Its base also needs
+    # a battlefield snapshot and both printed stats on that holder.
+    station_base: CharacteristicsBase | None = None
 
 
 def _count(value: int | None) -> int | None:
@@ -398,6 +403,21 @@ def station_type(edge: Ability) -> bool:
     )
 
 
+def _station_base(graph: CompiledGraph, edge: Ability) -> CharacteristicsBase | None:
+    """CR 722.2b-c. Only the active creature band supplies the printed base, before modifiers."""
+    from pipeline.transforms.strategy.corpus_triggers import _number
+
+    if not station_type(edge) or not edge.output or (edge.output.granted_type or '').casefold() != 'creature':
+        return None
+    if not graph._available(edge):
+        return None
+    card = edge.subject(list(graph._cards), graph._subjects)
+    power, toughness = _number(card.get('power')), _number(card.get('toughness'))
+    if power is None or toughness is None:
+        return None
+    return CharacteristicsBase(kind='base-power-toughness', power=power, toughness=toughness)
+
+
 def _result_duration(edge: Ability, facts: RestrictionFacts) -> tuple[bool | None, ...]:
     """Bind a duration only to its result, never to a sibling or payment."""
     from pipeline.transforms.strategy.provision_prices import GenericPriceReduction, GrantedKeywordPrice
@@ -418,6 +438,14 @@ def _result_duration(edge: Ability, facts: RestrictionFacts) -> tuple[bool | Non
         and facts.cleanup_reached is not ...
     ):
         return (compare_values('eq', facts.cleanup_reached, False, strict=True),)
+    if (
+        edge.printed_number
+        and edge.printed_number.name == 'crew'
+        and edge.output
+        and edge.output.event == 'type-granted'
+    ):
+        # CR 702.122a. The type grant expires at cleanup. Payment and activation are separate.
+        return () if facts.cleanup_reached is ... else (compare_values('eq', facts.cleanup_reached, False),)
     if isinstance(result, ev.SignedStatResult):
         if result.delta.until == 'end-of-turn' and facts.cleanup_reached is not ...:
             return (compare_values('eq', facts.cleanup_reached, False),)
@@ -657,4 +685,8 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
             window_checks.append(trigger)
         trigger = conjunction(window_checks)
         checks.append(trigger)
-    return RestrictionCheck(edge, conjunction(checks), trigger)
+    possible = conjunction(checks)
+    base = None
+    if CANONICAL and possible is True and facts.zone_at_resolution == 'battlefield':
+        base = _station_base(graph, edge)
+    return RestrictionCheck(edge, possible, trigger, base)

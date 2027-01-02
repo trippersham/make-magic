@@ -12,7 +12,7 @@ from functools import cache, cached_property
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
@@ -55,6 +55,10 @@ class Cost(_Fact):
     put_count: int | None = Field(default=None, gt=0, description='Exact number placed on the holder in one payment.')
     return_count: int | None = Field(default=None, gt=0, description='Number of permanents returned as a price.')
     remove_counter: str | None = Field(default=None, min_length=1)
+    if TYPE_CHECKING or CANONICAL:
+        # The historical price already means self. Only a different payer
+        # needs an explicit field in persisted or compared evidence.
+        remove_from: Literal['self', 'you'] = Field(default='self', exclude_if=lambda who: who == 'self')
     exile_self_from_hand: bool = False
     exile_self_from_graveyard: bool = False
     exile_from_graveyard: str | None = None
@@ -84,6 +88,8 @@ class Cost(_Fact):
             raise ValueError('A counted return needs a permanent selection')
         if self.remove_count is not None and self.remove_counter is None:
             raise ValueError('A counted removal needs a counter kind')
+        if CANONICAL and self.remove_from == 'you' and (self.remove_counter != 'energy' or self.remove_count is None):
+            raise ValueError('A player price requires a fixed number of energy counters')
         if (self.put_count is None) != (self.put_counter is None):
             raise ValueError('A placement price needs both counter kind and quantity')
         if self.put_counter and (self.exile_self_from_hand or self.exile_self_from_graveyard):

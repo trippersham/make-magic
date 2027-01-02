@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal, Self, TypeGuard
 
 from pydantic import ConfigDict, Field, NegativeInt, PositiveInt, field_validator, model_validator
 
-from pipeline.transforms.strategy import card_rules, provision_schema
+from pipeline.transforms.strategy import card_rules, copy_values, provision_schema
 from pipeline.transforms.strategy.ability_participants import (
     AbilityParticipant,
     BoundedCount,
@@ -1373,8 +1373,44 @@ class EntryCopy(Closed):
     match: Endpoint
     original: Object
     optional: bool
-    added_ability: Text | None
+    if TYPE_CHECKING or CANONICAL:
+        changes: copy_values.EntryChanges | None = Field(
+            description='For changes, use null for exact copies. Quoted grants need the linked copy-values route. '
+            'Example for adding Enchantment while preserving existing types',
+            examples=[
+                {
+                    'types': {'operation': 'add', 'card_types': ['Enchantment'], 'subtypes': []},
+                    'add_supertypes': [],
+                    'nonlegendary': False,
+                    'base': None,
+                    'colors': None,
+                    'name': None,
+                }
+            ],
+        )
+        creature_changes: copy_values.EntryChanges | None = Field(
+            description='Extra changes only if the resulting copy is a creature. Otherwise null.'
+        )
+        entry: list[copy_values.Entry] = Field(
+            description='For entry, list counters placed on this entry alone. Use [] when absent. '
+            'Example for one counter if the resulting copy is a creature',
+            examples=[[{'event': 'counter-placed', 'counter': '+1/+1', 'fragment': 't:creature', 'amount': 1}]],
+        )
+    if TYPE_CHECKING or not CANONICAL:
+        added_ability: Text | None
+    else:
+
+        @property
+        def added_ability(self) -> None:
+            return None
+
     clause: Text
+
+    @model_validator(mode='after')
+    def on_entrant(self) -> Self:
+        if CANONICAL and (self.match.subject != 'self' or self.original.zone != 'battlefield'):
+            raise ValueError('Bind the entering holder and a battlefield original')
+        return self
 
 
 class AdjustQuantity(Closed):
@@ -1434,14 +1470,32 @@ class ReplacementPlacement(Outcome, _Event[Literal['counter-placed']]):
     placer: Player = Field(description='The player instructed to put the counters. Use you with no guards.')
 
 
+class ReplacementRemoval(Outcome, _Event[Literal['counter-removed']]):
+    """Remove one counter from the damage recipient when this prevention rule applies.
+
+    Require its kind and event.counter_count > 0 together on the object guard.
+    Cite the removal with the prevention. Leave optional false and inherit the rule's scope.
+    """
+
+    subject: MatchedRecipient = Field(description='The permanent that would be dealt damage.')
+    counter_kind: Text = Field(description='Kind of counter both required and removed.')
+    quantity: Line = Field(le=1, description='One per application, even when zero damage is prevented.')
+
+
 class Prevent(Closed):
     """Only the damage actually prevented can supply a linked result."""
 
     kind: Literal['prevent'] = Field(description='Prevent pending damage on the identified recipient.')
     amount: Line | None = Field(description='Maximum prevented on this hit, or null for all.')
-    result: ReplacementPlacement | None = Field(
-        description='Optional placement on the same recipient per damage prevented this way.'
-    )
+    if TYPE_CHECKING or CANONICAL:
+        __doc__ = 'Distinguish a mandatory removal per application from a placement per point actually prevented.'
+        result: ReplacementPlacement | ReplacementRemoval | None = Field(
+            description='Additional instruction on the same recipient, or null for prevention alone.'
+        )
+    else:
+        result: ReplacementPlacement | None = Field(
+            description='Optional placement on the same recipient per damage prevented this way.'
+        )
 
 
 class PreventNext(Closed):
@@ -1562,7 +1616,10 @@ class PendingReplacement(Closed):
             ref = result.subject
             if not isinstance(ref, (Ref, MatchedRecipient)) or ref.origin != 'trigger' or ref.via:
                 raise ValueError('A substitution must use the original participant')
-            if isinstance(result, ReplacementPlacement):
+            if isinstance(result, ReplacementRemoval):
+                if self.match.subject == 'player':
+                    raise ValueError('A prevention removal needs a permanent recipient')
+            elif isinstance(result, ReplacementPlacement):
                 if not (
                     damage
                     and self.match.subject != 'player'

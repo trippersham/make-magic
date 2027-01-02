@@ -249,7 +249,7 @@ class Cleave:
         if waived:
             mana = '{0}'
         if mana and (increase or reduction):
-            cost = Cost(mana=f'{{{increase}}}' + mana, events=(), loyalty=None, crew_power=None, additional=None)
+            cost = Cost.mana_price(f'{{{increase}}}' + mana)
             adjusted = reduce_price(cost, reduction)
             mana = adjusted.mana if adjusted else None
         if self.search.casting:

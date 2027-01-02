@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from pipeline.transforms.strategy.ability_contract import Cost, Extraction, Selecting
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.guard_migration import upgrade_guard, upgrade_restriction
 from pipeline.transforms.strategy.participant_assignments import named_participant
 from pipeline.transforms.strategy.token_rules import Cost as Price
@@ -33,7 +34,8 @@ _V26_COST = {
 
 
 def _archived_shape(data: dict) -> bool:
-    return data.keys() in (_V26_COST, Price.model_fields.keys())
+    native = Price.model_fields.keys()
+    return data.keys() in (_V26_COST, native, native - {'remove_from'})
 
 
 def cost_declaration(data: dict) -> dict:
@@ -82,7 +84,7 @@ def cost_declaration(data: dict) -> dict:
         events.append(
             {
                 'event': 'counter-removed',
-                'subject': holder,
+                'subject': {**holder, 'from': data.get('remove_from', 'self')},
                 'counter_kind': cost.remove_counter,
                 'quantity': cost.remove_count,
             }
@@ -119,13 +121,28 @@ def cost_declaration(data: dict) -> dict:
                 'quantity': cost.sacrifice_count,
             }
         )
+    if CANONICAL and cost.crew_power is not None:
+        raise ValueError('A crew payment needs its numbered keyword citation')
     return {
         'mana': cost.mana,
         'events': events,
         'loyalty': cost.loyalty,
-        'crew_power': cost.crew_power,
+        **({} if CANONICAL else {'crew_power': cost.crew_power}),
         'additional': cost.additional,
     }
+
+
+def _retire_crew(action: dict) -> None:
+    """Only an unused historical slot is redundant. Never drop an actual threshold."""
+    for slot in (
+        action,
+        *action.get('payments', ()),
+        action.get('additional'),
+        *((action.get('choices') or {}).get('options', ())),
+    ):
+        price = slot.get('cost') if isinstance(slot, dict) else None
+        if isinstance(price, dict) and 'events' in price and price.pop('crew_power', None) is not None:
+            raise ValueError('A crew payment needs its numbered keyword citation')
 
 
 def migrate_costs(payload: dict) -> dict:
@@ -137,6 +154,8 @@ def migrate_costs(payload: dict) -> dict:
     copy = deepcopy(payload)
     for actions in (copy['abilities'], *(item['token']['abilities'] for item in copy['tokens'])):
         for action in actions:
+            if CANONICAL:
+                _retire_crew(action)
             slots = [action, *action['payments']]
             if action.get('additional') is not None:
                 slots.append(action['additional'])
@@ -467,6 +486,13 @@ def _entry_terms(action: dict, path: str) -> None:
     missing_selector = 'modifies' in action and action['modifies'] is None
     incoming = action.pop('modifies', None)
     for effect in action.get('effects', []):
+        entry = effect.get('replace', {})
+        if entry.get('kind') == 'copy-entry' and 'added_ability' in entry:
+            if entry.pop('added_ability') is not None or any(
+                k in entry for k in ('changes', 'creature_changes', 'entry')
+            ):
+                raise ValueError(f'Unbound or conflicting copy exception at {path}')
+            entry.update(changes=None, creature_changes=None, entry=[])
         rule = effect.get('provision', {})
         match rule.get('kind'):
             case 'pregame-option':
@@ -772,6 +798,7 @@ def migrate_evidence(payload: dict, *, lines: list[str] | None = None) -> tuple[
     for owner, rows in groups:
         for i, row in enumerate(rows):
             path = f'{owner}/abilities/{i}'
+            _retire_crew(row)
             _entry_terms(row, path)
             # Old magnitude indices refer to the original list, including any Aura recheck.
             _action_values(row, path)

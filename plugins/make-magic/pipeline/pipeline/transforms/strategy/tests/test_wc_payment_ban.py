@@ -7,7 +7,7 @@ import pytest
 from pipeline.transforms.strategy import casting_payments
 from pipeline.transforms.strategy.event_evidence import CastPaymentTotal, Observation
 from pipeline.transforms.strategy.keyword_rules import KeywordUse
-from pipeline.transforms.strategy.tests.test_ability_compiler import ACTION, BASE, RESULT, card, packet
+from pipeline.transforms.strategy.tests.test_ability_compiler import ACTION, BASE, RESULT, archived_packet, card
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_wc_cast_routes import NO_MANA, RULE
 from pipeline.transforms.strategy.tests.test_wc_regulate_routes import cast, source
@@ -42,7 +42,7 @@ def spell(mana='{2}{W/U}{R}', *, name='Test spell', ban=True, yard=True, methods
         lines.append(method)
         use = KeywordUse(name=method.lower(), clause=method)
         keywords.append(dict(BASE, line=len(lines), keyword=use.model_dump()))
-    return card(name, 'Creature', '\n'.join(lines), mana_cost=mana), packet(*rules, keywords=keywords)
+    return card(name, 'Creature', '\n'.join(lines), mana_cost=mana), archived_packet(*rules, keywords=keywords)
 
 
 def offer(graph, obj, colors=None, *, position=0, kind='Creature', **changes):
@@ -200,7 +200,7 @@ def test_mandatory_extras_remain_bound_to_the_cast_after_reduction():
         'sacrifice_guards': [],
     }
     method = dict(BASE, line=3, keyword=KeywordUse(name='convoke', clause='Convoke').model_dump())
-    doc = packet(dict(SPELL, line=2, additional=price, effects=[DRAW]), keywords=[method])
+    doc = archived_packet(dict(SPELL, line=2, additional=price, effects=[DRAW]), keywords=[method])
     graph = deck((card('Transfer', 'Sorcery', lines, mana_cost='{1}{G}'), doc))
     assert not graph.gaps
     (life,) = [p for p in graph.payment_components if p.casting]
@@ -234,11 +234,11 @@ def test_locked_price_includes_a_colored_additional_payment_once():
         'line': 1,
         'optional': False,
         'sacrifice_guards': [],
-        'cost': Cost(mana='{G}', events=(), loyalty=None, crew_power=None, additional=None),
+        'cost': Cost.mana_price('{G}').model_dump(by_alias=True),
     }
     method = dict(BASE, line=3, keyword=KeywordUse(name='convoke', clause='Convoke').model_dump())
     rule = issuer('Restriction', "Players can't spend mana to cast spells.", dict(RULE, eligibility=None))
-    doc = packet(dict(SPELL, line=2, additional=additional, effects=[DRAW]), keywords=[method])
+    doc = archived_packet(dict(SPELL, line=2, additional=additional, effects=[DRAW]), keywords=[method])
     graph = deck((card('Transfer', 'Sorcery', text, mana_cost='{2}{U}'), doc), rule)
     assert not graph.gaps
     blue = offer(graph, 'blue', ['U'])
@@ -320,7 +320,7 @@ def test_trample_needs_the_attacker_and_the_lethal_thresholds_only_for_spillover
     from pipeline.transforms.strategy.combat_events import trample_assignment
 
     claim = dict(BASE, keyword=KeywordUse(name='trample', clause='Trample').model_dump())
-    graph = deck((card('Attacker', 'Creature', 'Trample'), packet(keywords=[claim])))
+    graph = deck((card('Attacker', 'Creature', 'Trample'), archived_packet(keywords=[claim])))
     (edge,) = graph.traverse().with_property('trample')
     attack = {'object': '0', 'attacking': True, 'attack_target': 'battle', 'attack_target_kind': 'battle'}
 
@@ -361,7 +361,7 @@ def test_generic_convoke_cannot_spend_a_required_tap_a_second_time():
         'sacrifice_guards': [],
     }
     method = dict(BASE, line=3, keyword=KeywordUse(name='convoke', clause='Convoke').model_dump())
-    doc = packet(dict(SPELL, line=2, additional=price, effects=[DRAW]), keywords=[method])
+    doc = archived_packet(dict(SPELL, line=2, additional=price, effects=[DRAW]), keywords=[method])
     graph = deck((card('Transfer', 'Sorcery', text, mana_cost='{1}'), doc))
     assert not graph.gaps
     (extra,) = [p for p in graph.payment_components if p.casting]

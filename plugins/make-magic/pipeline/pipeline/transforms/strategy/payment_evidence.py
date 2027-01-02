@@ -422,6 +422,19 @@ def eligible(
         use = proposal.announcement
         choice = use if isinstance(use, ActionValues) and use.owns(graph, edge) else None
         return _payer_zone(edge, proposal, choice, payer)
+    if port.subject == 'player' and port.event == 'counter-removed':
+        from pipeline.transforms.strategy.named_counters import can_spend
+
+        # A balance belongs to the payer. A player has no battlefield origin.
+        actor = facts.get('actor')
+        return conjunction(
+            (
+                facts.get('origin') is None,
+                compare_values('eq', facts.get('object'), actor),
+                compare_values('eq', facts.get('source_controller', actor), actor),
+                can_spend(proposal, amount=edge.quantity),
+            )
+        )
     if port.subject != 'self' or port.event not in (
         'became-tapped',
         'permanent-returned',

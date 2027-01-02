@@ -323,7 +323,9 @@ def rule_edges(
     bindings = None
     cost = base.get('cost')
     if CANONICAL and keyword and cost:
-        if cost.exile_count:
+        if keyword in ('crew', 'station'):
+            bindings = PaymentBindings(tap_count='any' if keyword == 'crew' else cost.tap_count)
+        elif cost.exile_count:
             bindings = PaymentBindings()
         elif cost.return_count and keyword == 'web-slinging':
             bindings = PaymentBindings(returned='other', return_count=cost.return_count)
@@ -631,6 +633,14 @@ class _Graph(Routes):
         from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
 
         if (
+            CANONICAL
+            and citation.keyword.name == 'crew'
+            and not citation.conditions
+            and len(citation.requires) == 1
+            and isinstance(citation.requires[0], ev.ActivationLimit)
+        ):
+            return citation.printed_use()
+        if (
             isinstance(citation.keyword, ac.PrintedKeyword)
             and citation.keyword.clause.casefold() in _NEIGHBORS
             and station_band(self.lines, citation.line)
@@ -670,7 +680,8 @@ class _Graph(Routes):
         if use.clause:
             rows = corpus_rules.resolve(use.name, use.clause, line, self.lines[line - 1])
         else:
-            rows = [(1, use.resolve(line, self.lines))]
+            limit = next((r for r in citation.requires if isinstance(r, ev.ActivationLimit)), None)
+            rows = [(1, use.resolve(line, self.lines, limit=limit))]
         edges = []
         for ordinal, (occurrence, row) in enumerate(rows):
             if row['line'] != line or row.get('keyword'):
@@ -688,6 +699,16 @@ class _Graph(Routes):
             )
         from pipeline.transforms.strategy.ability_restrictions import station_property
 
+        if CANONICAL and isinstance(citation.keyword, ac.NumberedKeyword) and use.name == 'crew':
+            edges = [
+                replace(
+                    edge,
+                    printed_number=citation.keyword,
+                    restrictions=citation.restrictions,
+                    occurrence=citation.occurrence,
+                )
+                for edge in edges
+            ]
         if band := station_property(citation, self.lines):
             if len(edges) != 1 or edges[0].property_name != use.name:
                 raise ValueError('A banded keyword needs a standalone property')

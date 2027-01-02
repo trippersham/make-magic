@@ -412,7 +412,7 @@ def with_additional_mana():
         'line': 1,
         'optional': False,
         **({} if CANONICAL else {'sacrifice_guards': []}),
-        'cost': Cost(mana='{G}', events=(), loyalty=None, crew_power=None, additional=None),
+        'cost': Cost.mana_price('{G}'),
     }
     return split, Extraction.model_validate(wire)
 

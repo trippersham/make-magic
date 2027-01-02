@@ -7,7 +7,12 @@ alternatives and quantities cannot silently broaden that fragment.
 import re
 
 from pipeline.transforms.strategy.fragments import _TYPES
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.token_rules import Cost
+
+_EXTRA_COUNTS = {'eleven': 11, 'twelve': 12, 'thirteen': 13}
+if CANONICAL:
+    _EXTRA_COUNTS['fifty'] = 50
 
 
 def price_clauses(price: str) -> list[str]:
@@ -26,7 +31,7 @@ def _number(word: str) -> int | None:
 
     if word.isdigit() and len(word) < 5:
         return int(word)
-    return _COUNTS.get(word) or {'eleven': 11, 'twelve': 12, 'thirteen': 13}.get(word)
+    return _COUNTS.get(word) or _EXTRA_COUNTS.get(word)
 
 
 def archived_token_count(price: str) -> int | None:

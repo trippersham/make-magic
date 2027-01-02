@@ -366,6 +366,19 @@ def _copy_grant(edges: Sequence[Edge], bound: BoundProvision) -> Edge | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def exception_grant(graph: CompiledGraph, bound: BoundProvision, copied: Edge) -> Edge | None:
+    """An added ability needs both admitted results of the same copy operation."""
+    grant = _copy_grant(graph.abilities, bound)
+    if (
+        not grant
+        or not _same_route(bound.edge, copied)
+        or grant.after != (copied.branch,)
+        or not all(graph._available(e) for e in (bound.edge, copied, grant))
+    ):
+        return None
+    return grant
+
+
 def copy_values(
     bound: BoundProvision,
     graph: CompiledGraph,
@@ -408,7 +421,7 @@ def copy_values(
     result = _result(bound.declaration, rule.copied.origin, bound.result_index)
     if not isinstance(result, ev.CreatureCopy):
         raise ValueError('Entry values require a creature copy')
-    grant = _copy_grant(graph.abilities, bound)
+    grant = exception_grant(graph, bound, copied)
     possible: bool | None = True if identity else None
     if not accept:
         possible = conjunction((possible, rule.optional))
@@ -420,13 +433,9 @@ def copy_values(
         selector = entry_original(bound.declaration, result.original)
         # The entry choice uses the supplied object at selection time. A
         # resolution snapshot alone cannot replace that view of the original.
-        if context and original_id and original_id in context.objects and original.position is not None:
-            from dataclasses import replace
-
-            if not 0 <= original.position < len(graph._cards):
-                raise IndexError('Participant position outside this graph')
-            original = replace(original, position=None)
-        possible = conjunction((possible, _eligible(graph, copied, selector, original, {}, actor, context)))
+        possible = conjunction(
+            (possible, _eligible(graph, copied, selector, original, {}, actor, context, at_selection=True))
+        )
     ability = (
         grant.printed_result.granted_ability
         if grant and isinstance(grant.printed_result, ev.GrantResult) and accept and possible is not False
@@ -525,9 +534,18 @@ def copied_face(graph: CompiledGraph, copied: CopyValues, holder: str) -> tuple[
         or grant.printed_result.granted_ability != copied.ability
     ):
         return False, {}
-    if position is None or not original:
+    if not original:
         return None, {}
-    face = copiable_values(graph.card_at_rest(position))
+    parent = graph.copies.get(original)
+    if parent:
+        if not parent.supported(graph):
+            return None, {}
+        face = copiable_values(parent.values.face)
+        face['abilities'] = [ref.id for ref in parent.values.abilities]
+    elif position is not None:
+        face = copiable_values(graph.card_at_rest(position))
+    else:
+        return None, {}
     face['abilities'] = [*face.get('abilities', ()), copied.ability]
     return True, face
 
@@ -553,13 +571,11 @@ def namesake(
         raise ValueError('Copy proof belongs to another graph')
     if copied.bound.position != bound.position or not copied.accepted or copied.possible is False or active is False:
         return False
-    grant = _copy_grant(graph.abilities, copied.bound)
-    if grant is None:
-        return None
-    if not _same_route(copied.bound.edge, copied.copied) or grant.after != (copied.copied.branch,):
-        raise ValueError('Copy proof does not supply the admitted grant')
     if not copied.copied.printed_result or copied.copied.printed_result.result_id != entry.copied.origin:
         raise ValueError('Expected the entry copy named by the grant')
+    grant = exception_grant(graph, copied.bound, copied.copied)
+    if grant is None:
+        return None
     if grant.key != bound.edge.granted_by or copied.ability != bound.declaration.id:
         return False
     if not copied.identity or not candidate.identity or active is None or copied.possible is None:

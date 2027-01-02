@@ -86,11 +86,11 @@ def check_components() -> None:
         dict(BASE, events=[sacrifice(OTHER, quantity=False)]),
         dict(BASE, events=[sacrifice(OTHER, quantity=0)]),
         dict(BASE, crew_power=2, guards=[OTHER]),
+        dict(BASE, crew_power=2),
     ):
         reject(activate(cost))
     unguarded_tap = dict(tap, subject=dict(selected, guards=[]))
     for cost in (
-        dict(BASE, crew_power=2),
         dict(BASE, events=[TAP]),
         dict(BASE, events=[unguarded_tap]),
         dict(BASE, events=[holder]),

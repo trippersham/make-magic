@@ -18,7 +18,7 @@ from pipeline.transforms.strategy.tribes import _CREATURE_TYPES_BY_LOWER
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.event_evidence import Ability
 
-EVENTS: dict[str, str] = {'counter-removed': 'object'}
+EVENTS: dict[str, str] = {'counter-removed': 'either' if CANONICAL else 'object'}
 COUNTER_KINDS = {'suspend': 'time'}
 
 TERMS: dict[str, tuple[str, ...]] = {

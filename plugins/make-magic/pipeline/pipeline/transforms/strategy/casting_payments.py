@@ -106,7 +106,7 @@ def _price(
     if chosen_x is not None:
         printed = printed.replace('{X}', '{' + str(chosen_x) + '}')
     mana = printed + extra + '{' + str(increase) + '}'
-    locked = reduce_price(Cost(mana=mana, events=(), loyalty=None, crew_power=None, additional=None), reduction)
+    locked = reduce_price(Cost.mana_price(mana), reduction)
     return locked.mana if locked else None
 
 
@@ -769,7 +769,6 @@ def _alternative(
         offer.mandatory
         or cost.additional
         or cost.loyalty is not None
-        or cost.crew_power is not None
         or len(parts) != len(cost.events)
         or not graph.complete_payment(price, parts)
     ):

@@ -8,16 +8,17 @@ from pydantic import ValidationError
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_migration
 from pipeline.transforms.strategy.casting_costs import mana_symbols
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.structured_author import GenerationError, checked_document
 from pipeline.transforms.strategy.tests.test_ability_compiler import ACT, DRAW, EMPTY, OBJ, RESULT, ref
 from pipeline.transforms.strategy.token_rules import Cost as Price
 
-BASE = {'mana': None, 'events': [], 'loyalty': None, 'crew_power': None, 'additional': None}
+BASE = {'mana': None, 'events': [], 'loyalty': None, **({} if CANONICAL else {'crew_power': None}), 'additional': None}
 PUT = {'event': 'counter-placed', 'subject': ref('self'), 'counter_kind': '-1/-1', 'quantity': 1}
 TAP = {'event': 'became-tapped', 'subject': ref('self'), 'symbol': '{T}'}
 UNTAP = dict(RESULT, event='untap', subject=ref('self'))
 SCHEMA = ac.Extraction.model_json_schema()
-NEW_PRICE_FIELDS = {'put_counter', 'put_count', 'remove_count', 'tap_count', 'return_count'}
+NEW_PRICE_FIELDS = {'put_counter', 'put_count', 'remove_count', 'tap_count', 'return_count', 'remove_from'}
 
 
 def document(cost):

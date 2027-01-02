@@ -7,7 +7,15 @@ import pytest
 from pipeline.transforms.strategy import immediate_exile as private
 from pipeline.transforms.strategy.graph_observation import Selector, observe
 from pipeline.transforms.strategy.immediate_cast import Opportunity, Payment, evaluate
-from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ, RESULT, SPELL, card, packet, ref
+from pipeline.transforms.strategy.tests.test_ability_compiler import (
+    OBJ,
+    RESULT,
+    SPELL,
+    archived_packet,
+    card,
+    packet,
+    ref,
+)
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_wc_bargain import BARGAIN, KEYWORD, offer
 from pipeline.transforms.strategy.tests.test_wc_regulate_routes import cast, source
@@ -73,7 +81,7 @@ def search_action():
 
 def issuer():
     source, action = search_action()
-    return source, packet(action, keywords=[KEYWORD])
+    return source, archived_packet(action, keywords=[KEYWORD])
 
 
 def test_search_supplies_the_exact_exile_and_only_a_conditional_hand_move():

@@ -40,6 +40,7 @@ from pipeline.transforms.strategy.card_rules import (
 )
 from pipeline.transforms.strategy.casting_costs import SelectedCost
 from pipeline.transforms.strategy.combat_events import COMBAT_GROUPS, COMBAT_PROJECTIONS
+from pipeline.transforms.strategy.copy_holders import CopySource, bind_actions
 from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 from pipeline.transforms.strategy.enablement import Enablement, counter_goal, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
@@ -50,6 +51,7 @@ from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.named_counters import PLAYER_COUNTERS, declared_counter_kind, placement_alias
+from pipeline.transforms.strategy.provision_exchange import LifeExchangeOutcome
 from pipeline.transforms.strategy.selected_face import bind_transform_value, present_face
 from pipeline.transforms.strategy.targeting import (
     Targeting,
@@ -70,6 +72,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_restrictions import RestrictionCheck, RestrictionFacts
     from pipeline.transforms.strategy.casting_payments import Assessment
     from pipeline.transforms.strategy.combat_events import CombatMatches, EntryEvidence
+    from pipeline.transforms.strategy.copy_holders import EntryChoice
     from pipeline.transforms.strategy.counted_choices import CountProposal
     from pipeline.transforms.strategy.damage_rules import NextPrevention
     from pipeline.transforms.strategy.delayed_draws import DelayedDraw, Upkeep
@@ -271,9 +274,12 @@ class ConditionalGraph:
         action: Ability,
         *,
         target: int | Literal['you', 'opponent'] | None = None,
-        replacement: int | None = None,
+        replacement: int | Member | None = None,
     ) -> ResponseResult:
-        """Check one selected target on an original spell or ability under the supplied roles."""
+        """Check one target of the original action. A token redirect names its holder by Member.
+
+        Supply the holder's object_id, kind 'object', token=True and controller without a deck position.
+        """
         from pipeline.transforms.strategy.target_responses import evaluate
 
         return evaluate(self, response, action, target, replacement)
@@ -1273,6 +1279,22 @@ class CompiledGraph:
     # an operation. The payment ID alone does not establish a complete price.
     _admitted_payments: tuple[Ability, ...] = field(default=(), repr=False)
 
+    copies: Mapping[str, CopySource] = field(default_factory=dict, repr=False)
+
+    def copy_entry(
+        self,
+        supplier: Ability,
+        original: Member | None,
+        *,
+        actor: str | None,
+        accept: bool,
+        context: PredicateContext | None = None,
+    ) -> EntryChoice:
+        """Qualify one proposed copy and expose a graph scoped to that choice."""
+        from pipeline.transforms.strategy.copy_holders import choose_entry
+
+        return choose_entry(self, supplier, original, actor=actor, accept=accept, context=context)
+
     def complete_payment(self, price: ActionId, components: Sequence[Ability]) -> bool:
         if not CANONICAL:
             return True
@@ -1369,10 +1391,22 @@ class CompiledGraph:
     def incomplete(self) -> tuple[int, ...]:
         return tuple(sorted({gap.position for gap in self.gaps}))
 
+    @cached_property
+    def _missing_taps(self) -> frozenset[AbilityKey]:
+        """A projected view can retain a keyword port after losing its price or its grant."""
+        if not CANONICAL:
+            return frozenset()
+        return frozenset(
+            edge.key
+            for edge, _ in self._ordinary
+            if edge.requires_creature_tap and (not any(edge is a for a in self.abilities) or not self._available(edge))
+        )
+
     @property
     def supplies(self) -> tuple[Port, ...]:
         """Crew ports require the granted type even when no listener is present."""
-        return self._ordinary + tuple((a, port) for a, port, _, _ in self._crew)
+        view = _traversal_view(self) if self._missing_taps else self
+        return view._ordinary + tuple((a, port) for a, port, _, _ in view._crew)
 
     def derived_from(self, result: Ability) -> Ability | None:
         """The operation expanded by a shared action rule, distinct from an earlier selected object."""
@@ -1590,14 +1624,23 @@ class CompiledGraph:
         """
         if edge.key in self._withheld:
             return False
+        proof = self.copies.get(edge.object_id) if self.copies else None
+        if edge.copy_origin and (not proof or proof.supplier.key != edge.copy_origin):
+            return False
+        if proof and not proof.supported(self):
+            return False
         # Cast assessment proposes a payment directly. It needs the same
         # admitted price as a dependent effect, including this exact port.
-        if CANONICAL and edge.payment_component is not None:
+        if CANONICAL and (edge.payment_component is not None or edge.requires_creature_tap):
             parts = tuple(p for p in self.payment_components if p.payment_id == edge.payment_id)
-            if (
-                not edge.payment_id
-                or not any(edge is p for p in parts)
-                or not self.complete_payment(edge.payment_id, parts)
+            if not edge.payment_id or not self.complete_payment(edge.payment_id, parts):
+                return False
+            if edge.payment_component is not None and not any(edge is p for p in parts):
+                return False
+            if edge.requires_creature_tap and (
+                len(parts) != 1
+                or parts[0].source_id != edge.source_id
+                or parts[0].printed_number != edge.printed_number
             ):
                 return False
         if not edge.output or edge.output.event != 'token-created':
@@ -1869,7 +1912,9 @@ class CompiledGraph:
 
         return resolve_damage(self, None, pending, modifiers, preventions=preventions)
 
-    def matches_outcome(self, listener: Ability, outcome: replacement_rules.ReplacementOutcome) -> bool | None:
+    def matches_outcome(
+        self, listener: Ability, outcome: replacement_rules.ReplacementOutcome | LifeExchangeOutcome
+    ) -> bool | None:
         """Check a listener against the surviving occurrence on this particular route."""
         if not any(listener is a for a in self.abilities) or (
             outcome.producer is not None and not any(outcome.producer is a for a in self.abilities)
@@ -1877,6 +1922,8 @@ class CompiledGraph:
             raise ValueError('Listener and producer must belong to this graph')
         if not self._available(listener) or (outcome.producer and not self._available(outcome.producer)):
             return None
+        if isinstance(outcome, LifeExchangeOutcome):
+            return outcome.matches(self, listener)
         return replacement_rules.matches_outcome(self, listener, outcome)
 
     def modified_creation(
@@ -2332,7 +2379,26 @@ def compile_graph(
         _observed=observed,
         _opposing=opposing_targeters,
     )
-    return _withhold_dependents(graph) if withheld else graph
+    if withheld:
+        graph = _withhold_dependents(graph)
+    if CANONICAL and observed:
+        for key, token in holders.items():
+            maker = makers[key]
+            if isinstance(maker.output, DeathCopy):
+                # Without a proposed death the route remains discoverable. Once a
+                # death is supplied, only that exact witness can enable its holder.
+                if not isinstance(token.original, int) or not graph._available(maker):
+                    blocked = graph._withheld | {key} | {e.key for e in graph.abilities if e.holder == key}
+                    graph = _withhold_dependents(replace(graph, _withheld=blocked))
+                    continue
+                evidence = tuple(
+                    e
+                    for e in graph.abilities
+                    if e.created_by == maker.key and e.output and e.output.event == 'creature-copied'
+                )
+                if len(evidence) == 1 and graph._available(evidence[0]):
+                    graph = bind_actions(graph, maker, str(token.original), token=token, dependencies=evidence)
+    return graph
 
 
 def _withhold_dependents(graph: CompiledGraph) -> CompiledGraph:
@@ -2362,7 +2428,7 @@ def _withhold_dependents(graph: CompiledGraph) -> CompiledGraph:
         graph,
         _withheld=frozenset(blocked),
         _ordinary=tuple(port for port in graph._ordinary if port[0].key not in blocked),
-        _crew=tuple(port for port in graph._crew if port[0].key not in blocked),
+        _crew=tuple(port for port in graph._crew if port[0].key not in blocked and port[2].key not in blocked),
     )
 
 
@@ -2438,9 +2504,18 @@ def _traversal_view(deck: CompiledGraph) -> CompiledGraph:
     # A projected deck can retain the declaration and its cached ports
     # after losing a token maker. Apply the same test as receipt replay
     # before any local receipt, holder or listener can use that route.
-    blocked = deck._withheld | {
-        a.key for a in deck.abilities if a.output and a.output.event == 'token-created' and not deck._available(a)
-    }
+    blocked = (
+        deck._withheld
+        | deck._missing_taps
+        | {
+            a.key
+            for a in deck.abilities
+            if ((a.output and a.output.event == 'token-created') or a.copy_origin) and not deck._available(a)
+        }
+    )
+    for proof in deck.copies.values():
+        if not proof.supported(deck):
+            blocked = blocked | {e.key for e in proof.outputs}
     if not blocked:
         return deck
     view = _withhold_dependents(replace(deck, _withheld=blocked))
@@ -3147,11 +3222,14 @@ def _crew_attacks(abilities: Sequence[Ability], cards: list[dict]) -> Iterator[t
         card = cards[pos]
         if not compile_fragment('t:artifact t:vehicle -t:creature')(card):
             continue
-        if not grant.cost or grant.cost.crew_power is None:
+        if not grant.cost:
+            continue
+        threshold = grant.printed_number.value if grant.printed_number else grant.cost.crew_power
+        if threshold is None:
             continue
         types, _, subtypes = card['type_line'].partition('—')
         attacker = {**card, 'type_line': f'{types.rstrip()} Creature — {subtypes.strip()}'}
-        condition = f'Resolve Crew {grant.cost.crew_power} before declaring this Vehicle as an attacker this turn.'
+        condition = f'Resolve Crew {threshold} before declaring this Vehicle as an attacker this turn.'
         source = Ability(
             grant.card, pos, 0, 'creature-attacks', card['type_line'], grant.oracle_id, conditions=(condition,)
         )

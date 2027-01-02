@@ -328,30 +328,54 @@ def _child(hit: Observation, event: str, cause: Ability | None, **facts: object)
     )
 
 
-def _placement(hit: Observation, cause: Ability | None, kind: str, placer: str | None) -> Observation:
+def _counter_facts(hit: Observation, kind: str, amount: int) -> dict:
+    """A counter change retains the recipient of the supplying damage proposal."""
     facts = hit.facts
-    return _child(
-        hit,
-        'counter-placed',
-        cause,
-        object=facts['object'],
-        actor=facts['actor'],
-        object_controller=facts.get('object_controller'),
-        token=facts.get('token'),
-        counter_kind=kind,
-        amount=facts['amount'],
-        origin='battlefield',
-        placer=placer,
+    return {
+        'object': facts['object'],
+        'actor': facts['actor'],
+        'object_controller': facts.get('object_controller'),
+        'token': facts.get('token'),
+        'origin': 'battlefield',
+        'counter_kind': kind,
+        'amount': amount,
+    }
+
+
+def _placement(hit: Observation, cause: Ability | None, kind: str, placer: str | None) -> Observation:
+    return _child(hit, 'counter-placed', cause, **_counter_facts(hit, kind, hit.facts['amount']), placer=placer)
+
+
+@dataclass(kw_only=True)
+class _PreventionRemoval(Observation):
+    """The applying rule owns this removal even when it supplies no prevention receipt."""
+
+    rule: Ability
+
+
+def _removal(hit: Observation, rule: Ability, result: ev.ReplacementRemoval) -> _PreventionRemoval:
+    return _PreventionRemoval(
+        result.event,
+        dict(_counter_facts(hit, result.counter_kind, result.quantity), source=rule.object_id),
+        hit.objects,
+        hit.resolution,
+        rule=rule,
+        cause=rule.source_id,
+        trigger=hit,
+        producer_key=rule.key,
     )
 
 
-def _counter_balance(hit: Observation, kind: str) -> int | None:
+def counter_balance(hit: Observation, kind: str) -> int | None:
     """Read a single kind and its count together, on this hit or on its recipient.
 
     Printed loyalty and defense are starting values. Only an explicit current
     balance can establish how many counters actually leave the permanent.
     """
-    card = hit.objects[hit.facts['object']]
+    recipient = hit.facts.get('object')
+    if not isinstance(recipient, str) or recipient not in hit.objects:
+        return None
+    card = hit.objects[recipient]
     counts: set[int] = set()
     for evidence in (hit.facts, card):
         if evidence.get('counter_kind') != kind:
@@ -418,24 +442,12 @@ def _surviving(
         for role, kind in (('planeswalker', 'loyalty'), ('battle', 'defense')):
             if not compile_fragment('t:' + role)(card):
                 continue
-            balance = _counter_balance(dealt, kind)
+            balance = counter_balance(dealt, kind)
             if balance is None:
                 unknown = True
             elif balance:
-                outputs.append(
-                    _child(
-                        dealt,
-                        'counter-removed',
-                        producer,
-                        object=facts['object'],
-                        actor=facts['actor'],
-                        object_controller=facts.get('object_controller'),
-                        token=facts.get('token'),
-                        origin='battlefield',
-                        counter_kind=kind,
-                        amount=min(balance, amount),
-                    )
-                )
+                details = _counter_facts(dealt, kind, min(balance, amount))
+                outputs.append(_child(dealt, 'counter-removed', producer, **details))
     if facts.get('lifelink'):
         beneficiary = facts['dealer_owner'] if facts.get('dealer_uncontrolled') is True else dealer_side
         outputs.append(_child(dealt, 'lifegain', producer, object=beneficiary, actor=beneficiary, amount=amount))
@@ -534,6 +546,9 @@ def resolve_damage(
         n = hit.facts['amount']
         applied.append(modifier.key)
         if isinstance(change, (ev.Prevent, ev.PreventNext)):
+            # CR 615.12. The attempt can remove a counter without supplying a prevented amount.
+            if isinstance(change.result, ev.ReplacementRemoval):
+                emit(_removal(pending, modifier, change.result))
             if not preventable:
                 continue
             saved = min(n, change.amount) if change.amount is not None else n
@@ -558,8 +573,7 @@ def resolve_damage(
                 pending_damage=False,
             )
             results.append(receipt)
-            if change.result:
-                assert change.result.counter_kind
+            if isinstance(change.result, ev.ReplacementPlacement):
                 placer = rules.modifier_controller(modifier, hit)
                 emit(_placement(receipt, modifier, change.result.counter_kind, placer))
             hit = _amount(hit, n - saved)
@@ -659,6 +673,27 @@ def _portions(graph: CompiledGraph, outcome: rules.ReplacementOutcome) -> bool:
     )
 
 
+def _valid_removal(graph: CompiledGraph, outcome: rules.ReplacementOutcome, receipt: Observation) -> bool:
+    """A prevention instruction belongs to this attempt, even across identical damage proposals."""
+    from pipeline.transforms.strategy.payment_receipts import same_evidence
+
+    if not isinstance(receipt, _PreventionRemoval):
+        # Loyalty and defense are consequences of the surviving hit itself.
+        return outcome.observed is not None and receipt.trigger is outcome.observed
+    rule = receipt.rule
+    if (
+        receipt.trigger is not outcome.proposed
+        or rule.key not in outcome.applied
+        or not any(rule is edge for edge in graph.modifiers)
+    ):
+        return False
+    change = rules._disposition(rule)
+    if not isinstance(change, ev.Prevent) or not isinstance(change.result, ev.ReplacementRemoval):
+        return False
+    expected = _removal(outcome.proposed, rule, change.result)
+    return same_evidence(receipt, replace(expected, completed=True))
+
+
 def matches(graph: CompiledGraph, listener: Ability, outcome: rules.ReplacementOutcome) -> bool | None:
     """Check the listener on the surviving damage and each separate receipt."""
     from pipeline.transforms.strategy.trigger_links import matches_trigger
@@ -691,6 +726,8 @@ def matches(graph: CompiledGraph, listener: Ability, outcome: rules.ReplacementO
             continue
         seen = receipt
         if seen.event != port.event:
+            continue
+        if seen.event == 'counter-removed' and not _valid_removal(graph, outcome, seen):
             continue
         if seen.event in ('counter-placed', 'counter-removed'):
             on_player = 'origin' not in seen.facts

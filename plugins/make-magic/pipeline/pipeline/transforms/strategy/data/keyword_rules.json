@@ -26,11 +26,13 @@
     }
   },
   "crew": {
-    "verification": "14abfc0aef5b9c02d8c3b797835d084c8a00165abc0ff2ad08b29be3a26bfd6f",
+    "verification": "eea57b8301dda7ad9a649cc0d1bad1c47bf5d7e3a23cdc832445ecf91c98e32b",
     "clauses": [
       "702.122a"
     ],
-    "cost_parameter": "crew_power",
+    "cost": {
+      "tap_permanent": "t:creature"
+    },
     "instruction": {
       "kind": "activated",
       "targets": false,

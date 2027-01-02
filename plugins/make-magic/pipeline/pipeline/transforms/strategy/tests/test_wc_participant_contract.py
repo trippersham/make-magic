@@ -43,7 +43,13 @@ type Row = dict[str, Any]
 
 ACTION = dict(BASE, payments=[], choices=None)
 STATIC = dict(ACTION, kind='static')
-PRICE = {'mana': '{1}', 'events': [], 'loyalty': None, 'crew_power': None, 'additional': None}
+PRICE = {
+    'mana': '{1}',
+    'events': [],
+    'loyalty': None,
+    **({} if CANONICAL else {'crew_power': None}),
+    'additional': None,
+}
 
 
 def effect(template: Row = RESULT, **fields: Any) -> Row:

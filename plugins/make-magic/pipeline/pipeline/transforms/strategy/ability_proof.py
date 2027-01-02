@@ -217,7 +217,9 @@ def payment_events(
             fragment=cost.unattach,
             origin='battlefield',
         )
-    if cost.remove_counter and bindings.counter_on_self:
+    if CANONICAL and cost.remove_from == 'you':
+        ports['remove_counter'] = Endpoint(event='counter-removed', subject='player', actor='you', fragment='')
+    elif cost.remove_counter and bindings.counter_on_self:
         ports['remove_counter'] = Endpoint(
             event='counter-removed', subject='self', actor='you', fragment='', origin='battlefield'
         )

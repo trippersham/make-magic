@@ -84,6 +84,14 @@ class RemoveCounter(ev._Event[Literal['counter-removed']]):
     quantity: p.Line | None = Field(description='Exact number removed, or null if unspecified.')
 
 
+class PayEnergy(ev._Event[Literal['counter-removed']]):
+    """Pay a fixed energy price. Energy is a counter on the payer, separate from mana."""
+
+    subject: Payer = Field(description='The player paying energy.')
+    counter_kind: Literal['energy']
+    quantity: p.Line = Field(description='Exact number of energy counters paid, including repeated {E} symbols.')
+
+
 class ExileSelf(ev._Event[Literal['card-exiled']]):
     """Exile the source from one specified zone."""
 
@@ -118,8 +126,10 @@ class SacrificeSelf(ev._Event[Literal['permanent-sacrificed']]):
 
 
 # Pydantic accepts instances of subclasses without rechecking the base
-# constraints. Keep this wider guard field out of the legacy process.
+# constraints. Only the direct contract accepts player energy debits
+# and selected sacrifice guards. Preserve the reader's exact price schema.
 if TYPE_CHECKING or CANONICAL:
+    CounterPrice = RemoveCounter | PayEnergy
 
     class SacrificeObject(PaymentObject[Literal['battlefield'], bool | None]):
         """Apply the restrictions to the permanents selected for this payment."""
@@ -128,6 +138,9 @@ if TYPE_CHECKING or CANONICAL:
             max_length=8,
             description='In subject.guards use object for the first permanent and second for its partner.',
         )
+
+else:
+    CounterPrice = RemoveCounter
 
 
 class SacrificeSelection(ev._Event[Literal['permanent-sacrificed']]):
@@ -195,7 +208,7 @@ type CostEvent = (
     TapSymbol
     | TapSelection
     | PlaceCounter
-    | RemoveCounter
+    | CounterPrice
     | ExileSelf
     | ExileSelection
     | Unattach
@@ -216,8 +229,9 @@ def _component(operation: CostEvent) -> tuple[str, object, dict[str, object]]:
             return 'tap_permanent', operation.subject.fragment, {'tap_count': operation.quantity}
         case PlaceCounter():
             return 'put_counter', operation.counter_kind, {'put_count': operation.quantity}
-        case RemoveCounter():
-            return 'remove_counter', operation.counter_kind, {'remove_count': operation.quantity}
+        case RemoveCounter() | PayEnergy():
+            who = operation.subject.origin if CANONICAL else None
+            return 'remove_counter', operation.counter_kind, {'remove_count': operation.quantity, 'remove_from': who}
         case ExileSelf():
             return f'exile_self_from_{operation.origin}', True, {}
         case ExileSelection():
@@ -273,7 +287,7 @@ class Cost(p.Closed):
                         }
                     ],
                     'loyalty': None,
-                    'crew_power': None,
+                    **({} if CANONICAL else {'crew_power': None}),
                     'additional': None,
                 },
                 {
@@ -287,7 +301,7 @@ class Cost(p.Closed):
                         }
                     ],
                     'loyalty': None,
-                    'crew_power': None,
+                    **({} if CANONICAL else {'crew_power': None}),
                     'additional': None,
                 },
             ]
@@ -300,7 +314,8 @@ class Cost(p.Closed):
         description='Required payment Events in printed order. Keep the tap symbol separate from selected taps.'
     )
     loyalty: int | None = Field(description='Signed loyalty price, including zero. Null for other abilities.')
-    crew_power: Annotated[int, Field(ge=0)] | None = Field(description='Required total power for crew, else null.')
+    if not CANONICAL:
+        crew_power: Annotated[int, Field(ge=0)] | None = Field(description='Required total power for crew, else null.')
     additional: AdditionalPayment | None = Field(
         description='Only a whole symbolic or alternative payment. Leave other components empty in that case.'
     )
@@ -314,6 +329,19 @@ class Cost(p.Closed):
 
             return cost_declaration(data)
         return data
+
+    @classmethod
+    def mana_price(cls, mana: str) -> Self:
+        """Construct a mana-only price in the active author contract."""
+        return cls.model_validate(
+            {
+                'mana': mana,
+                'events': [],
+                'loyalty': None,
+                'additional': None,
+                **({} if CANONICAL else {'crew_power': None}),
+            }
+        )
 
     def bind_single_sacrifice(self) -> Self:
         """Project one proven selection without changing the source or bypassing guard validation."""
@@ -334,7 +362,7 @@ class Cost(p.Closed):
         fields: dict[str, object] = {
             'mana': self.mana,
             'loyalty': self.loyalty,
-            'crew_power': self.crew_power,
+            **({} if CANONICAL else {'crew_power': self.crew_power}),
             'additional': self.additional,
         }
         for op in self.events:

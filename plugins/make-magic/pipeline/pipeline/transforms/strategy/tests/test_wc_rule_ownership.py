@@ -164,7 +164,7 @@ def test_author_can_apply_the_land_and_exchange_guidance_verbatim():
 
     prompt = ce.ability_prompt(ce.card_input(card('Role Reversal', 'Sorcery', PAIR)))
     scope = json.loads(prompt.split('Scoped rules: ')[1].splitlines()[0])
-    assert any(r.get('via') == ['operation.exchange-control'] for r in scope)
+    assert any(r.get('via') == ['operation.exchange-control', 'operation.exchange-life'] for r in scope)
     assert 'subject.controller null' not in prompt
     for example in LandRule.model_json_schema()['examples']:
         rule = LandRule.model_validate(example)
