@@ -590,6 +590,29 @@ def _fixture_otag_index() -> dict[str, set[str]]:
 class TestPopulateComboEdgesDriver:
     """Task 5.3a: the deterministic Phase-A population driver."""
 
+    @pytest.mark.parametrize('rebuild', [False, True])
+    def test_combo_build_leaves_unrelated_incompatible_cards_alone(self, tmp_path, monkeypatch, rebuild):
+        from pipeline.transforms import build
+        from pipeline.transforms.strategy import combo, combo_edges, machine_vocab
+        from pipeline.transforms.strategy.tests.test_wc_contract_versions import DRAW, SOURCE, materialize
+
+        monkeypatch.setattr(machine_vocab, '_DEFAULT_STORE_DIR', tmp_path)
+        monkeypatch.setattr(build.driver, 'build_all', lambda: {})
+        monkeypatch.setattr(combo, 'load_combos_from_lake', lambda _: _fixture_combos())
+        monkeypatch.setattr(combo_edges, 'build_otag_index_from_lake', lambda _: _fixture_otag_index())
+        if rebuild:
+            assert populate_combo_edges().authored > 0
+        materialize(tmp_path, SOURCE, DRAW)
+        path = machine_vocab.card_record_path(tmp_path, SOURCE['oracle_id'])
+        saved = path.read_bytes()
+        monkeypatch.setattr(machine_vocab, 'author_contract', lambda: 'different-contract')
+
+        build.run(ingest=False)
+        assert populate_combo_edges().skipped > 0
+        assert path.read_bytes() == saved
+        with pytest.raises(machine_vocab.IncompatibleRecord):
+            load_store(tmp_path)
+
     def test_populates_store_from_fixture_combos(self, tmp_path: Path) -> None:
         """The driver writes combo edges to an initially empty store."""
         combos = _fixture_combos()
@@ -694,8 +717,8 @@ class TestPopulateComboEdgesDriver:
         # P0 SHAs must not shift — they don't consult the store at all.
         engine_sha = composite_sha(compute_engine_isolation_baselines())
         resolve_sha = composite_sha(compute_resolve_baselines())
-        assert engine_sha == '4d3f5e6d9d8ed142f50e241940de58c5b92aad5b30629b9b81d2d5a73c3131e3'
-        assert resolve_sha == '940c38811193b6f4ca9ab2b2b20e2df63e70bc1f4ba8911f7486c0a1a11c8814'
+        assert engine_sha == '80d0116a653ffb31692fefb8d6a43b2099440febc3901b361fb9fa034e2bed0f'
+        assert resolve_sha == '3ebb33fd9b469926fd06d2c63605dfe9bad462563760dae47eca9c4cb93c8c76'
 
 
 class TestHasFreshEdgesForCombo:

@@ -143,6 +143,13 @@ three P0 SHAs hold.
   violations). Proof + the ENGINE-chain-unchanged measurement: ADR 0003 and
   `subagents/r5a-latent-bug-hunt/outbox.md`.
 
+## Scope of the matcher
+
+This decision covers catalog membership. For a restriction on the subject
+of a particular Event, start with [0033](0033-card-filters-and-bound-predicates.md).
+A card can carry a relevant attribute while a particular occurrence fails
+the edge's selection or controller requirement.
+
 ## Related records
 - 0001 — one-named-rule (clause 4): the drift this removes.
 - 0003 — byte-frozen held files; this is an output-preserving restructure of the catalog.

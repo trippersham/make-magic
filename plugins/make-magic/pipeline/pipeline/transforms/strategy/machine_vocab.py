@@ -56,13 +56,15 @@ merges machine vocab into the active asset bundle should short-circuit on
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
+from functools import cache
+from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    pass
-
+from pipeline.transforms.strategy import ability_contract, graph_builder
+from pipeline.transforms.strategy.instructions import CardRecord
+from pipeline.transforms.strategy.structured_author import GenerationError, decode_document
 
 # ---------------------------------------------------------------------------
 # Version constants (ADR 0021 Phase A -- two-layer staleness key)
@@ -71,11 +73,13 @@ if TYPE_CHECKING:
 #: Bump when text-to-features extraction logic or prompt changes.
 #: This is the only layer that can trigger a haiku re-run (and then only for
 #: candidate cards whose text could carry a newly-added concept).
-EXTRACTION_VERSION: int = 1
+EXTRACTION_VERSION: int = 45 if graph_builder.CANONICAL else 34
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 1
+DERIVATION_VERSION: int = 71 if graph_builder.CANONICAL else 53
+
+_CARD_DIRECTORY = f'cards-v{EXTRACTION_VERSION}' if graph_builder.CANONICAL else 'cards'
 
 
 @dataclass(frozen=True)
@@ -180,11 +184,14 @@ class ProvisionalAttributeStore:
     """
 
     attributes: list[CardAttribute] = field(default_factory=list)
+    # Source-scoped rules are never merged by attribute name. Empty extractions
+    # are meaningful cache hits, distinct from a card that was never inspected.
+    cards: dict[str, CardRecord] = field(default_factory=dict)
 
     @property
     def is_empty(self) -> bool:
         """True when the store contributes nothing (the P0 default)."""
-        return len(self.attributes) == 0
+        return not self.attributes and not self.cards
 
     def get(self, name: str) -> CardAttribute | None:
         """Look up a machine-authored attribute by name."""
@@ -204,6 +211,8 @@ class ProvisionalAttributeStore:
         oracle_id already has a persisted edge, a second deck containing that
         card reuses the stored edge with no haiku call.
         """
+        if source_card_oracle_id in self.cards:
+            return self.cards[source_card_oracle_id].has_results
         return any(a.provenance.source_card_oracle_id == source_card_oracle_id for a in self.attributes)
 
     def has_fresh_edge_for_card(
@@ -225,6 +234,9 @@ class ProvisionalAttributeStore:
         always available), this method is the gate the Phase-A process-once
         driver uses to decide whether a card needs re-extraction/re-derivation.
         """
+        if record := self.cards.get(source_card_oracle_id):
+            # A record caches the extraction only. Derivation happens at read time.
+            return record.has_results and record.extraction_version >= extraction_version
         matching = [a for a in self.attributes if a.provenance.source_card_oracle_id == source_card_oracle_id]
         if not matching:
             return False
@@ -339,14 +351,68 @@ def empty_store() -> ProvisionalAttributeStore:
     return ProvisionalAttributeStore()
 
 
-def load_store(store_dir: Path | str | None = None) -> ProvisionalAttributeStore:
+def card_record_path(store_dir: Path | str | None, oracle_id: str) -> Path:
+    """Safe filenames even for opaque third-party identifiers."""
+    graph_builder.check_author()
+    directory = Path(store_dir or _DEFAULT_STORE_DIR) / _CARD_DIRECTORY
+    return directory / (sha256(oracle_id.encode()).hexdigest() + '.json')
+
+
+@cache
+def author_contract() -> str:
+    """Identify only the ordered wire schema. Each source has its own rendered prompt."""
+    schema = ability_contract.Extraction.model_json_schema()
+    return sha256(json.dumps(schema, separators=(',', ':')).encode()).hexdigest()
+
+
+class IncompatibleRecord(ValueError):
+    """A different author contract cannot be decoded as the current version."""
+
+
+class ForeignRecord(IncompatibleRecord):
+    """Even an explicit refresh must leave records from another contract intact."""
+
+
+def read_card(path: Path) -> CardRecord:
+    """Check the envelope before attempting version-sensitive decoding."""
+    raw = path.read_bytes()
+    try:
+        data = decode_document(raw)
+    except GenerationError as exc:
+        raise ValueError(f'Invalid card record in {path}: {exc}') from exc
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get('oracle_id'), str)
+        or card_record_path(path.parent.parent, data['oracle_id']) != path
+    ):
+        raise ValueError(f'Card record identity mismatch in {path}')
+    version = data.get('extraction_version')
+    if type(version) is int and (
+        version > EXTRACTION_VERSION or (graph_builder.CANONICAL and version != EXTRACTION_VERSION)
+    ):
+        raise ForeignRecord(f'Card {path.stem} belongs to another extraction version. Use an isolated store.')
+    payload = data.get('extraction')
+    typed = isinstance(payload, dict) and 'abilities' in payload
+    stamp = data.get('author_contract')
+    if typed and stamp != author_contract():
+        raise IncompatibleRecord(
+            f'Card {path.stem} uses an incompatible author schema. Refresh explicitly to replace it.'
+        )
+    if (stamp is not None or data.get('author_prompt') is not None) and not typed:
+        raise ValueError('A structured record must contain the original declaration')
+    return CardRecord.model_validate_json(raw)
+
+
+def load_store(
+    store_dir: Path | str | None = None, *, card_ids: Iterable[str] | None = None
+) -> ProvisionalAttributeStore:
     """Load the durable machine-authored vocab store from disk.
 
     Reads every line of ``<store_dir>/attributes.jsonl`` (JSONL: one JSON
     object per line) and reconstructs the in-memory :class:`ProvisionalAttributeStore`.
 
-    Returns an **empty** store if the directory does not exist, the file is
-    missing, or the file is empty.
+    Source-bound records live in cards/. Supply card_ids to read only the
+    requested identities. Both stores default to empty when absent.
 
     Parameters
     ----------
@@ -357,13 +423,21 @@ def load_store(store_dir: Path | str | None = None) -> ProvisionalAttributeStore
     if store_dir is not None:
         store_dir = Path(store_dir)
     store_path = (store_dir or _DEFAULT_STORE_DIR) / _STORE_FILENAME
-    if not store_path.exists():
-        return ProvisionalAttributeStore()
+    graph_builder.check_author()
+    directory = store_path.parent / _CARD_DIRECTORY
+    files = (
+        sorted(directory.glob('*.json'))
+        if card_ids is None
+        else [card_record_path(store_dir, key) for key in sorted(set(card_ids))]
+    )
+    cards = {}
+    for path in files:
+        if path.is_file():
+            record = read_card(path)
+            cards[record.oracle_id] = record
 
     attrs: list[CardAttribute] = []
-    text = store_path.read_text(encoding='utf-8').strip()
-    if not text:
-        return ProvisionalAttributeStore()
+    text = store_path.read_text(encoding='utf-8') if store_path.exists() else ''
 
     for line_no, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
@@ -373,9 +447,20 @@ def load_store(store_dir: Path | str | None = None) -> ProvisionalAttributeStore
             rec = json.loads(stripped)
         except json.JSONDecodeError as exc:
             raise ValueError(f'{store_path}:{line_no}: invalid JSON: {exc}') from exc
-        attrs.append(_record_to_attr(rec))
+        attr = _record_to_attr(rec)
+        # A shared query can match a second deck even when its source is
+        # absent. A replacement retires it for every reader of the store.
+        prov = attr.provenance
+        if (
+            prov.source == 'haiku'
+            and not prov.combo_variant_id
+            and prov.source_card_oracle_id
+            and card_record_path(store_dir, prov.source_card_oracle_id).is_file()
+        ):
+            continue
+        attrs.append(attr)
 
-    return ProvisionalAttributeStore(attributes=attrs)
+    return ProvisionalAttributeStore(attributes=attrs, cards=cards)
 
 
 def load_frozen_snapshot(path: Path) -> ProvisionalAttributeStore:

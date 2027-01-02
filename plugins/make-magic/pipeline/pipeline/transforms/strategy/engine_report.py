@@ -28,11 +28,15 @@ from __future__ import annotations
 
 import enum
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, cast
 
 from pipeline.transforms.strategy.assets import is_land
+from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, conditional_graph
+from pipeline.transforms.strategy.determine_strategy_substantiveness import requirement_for
 from pipeline.transforms.strategy.engine_hydration import unauthored_cards
+from pipeline.transforms.strategy.engine_types import CommanderLoop, EngineEntry, EngineIsolation
 from pipeline.transforms.strategy.machine_vocab import (
     CardAttribute,
     ProvisionalAttributeStore,
@@ -40,8 +44,9 @@ from pipeline.transforms.strategy.machine_vocab import (
     load_store,
 )
 from pipeline.transforms.strategy.query import CardView, compile_query
-from pipeline.transforms.strategy.relay import elect_engine_units_with_relay
+from pipeline.transforms.strategy.relay import catalog_relay_directions, elect_engine_units_with_relay
 from pipeline.transforms.strategy.strategy_graph import compute_facts, determine_node_admitted
+from pipeline.transforms.strategy.token_derivation import Death
 
 # ---------------------------------------------------------------------------
 # Types
@@ -115,6 +120,10 @@ class EngineReport:
     commander_loop
         The commander-anchored loop probe result from ``elect_engine_units``,
         or ``None`` if no commander is present.
+    conditional
+        Source-bound static paths, unresolved evidence and incomplete card positions.
+        Only these paths establish a specific participant match. Structural engine
+        candidates can still include uncovered catalog relationships.
     raw_isolation
         The full ``elect_engine_units`` output dict (for debugging/introspection).
     """
@@ -122,8 +131,12 @@ class EngineReport:
     engines: list[NamedEngine]
     state: CompletenessState
     dark_cards: list[str]
-    commander_loop: dict | None
-    raw_isolation: dict
+    commander_loop: CommanderLoop | None
+    #: Deliberately an open ``dict[str, Any]`` (not ``EngineIsolation``): the raw escape hatch
+    #: for debugging/introspection, read with arbitrary keys. The structured surface is typed
+    #: everywhere else (producer + ``_characterize_engines``).
+    raw_isolation: dict[str, Any]
+    conditional: ConditionalGraph = field(default_factory=ConditionalGraph)
 
 
 # ---------------------------------------------------------------------------
@@ -204,14 +217,14 @@ def _find_sccs(chains: list[list[str]]) -> list[frozenset[str]]:
 # ---------------------------------------------------------------------------
 
 
-def _characterize_engines(iso: dict, event_catalog: dict) -> list[NamedEngine]:
+def _characterize_engines(iso: EngineIsolation, event_catalog: dict) -> list[NamedEngine]:
     """Build :class:`NamedEngine` list from the raw ``elect_engine_units`` output.
 
     Groups related per-event engines by cycle membership (from
     ``forward_chains``) and characterizes each with hub attrs, loop members,
     events, and a human-readable description.
     """
-    raw_engines: list[dict] = iso['engines']
+    raw_engines: list[EngineEntry] = iso['engines']
     forward_chains: list[list[str]] = iso['forward_chains']
 
     if not raw_engines:
@@ -227,8 +240,8 @@ def _characterize_engines(iso: dict, event_catalog: dict) -> list[NamedEngine]:
             event_to_scc[ev] = i
 
     # Partition raw engines into cycle-grouped and standalone.
-    scc_groups: dict[int, list[dict]] = defaultdict(list)
-    standalone: list[dict] = []
+    scc_groups: dict[int, list[EngineEntry]] = defaultdict(list)
+    standalone: list[EngineEntry] = []
 
     for eng in raw_engines:
         ev = eng['event']
@@ -282,11 +295,19 @@ def _characterize_engines(iso: dict, event_catalog: dict) -> list[NamedEngine]:
 
     # --- Standalone engines (not part of a cycle) ---
     for eng in standalone:
+        # Hub-less recursion (#83 MAJOR-4): a raw event→event edge injected through the
+        # ``combo_event_edges`` seam carries NO gate CardAttribute, so the event can be
+        # ``recursive-engine`` with ``interior_node`` None (the relay-augmented path always
+        # names a gate hub; a seam edge does not). The shipped engine passes ``None`` through
+        # that seam (the combo-certified families are deferred to #90), but this branch stays
+        # defensive for the #90 re-add: ``_abbrev_event`` always yields a non-empty label (the
+        # slug when no abbrev is catalogued), so the name is sensible, never blank or an
+        # exception, and the hub reads ``none`` to signal a loop with no single-card hub.
         hub = eng['interior_node']
         members = sorted(set(eng['producers']) | set(eng['consumers']))
         events = [eng['event']]
 
-        ev_abbrev = _abbrev_event(eng['event'], event_catalog)
+        ev_abbrev = _abbrev_event(eng['event'], event_catalog) or eng['event']
         name = f'{ev_abbrev} engine' if eng['kind'] == 'recursive-engine' else f'{ev_abbrev} payoff'
 
         hub_str = hub or 'none'
@@ -349,6 +370,10 @@ def _assemble_present_combo_edges(
     for attr in store.attributes:
         cvid = attr.provenance.combo_variant_id
         if not cvid:
+            # A replacement can assert that the source has NO such role.
+            # Select before slug dedup so independent sources remain eligible.
+            if attr.provenance.source == 'haiku' and attr.provenance.source_card_oracle_id in store.cards:
+                continue
             if attr.name in seen_names:
                 continue
             seen_names.add(attr.name)
@@ -380,7 +405,7 @@ def _assemble_present_combo_edges(
         seen_names.add(a.name)
         kept.append(a)
 
-    return ProvisionalAttributeStore(attributes=kept)
+    return ProvisionalAttributeStore(attributes=kept, cards=store.cards)
 
 
 # ---------------------------------------------------------------------------
@@ -389,11 +414,11 @@ def _assemble_present_combo_edges(
 
 
 def identify_engines(
-    deck: dict,
+    deck: dict[str, Any],
     *,
     store: ProvisionalAttributeStore | None = None,
     store_dir: Path | None = None,
-    combos: list[dict] | None = None,
+    combos: list[dict[str, Any]] | None = None,
 ) -> EngineReport:
     """On-demand engine identification for a deck.
 
@@ -428,7 +453,9 @@ def identify_engines(
 
     # 2. Load authored edges = curated edge attrs + machine-store attrs.
     if store is None:
-        store = load_store(store_dir)
+        store = load_store(store_dir, card_ids=(c['oracle_id'] for c in ctx.cards if c.get('oracle_id')))
+    death = Death.model_validate(deck['death']) if deck.get('death') is not None else None
+    conditional = conditional_graph(ctx.cards, store.cards, set(ctx.assets.events), death=death, assets=ctx.assets)
 
     # 2a. Phase-B assembly (ADR 0021 B1): keep only the cached combo-implied
     # edges (source='spellbook', provenance.combo_variant_id set) whose combo
@@ -451,6 +478,28 @@ def identify_engines(
     #
     # With an empty store (the default/committed state), the loop body
     # never executes and behavior is byte-identical to before.
+    #
+    # ``matched_store_attrs`` records which store entries actually matched a card in
+    # THIS deck. A store entry's within-card edge role is injected into the relay walk
+    # only when it matched (ADR 0017 two-tier waterfall): a store slug can be in
+    # ``nodes`` for a DIFFERENT reason — a native CardAttribute of the same slug — so a
+    # zero-match store entry must not hijack that native node's role and rewrite the
+    # named cycle. A combo-implied edge (``combo_variant_id`` set) is grounded by its
+    # combo being PRESENT (``_assemble_present_combo_edges``), so it counts as matched.
+    #
+    # Freeze the GENUINE native carrier set BEFORE the store loop mutates
+    # ``ctx.attr_weight``. A catalog relay gate's liveness is ROLE-MATCHED (ADR 0026 §1):
+    # it is live via a real in-deck carrier of that gate CardAttribute, OR via a matched
+    # store (haiku) slug whose declared role agrees with the gate's catalog relay direction
+    # ``(from_event, owning_event)``. A store slug sharing a gate's name — added to
+    # ``attr_weight`` by its own query match, possibly with the WRONG role — must NOT revive
+    # the gate on name alone and mint a phantom recursive engine; only a correct-role matched
+    # slug is admitted. ``native_gate_carriers`` holds the carriers present before the loop;
+    # ``role_matched_store_gates`` (built after the loop, below) adds the correct-role matched
+    # store gates, and the union is threaded to ``elect_engine_units`` as ``gate_carriers``.
+    native_gate_carriers = frozenset(ctx.attr_weight)
+    relay_directions = catalog_relay_directions(ctx.assets.events)
+    matched_store_attrs: set[str] = set()
     if not store.is_empty:
         for ma in store.attributes:
             if not ma.query or not ma.trigger_event or not ma.produced_event:
@@ -467,7 +516,9 @@ def identify_engines(
             # with a native node.  This makes correctness structural (provenance)
             # rather than reliant on the incidental invariant that query-eval
             # membership always matches native otag membership (C3 review fix).
-            if ma.provenance.combo_variant_id and ma.name in ctx.nodes:
+            is_combo_edge = bool(ma.provenance.combo_variant_id)
+            if is_combo_edge and ma.name in ctx.nodes:
+                matched_store_attrs.add(ma.name)  # grounded: its combo is present
                 continue
             try:
                 pred = compile_query(ma.query)
@@ -476,15 +527,21 @@ def identify_engines(
 
             support_count = 0
             is_cmd_attr = False
+            matched = False
             for card in ctx.cards:
                 view = CardView.from_card(card)
                 if pred(view):
+                    matched = True
                     w = ctx.cfg.cmd_weight if card.get('role') == 'commander' else 1.0
                     ctx.attr_weight[ma.name] += w
                     if not is_land(card):
                         support_count += 1
                     if card.get('role') == 'commander':
                         is_cmd_attr = True
+            # A combo-implied edge is grounded by its PRESENT combo (above); a
+            # non-combo (haiku) entry is live only when its query hit a card here.
+            if matched or is_combo_edge:
+                matched_store_attrs.add(ma.name)
 
             # Node admission: >= 3 support cards OR commander attr (determine_node_admitted, ADR 0004).
             if determine_node_admitted(support_count, is_cmd_attr):
@@ -492,7 +549,26 @@ def identify_engines(
             if is_cmd_attr:
                 ctx.cmd_attrs.add(ma.name)
 
+    # A matched store slug makes its same-named catalog relay gate live only when its
+    # declared role ``(trigger_event, produced_event)`` is one of that gate's catalog relay
+    # directions ``(from_event, owning_event)`` — the role-matched-liveness predicate (ADR
+    # 0026 §1 / ADR 0017). Union with the frozen native carriers; threaded as ``gate_carriers``.
+    role_matched_store_gates = {
+        name
+        for name in matched_store_attrs
+        if (ma := store.get(name)) is not None
+        and (ma.trigger_event, ma.produced_event) in relay_directions.get(name, ())
+    }
+    gate_carriers = native_gate_carriers | role_matched_store_gates
+
     # 3. Run relay-augmented engine isolation.
+    #
+    # Use the same admission gate as resolve. With no conditional coverage
+    # the relay walk is a structural superset. Source-qualified pairs can
+    # narrow that projection in this report only (ADR 0028).
+    earned_archetypes = {
+        arch for arch, st in ctx.strategies.items() if requirement_for(arch, ctx.cfg).satisfied(st, ctx, arch)
+    }
     iso = elect_engine_units_with_relay(
         ctx.nodes,
         ctx.assets.events,
@@ -500,6 +576,11 @@ def identify_engines(
         ctx.assets,
         ctx.cards,
         store=store,
+        earned_archetypes=earned_archetypes,
+        combo_event_edges=None,
+        matched_store_attrs=frozenset(matched_store_attrs),
+        gate_carriers=frozenset(gate_carriers),
+        conditional=conditional,
     )
 
     # 4. Name / characterize each engine.
@@ -507,7 +588,13 @@ def identify_engines(
 
     # 5. Honesty label: unauthored_cards determines RESOLVED vs PROVISIONAL.
     dark = unauthored_cards(ctx.cards, authored_edges)
-    dark_card_names = sorted(c['name'] for c in dark)
+    # Conditional records supersede broad carrier coverage for that identity.
+    # A stale source or a declared gap cannot be cleared by a catalog hit.
+    dark_card_names = [c['name'] for c in dark if c.get('oracle_id') not in store.cards]
+    dark_card_names.extend(
+        ctx.cards[i]['name'] for i in conditional.incomplete if ctx.cards[i].get('oracle_id') in store.cards
+    )
+    dark_card_names.sort()
 
     state = CompletenessState.RESOLVED if not dark_card_names else CompletenessState.PROVISIONAL
 
@@ -517,5 +604,7 @@ def identify_engines(
         state=state,
         dark_cards=dark_card_names,
         commander_loop=iso.get('commander_loop'),
-        raw_isolation=iso,
+        # Stored as the open escape-hatch dict (same object; cast, not copied).
+        raw_isolation=cast('dict[str, Any]', iso),
+        conditional=conditional,
     )

@@ -115,8 +115,15 @@ def _dfc_oracle_text(card: dict[str, Any]) -> str | None:
     faces = card.get('card_faces')
     if not faces:
         return None
-    parts = [f.get('oracle_text', '') for f in faces if f.get('oracle_text')]
-    return '\n//\n'.join(parts) if parts else None
+    # Even an explicitly blank face owns its position. Omitting its
+    # separator loses the source of every line on the other face.
+    parts = [face.get('oracle_text') for face in faces]
+    if all(isinstance(part, str) for part in parts):
+        return '\n//\n'.join(parts)
+    # Preserve available text, but leave the boundary unresolved when
+    # any face is missing its text. No face may assume those lines.
+    known = [part for part in parts if part]
+    return '\n//\n'.join(known) if known else None
 
 
 def _project(card: dict[str, Any]) -> dict[str, Any]:
@@ -144,6 +151,13 @@ def _project(card: dict[str, Any]) -> dict[str, Any]:
         'image_normal': image_uris.get('normal'),
         'scryfall_uri': card.get('scryfall_uri'),
         'set_name': card.get('set_name'),
+        # Commander legality, flattened to a scalar so the recommendation ban-gate
+        # can decide offline. Scryfall's `legalities` is a per-format dict; only the
+        # `commander` entry matters here, and a flat VARCHAR matches the parquet's
+        # scalar convention (power/toughness/set_name) better than a nested STRUCT —
+        # no other projected column is nested. Null when a card carries no legalities;
+        # the enricher degrades an unknown value to "allow + flag".
+        'legality_commander': (card.get('legalities') or {}).get('commander'),
     }
 
 

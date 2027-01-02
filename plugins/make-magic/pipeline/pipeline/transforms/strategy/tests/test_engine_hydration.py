@@ -38,6 +38,22 @@ _skip_no_lake = pytest.mark.skipif(not LAKE_AVAILABLE, reason='lake parquets not
 FIX = Path(__file__).resolve().parent / 'fixtures'
 
 
+def test_lake_search_honors_data_dir_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_lake_search`` resolves the lake through the env-aware root (so a
+    ``MAKE_MAGIC_DATA_DIR`` override can't split retrieval onto a different lake than
+    the recommend precondition check and the judgment enricher read — #119). Proven
+    hermetically: with the env pointed at an empty dir, the miss names THAT dir, not a
+    hardcoded home path."""
+    from pipeline import store
+    from pipeline.transforms.strategy.engine_hydration import _lake_search
+
+    root = tmp_path / 'isolated-lake'
+    monkeypatch.setenv(store.ENV_DATA_DIR, str(root))
+    with pytest.raises(FileNotFoundError) as exc:
+        _lake_search('otag:ramp')
+    assert str(root) in str(exc.value)
+
+
 def _load_relay_fixture() -> dict:
     return json.loads((FIX / 'relay_decks' / 'relay__queza-lichs-mastery.json').read_text())
 
@@ -117,12 +133,14 @@ class TestCuratedEdgeQueries:
         queries = curated_edge_queries()
         assert len(queries) == 6
 
-    def test_all_names_match_edge_roles(self) -> None:
-        from pipeline.transforms.strategy.edge_roles import CURATED_EDGE_ROLES
+    def test_all_names_match_relay_gates(self) -> None:
+        # ADR 0026 Phase 2: the authored within-card edge attrs are the SEED_MAP
+        # relay gates (the lifetrade family), not the dead edge_roles sidecar.
+        from pipeline.transforms.strategy.derive_card_events import relay_gate_attrs
 
         queries = curated_edge_queries()
         names = {n for n, _ in queries}
-        assert names == set(CURATED_EDGE_ROLES.keys())
+        assert names == set(relay_gate_attrs())
 
     def test_all_queries_compile(self) -> None:
         """Every curated edge query must compile without error."""

@@ -77,6 +77,17 @@ class DecksError(Exception):
     """A guard violation in the decks store (commander rule, missing cut, shrink)."""
 
 
+class AmbiguousDeckError(DecksError):
+    """A deck reference that resolves to more than one deck (a name or an ``--id`` prefix).
+
+    A ``DecksError`` subclass so every existing ``except DecksError`` still catches it
+    unchanged; the distinct type lets a caller tell an *actionable* ambiguity (the error
+    carries the copy-paste ``--id`` candidate list — the user picks one) apart from an
+    *absence* or a dead/cross-backend binding, which are different remedies. The message
+    text is identical to the ``DecksError`` it replaces at each ambiguity site.
+    """
+
+
 #: The ``decks`` DDL. ``deck_uuid`` is the stable, name-independent PK;
 #: ``external_ids`` is the JSON sync-binding map and ``derived_from`` the parent
 #: uuid for exploration drafts.

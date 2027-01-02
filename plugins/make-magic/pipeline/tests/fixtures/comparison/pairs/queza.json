@@ -1,0 +1,404 @@
+{
+ "owned_queza": {
+  "name": "Control the Draw, Control the Universe",
+  "bracket": 3,
+  "entries": [
+   [
+    "Queza, Augur of Agonies",
+    true
+   ],
+   [
+    "Ancient Tomb",
+    false
+   ],
+   [
+    "Bolas's Citadel",
+    false
+   ],
+   [
+    "Demonic Tutor",
+    false
+   ],
+   [
+    "Mana Vault",
+    false
+   ],
+   [
+    "The One Ring",
+    false
+   ],
+   [
+    "Urborg, Tomb of Yawgmoth",
+    false
+   ],
+   [
+    "Vampiric Tutor",
+    false
+   ],
+   [
+    "Chrome Mox",
+    false
+   ],
+   [
+    "City of Brass",
+    false
+   ],
+   [
+    "Swords to Plowshares",
+    false
+   ],
+   [
+    "Drowned Catacomb",
+    false
+   ],
+   [
+    "Azorius Signet",
+    false
+   ],
+   [
+    "Phyrexian Arena",
+    false
+   ],
+   [
+    "Arcane Signet",
+    false
+   ],
+   [
+    "Command Tower",
+    false
+   ],
+   [
+    "Sensei's Divining Top",
+    false
+   ],
+   [
+    "Sol Ring",
+    false
+   ],
+   [
+    "Thought Vessel",
+    false
+   ],
+   [
+    "Toxic Deluge",
+    false
+   ],
+   [
+    "Laboratory Maniac",
+    false
+   ],
+   [
+    "Baleful Mastery",
+    false
+   ],
+   [
+    "Alhammarret's Archive",
+    false
+   ],
+   [
+    "Anguished Unmaking",
+    false
+   ],
+   [
+    "Archangel of Thune",
+    false
+   ],
+   [
+    "Blind Obedience",
+    false
+   ],
+   [
+    "Bloodthirsty Conqueror",
+    false
+   ],
+   [
+    "Consecrated Sphinx",
+    false
+   ],
+   [
+    "Cyclonic Rift",
+    false
+   ],
+   [
+    "Doctor Doom, Unrivaled",
+    false
+   ],
+   [
+    "Enduring Tenacity",
+    false
+   ],
+   [
+    "Enlightened Tutor",
+    false
+   ],
+   [
+    "Esper Sentinel",
+    false
+   ],
+   [
+    "Exquisite Blood",
+    false
+   ],
+   [
+    "Farewell",
+    false
+   ],
+   [
+    "Fierce Guardianship",
+    false
+   ],
+   [
+    "Flooded Strand",
+    false
+   ],
+   [
+    "Force of Negation",
+    false
+   ],
+   [
+    "Force of Will",
+    false
+   ],
+   [
+    "Godless Shrine",
+    false
+   ],
+   [
+    "Grand Abolisher",
+    false
+   ],
+   [
+    "Hallowed Fountain",
+    false
+   ],
+   [
+    "Lotus Petal",
+    false
+   ],
+   [
+    "Mana Confluence",
+    false
+   ],
+   [
+    "Mana Drain",
+    false
+   ],
+   [
+    "Marsh Flats",
+    false
+   ],
+   [
+    "Morphic Pool",
+    false
+   ],
+   [
+    "Mox Diamond",
+    false
+   ],
+   [
+    "Notion Thief",
+    false
+   ],
+   [
+    "Oloro, Ageless Ascetic",
+    false
+   ],
+   [
+    "Orcish Bowmasters",
+    false
+   ],
+   [
+    "Otawara, Soaring City",
+    false
+   ],
+   [
+    "Pact of Negation",
+    false
+   ],
+   [
+    "Polluted Delta",
+    false
+   ],
+   [
+    "Prismatic Vista",
+    false
+   ],
+   [
+    "Reflecting Pool",
+    false
+   ],
+   [
+    "Rhystic Study",
+    false
+   ],
+   [
+    "Sanguine Bond",
+    false
+   ],
+   [
+    "Scrubland",
+    false
+   ],
+   [
+    "Sheoldred, the Apocalypse",
+    false
+   ],
+   [
+    "Teferi's Protection",
+    false
+   ],
+   [
+    "Teferi, Time Raveler",
+    false
+   ],
+   [
+    "Timetwister",
+    false
+   ],
+   [
+    "Tundra",
+    false
+   ],
+   [
+    "Underground Sea",
+    false
+   ],
+   [
+    "Venser's Journal",
+    false
+   ],
+   [
+    "Vilis, Broker of Blood",
+    false
+   ],
+   [
+    "Vito, Thorn of the Dusk Rose",
+    false
+   ],
+   [
+    "Watery Grave",
+    false
+   ],
+   [
+    "Windfall",
+    false
+   ],
+   [
+    "Angel's Grace",
+    false
+   ],
+   [
+    "Brainstorm",
+    false
+   ],
+   [
+    "Cliffhaven Vampire",
+    false
+   ],
+   [
+    "Concealed Courtyard",
+    false
+   ],
+   [
+    "Darkslick Shores",
+    false
+   ],
+   [
+    "Despark",
+    false
+   ],
+   [
+    "Dovin's Veto",
+    false
+   ],
+   [
+    "Emergence Zone",
+    false
+   ],
+   [
+    "Isolated Chapel",
+    false
+   ],
+   [
+    "Mystic Gate",
+    false
+   ],
+   [
+    "Niv-Mizzet, Ghost Counsel",
+    false
+   ],
+   [
+    "Orzhov Signet",
+    false
+   ],
+   [
+    "Peer into the Abyss",
+    false
+   ],
+   [
+    "Psychosis Crawler",
+    false
+   ],
+   [
+    "Seachrome Coast",
+    false
+   ],
+   [
+    "Soul Partition",
+    false
+   ],
+   [
+    "Sunken Ruins",
+    false
+   ],
+   [
+    "Grim Tutor",
+    false
+   ],
+   [
+    "Fabled Passage",
+    false
+   ],
+   [
+    "Drogskol Reaver",
+    false
+   ],
+   [
+    "Marauding Blight-Priest",
+    false
+   ],
+   [
+    "Counterspell",
+    false
+   ],
+   [
+    "Fetid Heath",
+    false
+   ],
+   [
+    "Castle Locthwain",
+    false
+   ],
+   [
+    "Mystic Remora",
+    false
+   ],
+   [
+    "Teferi's Ageless Insight",
+    false
+   ],
+   [
+    "Plains",
+    false
+   ],
+   [
+    "Island",
+    false
+   ],
+   [
+    "Swamp",
+    false
+   ]
+  ]
+ }
+}

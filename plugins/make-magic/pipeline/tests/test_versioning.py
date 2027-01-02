@@ -98,3 +98,32 @@ def test_forge_url_and_sha_pin_are_coherent() -> None:
         f'FORGE_TARBALL_URL does not embed FORGE_VERSION={fr.FORGE_VERSION!r} — re-pin the URL.'
     )
     assert re.fullmatch(r'[0-9a-f]{64}', fr.FORGE_TARBALL_SHA256), 'FORGE_TARBALL_SHA256 is not a sha256 hex digest'
+
+
+def test_pipeline_scripts_share_cel_resolution_cutoff() -> None:
+    """A script resolves the editable pipeline with its own uv settings."""
+    package = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((package / 'pyproject.toml').read_text())['tool']['uv']
+    expected = project['exclude-newer-package']['cel-expr-python']
+    checked = []
+    for directory in (package.parent / 'scripts', package / 'scripts'):
+        for script in directory.iterdir():
+            if not script.is_file() or script.suffix not in {'', '.py'}:
+                continue
+            header = script.read_text().partition('# /// script\n')[2].partition('# ///\n')[0]
+            if not header:
+                continue
+            settings = tomllib.loads('\n'.join(line.removeprefix('# ') for line in header.splitlines()))
+            uv = settings.get('tool', {}).get('uv', {})
+            if 'make-magic-pipeline' not in uv.get('sources', {}) or 'exclude-newer' not in uv:
+                continue
+            assert uv.get('exclude-newer-package', {}).get('cel-expr-python') == expected, script
+            checked.append(script.name)
+    assert {'collection', 'simulate'} <= set(checked)
+
+
+def test_pydantic_floor_supports_conditional_field_serialization() -> None:
+    """Historical card and token records depend on Field(exclude_if=...)."""
+    dependencies = tomllib.loads(_PYPROJECT.read_text())['project']['dependencies']
+    (version,) = [dep.removeprefix('pydantic>=') for dep in dependencies if dep.startswith('pydantic>=')]
+    assert tuple(map(int, version.split('.'))) >= (2, 12)

@@ -434,7 +434,7 @@ def populate_combo_edges(
     if otag_index is None:
         otag_index = build_otag_index_from_lake(oracle_parquet_dir)
 
-    existing_store = load_store(store_dir)
+    existing_store = load_store(store_dir, card_ids=())
 
     stamp = datetime.now(UTC).isoformat()
     skipped = 0
