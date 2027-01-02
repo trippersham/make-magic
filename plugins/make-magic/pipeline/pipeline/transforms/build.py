@@ -64,7 +64,7 @@ def _materialize_combo_edges() -> str:
 
     store_path = machine_vocab._DEFAULT_STORE_DIR / machine_vocab._STORE_FILENAME
     if store_path.exists():
-        existing = machine_vocab.load_store(machine_vocab._DEFAULT_STORE_DIR)
+        existing = machine_vocab.load_store(machine_vocab._DEFAULT_STORE_DIR, card_ids=())
         kept = [a for a in existing.attributes if a.provenance.source != COMBO_EDGE_SOURCE]
         store_path.unlink()
         if kept:

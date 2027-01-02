@@ -257,7 +257,7 @@ def test_card_universe_deck_appears() -> None:
     b['decks']['mid::Extra'] = _record()
     diff = sd.diff_dumps(a, b)
     assert sd.exit_code(diff) == 3
-    assert 'mid::Extra' in diff['decks_only_in_b']
+    assert diff['decks_only_in_b'] == ['mid::Extra']
 
 
 def test_precedence_card_universe_over_substantive() -> None:

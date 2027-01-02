@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from pipeline.transforms.strategy.query import CardView, Predicate, compile_query
 
@@ -618,6 +619,6 @@ def compile_synth(
     return [(n, compile_query(q)) for n, q in pairs]
 
 
-def synth_attrs_for(card: dict, compiled: Iterable[tuple[str, Predicate]]) -> set[str]:
+def synth_attrs_for(card: dict[str, Any], compiled: Iterable[tuple[str, Predicate]]) -> set[str]:
     view = CardView.from_card(card)
     return {name for name, pred in compiled if pred(view)}

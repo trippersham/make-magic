@@ -31,6 +31,7 @@ import re
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import Any
 
 from pipeline.transforms.strategy.config import DEFAULT_CONFIG, StrategyConfig
 from pipeline.transforms.strategy.distill_strategies import (
@@ -205,7 +206,7 @@ class StrategyAssets:
     card_attr_preds: tuple[tuple[str, Predicate], ...]
     support: frozenset[str]
     density: dict
-    events: dict
+    events: dict[str, dict[str, Any]]
     event_anchors: frozenset[str]
     #: Compiled ``otag:tutor-land`` predicate (ancestor-closed: card otags carry the
     #: exact parent, so exact membership of ``tutor-land`` matches the whole family).

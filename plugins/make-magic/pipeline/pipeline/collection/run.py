@@ -47,6 +47,7 @@ from pipeline.collection import (
 )
 from pipeline.config import AirtableConfigError
 from pipeline.contracts import ROLE_COMMANDER, Deck, DeckCard, Trade
+from pipeline.transforms.comparison import diff_card_sets
 
 if TYPE_CHECKING:
     from pipeline.collection import CollectionStore
@@ -1228,13 +1229,19 @@ def _deck_drift(deck: Deck, store: CollectionStore) -> _DeckDrift:
         )
 
     baseline_cards = baseline['cards']
-    baseline_names = {c['name'] for c in baseline_cards}
-    current_names = {c.name for c in deck.cards}
-    missing_names = baseline_names - current_names
-    # Divergence: the deck holds a card NOT in the baseline. This is an active
-    # swap, not a pure shrink — recovery would overfill or re-add a cut card, so
-    # it must BLOCK. `current ⊆ baseline` is the hard subset guard.
-    diverged = not current_names <= baseline_names
+    # The card-set delta (what the current deck lost vs its baseline, and whether
+    # it gained anything) rides the shared card-set comparator so audit/recover and
+    # deck-vs-deck comparison share one implementation. Key both sides by card NAME
+    # (the baseline's recovery identity); the value is unused here (presence-only).
+    card_delta = diff_card_sets(
+        {c['name']: c for c in baseline_cards},
+        {c.name: c for c in deck.cards},
+    )
+    missing_names = set(card_delta.removed)
+    # Divergence: the deck holds a card NOT in the baseline (``added`` non-empty).
+    # This is an active swap, not a pure shrink — recovery would overfill or re-add
+    # a cut card, so it must BLOCK. `current ⊆ baseline` is the hard subset guard.
+    diverged = bool(card_delta.added)
 
     # Cross-reference live inventory: a row still present => unlinked; gone =>
     # deleted. For a deleted row, decide HERE (during planning, read-only) whether
@@ -1827,9 +1834,18 @@ def _enrich_deck_for_scoring(deck: Deck, resolver: object) -> Deck:
     """
     from pipeline.contracts import DeckCard
 
+    # Prefer the durable oracle_id when the stored card already carries one: a name
+    # lookup can mis-hit an ambiguous name (a `Card // Card` art row, a reprint) and
+    # silently swap the card's identity + rules text, corrupting graph analysis and
+    # singleton detection. Fall back to the name only for an unresolved (id-less) row.
+    by_oid = getattr(resolver, 'get_card_by_oracle_id', None)
     cards: list[DeckCard] = []
     for card in deck.cards:
-        enriched = resolver.get_card(card.name)  # type: ignore[attr-defined]
+        enriched = None
+        if card.oracle_id and by_oid is not None:
+            enriched = by_oid(card.oracle_id)
+        if enriched is None:
+            enriched = resolver.get_card(card.name)  # type: ignore[attr-defined]
         if enriched is None:
             cards.append(card)
             continue
@@ -2057,6 +2073,247 @@ def _crispi(argv: list[str]) -> None:
             file=sys.stderr,
         )
     print(json.dumps(result, indent=2))
+
+
+def _compare(argv: list[str]) -> None:
+    """Compare two decks on identity (layer 1) + execution (layer 3) deltas.
+
+    ``collection compare <A> <B> [--cohort <bundle>] [--json]``. Each reference
+    resolves to a gauntlet/precon ``.dck`` (by stem or ``bundle::stem``) or a deck
+    in the local store. Both decks go through the shared semantic-dump cache, so a
+    repeat comparison is a cache hit (no re-resolve). ``--cohort`` is wired as a
+    Phase-5 stub (it echoes the spec + the matching gauntlet-bundle size).
+    """
+    parser = argparse.ArgumentParser(
+        prog='collection compare',
+        description='Compare two decks: archetype-identity (layer 1) + execution (layer 3) deltas.',
+    )
+    parser.add_argument('a', help='Deck A reference (gauntlet .dck stem, bundle::stem, or local deck name).')
+    parser.add_argument('b', help='Deck B reference (same addressing as A).')
+    parser.add_argument(
+        '--cohort', default=None, help='Phase-5 stub: a gauntlet bundle to place A among (centroid TBD).'
+    )
+    parser.add_argument(
+        '--with-snapshot',
+        default=None,
+        metavar='PATH',
+        help='Opt-in: resolve deck A with an extra frozen machine-vocab edge snapshot '
+        "(surfaces authored edges like Wakanda's artifact-cast lean in layer 2). "
+        'Default (omitted) is byte-identical and never touches the live store.',
+    )
+    parser.add_argument('--json', action='store_true', help='Emit the structured comparison payload as JSON.')
+    args = parser.parse_args(argv)
+
+    from pipeline.transforms.comparison import LakeContext, cached_deck_dump, resolve_reference
+    from pipeline.transforms.comparison.engine_diff import diff_engine
+    from pipeline.transforms.comparison.execution_diff import diff_execution
+    from pipeline.transforms.comparison.identity_diff import diff_identity
+    from pipeline.transforms.comparison.intent_diff import diff_intent
+    from pipeline.transforms.comparison.report import comparison_payload, render_text
+    from pipeline.transforms.comparison.value_density import load_value_table, value_density
+
+    ctx = LakeContext.build()
+    deck_a = resolve_reference(args.a, ctx)
+    deck_b = resolve_reference(args.b, ctx)
+    name_a = str(deck_a.get('name') or args.a)
+    name_b = str(deck_b.get('name') or args.b)
+    # The opt-in snapshot path bypasses the shared cache (keeps the default byte-identical),
+    # so it reports as a miss and is never served a non-snapshot hit.
+    dump_a, hit_a = cached_deck_dump(deck_a, ctx, slug=name_a, edges_snapshot=args.with_snapshot)
+    dump_b, hit_b = cached_deck_dump(deck_b, ctx, slug=name_b)
+
+    id_diff = diff_identity(dump_a.semantic_dump, dump_b.semantic_dump)
+    exec_diff = diff_execution(dump_a.execution_surface(), dump_b.execution_surface())
+    engine_diff = diff_engine(dump_a.engine, dump_b.engine, a_name=name_a, b_name=name_b)
+
+    # Phase-2 value-density is the signature-card RANKING aid (ADR 0027), not the
+    # discovery mechanism: participation discovers the signature cards; value-density
+    # orders them. Pure + offline (the shipped attribute-value table), no lake.
+    value_table = load_value_table()
+
+    def _ranker(rec: dict) -> float:
+        return value_density(set(rec.get('attrs') or ()), float(rec.get('mv') or 0.0), table=value_table)
+
+    intent_diff = diff_intent(
+        dump_a.intent_surface(),
+        dump_b.intent_surface(),
+        a_name=name_a,
+        b_name=name_b,
+        a_ranker=_ranker,
+        b_ranker=_ranker,
+    )
+
+    cohort = None
+    if args.cohort is not None:
+        from pipeline.transforms.strategy import corpus
+
+        n_match = sum(1 for info in corpus.gauntlet_decks() if info.get('bundle') == args.cohort)
+        cohort = {
+            'spec': args.cohort,
+            'bundle_match_count': n_match,
+            'note': 'cohort centroid + distance is a Phase-5 stub; --cohort is wired, not yet computed.',
+        }
+
+    payload = comparison_payload(
+        id_diff,
+        exec_diff,
+        a_name=name_a,
+        b_name=name_b,
+        a_identity_gap=dump_a.identity_gap,
+        b_identity_gap=dump_b.identity_gap,
+        cache_hits=(hit_a, hit_b),
+        cohort=cohort,
+        engine_diff=engine_diff,
+        intent_diff=intent_diff,
+        a_combos={'n_win_combos': dump_a.n_win_combos, 'core_combos': dump_a.core_combos},
+        b_combos={'n_win_combos': dump_b.n_win_combos, 'core_combos': dump_b.core_combos},
+    )
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(render_text(payload))
+
+
+# --------------------------------------------------------------------------- #
+# Recommendation (REFINE) — graph-driven card suggestions (READ-ONLY)
+# --------------------------------------------------------------------------- #
+
+
+def _recommend_deck(name: str | None, id_prefix: str | None) -> Deck:
+    """Read + read-time-enrich a deck for recommendation, refusing loudly when unhydrated.
+
+    The read-only deck-load path for ``recommend``: reads the deck via the local
+    decks store (so ephemeral drafts work too) and re-hydrates each card through the
+    package resolver so the strategy graph sees ``otags`` / ``color_identity`` (a
+    name-only stored deck would otherwise enumerate no anchors). The card lake is a
+    hard precondition (anchor enumeration + the retrieval / enrichment seams all read
+    it), so it is checked FIRST — before any deck-store access — and an absent / stub
+    lake is refused with the same loud ``collection hydrate-lake`` message the scoring
+    verbs use, so a refusal never does deck-side work. Enrichment is LAKE-ONLY
+    (``live_fallback=False``): recommendation issues no network and never lands a card
+    into the lake — a bulk-missed card stays name-only. (The local decks store still
+    performs its one-time legacy-uuid backfill shared by every deck verb; that aside,
+    this reads and enriches in memory only.)
+    """
+    from pipeline.collection import resolver as resolver_mod
+
+    status = resolver_mod.lake_status()
+    if status != 'ready':
+        raise _refuse_unhydrated_lake(status)
+    deck = _deck_access().read_deck(name or '', id_prefix=id_prefix)
+    return _enrich_deck_for_scoring(deck, resolver_mod.DuckDBCardResolver(live_fallback=False))
+
+
+def _print_recommend_explain(result: BaseModel) -> None:
+    """Human-readable ``--explain``-style summary of a recommendation result.
+
+    Groups each accepted candidate with its verdict/confidence, its anchors (the
+    structural reason), and the judgment prose; then lists the ``rejected`` set with
+    the deciding hard gate — so a reader sees both why a card is proposed and why a
+    structurally-fitting card was not. The typed JSON is the ``--json`` path; this is
+    the default, scan-friendly view.
+    """
+    from pipeline.transforms.recommend.contracts import Candidate, RecommendationResult
+
+    assert isinstance(result, RecommendationResult)
+    print(f'Recommendations for {result.deck_id} (target: {result.target_ref}, ordering: {result.ordering})')
+
+    def _anchor_line(cand: Candidate) -> str:
+        parts: list[str] = []
+        for a in cand.anchors:
+            side = f'/{a.direction}' if a.direction else ''
+            matched = ', '.join(a.fact_snapshot.matched_attributes)
+            parts.append(f'{a.target_kind}:{a.target_ref}{side}' + (f' (matched: {matched})' if matched else ''))
+        return '; '.join(parts)
+
+    print(f'\n{len(result.candidates)} candidate(s):')
+    for i, cand in enumerate(result.candidates, start=1):
+        r = cand.rationale
+        verdict = f'{r.verdict}/{r.confidence}' if r is not None else 'unjudged'
+        tags = f' [{", ".join(cand.membership_tags)}]' if cand.membership_tags else ''
+        print(f'  {i}. {cand.card.name} <{verdict}>{tags}')
+        print(f'     anchors: {_anchor_line(cand)}')
+        if r is not None and r.prose:
+            print(f'     why: {r.prose}')
+
+    if result.rejected:
+        print(f'\n{len(result.rejected)} rejected (hard gate):')
+        for cand in result.rejected:
+            r = cand.rationale
+            reason = '; '.join(f'{k}: {v}' for k, v in (r.context_flags.items() if r is not None else []))
+            print(f'  - {cand.card.name} — {reason or (r.prose if r is not None else "")}')
+
+    if result.notes:
+        print('\nnotes:')
+        for note in result.notes:
+            print(f'  - {note}')
+
+
+def _recommend(argv: list[str]) -> None:
+    """Recommend cards for a deck from its strategy-graph structure (READ-ONLY).
+
+    ``collection recommend "<deck>" [--target <ref>] [--augment] [--budget <n>]
+    [--json] [--id <prefix>]``. Reads the deck read-only (no store write), composes
+    the recommendation primitive (generate → judge), and prints either the typed
+    JSON (``--json``) or a scan-friendly explain summary (candidates grouped with
+    their anchors + rationale, then the hard-gated ``rejected`` set). ``--schema``
+    prints the MCP-ready ``RecommendationResult`` JSON schema and exits (no deck read).
+
+    ``--target`` is the polymorphic scope — a Strategy name, an Engine/event ref, or
+    a CardAttribute name — narrowing the suggestions to that one anchor instance; a
+    bare call recommends against the whole deck. The default retrieval / enrichment
+    seams read the local lake (OFFLINE); an absent lake is refused loudly up front.
+    """
+    parser = argparse.ArgumentParser(
+        prog='collection recommend',
+        description='Recommend cards for a deck from its strategy-graph structure (read-only).',
+    )
+    parser.add_argument('deck', nargs='?', help='Deck name (resolved read-only to its local copy).')
+    parser.add_argument('--id', dest='id_prefix', default=None, help='Address by deck_uuid prefix (overrides name).')
+    parser.add_argument(
+        '--target',
+        default=None,
+        help='Scope to one anchor: a Strategy name, an Engine/event ref, or a CardAttribute name.',
+    )
+    parser.add_argument(
+        '--augment',
+        action='store_true',
+        help='Also suggest for ALREADY-rich sides (deepen them), not only the thin structural holes.',
+    )
+    parser.add_argument(
+        '--budget',
+        type=float,
+        default=None,
+        help='Per-card budget ceiling. Inert without a price source (noted in the result); v1 wires none.',
+    )
+    parser.add_argument('--json', action='store_true', help='Emit the typed RecommendationResult JSON.')
+    parser.add_argument(
+        '--schema',
+        action='store_true',
+        help='Print the RecommendationResult JSON schema (MCP output contract) and exit.',
+    )
+    args = parser.parse_args(argv)
+
+    from pipeline.transforms.recommend.serve import recommend, recommendation_schema
+
+    if args.schema:
+        print(json.dumps(recommendation_schema(), indent=2))
+        return
+
+    if args.id_prefix is None and not args.deck:
+        raise CollectionError('recommend: a deck name or --id prefix is required')
+
+    deck = _recommend_deck(args.deck, args.id_prefix)
+    result = recommend(
+        deck.model_dump(mode='json'),
+        target=args.target,
+        include_augment=args.augment,
+        budget=args.budget,
+    )
+    if args.json:
+        print(result.model_dump_json(indent=2))
+    else:
+        _print_recommend_explain(result)
 
 
 def _hydrate_lake(argv: list[str]) -> None:
@@ -2408,6 +2665,9 @@ VERBS = {
     # behavioral
     'factsheet': _factsheet,
     'crispi': _crispi,
+    'compare': _compare,
+    # recommendation (read-only, graph-driven card suggestions)
+    'recommend': _recommend,
 }
 
 __all__ = ('main',)

@@ -100,15 +100,18 @@ def engine_relevant_otags() -> tuple[frozenset[str], frozenset[str]]:
 def curated_edge_queries() -> list[tuple[str, str]]:
     """Return the ``(name, query)`` pairs for curated within-card edge attributes.
 
-    These are the edge-category entries from ``SYNTH_ALWAYS_ATTRIBUTES`` that
-    have registered roles in ``CURATED_EDGE_ROLES``.  The caller concatenates
-    these with any machine-store edge queries to form the ``authored_edges``
-    argument to :func:`unauthored_cards`.
+    These are the edge-category entries from ``SYNTH_ALWAYS_ATTRIBUTES`` that gate
+    a catalog :class:`.derive_card_events.RelayEntry` (the lifetrade draw/gain/drain
+    couplings — ADR 0026 Phase 2, relocated from the dissolved ``edge_roles.py``
+    sidecar).  The caller concatenates these with any machine-store edge queries to
+    form the ``authored_edges`` argument to :func:`unauthored_cards`, so a card
+    carrying a lifetrade gate still counts as RESOLVED.
     """
+    from pipeline.transforms.strategy.derive_card_events import relay_gate_attrs
     from pipeline.transforms.strategy.distill_strategies import SYNTH_ALWAYS_ATTRIBUTES
-    from pipeline.transforms.strategy.edge_roles import CURATED_EDGE_ROLES
 
-    return [(n, q) for n, q in SYNTH_ALWAYS_ATTRIBUTES if n in CURATED_EDGE_ROLES]
+    gates = relay_gate_attrs()
+    return [(n, q) for n, q in SYNTH_ALWAYS_ATTRIBUTES if n in gates]
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +544,14 @@ def _lake_search(query_str: str) -> list[dict]:
     with otags attached."""
     import duckdb
 
-    data_dir = Path.home() / '.local' / 'share' / 'make-magic'
+    from pipeline.transforms.strategy.corpus import lake_root
+
+    # Resolve the lake through the one env-aware root (pipeline.store ->
+    # MAKE_MAGIC_DATA_DIR -> XDG) so retrieval reads the SAME lake the recommend
+    # precondition check and the judgment enricher read. A hardcoded home path
+    # here let a MAKE_MAGIC_DATA_DIR override split retrieval off onto a stale
+    # (or absent) home lake while the gates read the configured one (#119).
+    data_dir = lake_root()
     oracle_path = data_dir / 'raw' / 'oracle_cards.parquet'
     otag_path = data_dir / 'normalized' / 'card_otag.parquet'
 
@@ -559,7 +569,10 @@ def _lake_search(query_str: str) -> list[dict]:
         for oid, tag in otag_rows:
             otag_map.setdefault(oid, []).append(tag)
 
-        # Scan cards.
+        # Scan cards. ``cmc`` rides along so a downstream consumer that evaluates a
+        # retrieved card directly (the recommender hands these rows to the strength
+        # scorer as ``candidate_cards``) has a real mana-value denominator for
+        # value-density, rather than refetching the card by oracle_id.
         card_rows = con.execute(
             f'SELECT '
             f'  CAST(oracle_id AS VARCHAR) AS oracle_id, '
@@ -567,6 +580,7 @@ def _lake_search(query_str: str) -> list[dict]:
             f"  COALESCE(oracle_text, '') AS oracle_text, "
             f"  COALESCE(type_line, '')   AS type_line, "
             f"  COALESCE(mana_cost, '')   AS mana_cost, "
+            f'  cmc, '
             f'  keywords '
             f"FROM read_parquet('{oracle_path}')"
         ).fetchall()
@@ -574,7 +588,7 @@ def _lake_search(query_str: str) -> list[dict]:
         con.close()
 
     results: list[dict] = []
-    for oracle_id, name, oracle_text, type_line, mana_cost, keywords in card_rows:
+    for oracle_id, name, oracle_text, type_line, mana_cost, cmc, keywords in card_rows:
         kw_list = list(keywords) if keywords else []
         otags = otag_map.get(oracle_id, [])
         card = {
@@ -583,6 +597,7 @@ def _lake_search(query_str: str) -> list[dict]:
             'oracle_text': oracle_text,
             'type_line': type_line,
             'mana_cost': mana_cost,
+            'cmc': cmc,
             'keywords': kw_list,
             'otags': otags,
         }
@@ -639,7 +654,11 @@ def _load_lake_otag_by_oracle_id() -> dict[str, list[str]]:
     """Load ``oracle_id -> [otag, ...]`` from the lake (cached)."""
     import duckdb
 
-    data_dir = Path.home() / '.local' / 'share' / 'make-magic'
+    from pipeline.transforms.strategy.corpus import lake_root
+
+    # Same env-aware root as `_lake_search` so the corroboration otags come from the
+    # lake the rest of the pipeline reads, not a hardcoded home path (#119).
+    data_dir = lake_root()
     otag_path = data_dir / 'normalized' / 'card_otag.parquet'
     if not otag_path.exists():
         raise FileNotFoundError(f'card_otag.parquet not found at {otag_path}')

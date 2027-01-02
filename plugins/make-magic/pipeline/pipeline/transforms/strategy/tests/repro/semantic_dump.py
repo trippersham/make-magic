@@ -29,8 +29,8 @@ Layers (field-source map, verified against ``resolve.py`` / ``strategy_graph.py`
   (the INPUT, read from ``deck['cards']`` — not a computed layer), so the differ
   can attribute divergence to a pool change vs retagging.
 
-Normalization: every collection is sorted deterministically, all floats are
-rounded to 6 dp, and presentation-only fields are never emitted. ``created_at``
+The shared comparison serializer sorts unordered collections, preserves rank
+order and rounds floats to six decimal places. ``created_at``
 and ``env`` live ONLY under ``meta`` and are excluded from comparison by the
 differ.
 
@@ -54,111 +54,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pipeline.transforms.strategy.naming import headline_strategy
+from pipeline.transforms.comparison.dump_diff import LAYERS as LAYERS
+from pipeline.transforms.comparison.semantic_record import build_record as build_record
+from pipeline.transforms.comparison.semantic_record import engine_units
 
-#: The five engine layers + the input card pool, in dump order.
-LAYERS: tuple[str, ...] = ('attributes', 'events', 'eventeffects', 'archetype_identity', 'engines', 'pool')
+# ``LAYERS`` (the five engine layers + the input card pool, in dump order) is
+# imported from :mod:`pipeline.transforms.comparison.dump_diff` — the shared
+# comparator owns the layer catalog, so the record schema this module builds and
+# the differ that walks it read from one source and never drift.
 
 #: Frozen clock used by ``--frozen-meta`` so two runs are byte-identical.
 _FROZEN_CLOCK = '1970-01-01T00:00:00+00:00'
-
-_FLOAT_DP = 6
-
-
-# --------------------------------------------------------------------------- #
-# Normalization helpers
-# --------------------------------------------------------------------------- #
-
-
-def _r(x: Any) -> Any:
-    """Round a float to the fixed precision; pass everything else through."""
-    return round(x, _FLOAT_DP) if isinstance(x, float) else x
-
-
-def _engine_units(rec: dict) -> dict:
-    return rec['facts']['engines']['engine_units']
-
-
-# --------------------------------------------------------------------------- #
-# Per-layer extractors (pure; read the resolve() record / deck input)
-# --------------------------------------------------------------------------- #
-
-
-def _attributes_layer(rec: dict) -> list[str]:
-    return sorted(rec['facts']['attributes_present'])
-
-
-def _events_layer(rec: dict) -> dict[str, dict[str, list[str]]]:
-    out: dict[str, dict[str, list[str]]] = {}
-    for e in _engine_units(rec)['engines']:
-        out[e['event']] = {
-            'producers': sorted(e['producers']),
-            'consumers': sorted(e['consumers']),
-        }
-    return out
-
-
-def _eventeffects_layer(rec: dict) -> list[list[str]]:
-    return sorted([list(pair) for pair in _engine_units(rec)['forward_chains']])
-
-
-def _engines_layer(rec: dict) -> dict[str, dict[str, Any]]:
-    eu = _engine_units(rec)
-    by_event = {e['event']: e for e in eu['engines']}
-    out: dict[str, dict[str, Any]] = {}
-    for u in eu['ranked_units']:
-        ev = u['event']
-        full = by_event.get(ev, {})
-        out[ev] = {
-            'producers': sorted(full.get('producers', [])),
-            'consumers': sorted(full.get('consumers', [])),
-            'payoff_archetypes': sorted(u.get('payoff_archetypes', [])),
-            'mass': _r(float(u['mass'])),
-            'kind': 'recursive-engine' if u.get('recursive') else 'static-payoff',
-        }
-    return out
-
-
-def _archetype_identity_layer(rec: dict) -> dict[str, Any]:
-    ai = [
-        {
-            'strategy': d['strategy'],
-            'weighted_quantity': _r(float(d['weighted_quantity'])),
-            'share': _r(float(d['share'])),
-        }
-        for d in (rec.get('archetype_identity') or [])
-    ]
-    ranked = [[a, _r(float(w)), bool(rm)] for a, w, rm in (rec.get('ranked_identity') or [])]
-    return {
-        'archetype_identity': ai,
-        'ranked_identity': ranked,
-        'combo_identity': rec.get('combo_identity'),
-        'headline': headline_strategy(rec),
-        'pre_combo_name': rec.get('pre_combo_name'),
-        'confidence': rec.get('confidence'),
-        'bracket': rec.get('bracket'),
-        'n_win_combos': rec.get('n_win_combos'),
-        'n_detected_combos': rec.get('n_detected_combos'),
-    }
-
-
-def _pool_layer(deck: dict) -> list[list[Any]]:
-    return sorted([[c.get('name'), c.get('oracle_id')] for c in deck.get('cards', [])])
-
-
-def build_record(deck: dict, rec: dict) -> dict:
-    """Assemble the normalized per-deck record from a resolve() record + its deck.
-
-    Pure: does not mutate ``deck`` or ``rec``.
-    """
-    return {
-        'attributes': _attributes_layer(rec),
-        'events': _events_layer(rec),
-        'eventeffects': _eventeffects_layer(rec),
-        'archetype_identity': _archetype_identity_layer(rec),
-        'engines': _engines_layer(rec),
-        'pool': _pool_layer(deck),
-    }
 
 
 def deck_key(rec: dict) -> str:
@@ -273,7 +179,7 @@ def _composites(gauntlet_recs: list[dict], fixture_recs: dict[str, dict], *, ful
             'canonical': full_gauntlet,
         }
     if fixture_recs:
-        engine_map = {s: _sha_json(_engine_units(r)) for s, r in fixture_recs.items()}
+        engine_map = {s: _sha_json(engine_units(r)) for s, r in fixture_recs.items()}
         resolve_map = {s: _sha_json(r) for s, r in fixture_recs.items()}
         out['engine'] = {'sha': _sha_json(engine_map), 'n': len(engine_map)}
         out['resolve'] = {'sha': _sha_json(resolve_map), 'n': len(resolve_map)}

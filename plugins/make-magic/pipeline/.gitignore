@@ -26,6 +26,13 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+# Local packaging and test outputs. The repository already ignores dist/.
+/build/
+*.egg-info/
+*.whl
+.coverage
+.coverage.*
+/htmlcov/
 # uv.lock IS committed (reproducible installs; pinned by exclude-newer).
 
 # Dev scratch — subagent prompts/outboxes + research deltas (never ship)

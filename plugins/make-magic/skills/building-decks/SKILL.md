@@ -279,6 +279,13 @@ a card good here`, `What doesn't fit`) and compare against the card's otag bucke
 tagger's `tags` — a data-grounded fit signal that INFORMS but doesn't decide), oracle
 text, CMC slot, and type.
 
+For a specific mechanical connection in a resolved deck, read the
+[conditional Event paths](../../docs/strategy-engine-output-contract.md#conditional-event-paths).
+Follow the exact receiving branch and cite its Oracle line, the affected card and any
+prerequisites. Report missing evidence if coverage is incomplete. A shared Event or
+a structural cycle alone cannot establish the interaction. Reuse cached extractions
+across decks. Only invoke an author when inference is explicitly enabled.
+
 <reference file="strategy-schema.md" section="Key Mechanics Vocabulary">
 strategy-schema.md — the keyword vocabulary and how tags map to strategy keywords.
 </reference>

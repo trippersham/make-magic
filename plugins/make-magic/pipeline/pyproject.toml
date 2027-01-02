@@ -1,6 +1,6 @@
 [project]
 name = "make-magic-pipeline"
-version = "0.8.1"
+version = "0.9.0"
 description = "Lightweight normalized data layer + pipeline for make-magic (DuckDB medallion lake + Pydantic edge contracts). Additive to the Airtable source-of-truth workflow; never degrades it."
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -17,10 +17,13 @@ classifiers = [
 ]
 dependencies = [
     "beautifulsoup4>=4.12",
+    "cel-expr-python==0.1.4",
     "duckdb>=1.1",
     "httpx>=0.27",
+    "jsonschema>=4.23",
     "lxml>=5",
-    "pydantic>=2.7",
+    "protobuf>=6.31.1,<8",
+    "pydantic>=2.12",
     "pydantic-settings>=2",
     "pyyaml>=6",
 ]
@@ -41,6 +44,8 @@ Issues = "https://github.com/trippersham/make-magic/issues"
 [tool.uv]
 # Match the existing plugin scripts' reproducibility pin.
 exclude-newer = "2026-06-08T00:00:00Z"
+# CEL is pinned separately so the existing dependency cutoff stays in force.
+exclude-newer-package = { cel-expr-python = "2026-11-08T00:00:00Z" }
 
 [build-system]
 requires = ["hatchling"]
@@ -48,17 +53,30 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["pipeline"]
+# Keep test harnesses and their pinned datasets in the source checkout.
+exclude = ["/pipeline/**/tests/**"]
 # Belt-and-suspenders (Task 1.6c / adversary M1): explicitly ship the committed
 # Forge sim-AI harness jar so wheel inclusion never depends on git-tracking alone
 # (a jar-less install launches the JVM against a missing classpath entry and fails
 # into a silent 0-0-0 table — the runner also guards its existence at runtime).
 [tool.hatch.build.targets.wheel.force-include]
 "pipeline/sim/java/forge-simai/make-magic-forge-simai.jar" = "pipeline/sim/java/forge-simai/make-magic-forge-simai.jar"
+# Ship the committed offline oracle-tags snapshot (+ its cursor meta) at the path the
+# INSTALLED loader reads it: `sources/oracle_tags.py` resolves the snapshot as
+# `Path(__file__).resolve().parents[2] / 'data' / 'snapshots' / ...`, which in a wheel
+# install is `<site-packages>/data/snapshots/...` (parents[2] of `pipeline/sources/` is
+# site-packages), OUTSIDE the packaged `pipeline/` dir. Without this, a wheel-installed
+# offline consumer with no lake FAILS the fail-open path — `derive_card_events.load_taxonomy`
+# raises FileNotFoundError and `assets.load_assets` returns zero catalog relays (#108 /
+# #83 MAJOR). The source tree already ships these files; the wheel must too. Packaging only
+# — the hashed resolve path reads the hydrated parquet, never this snapshot.
+"data/snapshots/oracle_tags.json.gz" = "data/snapshots/oracle_tags.json.gz"
+"data/snapshots/oracle_tags.meta.json" = "data/snapshots/oracle_tags.meta.json"
 
 [tool.pytest.ini_options]
 # `tests` is the repo suite; the strategy subpackage keeps its hermetic suite
 # next to its code, so collect both roots.
-testpaths = ["tests", "pipeline/transforms/strategy/tests"]
+testpaths = ["tests", "pipeline/transforms/strategy/tests", "pipeline/transforms/recommend/tests"]
 # `live` tests hit the real Airtable base + Scryfall (creds required); deselected
 # by default so the normal suite stays offline + fast. Run with creds sourced:
 #   set -a && . ../.env && set +a && uv run --extra dev pytest -m live -q
