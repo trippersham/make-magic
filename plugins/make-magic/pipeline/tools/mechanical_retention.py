@@ -140,7 +140,12 @@ def graphs(case: Case) -> Iterator[CompiledGraph]:
         else:
             payload = decode_document(case.reply.encode())
             if case.legacy_version == 'pre-v25':
-                payload = migrate_values(migrate_outcomes(payload))
+                # An archived rejection may predate a well-formed document.
+                # Normalize only shape errors at the historical wire boundary.
+                try:
+                    payload = migrate_values(migrate_outcomes(payload))
+                except (KeyError, TypeError, AttributeError) as exc:
+                    raise ValueError('Malformed pre-v25 extraction') from exc
             packet = Extraction.model_validate(
                 payload, context=HISTORICAL_INPUT if case.legacy_version == 'pre-v25' else None
             )

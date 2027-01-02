@@ -259,3 +259,13 @@ def test_explicit_archive_migration_cannot_repair_a_missing_live_key(tmp_path, m
     with pytest.raises(ValueError, match='rejected'):
         gate.verify_fresh(root, [fresh])
     assert gate.verify_fresh(root, [fresh.model_copy(update={'reply': case.reply})]) == 1
+
+
+@pytest.mark.parametrize('payload', [{}, [], {'abilities': [{}], 'tokens': []}, {'abilities': [], 'tokens': [None]}])
+def test_legacy_rejection_survives_malformed_structure(monkeypatch, payload):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    case = sample().model_copy(update={'legacy_version': 'pre-v25', 'reply': json.dumps(payload)})
+    with pytest.raises(ValueError):
+        list(gate.graphs(case))
+    rejected = case.model_copy(update={'rejected': True, 'basic': gate.Checks(), 'linked': gate.Checks()})
+    assert not list(gate.graphs(rejected))

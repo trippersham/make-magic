@@ -18,6 +18,8 @@ from tools.mechanical_capture import CaptureError, Response, _validate
 type Status = Literal[
     'native',
     'missing',
+    'interrupted',
+    'unverified-session',
     'refused',
     'invalid-transport',
     'invalid-json',

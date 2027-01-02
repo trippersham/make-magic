@@ -129,3 +129,27 @@ def test_compare_the_entire_prompt_with_the_independent_control():
             setattr(changed, kind, 0)
         with pytest.raises(ValueError, match='control'):
             verify_control(changed, data, pins)
+
+
+def test_reconcile_accounts_for_native_sources_outside_the_capture(tmp_path):
+    from tools.mechanical_capture import Capture
+    from tools.whole_card_requests import Author, Cohorts
+    from tools.whole_card_trials import reconcile
+
+    cards = fixtures()
+    cards['Third']['lines'] = []
+    config, bundle = settings(), freeze(cards)
+    author = Author(contract=bundle.contract, extraction=bundle.extraction, derivation=bundle.derivation)
+    plan = Cohorts(
+        version='paired-v2', baseline=author, candidate=author, gold=list(cards), pressure=['First'], held={}
+    )
+    prepare(tmp_path, cards, bundle, config)
+    requests = list(schedule(cards, bundle, bundle, config))
+    Capture(tmp_path / 'capture.db').create(requests, model=config.model, effort=config.effort)
+    ledger = {arm: {} for arm, _, _ in requests}
+    report = reconcile(tmp_path, plan, ledger, 'gold')
+    assert report['native'] == ['Third']
+    assert report['remaining'] == len(requests) and report['delivered'] == 0
+    assert {(r['arm'], r['key']) for r in report['rows']} == {(a, k) for a, k, _ in requests}
+    pressure = reconcile(tmp_path, plan, ledger, 'pressure')
+    assert pressure['remaining'] == 4 and not pressure['native']

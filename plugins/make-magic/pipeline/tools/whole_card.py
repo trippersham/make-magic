@@ -70,10 +70,14 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument('--provider', action='store_true')
     contract.add_argument('--live', action='store_true')
     contract.add_argument('--arm', choices=['baseline', 'candidate'], default='candidate')
+    for live in (planned, capture, contract):
+        live.add_argument('--resume-quota', action='store_true', help='Retry the paused request after quota resets')
     stages.add_parser('qualify', allow_abbrev=False)
     args = parser.parse_args(argv)
     if args.stage == 'paired':
         args.stage = 'capture'
+    if args.stage == 'contract' and args.resume_quota and not args.provider:
+        parser.error('--resume-quota requires a live provider probe')
     if args.stage == 'contract' and args.live != args.provider:
         parser.error('only a provider probe requires --live')
     root, work = args.evidence, args.workspace
@@ -111,7 +115,10 @@ def main(argv: list[str] | None = None) -> None:
         control_probe = args.stage == 'contract' and args.arm == 'baseline'
         if control_probe and (not plan or not resume):
             raise ValueError('Prepare a registered pair before verifying the baseline installation')
-        if resume:
+        # Before dispatch, prepare can finish publishing the exact frozen plan.
+        # record and store_bytes compare every existing byte before reuse.
+        preparing = args.stage == 'prepare' and not any((work / f).exists() for f in ('started', 'capture.db'))
+        if resume and not preparing:
             _, candidate = read_plan(work, panel.inputs, protocol, control=original)
             if args.stage in ('contract', 'prepare') and not control_probe and candidate != freeze(panel.inputs):
                 raise ValueError('Wrong candidate installation')
@@ -222,7 +229,14 @@ def main(argv: list[str] | None = None) -> None:
                 if checked != study_object((work / 'probe.json').read_bytes()):
                     raise ValueError('Unverified provider trial')
                 result = execute(
-                    work, panel.inputs, original, protocol, limit=args.limit, evidence=root, cohort=args.cohort
+                    work,
+                    panel.inputs,
+                    original,
+                    protocol,
+                    limit=args.limit,
+                    evidence=root,
+                    cohort=args.cohort,
+                    resume_quota=args.resume_quota,
                 )
         elif args.stage == 'contract':
             from tools.whole_card_contract import check_contract
@@ -237,7 +251,7 @@ def main(argv: list[str] | None = None) -> None:
                 record_path = work / 'contract.json'
                 if not record_path.is_file() or study_object(record_path.read_bytes()) != {**stamp, 'wheel': True}:
                     raise ValueError('verify the installed wheel before the live contract')
-                result = probe(work, card, protocol)
+                result = probe(work, card, protocol, resume_quota=args.resume_quota)
                 record(work / 'probe.json', result)
         elif args.stage == 'prepare':
             result = prepare(work, panel.inputs, original, protocol)

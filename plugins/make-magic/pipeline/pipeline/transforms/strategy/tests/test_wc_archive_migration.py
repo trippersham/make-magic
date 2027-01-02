@@ -40,8 +40,11 @@ def install(root, data, monkeypatch):
     return ['--evidence', str(root), '--workspace', str(work), 'migration', '--all']
 
 
-def test_replay_preserves_original_and_requires_the_checked_bridge(tmp_path, monkeypatch):
+@pytest.mark.parametrize('price', [None, '{2}{U}'])
+def test_replay_preserves_original_and_requires_the_checked_bridge(tmp_path, monkeypatch, price):
     data = archive()
+    if price is not None:
+        data['rows']['reviewed/draw']['card']['mana_cost'] = price
     args = install(tmp_path, data, monkeypatch)
     main(args)
     bridge = tmp_path / 'work' / 'migration-control.json'
@@ -82,3 +85,42 @@ def test_inconsistent_archive_is_not_a_delivery(tmp_path, monkeypatch, bad):
     with pytest.raises(ValueError):
         main(args)
     assert not list((tmp_path / 'work').iterdir())
+
+
+def test_priced_reviewed_face_survives_only_on_the_sealed_archive(tmp_path, monkeypatch):
+    from pipeline.transforms.strategy.tests.test_wc_behavior import study
+    from pipeline.transforms.strategy.tests.test_wc_reviewed_faces import BOTH, FLAT, review
+
+    panel, pins = study(tmp_path, first=BOTH, pair=FLAT)
+    evidence = review(tmp_path, panel, pins['catalogs'][0])
+    data = archive()
+    row = data['rows'].pop('reviewed/draw')
+    row.update(
+        card=FLAT,
+        source=fingerprint(card_input(FLAT)),
+        document=BOTH,
+        raw_sha256=sha256(json.dumps(BOTH).encode()).hexdigest(),
+    )
+    data['rows']['reviewed/a'] = row
+    data['questions'] = json.loads((tmp_path / 'campaign.json').read_bytes())['questions']
+    data['faces'] = {'reviewed/a': {key: evidence[key] for key in ('supplement', 'characteristics', 'layouts')}}
+    args = install(tmp_path, data, monkeypatch)
+    main(args)
+    work = tmp_path / 'work'
+    bridge = (work / 'migration-control.json').read_bytes()
+    env = dict(
+        os.environ,
+        MAKE_MAGIC_AUTHOR_CONTRACT='canonical',
+        MAKE_MAGIC_MIGRATION_CONTROL_SHA256=sha256(bridge).hexdigest(),
+    )
+    subprocess.run([sys.executable, '-B', '-m', 'tools.whole_card', *args], check=True, env=env)
+    result = json.loads((work / 'migration-candidate.json').read_bytes())['rows']['reviewed/a']
+    assert result['source'] == row['source']
+    current = fingerprint(dict(card_input(FLAT), mana_cost=FLAT['mana_cost']))
+    east, west = result['frame']['faces']
+    assert [east['source']['lines'], west['source']['lines']] == [[1], [3]]
+    assert all(face['traversed'] and face['source']['fingerprint'] == current for face in (east, west))
+
+    row['card'] = dict(FLAT, mana_cost='{5}')
+    with pytest.raises(ValueError, match='characteristics differ'):
+        main(install(tmp_path, data, monkeypatch))

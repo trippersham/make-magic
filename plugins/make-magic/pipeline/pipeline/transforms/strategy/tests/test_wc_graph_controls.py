@@ -3,6 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.tests.test_wc_judgment import fixture
 from tools.whole_card_judgment import Calibration, Exercise, Obligation, Probe, score
 
@@ -120,18 +121,16 @@ def test_bad_controls_never_prove_the_right_behavior():
     assert check_contrast([2, 1, 2], [2, 2, 2]) == 'wrong'
 
 
+@pytest.mark.skipif(not CANONICAL, reason='Uses the canonical direct author')
 def test_same_land_type_cannot_mask_a_changed_controller():
     """Run independent changes against the same real land listener and sibling permission."""
     import json
 
     from pipeline.transforms.strategy.event_evidence import Observation
-    from pipeline.transforms.strategy.graph_builder import CANONICAL
     from pipeline.transforms.strategy.graph_observation import Selector
     from pipeline.transforms.strategy.tests.test_wc_land import PLAY, deck, hazezon
     from tools.whole_card_judgment import check_contrast
 
-    if not CANONICAL:
-        pytest.skip('Uses the canonical direct author')
     source, doc = hazezon()
 
     def observe(**changes):
@@ -196,3 +195,39 @@ def test_a_recorded_unknown_is_distinct_from_a_denial():
     for invalid in ([2, 1, 2], [2, True, None, 2], [2, 1, None, 1]):
         with pytest.raises(ValueError):
             lost_answers(expected, expected, invalid)
+
+
+def test_unknown_cannot_be_the_contrast_for_a_positive():
+    from tools.whole_card_judgment import check_contrast
+
+    with pytest.raises(ValueError, match='different proposals'):
+        check_contrast([True, None, True], [True, None, True])
+
+
+@pytest.mark.parametrize(('key', 'column'), [('forest', 'failed_exclusions'), ('desert', 'missed')])
+def test_a_contradictory_exercise_is_not_a_missing_exercise(key, column):
+    book, index, receipts, packet, runs = _book()
+    book.verify(index)
+    run = runs[key]
+    run.observed = not run.observed
+    wrong = score(book, 'graph', ['one'], receipts, packet, exercises=runs)
+    assert wrong[column] == [key]
+    assert wrong['contradicted_probes'] == [key]
+    assert key not in wrong['blocked'] and not wrong['complete']
+    if key == 'desert':
+        assert 'forest' in wrong['withheld_exclusions']
+    else:
+        assert 'forest' in wrong['false_positives']
+    run.observed = None
+    missing = score(book, 'graph', ['one'], receipts, packet, exercises=runs)
+    assert key in missing['unverified_probes'] and not missing[column]
+
+
+def test_a_boolean_measurement_has_the_polarity_of_its_question():
+    book, index, receipts, packet, runs = _book()
+    book.checks[-1].calibration = Calibration(expected=True, original=True, changed=False, restored=True)
+    runs['theirs'].observed = True
+    with pytest.raises(ValueError, match='polarity'):
+        book.verify(index)
+    with pytest.raises(ValueError, match='polarity'):
+        score(book, 'graph', ['one'], receipts, packet, exercises=runs)

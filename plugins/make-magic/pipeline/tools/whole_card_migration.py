@@ -18,12 +18,12 @@ from pipeline.transforms.strategy import ability_migration as migration
 from pipeline.transforms.strategy import graph_builder, machine_vocab
 from pipeline.transforms.strategy.ability_contract import Extraction
 from pipeline.transforms.strategy.assets import load_assets
-from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
+from pipeline.transforms.strategy.card_extraction import card_input
 from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.structured_author import GenerationError, checked_document
 from tools.whole_card_behavior import Row, _frame
 from tools.whole_card_faces import reviewed_back
-from tools.whole_card_inventory import record, sealed, validate_source
+from tools.whole_card_inventory import archive_fingerprint, record, sealed, validate_source
 from tools.whole_card_locations import failure_locations
 
 # The historical control wheel predates the author switch.
@@ -46,7 +46,7 @@ class Archived(BaseModel):
     def check_evidence(self):
         intrinsic = card_input(self.card)
         validate_source(intrinsic)
-        if self.source != fingerprint(intrinsic) or '_reviewed_back' in self.card:
+        if self.source != archive_fingerprint(intrinsic) or '_reviewed_back' in self.card:
             raise ValueError('Changed historical source')
         included = self.prior in ('available', 'rejected')
         if included != (self.document is not None) or included != (self.raw_sha256 is not None):
@@ -166,7 +166,9 @@ def replay_archive(root: Path, work: Path) -> Row:
             if result['document'] is not None:
                 back = None
                 if key in archive.faces:
-                    back = reviewed_back(root, key.split('/')[-1], source.card, questions, archive.faces[key])
+                    back = reviewed_back(
+                        root, key.split('/')[-1], source.card, questions, archive.faces[key], migration=True
+                    )
                 frame = _frame(source.card, result['document'], schema, events, back=back, historical=False)
                 result['frame'] = frame.report()
         rows[key] = dict(result, source=source.source, prior=source.prior, raw_sha256=source.raw_sha256)

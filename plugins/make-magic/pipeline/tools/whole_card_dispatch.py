@@ -34,7 +34,7 @@ def _receipt(reply: Response) -> str:
     return sha256(reply.session.encode() + b'\0' + reply.raw).hexdigest()
 
 
-def require_probe(work: Path, config: Protocol, candidate: Bundle) -> None:
+def require_probe(work: Path, config: Protocol, candidate: Bundle, *, legacy_card: dict | None = None) -> None:
     """Verify the completed trial without running the candidate compiler in the control reader."""
     provider = work / 'provider'
     for name in ('probe.json', 'contract.json', 'provider/started', 'provider/cli.json', 'provider/capture.db'):
@@ -65,6 +65,19 @@ def require_probe(work: Path, config: Protocol, candidate: Bundle) -> None:
         or ('receipt' in probe and probe['receipt'] != _receipt(reply))
     ):
         raise CaptureError('Unverified campaign probe')
+    if legacy_card is not None:
+        # No qualification digest exists for this study. The control reader can
+        # authenticate a receipt, but older reports require the original prompt.
+        smoke = freeze({'smoke': legacy_card})
+        if 'receipt' not in probe or smoke.contract == candidate.contract:
+            if not smoke.prompts or probe.get('prompt') != smoke.hashes['smoke']:
+                raise CaptureError('Cannot verify historical probe prompt in this installation')
+            wire = b'\0'.join(
+                (config.model_dump_json().encode(), candidate.schema_text.encode(), smoke.prompts['smoke'].encode())
+            )
+            Capture(provider / 'capture.db').audit(
+                [('provider', 'smoke', wire)], settings=(config.model, config.effort)
+            )
 
 
 def verified_plan(work: Path, data: Sources, config: Protocol, evidence: Path | None) -> tuple[Bundle, Bundle]:
@@ -76,7 +89,7 @@ def verified_plan(work: Path, data: Sources, config: Protocol, evidence: Path | 
         (work / 'campaign.json').read_bytes()
     ) != {'sha256': pair['study']['sha256']}:
         raise ValueError('Changed study checkpoint')
-    control, protocol, _ = approved_author(evidence, pair, data)
+    control, protocol, card = approved_author(evidence, pair, data)
     if protocol != config:
         raise ValueError('Changed campaign protocol')
     base, candidate = read_plan(work, data, config, control=control)
@@ -84,7 +97,7 @@ def verified_plan(work: Path, data: Sources, config: Protocol, evidence: Path | 
         plan.candidate.check(candidate, 'candidate')
         require_probe(work / 'baseline', config, base)
         require_qualification(work)
-    require_probe(work, config, candidate)
+    require_probe(work, config, candidate, legacy_card=None if plan else card)
     return base, candidate
 
 
@@ -97,6 +110,7 @@ def execute(
     limit: int | None = None,
     evidence: Path | None = None,
     cohort: str = 'development',
+    resume_quota: bool = False,
 ) -> dict[str, int]:
     """Resume the paired schedule. A limit bounds new calls, never historical checks.
 
@@ -126,7 +140,14 @@ def execute(
             require_clearance(root, plan, evidence, config)
         else:
             raise ValueError('Expected a registered cohort')
-    return _dispatch(root, config, lambda: schedule(data, approved, candidate, config), limit, subjects=subjects)
+    return _dispatch(
+        root,
+        config,
+        lambda: schedule(data, approved, candidate, config),
+        limit,
+        subjects=subjects,
+        resume_quota=resume_quota,
+    )
 
 
 def other_sessions(work: Path, storage: Path, *, strict: bool = False) -> set[str]:
@@ -134,6 +155,9 @@ def other_sessions(work: Path, storage: Path, *, strict: bool = False) -> set[st
     sessions = set()
     repairs = work / 'repairs'
     siblings = [work, work / 'provider', work / 'baseline' / 'provider']
+    claims = work / 'repair-claims'
+    if claims.exists() and any(not (repairs / claim.name).is_dir() for claim in claims.iterdir()):
+        raise CaptureError('Missing claimed repair directory')
     if repairs.exists():
         siblings.extend(path for path in repairs.iterdir() if path.is_dir())
     for directory in siblings:
@@ -151,7 +175,10 @@ def other_sessions(work: Path, storage: Path, *, strict: bool = False) -> set[st
 
 
 def _interrupted(reply: Response, config: Protocol) -> bool:
-    """Only bound, tool-free failures can close a slot without a verified delivery."""
+    """Review can retire an empty transport interruption, never retry it."""
+    # run() can fail after launch. Even without a session this consumes its slot.
+    if reply == Response('ambiguous') and reply.timed_out is False:
+        return True
     if (
         reply.model != config.model
         or reply.effort != config.effort
@@ -179,12 +206,15 @@ def _dispatch(
     *,
     campaign: Path | None = None,
     subjects: set[str] | None = None,
+    resume_quota: bool = False,
 ) -> dict[str, int]:
     require_storage(root, IN_FLIGHT)
     binary = identify_cli()
     ledger = Capture(root / 'capture.db', min_free_bytes=RESERVE + IN_FLIGHT)
     # A review applies only to the main paired history. Never inherit it for probes or repairs.
     review = os.getenv(_REVIEW) if campaign is None else None
+    if resume_quota and (review is not None or not ledger.path.is_file()):
+        raise CaptureError('Quota resume requires an existing campaign without interruption review')
     if review is not None and (not ledger.path.is_file() or not (root / 'started').is_file()):
         raise CaptureError('Review requires an existing capture')
     if ledger.path.exists() and not (root / 'cli.json').is_file():
@@ -219,6 +249,8 @@ def _dispatch(
 
     def accept(pair: tuple[str, str], reply: Response) -> None:
         if not ready(reply, model=config.model, effort=config.effort, seen=seen):
+            if reply.status == 'quota':
+                raise CaptureError(f'Campaign paused for quota at {pair}')
             message = f'Unverified first delivery for {pair}'
             if campaign is None and reply.session not in seen and _interrupted(reply, config):
                 message += f'. Audit all attempts before resuming with the reviewed capture.db digest in {_REVIEW}'
@@ -242,7 +274,8 @@ def _dispatch(
             elif review is not None and _interrupted(reply, config):
                 # Strict reconciliation permits this outcome only at the end of a history.
                 interrupted.add(pair)
-                seen.add(reply.session)
+                if reply.session:
+                    seen.add(reply.session)
             else:
                 accept(pair, reply)
     if review is not None and not interrupted:
@@ -261,7 +294,25 @@ def _dispatch(
         if (work / 'PAUSE').exists() or (root / 'PAUSE').exists() or calls == limit:
             break
         require_storage(Path(gettempdir()), IN_FLIGHT)
-        reply = ledger.capture(arm, key, wire, send)
+        quota = None
+        if resume_quota and calls == 0:
+            history = prior[arm, key]
+            if not history or history[-1].status != 'quota':
+                raise CaptureError('No quota refusal for the next request')
+            quota = history[-1]
+            if (
+                quota.model != config.model
+                or quota.effort != config.effort
+                or not isinstance(quota.session, str)
+                or not _SESSION.fullmatch(quota.session)
+                or quota.timed_out is not False
+                or quota.tool is not False
+                or quota.tokens is not None
+                or type(quota.exit_code) is not int
+                or quota.exit_code != 1
+            ):
+                raise CaptureError('Unverified quota refusal')
+        reply = ledger.capture(arm, key, wire, send, resume_quota=quota)
         accept((arm, key), reply)
         if interrupted:
             prior[arm, key].append(reply)
@@ -285,13 +336,20 @@ def report(root: Path, data: Sources, config: Protocol, *, arm: str, evidence: P
 
     slots = read_slots(root, data, config, arm=arm, evidence=evidence)
     rows = [
-        dict(arm=name, key=key, attempts=len(slot.history), **slot.admission.model_dump(mode='json'))
+        dict(
+            arm=name,
+            key=key,
+            attempts=len(slot.history) + int(slot.admission.status == 'interrupted'),
+            **slot.admission.model_dump(mode='json'),
+        )
         for (name, key), slot in slots.items()
     ]
     return {'counts': dict(Counter(row['status'] for row in rows)), 'rows': rows}
 
 
-def probe(root: Path, data: dict, config: Protocol, *, campaign: Path | None = None) -> dict:
+def probe(
+    root: Path, data: dict, config: Protocol, *, campaign: Path | None = None, resume_quota: bool = False
+) -> dict:
     """Send one ordinary, disjoint full card. A valid envelope alone is insufficient."""
 
     cards = {'smoke': data}
@@ -302,7 +360,7 @@ def probe(root: Path, data: dict, config: Protocol, *, campaign: Path | None = N
     slot = ('provider', key, wire)
     storage = root / 'provider'
     storage.mkdir(mode=0o700, exist_ok=True)
-    result = _dispatch(storage, config, lambda: (slot,), 1, campaign=campaign or root)
+    result = _dispatch(storage, config, lambda: (slot,), 1, campaign=campaign or root, resume_quota=resume_quota)
     if result['remaining']:
         raise CaptureError('provider probe paused')
     return audit_probe(root, data, config, campaign=campaign)

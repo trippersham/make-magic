@@ -209,3 +209,46 @@ def test_existing_collision_blocks_new_repair_dispatch(tmp_path, campaign):
     with pytest.raises(CaptureError):
         repair(tmp_path, 2)
     assert len(list((tmp_path / 'repairs').iterdir())) == 1
+
+
+def test_missing_repair_cannot_release_a_session_or_reopen_a_claim(tmp_path, campaign):
+    run, replies = campaign
+    run((1, CLEAN), (2, FAILED), (3, FAILED), (4, CLEAN))
+    replies.extend([(5, CLEAN), (5, CLEAN)])
+    assert repair(tmp_path, 1).raw == CLEAN
+    (first,) = (tmp_path / 'repairs').iterdir()
+    with pytest.raises(CaptureError):
+        repair(tmp_path, 2)
+    first.rename(tmp_path / 'lost')
+    for repeat in (2, 1):
+        with pytest.raises(CaptureError):
+            repair(tmp_path, repeat)
+    assert not replies
+
+
+def test_pending_claim_withholds_admission_without_hiding_the_roster(tmp_path, campaign, monkeypatch):
+    from tools.whole_card_admission_slots import read_slots
+
+    run, replies = campaign
+    request = CodexAuthor.request
+
+    def interrupt(self, prompt, *, schema):
+        if not replies:
+            raise KeyboardInterrupt
+        return request(self, prompt, schema=schema)
+
+    monkeypatch.setattr(CodexAuthor, 'request', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run((1, CLEAN))
+    before = (tmp_path / 'capture.db').read_bytes()
+    assert rows(tmp_path) == {
+        'baseline-1': ('unverified-session', 1),
+        'candidate-1': ('interrupted', 1),
+        'candidate-2': ('missing', 0),
+        'baseline-2': ('missing', 0),
+    }
+    sealed = read_slots(tmp_path, CARDS, CONFIG, arm='baseline')['baseline-1', 'a']
+    assert sealed.history[0].raw == CLEAN and sealed.delivery is None
+    with pytest.raises(CaptureError, match='pending'):
+        run()
+    assert (tmp_path / 'capture.db').read_bytes() == before

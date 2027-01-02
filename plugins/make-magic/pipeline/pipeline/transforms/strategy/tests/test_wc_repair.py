@@ -41,6 +41,8 @@ def campaign(tmp_path, monkeypatch):
             event = 'exec\n' if problem == 'tool' else ''
             session = 2 if problem == 'duplicate' else n
             trace = log(prompt, event, body=raw).replace('000000000001', f'{session:012d}', 1)
+            if n == 4 and fault == 'last-timeout':
+                return Delivery(raw, trace, None)
             return Delivery(raw, trace, 1 if problem == 'exit' else 0)
 
         monkeypatch.setattr(CodexAuthor, 'request', request)
@@ -182,3 +184,13 @@ def test_clearing_gaps_still_exposes_lost_sibling_on_replay(tmp_path, campaign):
         (lost,) = proposal.lost_abilities
         assert (lost.line, lost.quantity) == (3, 2)
     assert len(calls) == 5
+
+
+def test_timeout_in_another_slot_blocks_repair_of_a_compiler_gap(tmp_path, campaign):
+    start, cards, config, calls = campaign
+    with pytest.raises(CaptureError):
+        start(fault='last-timeout')
+    assert dispatch.report(tmp_path, cards, config, arm='baseline')['counts']['invalid-transport'] == 1
+    with pytest.raises(CaptureError):
+        propose(tmp_path, cards, config, arm='candidate-1', key='a')
+    assert len(calls) == 4

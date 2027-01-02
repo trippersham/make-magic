@@ -120,7 +120,7 @@ def trial(
         dispatch.require_probe(folder, config, bundle)
         report = dispatch.audit_probe(folder, card, config, campaign=work)
     else:
-        report = dispatch.probe(folder, card, config, campaign=work)
+        report = dispatch.probe(folder, card, config, campaign=work, resume_quota=args.resume_quota)
     record(folder / 'probe.json', report)
     return report
 
@@ -130,10 +130,14 @@ def reconcile(work: Path, plan: Cohorts, ledger: dict[str, dict[str, str]], coho
     from tools.mechanical_capture import Capture
 
     subjects = plan.pressure if cohort == 'pressure' else plan.gold
+    # Native sources are part of the reference roster but have no inference slot.
+    native = set(study_object((work / 'requests.json').read_bytes())['native'])
     capture = Capture(work / 'capture.db')
     rows = []
     for arm, receipts in sorted(ledger.items()):
         for key in subjects:
+            if key in native:
+                continue
             attempts = capture.history(arm, key)
             last = attempts[-1] if attempts else None
             rows.append(
@@ -149,6 +153,7 @@ def reconcile(work: Path, plan: Cohorts, ledger: dict[str, dict[str, str]], coho
             )
     return {
         'cohort': cohort,
+        'native': [key for key in subjects if key in native],
         'rows': rows,
         'delivered': sum(bool(r['receipt']) for r in rows),
         'remaining': sum(not r['receipt'] for r in rows),

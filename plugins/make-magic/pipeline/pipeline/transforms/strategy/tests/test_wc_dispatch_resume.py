@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from hashlib import file_digest
+from itertools import count
 
 import pytest
 
@@ -131,6 +132,7 @@ def test_stale_review_never_starts_a_new_campaign(campaign, monkeypatch):
     'failure',
     [
         Response('ambiguous', raw=b'x', timed_out=True),
+        Response('ambiguous', timed_out=True),
         replace(OK, tool=True),
         replace(OK, tool=None),
         replace(OK, effort='low'),
@@ -249,3 +251,148 @@ def test_cli_keeps_first_delivery_and_excludes_timeout_from_receipts(tmp_path, m
     assert report['counts'] == {'invalid-transport': 1, 'schema-invalid': 5}
     assert ledger.history('candidate-1', 'a') == [replace(fresh(3), timed_out=True, exit_code=None)]
     assert len(calls) == 13
+
+
+def test_reviewed_empty_interruption_never_reissues_the_uncertain_request(tmp_path, campaign, monkeypatch):
+    import errno
+    import subprocess
+
+    run, ledger, requests, _ = campaign
+    calls = []
+
+    def fail(command, **kwargs):
+        calls.append(command[1])
+        raise OSError(errno.EAGAIN, 'resource temporarily unavailable')
+
+    with monkeypatch.context() as transport:
+        transport.setattr(dispatch, 'request_receipt', codex_receipt.request_receipt)
+        transport.setattr(subprocess, 'run', fail)
+        with pytest.raises(CaptureError):
+            run()
+    assert calls == ['exec']
+    with pytest.raises(CaptureError):
+        run()
+    monkeypatch.setenv(REVIEW, digest(ledger.path))
+    result = run(fresh(2), fresh(3), fresh(4))
+    assert result['delivered'] == 3 and result['interrupted'] == 1
+    assert list(ledger.reconcile(requests).values()) == [[Response('ambiguous')], [fresh(2)], [fresh(3)], [fresh(4)]]
+    config = settings().model_copy(update={'model': 'fixture'})
+    first = dispatch.report(tmp_path, {'a': fixtures()['First']}, config, arm='baseline')['rows'][0]
+    assert first['attempts'] == 1 and first['status'] == 'invalid-transport'
+
+
+def offline_cli(root, monkeypatch, capsys, *, probe=None, first_session=1):
+    monkeypatch.delenv(REVIEW, raising=False)
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    work, cards, args = study_args(root, monkeypatch, probe=probe)
+    stamp = freeze(cards).model_dump(include={'contract', 'extraction', 'derivation'})
+    monkeypatch.setattr(whole_card_contract, 'check_contract', lambda *, wheel: dict(stamp, wheel=wheel))
+    for module in (codex_receipt, dispatch):
+        monkeypatch.setattr(module, 'identify_cli', lambda: {'executable': 'offline', 'version': 'fixture'})
+    events = []
+    sessions = count(first_session)
+
+    def request(self, prompt, *, schema):
+        raw = events.pop(0)
+        trace = HEADER + prompt + '\nERROR: usage limit reached' if raw is None else log(prompt, body=raw)
+        return Delivery(raw or b'', trace.replace('000000000001', f'{next(sessions):012d}', 1), int(raw is None))
+
+    def invoke(*stage):
+        main([*args, *stage])
+        return json.loads(capsys.readouterr().out)
+
+    monkeypatch.setattr(CodexAuthor, 'request', request)
+    invoke('prepare', '--dry-run')
+    register_study(work, monkeypatch, invoke)
+    invoke('contract', '--wheel')
+    return work, events, invoke
+
+
+@pytest.mark.parametrize('quotas', [1, 3])
+def test_cli_quota_requires_explicit_bounded_resume(tmp_path, monkeypatch, capsys, quotas):
+    work, events, invoke = offline_cli(tmp_path, monkeypatch, capsys)
+    events.extend([json.dumps(REPLY).encode(), *([None] * quotas), OK.raw])
+    invoke('contract', '--provider', '--live')
+    capture = ('capture', '--cohort', 'development', '--live', '--limit', '1')
+    ledger = Capture(work / 'capture.db')
+    for attempt in range(quotas):
+        with pytest.raises(CaptureError):
+            invoke(*capture, *(['--resume-quota'] if attempt else []))
+        with pytest.raises(CaptureError, match='paused'):
+            invoke(*capture)
+    if quotas == 3:
+        with pytest.raises(CaptureError, match='limit'):
+            invoke(*capture, '--resume-quota')
+        assert events == [OK.raw]
+    else:
+        assert invoke(*capture, '--resume-quota')['delivered'] == 1
+        assert not events
+    assert ledger.history('baseline-1', 'a') == [
+        *(replace(fresh(i + 2), status='quota', raw=b'', tokens=None, exit_code=1) for i in range(quotas)),
+        *([fresh(3)] if quotas == 1 else []),
+    ]
+
+
+def test_legacy_admissions_reject_foreign_probe_requests(tmp_path, monkeypatch, capsys):
+    from pipeline.transforms.strategy.tests.test_wc_admission import DRAW
+
+    campaigns = []
+    for i in (1, 2):
+        root = tmp_path / str(i)
+        root.mkdir()
+        work, events, invoke = offline_cli(
+            root, monkeypatch, capsys, probe=dict(DRAW, oracle_id=f'smoke-{i}'), first_session=i * 10
+        )
+        events.extend([json.dumps(REPLY).encode(), OK.raw])
+        result = invoke('contract', '--provider', '--live')
+        invoke('capture', '--cohort', 'development', '--live', '--limit', '1')
+        result.pop('receipt')
+        (work / 'probe.json').write_text(json.dumps(result))
+        assert invoke('admissions', '--arm', 'candidate')['counts'] == {'missing': 6}
+        campaigns.append((work / 'provider' / 'capture.db', invoke, digest(root / 'paired.json')))
+    a, b = (entry[0] for entry in campaigns)
+    before = a.read_bytes()
+    a.write_bytes(b.read_bytes())
+    b.write_bytes(before)
+    for _, invoke, pin in campaigns:
+        monkeypatch.setenv('MAKE_MAGIC_PAIRED_SHA256', pin)
+        with pytest.raises(CaptureError):
+            invoke('admissions', '--arm', 'candidate')
+
+
+def test_probe_quota_resume_preserves_failed_session(tmp_path, monkeypatch, capsys):
+    work, events, invoke = offline_cli(tmp_path, monkeypatch, capsys)
+    events.extend([None, json.dumps(REPLY).encode()])
+    probe = ('contract', '--provider', '--live')
+    with pytest.raises(CaptureError):
+        invoke(*probe)
+    with pytest.raises(CaptureError, match='paused'):
+        invoke(*probe)
+    assert invoke(*probe, '--resume-quota')['retained']
+    assert Capture(work / 'provider' / 'capture.db').sessions() == [fresh(1).session, fresh(2).session]
+    assert not events
+
+
+def test_quota_resume_cannot_start_a_campaign_or_skip_a_paused_slot(tmp_path, monkeypatch, capsys):
+    work, events, invoke = offline_cli(tmp_path, monkeypatch, capsys)
+    events.extend([json.dumps(REPLY).encode(), None, OK.raw])
+    invoke('contract', '--provider', '--live')
+    capture = ('capture', '--cohort', 'development', '--live', '--limit', '1')
+    with pytest.raises(CaptureError):
+        invoke(*capture, '--resume-quota')
+    assert not (work / 'started').exists()
+    with pytest.raises(CaptureError):
+        invoke(*capture)
+    before = digest(work / 'capture.db')
+    monkeypatch.setenv(REVIEW, before)
+    with pytest.raises(CaptureError):
+        invoke(*capture, '--resume-quota')
+    monkeypatch.delenv(REVIEW)
+    (work / 'PAUSE').touch()
+    assert invoke(*capture, '--resume-quota')['delivered'] == 0
+    assert digest(work / 'capture.db') == before and events == [OK.raw]
+    (work / 'PAUSE').unlink()
+    assert invoke(*capture, '--resume-quota')['delivered'] == 1
+    with pytest.raises(CaptureError):
+        invoke(*capture, '--resume-quota')
+    assert not events

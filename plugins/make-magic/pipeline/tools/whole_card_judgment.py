@@ -44,6 +44,7 @@ def check_contrast(expected: Sequence[Answer], observed: Sequence[Answer]) -> Co
     if (
         len(expected) not in (3, 4)
         or expected[0] is None
+        or expected[1] is None
         or not same(expected[0], expected[-1])
         or same(expected[0], expected[1])
     ):
@@ -122,6 +123,15 @@ class Probe(Check):
     control: Label | None = None
     calibration: Calibration | None = None
 
+    def check_polarity(self) -> None:
+        """Boolean controls measure eligibility. Labels and counts have their own domains."""
+        if (
+            self.calibration
+            and isinstance(self.calibration.expected, bool)
+            and self.calibration.expected != (self.expect in ('compatible', 'conditional'))
+        ):
+            raise ValueError('Boolean control has the wrong eligibility polarity')
+
 
 class Obligation(_Record):
     """An independently reviewed requirement, never an additional counted Event."""
@@ -161,6 +171,7 @@ class Rubric(_Record):
             raise ValueError('Repeated check or witness')
         owners: set[tuple[str, str | None, bool]] = set()
         for c in self.checks:
+            c.check_polarity()
             positive = c.expect in ('compatible', 'conditional')
             if positive:
                 if c.control is not None:
@@ -227,7 +238,8 @@ class Exercise(_Record):
     location: Label
     observed: bool | int | str | None
 
-    def demonstrates(self, check: Probe, receipt: str, evidence: Evidence) -> bool:
+    def verdict(self, check: Probe, receipt: str, evidence: Evidence) -> bool | None:
+        """A comparable contradiction is different from a missing or invalid measurement."""
         if (self.source, self.receipt, self.witness, self.location) != (
             check.source,
             receipt,
@@ -235,7 +247,11 @@ class Exercise(_Record):
             evidence.location,
         ):
             raise ValueError('Graph replay changed source, receipt, witness or evidence location')
-        return check.calibration is not None and check.calibration.matches(self.observed)
+        check.check_polarity()
+        control = check.calibration
+        if not control or not control.matches(control.expected) or type(self.observed) is not type(control.expected):
+            return None
+        return self.observed == control.expected
 
 
 class Review(_Record):
@@ -451,19 +467,28 @@ def score(
     # A review can identify a defect without establishing a successful replay.
     # Preserve adverse findings. Withhold positive credit for an unmeasured claim.
     unverified: set[str] = set()
+    contradicted: set[str] = set()
     if layer == 'graph':
         runs = exercises or {}
         if not runs.keys() <= {o.id for o in actual.observations}:
             raise ValueError('Unregistered graph replay')
-        witnessed = {
-            uid
+        verdicts = {
+            uid: run.verdict(checks[uid], receipts[checks[uid].source], review.evidence[uid])
             for uid, run in runs.items()
-            if run.demonstrates(checks[uid], receipts[checks[uid].source], review.evidence[uid])
         }
         for row in data['observations']:
             check = checks[row['id']]
-            if (
-                check.id not in witnessed
+            if verdicts.get(check.id) is False:
+                contradicted.add(check.id)
+                measured = runs[check.id].observed
+                # Only a Boolean states the opposite eligibility directly.
+                # A wrong count or label does not establish a different route.
+                if row['status'] == check.expect:
+                    row['status'] = (
+                        ('compatible' if measured else 'incompatible') if isinstance(measured, bool) else 'unknown'
+                    )
+            elif (
+                verdicts.get(check.id) is None
                 and row['status'] == check.expect
                 and row['proof'] == check.witness
                 and any(uid in book.audit for uid in check.questions)
@@ -475,7 +500,10 @@ def score(
     healthy = {
         o.id
         for o in actual.observations
-        if o.id not in unverified and o.status == checks[o.id].expect and o.proof == checks[o.id].witness
+        if o.id not in unverified
+        and o.id not in contradicted
+        and o.status == checks[o.id].expect
+        and o.proof == checks[o.id].witness
     }
     withheld = []
     for item in data['observations']:
@@ -486,7 +514,8 @@ def score(
     result = check_probes(reference, data)
     result['withheld_exclusions'] = sorted(withheld)
     result['unverified_probes'] = sorted(unverified)
-    result['audit'] = _audit(book, review, eligible, result['proofs'], unverified)
+    result['contradicted_probes'] = sorted(contradicted)
+    result['audit'] = _audit(book, review, eligible, result['proofs'], unverified | contradicted)
     unchecked = set(data['delivered']) - set(review.extras_checked)
     result['unchecked_extras'] = sorted(unchecked)
     result['complete'] = sorted(set(result['intact']) - unchecked - set(result['audit']['incomplete_sources']))

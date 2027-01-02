@@ -126,7 +126,7 @@ def test_calibration_exercises_actual_grader(monkeypatch):
         )
 
 
-def study_args(root, monkeypatch, *, variant=None):
+def study_args(root, monkeypatch, *, variant=None, probe=None):
     from pipeline.transforms.strategy.tests.test_wc_admission import DRAW
     from pipeline.transforms.strategy.tests.test_wc_requests import settings
     from tools.whole_card_requests import freeze, packed
@@ -173,7 +173,7 @@ def study_args(root, monkeypatch, *, variant=None):
     delivery = {
         'protocol': {**settings().model_dump(), 'model': 'fixture'},
         'baseline': pin('control.json.gz', packed(base)),
-        'probe': pin('probe.json', DRAW),
+        'probe': pin('probe.json', DRAW if probe is None else probe),
     }
     pair = pin(
         'paired.json',
@@ -212,3 +212,29 @@ def test_existing_control_and_study_are_required_before_reporting(tmp_path, monk
     else:
         main([*args, 'admissions', '--arm', arm])
         assert seen == [arm]
+
+
+def test_dry_run_completes_an_interrupted_bundle_write(tmp_path, monkeypatch):
+    from tools import whole_card_requests
+
+    work, _, args = study_args(tmp_path, monkeypatch)
+    prepare = [*args, 'prepare', '--dry-run']
+    with monkeypatch.context() as interrupted:
+
+        def stop(*args):
+            raise InterruptedError
+
+        interrupted.setattr(whole_card_requests, 'store_bytes', stop)
+        with pytest.raises(InterruptedError):
+            main(prepare)
+    manifest = (work / 'requests.json').read_bytes()
+    assert not list(work.glob('*.json.gz'))
+    main(prepare)
+    assert (work / 'requests.json').read_bytes() == manifest
+    for digest in json.loads(manifest)['bundles'].values():
+        assert sha256((work / f'{digest}.json.gz').read_bytes()).hexdigest() == digest
+    assert not (work / 'capture.db').exists()
+    (work / 'started').touch()
+    next(work.glob('*.json.gz')).unlink()
+    with pytest.raises((FileNotFoundError, ValueError)):
+        main(prepare)

@@ -8,10 +8,12 @@ from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
 from pipeline.transforms.strategy.graph_builder import direct_enabled
 from pipeline.transforms.strategy.selected_face import ReviewedBack, select_face
 from tools.whole_card_behavior import Frame, Pin, Row, _frame
-from tools.whole_card_inventory import inventory, question_index, sealed
+from tools.whole_card_inventory import archive_fingerprint, inventory, question_index, sealed
 
 
-def _bind(card: Row, subject: Row, citations: Row, supplement: Row, meta: Row, layout: str) -> Row:
+def _bind(
+    card: Row, subject: Row, citations: Row, supplement: Row, meta: Row, layout: str, *, migration: bool = False
+) -> Row:
     """Check the independent labels and all line owners against the production selector."""
     source = card_input(card)
     names = subject['faces']
@@ -23,7 +25,7 @@ def _bind(card: Row, subject: Row, citations: Row, supplement: Row, meta: Row, l
         or not layout.strip()
         or subject['layout_evidence'] != layout
         or subject['characteristics'] != meta
-        or subject['fingerprint'] != fingerprint(source)
+        or subject['fingerprint'] != (archive_fingerprint(source) if migration else fingerprint(source))
         or not source['oracle_id'] == subject['oracle_id'] == meta['oracle_id']
     ):
         raise ValueError('review does not match the flat source')
@@ -40,7 +42,8 @@ def _bind(card: Row, subject: Row, citations: Row, supplement: Row, meta: Row, l
     ):
         raise ValueError('reviewed face order or characteristics differ')
 
-    bound = dict(card, _reviewed_back=ReviewedBack(subject['fingerprint'], names[1]))
+    # Bind the verified label to the full input used by the replay graph, including its checked price.
+    bound = dict(card, _reviewed_back=ReviewedBack(fingerprint(source), names[1]))
     lines = source['lines']
     owners: dict[int, str] = {}
     for name in names:
@@ -61,7 +64,9 @@ def _bind(card: Row, subject: Row, citations: Row, supplement: Row, meta: Row, l
     return bound
 
 
-def reviewed_back(root: Path, key: str, card: Row, questions: Row, pins: dict[str, Pin]) -> ReviewedBack:
+def reviewed_back(
+    root: Path, key: str, card: Row, questions: Row, pins: dict[str, Pin], *, migration: bool = False
+) -> ReviewedBack:
     """Require all three independent seals for the same source and reviewed question set."""
     if not isinstance(pins, dict) or pins.keys() != {'supplement', 'characteristics', 'layouts'}:
         raise ValueError('expected supplement, characteristics and layouts pins')
@@ -73,6 +78,7 @@ def reviewed_back(root: Path, key: str, card: Row, questions: Row, pins: dict[st
             sealed(root, pins['supplement']),
             sealed(root, pins['characteristics'])[key],
             sealed(root, pins['layouts'])[key],
+            migration=migration,
         )
     except (KeyError, TypeError) as error:
         raise ValueError('incomplete reviewed face evidence') from error

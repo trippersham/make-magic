@@ -151,7 +151,15 @@ class Capture:
         with self._transaction(readonly=True) as db:
             return self._read(db, (arm, key))[0]
 
-    def capture(self, arm: str, key: str, request: bytes, worker: Callable[[bytes], Response]) -> Response:
+    def capture(
+        self,
+        arm: str,
+        key: str,
+        request: bytes,
+        worker: Callable[[bytes], Response],
+        *,
+        resume_quota: Response | None = None,
+    ) -> Response:
         """Dispatch at most once per call. The worker must never retry internally.
 
         Pass timeout output in a Response or TimeoutExpired.output (reply bytes only).
@@ -164,20 +172,28 @@ class Capture:
             model, effort, paused = db.execute('SELECT * FROM campaign').fetchone()
             history, finished = self._read(db, pair, digest)
             number = len(history) + 1
+            if resume_quota is not None:
+                # Release only the audited quota pause, atomically with its retry.
+                # A stale invocation cannot clear a later pause or claim another slot.
+                if paused != 1 or resume_quota.status != 'quota' or not history or history[-1] != resume_quota:
+                    raise CaptureError('Changed quota pause')
+                db.execute('UPDATE campaign SET paused=0')
+                paused = 0
+            last = history[-1] if history else None
             if history:
-                last = history[-1]
                 if last is None:
                     raise CaptureError('Delivery pending or interrupted')
                 _validate(last, model, effort)
                 if last.status not in ('nondelivery', 'quota'):
                     return last
+            if paused:
+                raise CaptureError('Campaign paused for quota')
+            if last is not None:
                 # Match the control's three attempts and 12 s, 24 s backoff.
                 if number > 3:
                     raise CaptureError('Attempt limit reached')
                 if last.status == 'nondelivery' and time.time() < finished + 12 * (number - 1):
                     raise CaptureError('Transport backoff active')
-            if paused:
-                raise CaptureError('Campaign paused for quota')
             if shutil.disk_usage(self.path).free < self.min_free_bytes:
                 raise CaptureError('Insufficient free disk space')
             db.execute('UPDATE inputs SET count=? WHERE arm=? AND key=?', (number, *pair))
@@ -233,6 +249,7 @@ class Capture:
         *,
         settings: tuple[str, str] | None = None,
         check_transport: bool = True,
+        pending: set[tuple[str, str]] | None = None,
         reserved: set[str] | None = None,
     ) -> dict[tuple[str, str], list[Response]]:
         """Verify the whole ledger before resume. A missing reply does not release a claim."""
@@ -253,6 +270,11 @@ class Capture:
                 checked: list[Response] = []
                 for i, reply in enumerate(history):
                     if reply is None:
+                        # Only offline admissions can enumerate an unfinished final claim.
+                        # Never return a retryable prefix to a dispatcher or a judge.
+                        if not check_transport and pending is not None and i == len(history) - 1:
+                            pending.add(pair)
+                            continue
                         raise CaptureError(f'Delivery pending or interrupted for {pair}')
                     if check_transport:
                         _validate(reply, model, effort)

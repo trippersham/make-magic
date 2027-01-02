@@ -20,6 +20,11 @@ if not re.fullmatch(r'[1-9][0-9]{3,8}', _floor) or int(_floor) < 1024:
 RESERVE = int(_floor) * 1024**2
 
 
+def archive_fingerprint(source: dict) -> str:
+    """Only migration-v1 rows (v28 and v34) use this six-field author input."""
+    return fingerprint({key: source[key] for key in ('oracle_id', 'name', 'type_line', 'keywords', 'otags', 'lines')})
+
+
 def validate_source(card: dict) -> None:
     """Use the source validator from the installed producer, including the read-only v29 control."""
     if machine_vocab.EXTRACTION_VERSION == 29:

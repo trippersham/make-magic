@@ -26,10 +26,18 @@ def _campaign(
     base, candidate = dispatch.verified_plan(work, cards, config, evidence)
     if candidate != freeze(cards):
         raise ValueError('Run repair in the matching candidate installation')
-    return candidate, Capture(work / 'capture.db').audit(
+    replies = Capture(work / 'capture.db').audit(
         schedule(cards, base, candidate, config),
         settings=(config.model, config.effort),
     )
+    # The ledger preserves partial output as delivered to prevent a second attempt.
+    # A verified refusal also closes a slot, but a timeout never completes the campaign.
+    for pair, reply in replies.items():
+        if reply.status == 'refused' and dispatch._interrupted(reply, config):
+            continue
+        if not ready(reply, model=config.model, effort=config.effort, seen=set()):
+            raise CaptureError(f'Incomplete first capture for {pair}')
+    return candidate, replies
 
 
 def _proposal(work: Path, config: Protocol, slot: Request) -> str:
@@ -42,7 +50,15 @@ def _proposal(work: Path, config: Protocol, slot: Request) -> str:
             raise CaptureError('Paused campaign or changed author executable')
         # Do not claim a new proposal if any earlier sessions collide.
         dispatch.other_sessions(work, storage, strict=True)
-        storage.mkdir(mode=0o700, parents=True)
+        # Keep a claim outside the removable proposal. A crash between the
+        # claim and ledger creation must also block a second dispatch.
+        claims = work / 'repair-claims'
+        claims.mkdir(mode=0o700, exist_ok=True)
+        try:
+            (claims / storage.name).touch(mode=0o600, exist_ok=False)
+            storage.mkdir(mode=0o700, parents=True)
+        except FileExistsError as exc:
+            raise CaptureError('Repair already claimed') from exc
         # Dispatch checks the pin again when it selects the executable for this request.
         record(storage / 'cli.json', pin)
         dispatch._dispatch(storage, config, lambda: (slot,), 1, campaign=work)
