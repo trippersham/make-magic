@@ -35,6 +35,7 @@ from pipeline.transforms.strategy.provision_prices import (
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
+    from pipeline.transforms.strategy.adventure_rules import Permission
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.provision_exile import CastOffer
 
@@ -784,7 +785,7 @@ def assess(
     units: Sequence[Unit],
     *,
     timing: bool | None,
-    via: Ability | CastOffer | tuple[BoundProvision, PriceAction] | None = None,
+    via: Ability | CastOffer | Permission | tuple[BoundProvision, PriceAction] | None = None,
     increase: int | None = 0,
     reduction: int | None = 0,
     extras: Sequence[Observation] = (),
@@ -802,6 +803,8 @@ def assess(
     Bind printed X through the same cast's ActionValues on spell.announcement.
     A receipt checks the allocation but cannot supply a missing choice.
     Pass an admitted keyword cast or a selected immediate exile offer as via.
+    An Adventure departure's permission changes only the origin. Assess it
+    in the normal view of the same card, with a fresh cast occurrence.
     For a static alternative, pass (bound provision, PriceAction) as via
     and its actual payment proposals in extras. It grants no zone access.
     Compare the proposed route under its own prerequisites. An origin alone
@@ -869,6 +872,10 @@ def assess(
         chosen_x = choice.chosen_x
     proposed = regulations.announced_face(card, chosen_x)
     face = action.matches_face(proposed)
+    if CANONICAL and graph._outside_stack.get(cast.position, {}).get('adventure'):
+        from pipeline.transforms.strategy import adventure_rules
+
+        face = conjunction((face, adventure_rules.matches(proposed, spell.objects.get(action.subject))))
     if action.origin in ('hand', 'graveyard') and 'object_owner' in facts:
         if isinstance(via, Ability) and via.keyword_rule == 'flashback':
             from pipeline.transforms.strategy.ability_restrictions import _same_player
@@ -907,6 +914,7 @@ def assess(
     waived = False
     elected: Ability | None = None
     if via is not None:
+        from pipeline.transforms.strategy import adventure_rules
         from pipeline.transforms.strategy.ability_provisions import BoundProvision
         from pipeline.transforms.strategy.provision_exile import CastOffer
 
@@ -957,6 +965,9 @@ def assess(
             else:
                 selected, base, grant_costs = _alternative(graph, action, identity, via, decisions, bans)
             waived = True
+        elif isinstance(via, adventure_rules.Permission):
+            selected = via.allows(graph, action, identity, facts)
+            elected = cast
         elif isinstance(via, CastOffer):
             selected = via.waives(graph, action)
             base = '{0}'

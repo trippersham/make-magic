@@ -12,6 +12,16 @@ if not CANONICAL:
     def test_shared_mechanics_in_the_direct_graph():
         here = Path(__file__).parent
         suites = (
+            'adventure',
+            'combat_designations',
+            'radiation',
+            'resolution_choices',
+            'ring_bearer',
+            'rule_departures',
+            'wc_emblem_holders',
+            'wc_meld_departure',
+            'wc_return_and_reconfigure',
+            'wc_ward_payment',
             'bound_copies',
             'wc_copy_links',
             'entry_copy_transfer',

@@ -815,6 +815,7 @@ class SelectedCopy:
     returned: str | None
     hand_owner: str | None
     card_in_hand: bool | None
+    _adventure: CompiledGraph | None = field(default=None, init=False, repr=False, compare=False)
 
 
 def _legal_original(
@@ -923,6 +924,14 @@ def selected_copy(
         stack_identity,
         context,
     )
+    adventure = CANONICAL and graph._outside_stack.get(spell.position, {}).get('adventure') is not None
+    if adventure:
+        from pipeline.transforms.strategy.adventure_rules import matches
+
+        current = original.resolution
+        if current is None and original.identity and context and context.resolution:
+            current = context.resolution.get(original.identity)
+        legal = conjunction((legal, matches(graph._cards[spell.position], current)))
     copyable = original.facts.get('copyable', True)
     # Only a known prohibition permits omitting the proposed copy occurrence.
     if copy_identity is not None or copyable is not False:
@@ -1001,7 +1010,17 @@ def selected_copy(
     if (new is not None and choice is None) or (new is None and choice is not None and not choice.optional):
         valid = False
     targets = old if new is None else new
-    return SelectedCopy(
+    if adventure:
+        from dataclasses import replace
+
+        from pipeline.transforms.strategy.entrant_copy import copiable_values
+
+        duplicate = replace(
+            duplicate,
+            facts={'copy': True, 'is_card': False},
+            resolution=copiable_values(graph._cards[spell.position]),
+        )
+    receipt = SelectedCopy(
         possible,
         copied,
         spell,
@@ -1013,6 +1032,9 @@ def selected_copy(
         owner,
         card,
     )
+    if adventure and valid is True:
+        object.__setattr__(receipt, '_adventure', graph)
+    return receipt
 
 
 def retarget(

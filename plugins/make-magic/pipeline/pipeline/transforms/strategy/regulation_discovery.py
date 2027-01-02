@@ -10,7 +10,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pipeline.transforms.strategy import cleave_rules, companion_rules, fuse_rules, splice_rules
+from pipeline.transforms.strategy import adventure_rules, cleave_rules, companion_rules, fuse_rules, splice_rules
 from pipeline.transforms.strategy import provision_permissions as permissions
 from pipeline.transforms.strategy import provision_prices as prices
 from pipeline.transforms.strategy.ability_events import PlayResult
@@ -93,6 +93,7 @@ type Route = (
     Regulation
     | ProvisionRegulation
     | LandRegulation
+    | adventure_rules.Adventure
     | cleave_rules.Cleave
     | companion_rules.Companion
     | fuse_rules.SplitSpell
@@ -132,6 +133,12 @@ def _candidates(graph: CompiledGraph, action: Proposal | None) -> Iterator[Route
         yield from companion_rules.bound(graph, action)
         if action is not None:
             return
+    if action is None or (
+        isinstance(action, (Cast, permissions.ProposedAction))
+        and action.kind == 'cast'
+        and (action.origin if isinstance(action, Cast) else action.source_zone) in (None, 'exile')
+    ):
+        yield from adventure_rules.bound(graph, action.subject if action else None)
     if action is None or isinstance(action, Cast):
         yield from cleave_rules.bound(graph, action)
         yield from fuse_rules.bound(graph, action)

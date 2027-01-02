@@ -212,7 +212,7 @@ class ResolutionMove:
     choose_exile: bool | None
     exile_occurrence: str | None = None
 
-    def _default(self, spell: Member) -> bool | None:
+    def _default(self, spell: Member, *, copy: bool = False) -> bool | None:
         """Bind the proposed ordinary departure before any replacement."""
         return conjunction(
             (
@@ -221,27 +221,28 @@ class ResolutionMove:
                 compare_values('eq', self.destination, 'graveyard'),
                 compare_values('eq', self.owner, self.destination_owner),
                 compare_values('eq', spell.owner, self.owner) if spell.owner is not None else True,
-                compare_values('eq', self.is_card, True),
+                compare_values('eq', self.is_card, not copy),
                 compare_values('eq', self.cause, 'resolution'),
             )
         )
 
-    def pending(self, graph: CompiledGraph, spell: Member) -> Observation | None:
-        """CR 608.2. Only a resolving instant or sorcery card proposes this default move."""
+    def pending(self, graph: CompiledGraph, spell: Member, *, copy: bool = False) -> Observation | None:
+        """CR 608.2. The default move of a resolving instant or sorcery also applies to a spell copy."""
         from pipeline.transforms.strategy.combat_events import _identity
         from pipeline.transforms.strategy.event_evidence import Observation
 
         pos = spell.position
+        is_card = not copy
         identity = _identity(spell.identity)
         if (
             spell.kind != 'spell'
             or spell.zone != 'stack'
             or not identity
             or not _identity(spell.owner)
-            or spell.facts.get('copy') is not False
-            or spell.facts.get('is_card') is not True
+            or spell.facts.get('copy') is not copy
+            or spell.facts.get('is_card') is not is_card
             or spell.token is True
-            or self._default(spell) is not True
+            or self._default(spell, copy=copy) is not True
             or type(pos) is not int
             or not any(e.position == pos and p.event == 'spell-cast' for e, p in graph.native)
         ):
@@ -257,8 +258,8 @@ class ResolutionMove:
             'destination': self.destination,
             'owner': self.owner,
             'destination_owner': self.destination_owner,
-            'is_card': True,
-            'copy': False,
+            'is_card': is_card,
+            'copy': copy,
         }
         return Observation('card-enters-graveyard', facts, {identity: deepcopy(face)})
 

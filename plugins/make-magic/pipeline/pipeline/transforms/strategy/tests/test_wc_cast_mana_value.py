@@ -9,7 +9,7 @@ from pipeline.transforms.strategy.casting_payments import assess
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.provision_x import Resolution
-from pipeline.transforms.strategy.regulations import compatible_uses, resolve
+from pipeline.transforms.strategy.regulations import compatible_uses, may_begin_cast, resolve
 from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, card, packet
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_wc_action_permissions import BRISELA
@@ -164,7 +164,7 @@ def test_choices_belong_to_one_action_even_when_the_proposals_are_equal():
     assert compatible_uses(graph, [high]) is True
 
 
-def test_graveyard_grant_counts_each_printed_x_and_retains_the_original_limit():
+def ballista_and_lurrus(*others):
     rule = dict(
         spending_ban(),
         clause=GRANT,
@@ -175,7 +175,11 @@ def test_graveyard_grant_counts_each_printed_x_and_retains_the_original_limit():
     )
     issuer = card('Lurrus of the Dream-Den', 'Legendary Creature — Cat Nightmare', GRANT)
     ballista = card('Walking Ballista', 'Artifact Creature — Construct', mana_cost='{X}{X}') | {'cmc': 0.0}
-    graph = deck((ballista, packet()), (issuer, packet(dict(STATIC, effects=[effect(regulate=rule)]))))
+    return deck((ballista, packet()), (issuer, packet(dict(STATIC, effects=[effect(regulate=rule)]))), *others)
+
+
+def test_graveyard_grant_counts_each_printed_x_and_retains_the_original_limit():
+    graph = ballista_and_lurrus()
     assert not graph.gaps
     action = cast(subject='0', mana_value=None)
     (grant,) = graph.regulations_for(action)
@@ -221,3 +225,96 @@ def test_missing_face_or_opponent_evidence_stays_unknown():
         assert compatible_uses(graph, [decision]) is None
         assert resolve(graph, linked, [decision], ordinary=True, subject_position=0) is expected
         assert decision.action is linked and linked.mana_value is None
+
+
+def test_begin_cast_checks_uncommitted_choices_against_the_same_ban():
+    might = card('Untamed Might', 'Instant', mana_cost='{X}{G}') | {'cmc': 1}
+    ballista = card('Walking Ballista', 'Artifact Creature — Construct', mana_cost='{X}{X}') | {'cmc': 0}
+    ritual = card('Desperate Ritual', 'Instant — Arcane', mana_cost='{1}{R}') | {'cmc': 2}
+    graph = deck((might, packet()), whir(), (ballista, packet()), (ritual, packet()), brisela())
+    assert not graph.gaps
+    for pos, low, high in ((0, 2, 3), (1, 0, 1), (2, 1, 2)):
+        action = cast(subject=str(pos), origin='hand', permanent_spell=pos == 2, mana_value=None)
+        (ban,) = graph.regulations_for(action)
+        decision = ban.bind(graph, action, source(ban, controller='b', opponents=('a',)))
+
+        def begin(choices, free: bool | None = True, action=action, decision=decision):
+            return may_begin_cast(graph, action, [decision], ordinary=True, possible_x=choices, unconstrained_x=free)
+
+        assert begin((low, high)) is True
+        assert resolve(graph, action, [decision], ordinary=True, chosen_x=low) is False
+        assert begin((low,)) is None
+        assert begin(()) is None
+        assert begin((high,), None) is None
+        assert begin((high,), False) is None
+        assert begin((high,)) is True
+        assert decision.action is action and action.mana_value is None
+        assert resolve(graph, action, [decision], ordinary=True) is None
+
+    fixed = cast(subject='3', origin='hand', mana_value=2, permanent_spell=False)
+    (ban,) = graph.regulations_for(fixed)
+    for active, expected in ((True, False), (False, True), (None, None), (True, False)):
+        check = ban.bind(graph, fixed, source(ban, controller='b', opponents=('a',), active=active))
+        assert may_begin_cast(graph, fixed, [check], ordinary=True) is expected
+        with pytest.raises(ValueError, match='printed X'):
+            may_begin_cast(graph, fixed, [check], ordinary=True, possible_x=[3], unconstrained_x=True)
+
+
+def test_begin_cast_cannot_replace_an_announcement_or_borrow_a_policy():
+    graph = deck(whir(), brisela())
+    action = cast(subject='0', origin='hand', permanent_spell=False, mana_value=None)
+    (ban,) = graph.regulations_for(action)
+    facts = source(ban, controller='b', opponents=('a',))
+    original = ban.bind(graph, action, facts)
+
+    def begin(proposal=action, decisions=(original,), choices=(1,), **context):
+        return may_begin_cast(
+            graph, proposal, decisions, ordinary=True, possible_x=choices, unconstrained_x=True, **context
+        )
+
+    assert begin() is True
+    with pytest.raises(ValueError, match='different proposed action'):
+        begin(action.model_copy())
+    with pytest.raises(ValueError, match='every relevant rule'):
+        begin(decisions=())
+    locked = action.model_copy(update={'mana_value': 4})
+    with pytest.raises(ValueError, match='unannounced'):
+        begin(locked, [ban.bind(graph, locked, facts)])
+    with pytest.raises(ValueError, match='unannounced'):
+        begin(decisions=[ban.bind(graph, action, facts, chosen_x=1)])
+    for bad in (-1, True, 1.0):
+        with pytest.raises(ValueError, match='nonnegative'):
+            begin(choices=(1, bad))
+    other = action.model_copy(update={'subject': 'unknown'})
+    assert begin(other, [ban.bind(graph, other, facts)]) is None
+    with pytest.raises(ValueError, match='different face'):
+        begin(decisions=[replace(original, subject_position=1)])
+    assert begin(timing=False) is False
+    assert begin(timing=None) is None
+    assert begin() is True
+
+
+def test_begin_cast_requires_one_witness_for_the_grant_and_the_ban():
+    graph = ballista_and_lurrus(brisela())
+    action = cast(subject='0', mana_value=None)
+    grant, ban = graph.regulations_for(action)
+    use = grant.bind(graph, action, source(grant))
+
+    def begin(active, count):
+        other = source(ban, controller='b', opponents=('a',), active=active)
+        return may_begin_cast(
+            graph,
+            action,
+            [use, ban.bind(graph, action, other)],
+            ordinary=False,
+            possible_x=(1, 2),
+            unconstrained_x=True,
+            prior=[(use, count)],
+        )
+
+    # Lurrus allows X=1. Only X=2 clears Brisela. These are samples, not an exhaustive domain.
+    assert begin(False, 0) is True
+    assert begin(True, 0) is None
+    assert begin(False, 1) is False
+    assert begin(False, None) is None
+    assert begin(False, 0) is True

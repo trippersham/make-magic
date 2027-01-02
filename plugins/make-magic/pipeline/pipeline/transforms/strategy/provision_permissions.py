@@ -14,13 +14,17 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self, cast
 from pydantic import Field, model_validator
 
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, number
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, disjunction, number
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member
+    from pipeline.transforms.strategy.provision_copies import CopyValues
+    from pipeline.transforms.strategy.replacement_rules import ReplacementOutcome
 
 
 PermanentType = Literal['artifact', 'creature', 'enchantment', 'land', 'planeswalker', 'battle', 'tribal', 'kindred']
@@ -387,3 +391,203 @@ def mana_color_payment(
     if decision.effect != 'mana-color-permission':
         raise ValueError('An any-color payment needs its own mana-color provision')
     return conjunction([decision.applies, required in ('W', 'U', 'B', 'R', 'G'), spending_allowed])
+
+
+@dataclass(frozen=True, slots=True)
+class CombatDesignation:
+    """Check a single designation without declaring an attack.
+
+    The first goad requirement can apply even when the proposed destination
+    fails the second. A false match never rules out attacking under another rule.
+    """
+
+    menace: bool | None = False
+    cannot_block: bool | None = False
+    must_attack: bool | None = False
+    attack_matches: bool | None = False
+
+
+def _defenders(
+    legal: CandidatePool | None, beneficiary: Member, goader: str | None, attacker: PermissionFacts | None
+) -> tuple[bool | None, bool | None]:
+    """CR 701.15b. Only an exhaustive search can excuse attacking the goader."""
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.fragments import compile_fragment
+
+    target = _identity(beneficiary.facts.get('attack_target'))
+    kind = beneficiary.facts.get('attack_target_kind')
+    controller = _identity(beneficiary.controller)
+
+    def opponent(player: str | None) -> bool | None:
+        distinct = compare_values('ne', player, controller)
+        if attacker and attacker.opponents is not None:
+            return conjunction((distinct, covers(map(_identity, attacker.opponents), (player,))))
+        return distinct
+
+    # A partial pool cannot excuse an expressly illegal destination.
+    valid = opponent(target) if kind == 'player' else None if kind is None else kind in ('battle', 'planeswalker')
+    if legal is None:
+        return None, conjunction((valid, None))
+    available: list[bool | None] = [] if legal.complete else [None]
+    matching = available.copy()
+    alternatives = available.copy()
+    for defender in legal.members:
+        identity = _identity(defender.identity)
+        if defender.kind == 'player':
+            eligible = opponent(identity)
+            same_kind = _equal(kind, 'player')
+            alternatives.append(conjunction((eligible, compare_values('ne', identity, goader))))
+        elif defender.kind == 'object':
+            # An attackable permanent can satisfy only the first requirement.
+            face = defender.resolution or {}
+            eligible = compile_fragment('t:battle or t:planeswalker')(face)
+            same_kind = disjunction(
+                conjunction((_equal(kind, role), compile_fragment(f't:{role}')(face)))
+                for role in ('battle', 'planeswalker')
+            )
+        else:
+            raise ValueError('Expected an attackable player or permanent')
+        available.append(eligible)
+        matching.append(conjunction((eligible, same_kind, _equal(target, identity))))
+    preferred = conjunction((_equal(kind, 'player'), compare_values('ne', target, goader)))
+    no_alternative = compare_values('eq', disjunction(alternatives), False)
+    matches = conjunction((valid, disjunction(matching), disjunction((preferred, no_alternative))))
+    return disjunction(available), matches
+
+
+def combat_designation(
+    graph: CompiledGraph,
+    receipt: ReplacementOutcome,
+    beneficiary: Member,
+    action: ProposedAction,
+    *,
+    source_remained: bool | None = None,
+    legal_defenders: CandidatePool | None = None,
+    attacker: PermissionFacts | None = None,
+    copied: CopyValues | None = None,
+    holder_names: tuple[str, ...] | None = None,
+    candidate_names: tuple[str, ...] | None = None,
+) -> CombatDesignation:
+    """Check one supplied active designation against a proposed action.
+
+    Supply the current status for this result on the same occurrence. A
+    namesake grant needs the copy choice, both sets of current names and
+    continued presence of the source. Bind the beneficiary to the proposed
+    combat. For an attack supply tapped, attack_target and attack_target_kind
+    on that same member, with its current face and any attack-alone evidence.
+
+    The legal destinations apply to this creature and combat after independent
+    restrictions and voluntary costs. An opponent roster alone supplies no
+    legal destinations.
+    """
+    from pipeline.transforms.strategy import provision_copies as copies
+    from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.fragments import compile_fragment
+    from pipeline.transforms.strategy.participant_assignments import selected_target
+
+    edge, seen = receipt.producer, receipt.observed
+    if not edge or not edge.output or edge.output.event not in ('creature-suspected', 'creature-goaded'):
+        raise ValueError('Expected a suspect or goad result')
+    event = edge.output.event
+    status = 'suspected' if event == 'creature-suspected' else 'goaded'
+    duration = RestrictionFacts(edge.source_id, edge.object_id, source_remained=source_remained)
+    checks = [
+        graph.check_restrictions(edge, duration).possible,
+        graph._available(edge),
+        receipt.permitted,
+        beneficiary.kind == 'object',
+        _equal(beneficiary.zone, 'battlefield'),
+        compare_values('eq', beneficiary.facts.get(status), True),
+    ]
+    if seen is None:
+        checks.append(None if receipt.status == 'unknown' else False)
+    else:
+        checks.extend(
+            (
+                seen.completed
+                and seen.event == event
+                and seen.producer_key == edge.key
+                and seen.cause == edge.source_id,
+                _equal(beneficiary.identity, seen.facts.get('object')),
+            )
+        )
+        if edge.trigger:
+            incoming = seen.trigger
+            checks.append(incoming.check(edge.trigger, holder=edge.object_id) if incoming else None)
+        if edge.targets:
+            checks.append(selected_target(graph, edge, seen) if seen.participants else None)
+        if edge.granted_by:
+            # A quoted goad is conditional on the grant and its current recipients.
+            names = next(
+                (
+                    term
+                    for term in graph.provisions
+                    if isinstance(term.rule, copies.SharedName)
+                    and term.edge.granted_by == edge.granted_by
+                    and copies._same_route(term.edge, edge)
+                    and edge.printed_result
+                    and term.rule.result == edge.printed_result.result_id
+                    and graph._available(term.edge)
+                ),
+                None,
+            )
+            if copied and names:
+                checks.extend(
+                    (
+                        _equal(copied.identity, seen.facts.get('source')),
+                        copies.namesake(
+                            names,
+                            graph,
+                            copied,
+                            beneficiary,
+                            holder_names=holder_names,
+                            candidate_names=candidate_names,
+                            active=source_remained,
+                            actor=seen.facts.get('source_controller'),
+                        ),
+                    )
+                )
+            else:
+                checks.append(None)
+    active = conjunction(checks)
+    proposed = conjunction(
+        (
+            active,
+            _equal(action.subject, beneficiary.identity),
+            _equal(action.actor, beneficiary.controller),
+            _equal(action.combat, beneficiary.facts.get('occurrence')),
+        )
+    )
+    if status == 'suspected':
+        # CR 701.60c. Menace persists even when no block is proposed.
+        return CombatDesignation(menace=active, cannot_block=conjunction((proposed, action.kind == 'block')))
+
+    goader = _identity(seen.facts.get('source_controller')) if seen else None
+    available, destination = _defenders(legal_defenders, beneficiary, goader, attacker)
+    required = conjunction(
+        (
+            proposed,
+            action.kind == 'attack',
+            available,
+            compile_fragment('t:creature -t:battle')(beneficiary.resolution or {}),
+            compare_values('eq', beneficiary.facts.get('tapped'), False),
+        )
+    )
+    # CR 508.1c-d. An attack requirement cannot override an attack restriction.
+    compatible = [required, destination, True if beneficiary.position is not None else None]
+    if attacker:
+        compatible.extend(
+            (
+                compare_values('eq', attacker.position, beneficiary.position),
+                _equal(attacker.source, action.subject),
+                _equal(attacker.controller, action.actor),
+            )
+        )
+    for bound in graph.provisions:
+        if bound.position == beneficiary.position and isinstance(bound.rule, AttackAlone):
+            banned = (
+                evaluate(bound, action, attacker).applies if attacker and bound.position == attacker.position else None
+            )
+            compatible.append(compare_values('eq', banned, False))
+    return CombatDesignation(must_attack=required, attack_matches=conjunction(compatible))

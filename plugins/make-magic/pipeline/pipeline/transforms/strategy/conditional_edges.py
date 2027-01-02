@@ -52,6 +52,7 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.named_counters import PLAYER_COUNTERS, declared_counter_kind, placement_alias
 from pipeline.transforms.strategy.provision_exchange import LifeExchangeOutcome
+from pipeline.transforms.strategy.rule_departures import Departure, DepartureEvidence, departure
 from pipeline.transforms.strategy.selected_face import bind_transform_value, present_face
 from pipeline.transforms.strategy.targeting import (
     Targeting,
@@ -68,6 +69,7 @@ from pipeline.transforms.strategy.trigger_links import TriggerWitnesses, matches
 from pipeline.transforms.strategy.trigger_links import result_key as _result_key
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.ability_contract import Step
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.ability_restrictions import RestrictionCheck, RestrictionFacts
     from pipeline.transforms.strategy.casting_payments import Assessment
@@ -85,9 +87,11 @@ if TYPE_CHECKING:
         PopulationValue,
     )
     from pipeline.transforms.strategy.payment_selection import PaymentRoles
+    from pipeline.transforms.strategy.radiation import Radiation
     from pipeline.transforms.strategy.regulation_discovery import Proposal, Route
     from pipeline.transforms.strategy.regulations import Action, Regulation
     from pipeline.transforms.strategy.regulations import Source as RegulationSource
+    from pipeline.transforms.strategy.ring_bearer import RingBearer
     from pipeline.transforms.strategy.target_responses import ResponseResult
     from pipeline.transforms.strategy.trigger_quantities import QuantityEvidence
     from pipeline.transforms.strategy.typed_guards import PredicateContext
@@ -1453,6 +1457,27 @@ class CompiledGraph:
 
         return listens(self, edge, occurrence)
 
+    def ring_bearer(
+        self,
+        source: Ability,
+        proposal: Observation,
+        selected: Member | None,
+        *,
+        level: int | None,
+        designated: bool | None,
+        restrictions: RestrictionFacts | None = None,
+    ) -> RingBearer:
+        """Check a proposed temptation and the creature chosen at that resolution.
+
+        Use the ring-tempts edge and its player proposal, including any original
+        targets and trigger. Supply the choice snapshot in selected.resolution.
+        Level is the supplied temptation count at the inquiry. Designated says
+        whether that election still holds, independently of current control.
+        """
+        from pipeline.transforms.strategy.ring_bearer import bind
+
+        return bind(self, source, proposal, selected, level=level, designated=designated, restrictions=restrictions)
+
     def combat_triggers(self, edge: Ability, observations: Sequence[Observation]) -> CombatMatches:
         """Resolve an admitted listener against declarations, unblocked attackers or simultaneous hits."""
         from pipeline.transforms.strategy.combat_events import combat_triggers
@@ -1548,6 +1573,26 @@ class CompiledGraph:
         from pipeline.transforms.strategy.delayed_draws import delayed_draws
 
         return delayed_draws(self, upkeep)
+
+    def radiation(
+        self,
+        placement: replacement_rules.ReplacementOutcome | None,
+        active: Member | None,
+        step: Step | None,
+        *,
+        stack_identity: str | None = None,
+        milled: Sequence[Observation] | None = None,
+    ) -> Radiation:
+        """Check rad stock on the active player at the trigger and again at resolution.
+
+        Supply rad_counters in the player's facts and resolution snapshots.
+        For exact consequences supply all completed card-milled observations
+        with this stack_identity, the actor, the card's identity, owner,
+        library origin, token flag and face. Use () for a known empty batch.
+        """
+        from pipeline.transforms.strategy.radiation import resolve
+
+        return resolve(self, placement, active, step, stack_identity, milled)
 
     def propose_counts(self, *results: tuple[Ability, bool | None, int | None]) -> CountProposal:
         """Check (result, take, count) proposals for one action before replacements.
@@ -1668,6 +1713,21 @@ class CompiledGraph:
             and any(t.maker == edge.key and t.original == key for t in self.tokens)
         )
 
+    def can_pay_ward(self, ward: Ability, price: Observation, modifiers: Sequence[Ability]) -> bool | None:
+        """Test a proposed Ward payment, independently of a decision to pay or the spell's counterability.
+
+        Supply a pending counter placement with this Ward's source_id as its
+        action. Use the targeting observation as its trigger and identify the
+        same stack action in both. Other Ward prices remain unresolved.
+        """
+        if not any(ward is a for a in self.abilities):
+            raise ValueError('Ward must belong to this graph')
+        if any(not any(m is member for member in self.modifiers) for m in modifiers):
+            raise ValueError('Each modifier must belong to this graph')
+        if not CANONICAL or not self._available(ward):
+            return None
+        return replacement_rules.ward_payment(self, ward, price, modifiers)
+
     def bind_pending(
         self, producer: Ability, pending: Observation, *, upkeep: Upkeep | None = None
     ) -> tuple[bool | None, Observation]:
@@ -1693,6 +1753,11 @@ class CompiledGraph:
             return None, pending
         if not producer.output or pending.completed:
             return False, pending
+        from pipeline.transforms.strategy.adventure_rules import AdventureExit
+
+        if isinstance(producer, AdventureExit):
+            # A bare exile proposal supplies neither resolution nor a cast or copy.
+            return None, pending
         obj = pending.facts.get('object')
         if self.is_token_identity(obj):
             # Keep the same participant on a secondary projection, including
@@ -1818,18 +1883,21 @@ class CompiledGraph:
         cast: Assessment | None = None,
         exiles: Sequence[replacement_rules.ReplacementOutcome] | None = None,
         counter: replacement_rules.ReplacementOutcome | None = None,
+        returned: replacement_rules.ReplacementOutcome | None = None,
     ) -> replacement_rules.ReplacementOutcome:
         """Check one proposed result under the supplied rules in the supplied order.
 
         Pass selected price objects as pending observations keyed by the
         corresponding graph payment. Do not supply completed payments.
         For a linked return, exiles supplies the original move outcomes.
+        Supply the completed Unearth return in returned to check its
+        replacement on a proposed departure of the same permanent.
         A scheduled draw takes the creator's upkeep and a stack departure
         can carry its verified cast allocation. Supply a counter receipt
         to test a result of that stack use independently of its payments.
         """
         outcome = self._replace_pending(
-            producer, pending, modifiers, None, payments, preventions, upkeep, cast, exiles, counter
+            producer, pending, modifiers, None, payments, preventions, upkeep, cast, exiles, counter, returned
         )
         if CANONICAL and producer.payment_component and outcome.permitted:
             from pipeline.transforms.strategy.payment_receipts import snapshot
@@ -1854,6 +1922,7 @@ class CompiledGraph:
         cast: Assessment | None = None,
         exiles: Sequence[replacement_rules.ReplacementOutcome] | None = None,
         counter: replacement_rules.ReplacementOutcome | None = None,
+        returned: replacement_rules.ReplacementOutcome | None = None,
     ) -> replacement_rules.ReplacementOutcome:
         """Use the same evidence and modifier checks for allocation and retained observations."""
         if any(not any(m is member for member in self.modifiers) for m in modifiers):
@@ -1898,6 +1967,8 @@ class CompiledGraph:
             return resolve_damage(self, producer, occurrence, modifiers, preventions=preventions)
         if cast is not None:
             return replacement_rules.cast_departure(self, producer, occurrence, modifiers, cast)
+        if returned is not None:
+            return replacement_rules.returned_departure(self, producer, occurrence, modifiers, returned)
         return replacement_rules.apply_pending(producer, occurrence, modifiers)
 
     def external_damage(
@@ -1912,8 +1983,12 @@ class CompiledGraph:
 
         return resolve_damage(self, None, pending, modifiers, preventions=preventions)
 
+    def departure(self, evidence: DepartureEvidence) -> Departure:
+        """Check a supplied legend choice, Aura attachment or Aura spell target."""
+        return departure(self, evidence)
+
     def matches_outcome(
-        self, listener: Ability, outcome: replacement_rules.ReplacementOutcome | LifeExchangeOutcome
+        self, listener: Ability, outcome: replacement_rules.ReplacementOutcome | LifeExchangeOutcome | Departure
     ) -> bool | None:
         """Check a listener against the surviving occurrence on this particular route."""
         if not any(listener is a for a in self.abilities) or (
@@ -1922,7 +1997,7 @@ class CompiledGraph:
             raise ValueError('Listener and producer must belong to this graph')
         if not self._available(listener) or (outcome.producer and not self._available(outcome.producer)):
             return None
-        if isinstance(outcome, LifeExchangeOutcome):
+        if isinstance(outcome, (LifeExchangeOutcome, Departure)):
             return outcome.matches(self, listener)
         return replacement_rules.matches_outcome(self, listener, outcome)
 
@@ -1988,6 +2063,7 @@ def compile_graph(
         if record is None or not fresh(record, card_input(card)):
             missing.append(Gap(pos, 'missing' if record is None else 'stale'))
             continue
+        normal = None
         lines = set(range(1, len(record.lines) + 1))
         if card.get('card_faces') or '//' in (card.get('type_line') or ''):
             if direct and card.get('layout') == 'split' and card.get('card_faces'):
@@ -2001,7 +2077,11 @@ def compile_graph(
                 continue
             from pipeline.transforms.strategy.selected_face import card_at_rest
 
-            outside_stack[pos] = card_at_rest(card)
+            if CANONICAL:
+                from pipeline.transforms.strategy.selected_face import adventurer
+
+                normal = adventurer(card, record.lines, selection[0])
+            outside_stack[pos] = normal or card_at_rest(card)
             card, lines = selection
             cards[pos] = card
             supplies.extend(_native(card, pos))
@@ -2031,6 +2111,11 @@ def compile_graph(
                     card['aftermath'] = True
                     supplies = [(a, p) for a, p in supplies if a.position != pos or p.event != 'spell-cast']
             _extend_direct(primary_edges, lines, events | EXTRA_EVENTS, card, abilities, causes)
+            if normal:
+                from pipeline.transforms.strategy.adventure_rules import departure_edge
+
+                if departure := departure_edge(card, normal, lines, primary_edges):
+                    abilities.append(departure)
             if CANONICAL and 'Saga' in (card.get('type_line') or '').split():
                 from pipeline.transforms.strategy.chapter_grants import intrinsic_operations
 
@@ -2356,7 +2441,11 @@ def compile_graph(
         for a in group
         if a
     }
-    movements.update((a.key, (None, None)) for a in abilities if immediate_exile.gated(a))
+    from pipeline.transforms.strategy.adventure_rules import AdventureExit
+
+    movements.update(
+        (a.key, (None, None)) for a in abilities if immediate_exile.gated(a) or isinstance(a, AdventureExit)
+    )
     payments = tuple(a for a in abilities if causes.get(a.key, a).payment_component is not None)
     graph = CompiledGraph(
         _admitted_payments=tuple(_payment_events(payments)) if CANONICAL else (),

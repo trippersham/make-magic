@@ -11,6 +11,26 @@ from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Act
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 
+def _reconfigure(printed: dict | None, current: dict) -> bool | None:
+    """CR 301.5c. Check the native ability and its retention on this Equipment separately."""
+    keyword = compile_fragment('kw:reconfigure')
+    active = keyword(current)
+    if not printed:
+        # A type-only pair tests the ordinary creature restriction. A tag
+        # can raise the exception but cannot prove its source on its own.
+        return None if active else False
+    if active is not True:
+        return active
+    native = _identity(printed.get('oracle_id'))
+    effective = _identity(current.get('oracle_id'))
+    if not native or not effective:
+        return None
+    if native != effective:
+        return False
+    # An acquired keyword would need its own grant on this occurrence.
+    return True if keyword(printed) is True else None
+
+
 class AttachmentRules:
     """Index restrictions by object, keeping each token separate from its maker."""
 
@@ -234,6 +254,7 @@ class AttachmentRules:
         recipient_id: str,
         actor: str | None,
         token: bool | None,
+        printed: dict | None = None,
     ) -> bool | None:
         """Check the pair independently of the moving action. None as recipient denotes a player.
 
@@ -258,13 +279,8 @@ class AttachmentRules:
                 return False
             checks.append(self.enchants(attachment_id, recipient, origin='battlefield', actor=actor, token=token))
         if equipment:
-            # CR 301.5c. A keyword tag can flag an unsupported exception
-            # (Reconfigure) but cannot establish permission to attach.
             if compile_fragment('t:creature')(attachment):
-                keywords = attachment.get('keywords') or ()
-                if not any(k.casefold() == 'reconfigure' for k in keywords):
-                    return False
-                checks.append(None)
+                checks.append(_reconfigure(printed, attachment))
             checks.append(False if recipient is None else compile_fragment('t:creature')(recipient))
 
         # CR 702.16c-d. Protection applies even if a third party moves the attachment.

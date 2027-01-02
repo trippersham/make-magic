@@ -282,6 +282,7 @@ def copiable_values(face: dict | None) -> dict:
         'oracle_text',
         'keywords',
         'abilities',
+        'adventure',  # CR 716.2b. This set remains inactive on an ordinary permanent copy.
     )
     return {k: deepcopy(face[k]) for k in fields if k in face}
 

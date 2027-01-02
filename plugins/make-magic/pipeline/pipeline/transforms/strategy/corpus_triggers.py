@@ -126,6 +126,22 @@ def _token(types: str, **fields) -> dict:
     return _port(_TOKEN, 'created', token_type=types, **fields)
 
 
+_WARD_PRICE = re.compile(
+    r'—(?:Pay [1-9][0-9]* life|Discard a card|Get (?P<poison>two|three|four|five|six|seven|eight|nine|ten) '
+    r'poison counters|Sacrifice (?:two|three|four|five|six|seven|eight|nine|ten) nonland permanents)\.'
+)
+
+
+def ward_poison(ward: Ability) -> int | None:
+    """Read a count from the admitted Ward parameter, never from the decline condition."""
+    from pipeline.transforms.strategy.corpus_spells import _COUNTS
+
+    if ward.keyword_rule != 'ward' or not ward.source_clause:
+        return None
+    match = _WARD_PRICE.fullmatch(ward.source_clause[len('Ward') :])
+    return _COUNTS.get(match['poison']) if match else None
+
+
 def _price(term: str, suffix: str) -> str:
     """Accept only complete prices. A Ward payment belongs to the opposing controller."""
     if suffix.startswith(' '):
@@ -135,11 +151,7 @@ def _price(term: str, suffix: str) -> str:
         return mana
     if term == 'Cumulative Upkeep' and re.fullmatch(r'—Add \{[WUBRGC]\}\.', suffix):
         return suffix[1:]
-    if term == 'Ward' and re.fullmatch(
-        r'—(?:Pay [1-9][0-9]* life|Discard a card|(?:Get (?:two|three|four|five|six|seven|eight|nine|ten) '
-        r'poison counters)|Sacrifice (?:two|three|four|five|six|seven|eight|nine|ten) nonland permanents)\.',
-        suffix,
-    ):
+    if term == 'Ward' and _WARD_PRICE.fullmatch(suffix):
         return suffix[1:]
     raise ValueError(f'Unsupported {term} price')
 

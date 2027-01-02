@@ -492,6 +492,65 @@ def resolve(
     return conjunction((*required, disjunction(origins), disjunction(windows)))
 
 
+def may_begin_cast(
+    graph: CompiledGraph,
+    action: Cast,
+    decisions: Sequence[Decision],
+    *,
+    ordinary: bool | None,
+    possible_x: Sequence[int] = (),
+    unconstrained_x: bool | None = None,
+    timing: bool | None = True,
+    prior: Sequence[tuple[Decision, int | None]] = (),
+    bans: Sequence[BanEvidence] = (),
+) -> bool | None:
+    """Can this native cast clear the restrictions before X is chosen (CR 601.3a)?
+
+    Supply candidate choices only for a printed X. Confirm separately that the
+    spell and its proposed price leave X free (CR 107.3a-c). Neither a waiver
+    nor a text-defined X establishes that freedom. This query neither announces
+    a choice nor proves payment. A failed sample cannot exhaust the domain.
+    """
+    from pipeline.transforms.strategy.casting_costs import mana_symbols
+
+    if not isinstance(action, Cast) or any(d._announcement is not None for d in decisions):
+        raise ValueError('Expected an unannounced cast')
+    if any(type(x) is not int or x < 0 for x in possible_x):
+        raise ValueError('Expected nonnegative integer choices for X')
+    native = [a for a, port in graph.native if a.object_id == action.subject and port.event == 'spell-cast']
+    if len(native) != 1:
+        return None
+    position = native[0].position
+    if any(d.subject_position is not None and d.subject_position != position for d in decisions):
+        raise ValueError('Decision belongs to a different face')
+    mana = graph._cards[position].get('mana_cost')
+    if not mana:
+        return None
+    symbols = mana_symbols(mana)
+    if 'X' in symbols and action.mana_value is not None:
+        raise ValueError('Expected an unannounced X without a bound mana value')
+    if possible_x and 'X' not in symbols:
+        raise ValueError('A possible choice requires a printed X')
+
+    def check(value: int | None) -> bool | None:
+        return resolve(
+            graph,
+            action,
+            decisions,
+            ordinary=ordinary,
+            timing=timing,
+            subject_position=position,
+            prior=prior,
+            bans=bans,
+            chosen_x=value,
+        )
+
+    initial = check(None)
+    if initial is not None or unconstrained_x is not True or 'Y' in symbols or 'Z' in symbols:
+        return initial
+    return disjunction([initial, *(check(value) for value in possible_x)])
+
+
 type Grant = tuple[int, str | None]
 
 

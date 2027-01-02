@@ -1,13 +1,17 @@
 """Bind a deck's explicit face choice to the original extraction lines (ADR 0028)."""
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.casting_payments import Unit
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
+    from pipeline.transforms.strategy.participant_assignments import Member
+    from pipeline.transforms.strategy.replacement_rules import ReplacementOutcome
 
 
 @dataclass(frozen=True)
@@ -202,3 +206,159 @@ def transform_in_place(graph: 'CompiledGraph', producer: 'Ability', pending: 'Ob
         and before.get('name') == producer.card == card['name']
         and current.get('name') == review.name
     )
+
+
+def adventurer(card: dict, lines: list[str], selected: dict) -> dict | None:
+    """Bind both sets of copiable values to one verified choice (CR 716.2b-3b)."""
+    from pipeline.transforms.strategy.casting_costs import SelectedCost
+    from pipeline.transforms.strategy.entrant_copy import copiable_values
+
+    names = _parts(card_input(card)['name'])
+    if card.get('layout') not in (None, 'adventure') or len(names) != 2:
+        return None
+    normal = present_face(dict(card, selected_face=names[0]), lines)
+    inset = present_face(dict(card, selected_face=names[1]), lines)
+    if (
+        not normal
+        or not inset
+        or 'Adventure' in normal[0]['type_line'].split()
+        or inset[0]['type_line'] not in ('Instant — Adventure', 'Sorcery — Adventure')
+    ):
+        return None
+    for face in (normal[0], inset[0]):
+        if isinstance(mana := face.get('mana_cost'), str):
+            try:
+                value = SelectedCost(base_mana=mana, modes=(), additional=()).total_mana
+            except ValueError:
+                return None
+            if value is not None:
+                face['cmc'] = value
+    normal[0]['adventure'] = copiable_values(inset[0])
+    selected.update(inset[0] if selected['name'] == names[1] else normal[0])
+    return normal[0]
+
+
+def can_turn_face_up(
+    graph: 'CompiledGraph',
+    entry: 'ReplacementOutcome',
+    permanent: 'Member',
+    *,
+    actor: str | None,
+    priority: bool | None,
+    remained_face_down: bool | None,
+    shown_to_all: str | None,
+    units: Sequence['Unit'] | None,
+    uses_stack: bool | None,
+) -> bool | None:
+    """Check the printed-cost special action for a manifested or cloaked card.
+
+    CR 116.2b, 701.40a-b and 701.58a-b. Supply uninterrupted face-down
+    status since entry, even when control has changed. The card shown
+    to everyone determines the price independently of morph or disguise.
+    """
+    from pipeline.transforms.strategy.card_rules import FACE_DOWN_ENTRIES
+    from pipeline.transforms.strategy.casting_payments import allocate_ability_mana
+    from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.fragments import compile_fragment
+
+    edge, seen = entry.producer, entry.observed
+    if not edge or not edge.output or edge.output.event not in FACE_DOWN_ENTRIES or entry.permitted is False:
+        return False
+    if not any(edge is a for a in graph.abilities) or not graph._available(edge):
+        return None
+    if not seen:
+        return None if entry.status == 'unknown' else False
+    if not seen.completed or seen.event != edge.output.event or seen.producer_key != edge.key:
+        return False
+    proof = seen.participants
+    if not proof or not edge.selection_id:
+        return None
+    chosen = proof.assignments.get(edge.selection_id)
+    if chosen is None:
+        return None
+    if proof.edge is not edge or len(chosen) != 1:
+        return False
+    card = chosen[0]
+    position = card.position
+    if position is None:
+        return None
+    if type(position) is not int or not 0 <= position < len(graph._cards):
+        return False
+    face = graph.card_at_rest(position)
+    price = face.get('mana_cost')
+    identity = _identity(card.identity)
+    selection = graph.participants(
+        edge, proof.assignments, pools=proof.pools, actor=proof.actor, context=entry.proposed.context()
+    )
+    return conjunction(
+        (
+            entry.permitted,
+            selection.possible,
+            seen.action == seen.cause == edge.source_id,
+            entry.proposed.producer_key == edge.key,
+            entry.proposed.event == seen.event,
+            compare_values('eq', _identity(entry.proposed.facts.get('object')), identity),
+            compare_values('eq', seen.facts.get('destination'), 'battlefield'),
+            compare_values('eq', seen.objects.get(identity or '', {}).get('oracle_id'), face.get('oracle_id')),
+            compare_values('eq', permanent.token, False, strict=True),
+            card.kind == permanent.kind == 'object',
+            compare_values('eq', _identity(seen.facts.get('object')), identity),
+            compare_values('eq', _identity(permanent.identity), identity),
+            compare_values('eq', permanent.position, position, strict=True),
+            compare_values('eq', permanent.zone, 'battlefield'),
+            compare_values('eq', permanent.facts.get('face_up'), False, strict=True),
+            compare_values('eq', permanent.facts.get('face_down', True), True, strict=True),
+            compare_values('eq', remained_face_down, True, strict=True),
+            compare_values('eq', _identity(permanent.controller), _identity(actor)),
+            compare_values('eq', priority, True, strict=True),
+            compare_values('eq', uses_stack, False, strict=True),
+            compare_values('eq', _identity(shown_to_all), identity),
+            compile_fragment('t:creature')(face),
+            False if price == '' else allocate_ability_mana(graph, price, units, actor=actor),
+        )
+    )
+
+
+def turned_face_up(
+    graph: 'CompiledGraph',
+    entry: 'ReplacementOutcome',
+    permanent: 'Member',
+    *,
+    actor: str | None,
+    priority: bool | None,
+    remained_face_down: bool | None,
+    shown_to_all: str | None,
+    units: Sequence['Unit'] | None,
+    uses_stack: bool | None,
+    unmodified: bool | None,
+) -> 'Member | None':
+    """CR 708.8, 708.10. Project normal copiable values without a second entry.
+
+    Require evidence that no copy or other effect changes the normal values.
+    Leave the same permanent's status and counters outside that projection.
+    """
+    from pipeline.transforms.strategy.entrant_copy import copiable_values
+
+    if unmodified is not True or permanent.facts.get('copy', False) is not False or permanent.position is None:
+        return None
+    if (
+        can_turn_face_up(
+            graph,
+            entry,
+            permanent,
+            actor=actor,
+            priority=priority,
+            remained_face_down=remained_face_down,
+            shown_to_all=shown_to_all,
+            units=units,
+            uses_stack=uses_stack,
+        )
+        is not True
+    ):
+        return None
+    normal = copiable_values(graph.card_at_rest(permanent.position))
+    facts = dict(permanent.facts, face_up=True)
+    if 'face_down' in facts:
+        facts['face_down'] = False
+    return replace(permanent, facts=facts, resolution=normal)

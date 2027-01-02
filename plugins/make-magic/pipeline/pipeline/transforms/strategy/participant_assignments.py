@@ -710,7 +710,8 @@ def selected_target(graph: CompiledGraph, edge: Ability, pending: Observation) -
         return _library_supplier(graph, edge, owner.via, owner.origin)
     targeted = is_targeting(slot)
     if isinstance(result, ev.AttachmentResult):
-        if not (object_choice(ref) and object_choice(result.source)):
+        # A targeted bearer can still receive an untargeted Equipment choice.
+        if not ((targeted or object_choice(ref)) and object_choice(result.source)):
             return _chapter_actor(edge, pending.context(), evidence.actor, evidence=evidence)
     elif not targeted and not (
         (isinstance(result, (ev.EntryResult, ev.ObjectResult, ev.GrantResult)) and object_choice(ref))
@@ -1320,7 +1321,14 @@ def _attachment_uses(
     def card(member: Member, ref: object) -> dict | None:
         origin = ref.origin if isinstance(ref, p.Ref) and isinstance(ref.origin, str) else None
         decl = slots.get(origin) if origin else None
-        snapshot = member.resolution or ((context.resolution or {}).get(member.identity or '') if context else None)
+        snapshot = (context.resolution or {}).get(member.identity or '') if context else None
+        if member.resolution is not None:
+            # A member and an Event image describe one occurrence at resolution.
+            # Neither can restore an ability the other explicitly rules out.
+            local = member.resolution
+            if snapshot and any(snapshot[key] != local[key] for key in snapshot.keys() & local.keys()):
+                tests.append(False)
+            snapshot = {**(snapshot or {}), **local}
         if decl and any(getattr(option, 'snapshot', None) == 'resolution' for option in decl.options):
             return snapshot
         return snapshot if snapshot is not None else _member_card(graph, member)
@@ -1380,6 +1388,9 @@ def _attachment_uses(
                     recipient_id=right,
                     actor=relative,
                     token=recipient.token is True,
+                    printed=_member_card(graph, source)
+                    if source.resolution is not None or (context and source_id in (context.resolution or {}))
+                    else None,
                 )
             )
     return tests

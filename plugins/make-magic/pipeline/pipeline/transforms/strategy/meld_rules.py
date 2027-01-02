@@ -17,7 +17,7 @@ from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.cel_predicates import adjust, compare_values, conjunction, disjoint
 from pipeline.transforms.strategy.conditional_edges import CompiledGraph, compile_graph
-from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.provision_meld import Meld
@@ -66,6 +66,9 @@ class MeldResolution:
     graph: CompiledGraph
     entry: Ability | None
     facts: MeldFacts
+    # One proposed instruction, independent of either move's success. An
+    # empty group fails the recheck. Missing evidence leaves it unknown.
+    exile_batch: tuple[tuple[Ability, Member], ...] | None = None
 
 
 def _same(a: object, b: object) -> bool | None:
@@ -265,6 +268,12 @@ def resolve_meld(
             )
         )
     eligible = conjunction(checks)
+    # CR 608.2c,f. Admission requires the single "exile them, then meld"
+    # command with both mandatory suppliers. A shared action ID alone
+    # says nothing about simultaneity. Group the proposal before receipts.
+    batch: tuple[tuple[Ability, Member], ...] | None = () if eligible is False else None
+    if eligible and resolution and facts.action and all(graph._available(e) for e in (bound.edge, left, right)):
+        batch = ((left, resolution.source), (right, resolution.partner))
     a, b = facts.source_exile, facts.partner_exile
     first = conjunction((eligible, _moved(a, left, facts.action, resolution.source if resolution else None)))
     second = conjunction((eligible, _moved(b, right, facts.action, resolution.partner if resolution else None)))
@@ -296,4 +305,72 @@ def resolve_meld(
     entry = None
     if possible and face:
         graph, entry = _attach(graph, bound, face, records, events if events is not None else set(load_assets().events))
-    return MeldResolution(possible, (first, second), graph, entry, facts)
+    return MeldResolution(possible, (first, second), graph, entry, facts, batch)
+
+
+def exiled_cards(
+    graph: CompiledGraph, producer: Ability, pending: Observation, modifiers: Sequence[Ability]
+) -> frozenset[int] | None:
+    """Follow a selected permanent into exile by physical card position (CR 713.8, 713.8e).
+
+    The ordinary outcome keeps one departing object. Resolve its actual
+    holder through the entry's two confirmed movements. A matching name
+    or the catalog alone cannot establish which cards left the battlefield.
+    """
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy import ability_participants as p
+    from pipeline.transforms.strategy.graph_builder import CANONICAL
+    from pipeline.transforms.strategy.participant_assignments import selected_target
+
+    outcome = graph.replace_pending(producer, pending, modifiers)
+    if not CANONICAL and pending.participants:
+        # Archived proposals need the same selection check as direct binding.
+        valid = selected_target(graph, producer, pending)
+        if valid is not True:
+            return None if valid is None else frozenset()
+    seen = outcome.observed
+    if not seen:
+        return None if outcome.status == 'unknown' else frozenset()
+    if seen.event != 'card-exiled' or seen.facts.get('origin') != 'battlefield':
+        return frozenset()
+    proof, result = seen.participants, producer.printed_result
+    if not proof or proof.edge is not producer or not isinstance(result, ev.ObjectResult):
+        return None
+    ref = result.subject
+    if not isinstance(ref, p.Ref) or ref.via or not isinstance(ref.origin, str):
+        return None
+    who = seen.facts.get('object')
+    chosen = [m for m in proof.assignments.get(ref.origin, ()) if m.identity == who]
+    if len(chosen) != 1:
+        return frozenset()
+    member = chosen[0]
+    if member.token or seen.facts.get('token') or member.zone not in (None, 'battlefield'):
+        return frozenset()
+    if member.zone is None or member.token is None:
+        return None
+    for key, entry in graph._makers.items():
+        if who != f'linked:{key}':
+            continue
+        cause = graph.derived_from(entry)
+        if (
+            not cause
+            or key not in graph._subjects
+            or any(
+                op.key in graph._withheld or not any(edge is op for edge in graph.abilities) for op in (cause, entry)
+            )
+        ):
+            return None
+        positions = set()
+        roles = graph.dependency_roles(entry)
+        for role in ('source-exile', 'partner-exile'):
+            (edge,) = roles.get(role, (None,))
+            if not edge or edge.key in graph._withheld:
+                return None
+            moved, obj = graph._movements.get(edge.key, (None, None))
+            if not moved or not obj or obj.position is None:
+                return None
+            positions.add(obj.position)
+        return frozenset(positions)
+    if member.position is None or not isinstance(who, str) or who.startswith('linked:'):
+        return None
+    return frozenset({member.position})

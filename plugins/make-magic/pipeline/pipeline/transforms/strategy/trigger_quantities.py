@@ -11,6 +11,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import _DAMAGE
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.combat_events import _identity as player_identity
+from pipeline.transforms.strategy.command_holders import CommandObservation
 from pipeline.transforms.strategy.damage_rules import PreventionReceipt, listens
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.participant_assignments import _side, selected_target
@@ -37,7 +38,7 @@ def _identity(value: object) -> bool | None:
 
 
 def _supply(
-    graph: CompiledGraph, edge: Ability, incoming: Observation, actor: str | None
+    graph: CompiledGraph, edge: Ability, incoming: Observation, actor: str | None, holder: str | None
 ) -> tuple[bool | None, int | None]:
     """An occurrence supplies its own value. A cast also has to own the payment."""
     read = edge.trigger_amount
@@ -64,7 +65,7 @@ def _supply(
             checks.append(compare_values('eq', facts.get('victim_type'), 'player'))
         amount = facts.get('amount')
     else:
-        checks.append(incoming.check(edge.trigger, holder=edge.object_id))
+        checks.append(incoming.check(edge.trigger, holder=holder))
         checks.append(incoming.action == edge.source_id if incoming.action else None)
         payment = incoming.cast_payment
         amount = payment.mana_spent if payment else None
@@ -139,16 +140,18 @@ def evaluate(
         ):
             return QuantityEvidence(edge, incoming, result, False, None)
         assignments, pools, actor = bound.assignments, bound.pools, bound.actor
-    valid, amount = _supply(graph, edge, incoming, actor) if incoming else (None, None)
+    holder = result.holder.identity if isinstance(result, CommandObservation) else edge.object_id
+    valid, amount = _supply(graph, edge, incoming, actor, holder) if incoming else (None, None)
     recipient = result.facts.get('object')
     checks = [
         valid,
+        result.binds(graph, edge, actor) if isinstance(result, CommandObservation) else True,
         result.producer_key in (None, edge.key),
         result.trigger is incoming if incoming and result.trigger else None,
         result.action == edge.source_id if result.action else None,
         result.cause == edge.source_id if result.cause else True,
-        compare_values('eq', result.facts.get('source'), edge.object_id),
-        result.check(edge.output, holder=edge.object_id, producer=True),
+        compare_values('eq', result.facts.get('source'), holder),
+        result.check(edge.output, holder=holder, producer=True),
         _identity(recipient),
     ]
     if isinstance(incoming, PreventionReceipt) and edge.prevention_from is not None and incoming.scope:

@@ -272,6 +272,9 @@ def _original(graph: CompiledGraph, member: Member) -> Values | None:
     position = member.position
     if not 0 <= position < len(graph.cards) or any(g.position == position for g in graph.gaps):
         return None
+    if graph.card_at_rest(position).get('adventure') and graph._cards[position].get('adventure') is None:
+        # The selected inset supplies no battlefield definition (CR 716.4).
+        return None
     return _printed(graph, position)
 
 

@@ -12,9 +12,15 @@ from pipeline.transforms.strategy.ability_selection import is_targeting, slot_op
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.card_rules import Endpoint, RedirectToSource
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
-from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path, _path_subject, _qualifies
+from pipeline.transforms.strategy.conditional_edges import (
+    CompiledGraph,
+    ConditionalGraph,
+    Path,
+    _path_subject,
+    _qualifies,
+)
 from pipeline.transforms.strategy.corpus_properties import enchant_eligible
-from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.participant_assignments import Member, named_participant
 from pipeline.transforms.strategy.targeting import assignments, relative
@@ -69,6 +75,52 @@ def protected_target(
         )
     )
     return conjunction(checks)
+
+
+def redirect_choice(
+    graph: CompiledGraph,
+    response: Ability,
+    change: Observation,
+    *,
+    resolving: Member,
+    chooser: str | None,
+) -> bool | None:
+    """CR 113.8 and 608.2c-d. Check who may choose a proposed redirect on resolution.
+
+    The participant assignment identifies the activator. Target legality
+    is a separate question for response and check_retarget, evaluated from
+    the original targeting action.
+    """
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.graph_builder import CANONICAL
+    from pipeline.transforms.strategy.participant_assignments import selected_target, stack_ability
+
+    if response.kind != 'activated' or not isinstance(response.response, RedirectToSource):
+        return False
+    valid, bound = graph.bind_pending(response, change)
+    proof = bound.participants
+    if valid is False:
+        return False
+    if not proof:
+        return None
+    facts = bound.facts
+    controller = _identity(resolving.controller)
+    return conjunction(
+        (
+            valid,
+            True if CANONICAL else selected_target(graph, response, bound),
+            proof.edge is response,
+            resolving.kind == 'ability' and stack_ability(resolving.facts),
+            resolving.facts.get('ability_kind') in (None, response.kind),
+            compare_values('eq', facts.get('redirected'), True, strict=True),
+            compare_values('eq', resolving.position, response.position, strict=True),
+            compare_values('eq', resolving.zone, 'stack'),
+            compare_values('eq', _identity(resolving.identity), _identity(facts.get('activation_id'))),
+            compare_values('eq', _identity(resolving.identity), _identity(facts.get('stack_identity'))),
+            compare_values('eq', controller, _identity(proof.actor)),
+            compare_values('eq', controller, _identity(chooser)),
+        )
+    )
 
 
 def _selection(

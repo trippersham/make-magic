@@ -1161,6 +1161,7 @@ class ReplacementOutcome:
     prevented: int | None = None
     consequences: tuple[Observation, ...] = ()
     unresolved_result: str | None = None
+    returned: ReplacementOutcome | None = None
 
     def precedes_spell_resolution(self, cast_id: str | None) -> bool | None:
         """Does this spell's own cast trigger precede resolution of the specified cast?
@@ -1479,25 +1480,37 @@ def _ward_grant(graph: CompiledGraph, ward: Ability, target: Observation) -> boo
 
 
 def _ward_counter(graph: CompiledGraph, ward: Ability, pending: Observation, facts: dict) -> bool | None:
-    """CR 702.21a. Bind the unpaid response to the same completed targeting occurrence."""
-    target = pending.trigger
+    """CR 702.21a. Only the unpaid response needs a counterable spell or ability."""
     checks = [compare_values('eq', facts.get('paid'), False, strict=True)]
-    if not target or not ward.trigger:
+    if not pending.trigger or not ward.trigger:
         return conjunction((*checks, None))
-    incoming = target.facts
-    checks.extend(
-        (
-            target.completed,
-            target.check(ward.trigger, holder=ward.object_id),
-            compare_values('eq', facts.get('object'), incoming.get('stack_identity')),
-            _ward_grant(graph, ward, target),
-        )
-    )
+    incoming = pending.trigger.facts
+    checks.append(_ward_target(graph, ward, pending.trigger, facts.get('object'), facts))
     for evidence in (incoming, facts):
         if 'counterable' in evidence:
             checks.append(compare_values('eq', evidence['counterable'], True, strict=True))
     if 'counterable' not in incoming and 'counterable' not in facts:
         checks.append(None)
+    return conjunction(checks)
+
+
+def _ward_target(graph: CompiledGraph, ward: Ability, target: Observation, stack: object, facts: dict) -> bool | None:
+    """A price and a counter attempt concern the same targeting action."""
+    if not ward.trigger:
+        return None
+    incoming = target.facts
+    checks = [
+        target.completed,
+        target.check(ward.trigger, holder=ward.object_id),
+        incoming.get('kind') not in ('player', 'spell', 'ability'),
+        compare_values('eq', stack, incoming.get('stack_identity')),
+        _ward_grant(graph, ward, target),
+    ]
+    # A slot can identify a target without a snapshot. A supplied card
+    # must agree with that slot, even when its effective types change.
+    if not ward.holder and ward.object_id in target.objects:
+        holder = target.objects[ward.object_id]
+        checks.append(compare_values('eq', holder.get('oracle_id'), graph.sources[ward.position].oracle_id))
     kind = ward.mode or facts.get('kind')
     if 'targeting_kind' in incoming:
         checks.append(compare_values('eq', incoming['targeting_kind'], kind))
@@ -1519,6 +1532,65 @@ def _ward_counter(graph: CompiledGraph, ward: Ability, pending: Observation, fac
             elif source.kind == 'spell':
                 checks.append(kind == 'spell')
     return conjunction(checks)
+
+
+def ward_payment(graph: CompiledGraph, ward: Ability, price: Observation, modifiers: Sequence[Ability]) -> bool | None:
+    """CR 702.21a, 614.17b. The targeting opponent must be able to receive the full price."""
+    from pipeline.transforms.strategy.corpus_triggers import TERMS, ward_poison
+
+    if ward.keyword_rule != 'ward' or not ward.output or ward.output.event not in TERMS['Ward']:
+        return False
+    count = ward_poison(ward)
+    if count is None:
+        return None
+    if price.completed or price.event != 'counter-placed' or not distinct_modifiers(modifiers):
+        return False
+    target = price.trigger
+    facts = {'amount': count, 'counter_kind': 'poison', 'source': ward.object_id, **price.facts}
+    # The resolution offers the payment. Its counter result cannot
+    # produce that payment, nor can a completed occurrence pay again.
+    if price.producer_key or price.payment_roles or facts.get('origin') is not None:
+        return False
+    if any(facts.get(k) is not None and type(facts[k]) is not int for k in ('amount', 'quantity')):
+        return False
+    checks = [
+        None if price.action is None else price.action == ward.source_id,
+        price.cause in (None, ward.source_id),
+        compare_values('eq', facts['source'], ward.object_id),
+        compare_values('eq', facts['counter_kind'], 'poison'),
+        compare_values('eq', facts.get('amount'), count, strict=True),
+        compare_values('eq', facts.get('quantity', count), count, strict=True),
+    ]
+    if not target:
+        return conjunction((*checks, None))
+    actor = target.facts.get('actor')
+    holder = target.objects.get(ward.object_id, {})
+    # Bind the price to the card at targeting. It may leave before
+    # payment, but a later snapshot cannot substitute a different card.
+    if not ward.holder:
+        if ward.object_id not in target.objects:
+            checks.append(None)
+        current = price.objects.get(ward.object_id, {})
+        if 'oracle_id' in current:
+            checks.append(compare_values('eq', current['oracle_id'], graph.sources[ward.position].oracle_id))
+    checks.extend(
+        (
+            _ward_target(graph, ward, target, facts.get('stack_identity'), facts),
+            compare_values('eq', target.facts.get('origin', holder.get('zone')), 'battlefield'),
+            compare_values('eq', target.facts.get('object_controller', holder.get('controller')), 'you'),
+            compare_values('eq', holder.get('zone', 'battlefield'), 'battlefield'),
+            compare_values('eq', holder.get('controller', 'you'), 'you'),
+            compare_values('eq', facts.get('placer', actor), actor),
+            not isinstance(actor, str) or actor not in price.objects,
+            compare_values('eq', facts.get('actor'), actor),
+            compare_values('eq', facts.get('object'), actor),
+            compare_values('eq', facts.get('payer', actor), actor),
+        )
+    )
+    # The target of the spell is not the recipient of this placement.
+    placement = replace(price, facts=facts, trigger=None, cause=ward.source_id)
+    allowed, _ = _prohibition(modifiers, placement, None)
+    return conjunction((*checks, allowed))
 
 
 def _entry_tapped(graph: CompiledGraph, producer: Ability, pending: Observation, result: ev.EntryResult) -> bool | None:
@@ -1564,6 +1636,7 @@ def bind_pending(
 ) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
     from pipeline.transforms.strategy import aftermath_rules
+    from pipeline.transforms.strategy.command_holders import CommandObservation
     from pipeline.transforms.strategy.named_counters import placement_alias
 
     if aftermath_rules.replaces(producer):
@@ -1578,6 +1651,14 @@ def bind_pending(
             port = placement_alias(producer)
     facts = dict(pending.facts)
     source_id: str | None = producer.object_id
+    command: bool | None = True
+    if isinstance(pending, CommandObservation):
+        command = pending.binds(graph, producer, pending.participants.actor if pending.participants else None)
+        source_id = pending.holder.identity
+        if command is False:
+            return False, pending
+        if source_id is None or facts.get('source') is None:
+            return None, pending
     result = producer.printed_result
     stack: bool | None = True
     if port and port.origin == 'stack':
@@ -1658,6 +1739,7 @@ def bind_pending(
     checks: list[bool | None] = [
         valid,
         stack,
+        command,
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
     ]
     if producer.requires_creature_tap:
@@ -2101,9 +2183,16 @@ def bind_pending(
         amount = corpus_actions.station_charges(graph, producer, pending, payments)
         if amount is None:
             checks.append(None)
-    if CANONICAL and isinstance(result, ev.PlayerResult) and port.event == 'extra-turn' and amount is None:
-        # One extra-turn operation supplies a single turn (CR 500.7).
-        amount = 1
+    if CANONICAL and isinstance(result, ev.PlayerResult) and port.event == 'extra-turn':
+        # CR 500.7 inserts one turn directly after the turn specified by the effect.
+        # Compare the proposed immediate predecessor at insertion. The caller supplies
+        # the anchor. A PlayerResult's prose cannot bind it to the current turn.
+        if amount is None:
+            amount = 1
+        if 'specified_turn' in facts or 'preceding_turn' in facts:
+            anchor = facts.get('specified_turn')
+            prior = facts.get('preceding_turn')
+            checks.append(compare_values('eq', anchor, prior) if isinstance(anchor, str) else None)
     if producer.trigger_amount:
         proof = graph.trigger_quantity(producer, pending.trigger, occurrence)
         checks.append(proof.possible)
@@ -2177,7 +2266,8 @@ def bind_pending(
 
         checks.append(selected_target(graph, producer, occurrence))
         port = fixed_group_port(producer, occurrence, port)
-    checks.extend((occurrence.check(port, holder=producer.object_id, producer=True), enabled(producer, occurrence)))
+    holder = pending.holder.identity if isinstance(pending, CommandObservation) else producer.object_id
+    checks.extend((occurrence.check(port, holder=holder, producer=True), enabled(producer, occurrence)))
     if (producer.from_results and port.event in ('permanent-attached', 'permanent-sacrificed')) or (
         CANONICAL and port.event == 'permanent-sacrificed' and 'source_controller' in facts
     ):
@@ -2456,6 +2546,44 @@ def distinct_modifiers(modifiers: Sequence[Ability]) -> bool:
     return len(modifiers) < 2 or len({m.key for m in modifiers}) == len(modifiers)
 
 
+def token_creation_choice(
+    graph: CompiledGraph,
+    producer: Ability,
+    pending: Observation,
+    first: Ability,
+    alternative: Ability,
+    *,
+    chooser: str | None,
+) -> bool | None:
+    """CR 111.2, 701.7b and 616.1e. Can this creator choose either static multiplier first?
+
+    Both effects must compete for this initial creation. This checks authority
+    at that stage only. Use replace_pending to test the proposed order.
+    """
+    from pipeline.transforms.strategy.combat_events import _identity
+
+    result = producer.printed_result
+    if not isinstance(result, ev.TokenResult) or not isinstance(result.subject, participants.Object):
+        return False
+    pair = first, alternative
+    if not distinct_modifiers(pair):
+        return False
+    valid, occurrence = graph.bind_pending(producer, pending)
+    creator = occurrence.facts.get('object_controller')
+    checks = [valid, _same_seat(chooser, creator), True if _identity(creator) else None]
+    for rule in pair:
+        if not any(rule is m for m in graph.modifiers):
+            return None
+        if rule.kind is not None or not isinstance(_disposition(rule), ev.MultiplyQuantity):
+            return False
+        holder = occurrence.objects.get(rule.object_id, {})
+        checks.append(compare_values('eq', holder.get('zone'), 'battlefield'))
+        checks.append(matches_pending(rule, producer, occurrence))
+        if rule.replacement and rule.replacement.pending and rule.replacement.pending.actor == 'you':
+            checks.append(_same_seat(holder.get('controller'), creator))
+    return conjunction(checks)
+
+
 def exile_receipt(
     graph: CompiledGraph, producer: Ability, pending: Observation, exiles: Sequence[ReplacementOutcome]
 ) -> bool | None:
@@ -2550,13 +2678,99 @@ def cast_departure(
         return ReplacementOutcome(producer, pending, None, valid, (), 'rejected' if valid is False else 'unknown')
     if edge is None or zone == 'exile':
         return apply_pending(producer, pending, modifiers)
+    return _exile_instead(producer, pending, modifiers, edge)
+
+
+def returned_departure(
+    graph: CompiledGraph,
+    producer: Ability,
+    pending: Observation,
+    modifiers: Sequence[Ability],
+    returned: ReplacementOutcome,
+) -> ReplacementOutcome:
+    """CR 702.84a. Only a completed Unearth entry replaces that permanent's later departure."""
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.payment_receipts import same_evidence
+    from pipeline.transforms.strategy.payment_selection import identities
+
+    def unavailable(valid: bool | None) -> ReplacementOutcome:
+        return ReplacementOutcome(
+            producer,
+            pending,
+            None,
+            valid,
+            (),
+            'rejected' if valid is False else 'unknown',
+            unresolved_result='card-exiled' if valid is None else None,
+        )
+
+    # In particular, an exile proceeds normally even without proof of a return.
+    if pending.event not in (
+        'permanent-sacrificed',
+        'permanent-dies',
+        'permanent-returned',
+        'permanent-leaves-battlefield',
+        'card-enters-graveyard',
+    ):
+        return apply_pending(producer, pending, modifiers)
+    entry = returned.producer
+    if entry is None or not graph._available(entry):
+        return unavailable(None)
+    if not any(entry is edge for edge in graph.abilities):
+        return unavailable(False if any(edge.key == entry.key for edge in graph.abilities) else None)
+    if entry.keyword_rule != 'unearth' or not entry.output or not entry.output.is_battlefield_entry:
+        return unavailable(False)
+    if returned.permitted is not True:
+        return unavailable(returned.permitted)
+    seen = returned.observed
+    if seen is None:
+        return unavailable(None if returned.status == 'unknown' else False)
+    # An activation, haste grant and return share a citation. Replay the exact
+    # return before treating it as the source of a mandatory replacement.
+    rules = {m.key: m for m in graph.modifiers} if returned.applied else {}
+    if any(k not in rules for k in returned.applied):
+        return unavailable(None)
+    replay = graph.replace_pending(entry, returned.proposed, [rules[k] for k in returned.applied])
+    if replay != returned or not same_evidence(replay.observed, seen) or seen.event != entry.output.event:
+        return unavailable(False)
+    facts = pending.facts
+    subjects = identities(producer, pending)
+    if not subjects or not all(_identity(obj) for obj in subjects):
+        return unavailable(None)
+    if seen.facts.get('object') not in subjects:
+        return apply_pending(producer, pending, modifiers)
+    if len(subjects) != 1:
+        # A single destination cannot represent a split group payment.
+        return unavailable(None)
+    origin = facts.get('origin', producer.output.origin if producer.output else None)
+    if origin is None and pending.event == 'card-enters-graveyard':
+        return unavailable(None)
+    if origin not in (None, 'battlefield') or facts.get('token') is True:
+        return unavailable(False)
+    destination = facts.get('destination', RESULT_ZONE.get(pending.event))
+    if destination is None:
+        return unavailable(None)
+    if destination == 'exile':
+        return apply_pending(producer, pending, modifiers)
+    if destination not in ('hand', 'graveyard', 'library', 'command'):
+        return unavailable(False)
+    result = _exile_instead(producer, pending, modifiers, entry)
+    return replace(result, returned=returned) if result.permitted else result
+
+
+def _exile_instead(
+    producer: Ability, pending: Observation, modifiers: Sequence[Ability], edge: Ability
+) -> ReplacementOutcome:
+    """Keep the producer and object on a replacement supplied by another rule."""
     # A prohibition on the original proposal still wins before replacement.
     allowed, blocked = _prohibition(modifiers, pending, producer)
     if allowed is not True:
         return ReplacementOutcome(
             producer, pending, None, allowed, blocked, 'prohibited' if allowed is False else 'unknown'
         )
-    moved = dict(facts, destination='exile')
+    moved = dict(pending.facts, destination='exile')
+    if edge.keyword_rule == 'unearth':
+        moved['origin'] = 'battlefield'
     moved.pop('destination_player', None)
     result = apply_pending(producer, replace(pending, event='card-exiled', facts=moved), modifiers)
     if result.permitted is not True:
@@ -2750,8 +2964,15 @@ def apply_pending(producer: Ability | None, pending: Observation, modifiers: Seq
 def _applied_move(graph: CompiledGraph, outcome: ReplacementOutcome) -> str | None:
     """Only an applied substitution can change which move a listener sees."""
     from pipeline.transforms.strategy import aftermath_rules
+    from pipeline.transforms.strategy.adventure_rules import AdventureExit
 
-    if outcome.producer and outcome.producer.key in outcome.applied and aftermath_rules.replaces(outcome.producer):
+    if outcome.returned is not None and outcome.returned.producer and outcome.returned.producer.key in outcome.applied:
+        return 'card-exiled'
+    if (
+        outcome.producer
+        and outcome.producer.key in outcome.applied
+        and (aftermath_rules.replaces(outcome.producer) or isinstance(outcome.producer, AdventureExit))
+    ):
         return 'card-exiled'
     for modifier in graph.modifiers:
         if modifier.key in outcome.applied:
@@ -2761,9 +2982,16 @@ def _applied_move(graph: CompiledGraph, outcome: ReplacementOutcome) -> str | No
     return None
 
 
-def _same_stack_occurrence(proposed: Observation, seen: Observation) -> bool:
+def _same_stack_occurrence(proposed: Observation, seen: Observation, producer: Ability) -> bool:
     """A zone change preserves the stack member's identity, kind and copy evidence."""
+    from pipeline.transforms.strategy.adventure_rules import AdventureExit
+
     before, after = dict(proposed.facts), dict(seen.facts)
+    # The owner's graveyard is displaced. Exile has no destination owner.
+    if isinstance(producer, AdventureExit) and (
+        before.pop('destination_owner', None) != before.get('owner') or before.get('destination') != 'graveyard'
+    ):
+        return False
     if zone := RESULT_ZONE.get(seen.event):
         before['destination'] = zone
         if after.get('destination') is None:
@@ -2802,16 +3030,22 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         or seen.cause != source.source_id
         or seen.facts.get('object') != outcome.proposed.facts.get('object')
         or seen.event != (substitute or outcome.proposed.event)
-        or (port.origin == 'stack' and not _same_stack_occurrence(outcome.proposed, seen))
+        or (port.origin == 'stack' and not _same_stack_occurrence(outcome.proposed, seen, source))
     ):
         return False
-    if CANONICAL and source.payment_component and seen is not None:
-        # A valid receipt for the same ability can describe a different
-        # payment. Derive the permitted changes from the exact proposal.
-        modifiers = {edge.key: edge for edge in graph.modifiers} if outcome.applied else {}
-        if any(key not in modifiers for key in outcome.applied):
+    if outcome.returned is not None or (CANONICAL and source.payment_component and seen is not None):
+        # Derive the permitted changes from the exact proposal, including
+        # the entry receipt when a returned permanent changes destination.
+        keys = outcome.applied[1:] if outcome.returned is not None else outcome.applied
+        modifiers = {edge.key: edge for edge in graph.modifiers} if keys else {}
+        if any(key not in modifiers for key in keys):
             return False
-        proven = apply_pending(source, outcome.proposed, [modifiers[key] for key in outcome.applied])
+        rules = [modifiers[key] for key in keys]
+        proven = (
+            returned_departure(graph, source, outcome.proposed, rules, outcome.returned)
+            if outcome.returned is not None
+            else apply_pending(source, outcome.proposed, rules)
+        )
         from pipeline.transforms.strategy.payment_receipts import same_evidence
 
         if proven != outcome or not same_evidence(proven.observed, seen):
@@ -2863,6 +3097,12 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         if need.event == outcome.unresolved_result:
             return None
         return False
+    if outcome.returned is not None and (
+        need.event == 'permanent-leaves-battlefield' or need.event == port.event == 'permanent-sacrificed'
+    ):
+        # The sacrifice and departure survive. Neither death nor arrival in
+        # the graveyard follows the substituted move (CR 700.4, 701.21a).
+        seen = replace(seen, event=need.event)
     # Authenticate the complete receipt before projecting it. A view may
     # only witness the listener, never stand in for the original payment.
     return cel.disjunction(
