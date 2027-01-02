@@ -38,8 +38,7 @@ def decide(base_ref: str, open_pr_head_refs: set[str]) -> list[str]:
 
 
 def _read_open_heads(path: str | None) -> set[str]:
-    """Open-PR head refs, one per line (the shape `gh pr list --json headRefName
-    --jq '.[].headRefName'` prints). Missing file == no open PRs."""
+    """Read one local PR head per line from all pages. Missing input supplies no heads."""
     if not path:
         return set()
     try:
