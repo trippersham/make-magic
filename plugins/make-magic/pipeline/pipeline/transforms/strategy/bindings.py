@@ -223,4 +223,9 @@ class HolderGuard(Guard):
         )
         if not isinstance(state, Mapping):
             return None
+        # A holder balance is relative to the requested window. Scope its
+        # CEL operand without changing any other participant's resolution.
+        if self.snapshot == 'objects' and self.names.intersection(COUNTER_KEYS):
+            context = context or PredicateContext(facts, objects, resolution)
+            context = replace(context, resolution=objects)
         return super().check({**state, 'source': holder}, objects, resolution, context=context)

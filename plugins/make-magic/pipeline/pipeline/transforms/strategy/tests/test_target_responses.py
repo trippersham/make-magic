@@ -213,3 +213,32 @@ def test_cli_exports_the_response_without_private_card_inputs(tmp_path, capsys):
     graph = json.loads(output)
     assert not any(k.startswith('_') for k in graph)
     assert [a['response']['clause'] for a in graph['abilities'] if a.get('response')] == [CHOOSE]
+
+
+@pytest.mark.parametrize('counterable', [True, False])
+def test_counterability_follows_the_spell_across_player_and_permanent_targets(tmp_path, counterable):
+    command = 'Aim deals 3 damage to any target.'
+    if not counterable:
+        command = "This spell can't be countered. " + command
+    cards = [card('Aim', 'Instant', command), card('Siren', 'Creature', PRICE + BOTH), card('Body', 'Creature', '')]
+    out = end(TARGET, 'deck', 't:creature', guards=[] if counterable else [{'bind': {'counterable': False}}])
+    siren = response(
+        BOTH, 'counter', 'either', 'spell-or-ability-countered', controlled='t:creature', protects_you=True
+    )
+    siren.update(kind='activated', cost=COST, moves_library=False)
+    records = replay_card_edges(
+        cards,
+        backend=Author(
+            Aim=[action(out, kind='spell', targets=True, single_target=True, target_player='either')],
+            Siren=[siren],
+        ),
+        model_id='check',
+        store_dir=tmp_path,
+    )
+    graph = conditional_graph(cards, records, set(load_assets().events))
+    shield = next(a for a in graph.abilities if a.response)
+    spell = next(a for a in graph.abilities if a.card == 'Aim' and a.targets)
+    for target in (2, 'you'):
+        result = graph.response(shield, spell, target=target)
+        assert result.selected and result.possible is counterable
+    assert graph.response(shield, spell, target='opponent').selected is False

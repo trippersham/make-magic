@@ -12,6 +12,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     OBJ,
     RESULT,
     SPELL,
+    archived_packet,
     card,
     packet,
     ref,
@@ -347,6 +348,90 @@ def test_damage_listener_consumes_a_completed_hit_only_from_its_admitted_produce
     assert graph.matches_outcome(listen, replace(result, producer=listen)) is False
     assert graph.matches_outcome(listen, replace(result, producer=None)) is False
     assert graph.external_damage(proposed(quantity=4), []).status == 'rejected'
+
+
+def test_damage_listener_rejects_a_sibling_hit_from_the_same_spell():
+    source = card('Twice', 'Instant', 'Twice deals 1 damage to you. Twice deals 3 damage to you.')
+    effects = [dict(RESULT, event='damage-dealt', source=ref('self'), recipient=YOU, amount=n) for n in (1, 3)]
+    graph = deck((source, archived_packet(dict(SPELL, effects=effects))), watcher('damage-dealt', amount=3))
+    first, second = graph.select(Selector(0, 'damage-dealt'))
+    (listener,) = graph.select(Selector(1, 'draw-a-card'))
+    assert first.source_id == second.source_id and first.key != second.key
+    small = graph.replace_pending(first, proposed(player=True, amount=1), [])
+    large = graph.replace_pending(second, proposed(player=True), [])
+    assert small.observed and graph.matches_outcome(listener, small) is False
+    assert large.observed and graph.matches_outcome(listener, large) is True
+    assert graph.matches_outcome(listener, replace(small, observed=large.observed)) is False
+
+
+@pytest.fixture
+def directed_damage():
+    from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+
+    source = card(
+        'Rebuke',
+        'Sorcery',
+        'Target creature you control deals damage equal to its power to target creature an opponent controls.',
+    )
+    creature = dict(OBJ, zone='battlefield', fragment='t:creature')
+    targets = [
+        named('one', targeting=True, eligible=dict(creature, controller='you')),
+        named('two', targeting=True, eligible=dict(creature, controller='opponent')),
+    ]
+    amount = {'from': ref('one'), 'property': 'power'}
+    effect = dict(RESULT, event='damage-dealt', source=ref('one'), recipient=ref('two'), amount=amount)
+    graph = deck(
+        (source, archived_packet(dict(SPELL, targets=targets, effects=[effect]))),
+        (card('Cat', 'Creature'), packet()),
+        (card('Dog', 'Creature'), packet()),
+    )
+    (edge,) = graph.select(Selector(0, 'damage-dealt'))
+    hit = proposed(dealer='cat', actor='opponent', object_controller='opponent')
+    hit.objects['cat'] = {'type_line': 'Creature', 'power': 5}
+    return graph, edge, hit
+
+
+@pytest.mark.parametrize(
+    'power,claim,status',
+    [(2, 2, 'unchanged'), (2, None, 'unchanged'), (2, 5, 'rejected'), (None, 5, 'unknown'), (0, 5, 'rejected')],
+)
+def test_directed_damage_reads_only_the_dealers_resolution_power(directed_damage, power, claim, status):
+    graph, edge, hit = directed_damage
+    hit.facts['amount'] = claim
+    hit.resolution = {'cat': {'power': power}, 'body': {'power': 5}}
+    result = graph.replace_pending(edge, hit, [])
+    assert result.status == status
+    if status == 'unchanged':
+        assert result.observed and result.observed.facts['amount'] == power
+        assert hit.facts['amount'] == claim
+    else:
+        assert result.observed is None
+
+
+def test_an_equally_powerful_creature_cannot_replace_the_selected_dealer(directed_damage):
+    from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
+
+    graph, edge, hit = directed_damage
+    hit.resolution = {'cat': {'power': 3}, 'other': {'power': 3}}
+    victim = Member('body', 'object', 2, controller='opponent', zone='battlefield')
+    for chosen, expected in (('cat', True), ('other', False)):
+        dealer = Member(chosen, 'object', 1, controller='you', zone='battlefield')
+        evidence = ParticipantEvidence(edge, {'one': (dealer,), 'two': (victim,)}, {}, 'you')
+        result = graph.replace_pending(edge, replace(hit, participants=evidence), [])
+        assert result.permitted is expected
+
+
+def test_dealer_power_requires_consistent_resolution_snapshots(directed_damage):
+    from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
+
+    graph, edge, hit = directed_damage
+    dealer = Member('cat', 'object', 1, controller='you', zone='battlefield', resolution={'power': 3})
+    victim = Member('body', 'object', 2, controller='opponent', zone='battlefield')
+    hit.participants = ParticipantEvidence(edge, {'one': (dealer,), 'two': (victim,)}, {}, 'you')
+    result = graph.replace_pending(edge, hit, [])
+    assert result.observed and result.observed.facts['amount'] == 3
+    conflict = replace(hit, resolution={'cat': {'power': 2}}, facts=dict(hit.facts, amount=2))
+    assert graph.replace_pending(edge, conflict, []).status == 'rejected'
 
 
 @pytest.mark.parametrize('recipient', ['first', 'second'])

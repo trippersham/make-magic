@@ -1,5 +1,8 @@
 """The read API must not infer a payment from the presence of a similar effect."""
 
+import pytest
+
+from pipeline.transforms.strategy.tests.test_additional_costs import cast
 from pipeline.transforms.strategy.tests.test_conditional_edges import card, end
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, read
 
@@ -48,3 +51,22 @@ def test_shared_cost_supplies_one_sacrifice_and_keeps_the_spell_source(tmp_path)
     assert g.casting_cost(0).additional[0].sacrifice == 't:land'
     assert not any(a.casting for a in g.abilities if a.card == 'Copy')
     assert read(tmp_path, cards, author) == g and author.calls == 3
+
+
+def test_additional_discard_must_match_the_cast_before_releasing_the_draw(tmp_path):
+    text = 'As an additional cost to cast this spell, discard two cards.\nDraw three cards.'
+    source = card('Cathartic Reunion', 'Sorcery', text, mana_cost='{1}{R}')
+    draw = {'line': 2, 'output': end('draw-a-card', 'player'), 'quantity': 3}
+
+    def replay(count):
+        author = Author(**{source['name']: [cast({'discard': count}, draw)]})
+        return read(tmp_path / str(count), [source], author)
+
+    graph = replay(2)
+    assert graph.casting_cost(0).additional[0].discard == 2
+    payment, result = graph.abilities
+    assert payment.output and payment.output.event == 'discard' and payment.cost and payment.cost.discard == 2
+    assert result.output and result.output.event == 'draw-a-card' and result.quantity == 3
+    assert payment.payment_id == result.payment_id
+    with pytest.raises(ValueError, match='payment'):
+        replay(1)

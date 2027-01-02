@@ -79,7 +79,11 @@ def test_vanquish_the_horde_counts_all_creatures_only_for_this_spell():
     empty = prices.quote(bound, action, graph=graph, pool=CandidatePool((), complete=True))
     assert empty.possible is True and empty.cost == action.base_price
     assert prices.quote(bound, action).possible is None
-    for unknown in (replace(pool, complete=False), CandidatePool((replace(ANGEL, resolution=None),), True)):
+    for unknown in (
+        replace(pool, complete=False),
+        CandidatePool((replace(ANGEL, resolution=None),), True),
+        CandidatePool((ANGEL, replace(enemy, resolution=None)), True),
+    ):
         quote = prices.quote(bound, action, graph=graph, pool=unknown)
         assert quote.possible is None and quote.cost is None
     with pytest.raises(ValueError, match='repeat'):
@@ -123,6 +127,29 @@ def test_bolt_bend_uses_current_power_and_reduces_once():
         assert quote.cost == (Cost.mana_price('{2}{R}') if expected else None)
 
 
+def test_fixed_discount_keeps_a_decisive_witness_despite_unknown_power():
+    source = card('Bolt Bend', 'Instant', BOLT, mana_cost='{3}{R}')
+    graph, bound, action = proposal(source, threshold(POWER, 1, 3))
+    unknown = replace(ANGEL, identity='other', resolution={'type_line': 'Creature', 'power': '*'})
+    for members in ((ANGEL,), (ANGEL, unknown), (unknown, ANGEL)):
+        quote = prices.quote(bound, action, graph=graph, pool=CandidatePool(members, True))
+        assert quote.possible is True and quote.cost == Cost.mana_price('{R}')
+    with pytest.raises(ValueError, match='repeat'):
+        prices.quote(bound, action, graph=graph, pool=CandidatePool((unknown, ANGEL, ANGEL), True))
+
+
+def test_threshold_cannot_guess_an_intermediate_count():
+    clause = 'This spell costs {3} less to cast if you control exactly two creatures.'
+    source = card('Test', 'Instant', clause, mana_cost='{3}{R}')
+    per = dict(threshold(dict(CREATURES, controller='you'), 2, 3), condition='count == 2')
+    graph, bound, action = proposal(source, per)
+    pool = CandidatePool(
+        (ANGEL, replace(ANGEL, identity='b', controller=None), replace(ANGEL, identity='c', controller=None)), True
+    )
+    quote = prices.quote(bound, action, graph=graph, pool=pool)
+    assert quote.possible is None and quote.cost is None
+
+
 def test_gran_gran_checks_ownership_and_the_proposed_spell():
     source = card('Gran-Gran', 'Legendary Creature — Human Peasant Ally', LESSONS)
     spell = card('Divination', 'Sorcery', mana_cost='{2}{U}')
@@ -134,6 +161,11 @@ def test_gran_gran_checks_ownership_and_the_proposed_spell():
     pool = CandidatePool((*two, lesson), True)
     quote = prices.quote(bound, action, graph=graph, pool=pool)
     assert quote.possible is True and quote.cost == Cost.mana_price('{1}{U}')
+    unknown = replace(lesson, owner=None, identity='unknown')
+    for members, expected in (((unknown,), False), ((*two, lesson, unknown), True)):
+        quote = prices.quote(bound, action, graph=graph, pool=CandidatePool(members, True))
+        assert quote.possible is expected
+        assert quote.cost == (Cost.mana_price('{1}{U}') if expected else None)
     for other, expected in (
         (replace(lesson, owner='b', controller='a'), False),
         (replace(lesson, zone='hand'), False),

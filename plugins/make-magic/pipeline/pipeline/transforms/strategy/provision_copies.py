@@ -943,7 +943,7 @@ def selected_copy(
             )
         )
     possible = conjunction((legal, copyable if isinstance(copyable, bool) else None))
-    if legal is not True or not isinstance(copyable, bool):
+    if legal is not True:
         return SelectedCopy(possible, copied, spell, None, possible, None, None, None, None, None)
 
     choice = None

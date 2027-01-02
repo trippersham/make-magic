@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     OBJ,
     RESULT,
     SPELL,
+    archived_packet,
     card,
     packet,
     ref,
@@ -290,3 +291,32 @@ def test_selected_extra_cost_attaches_to_the_cast_before_and_after_traversal():
     assert use.effective_x == 2
     with pytest.raises(ValueError):
         action_values(graph, draw, identity='first', actor='you', chosen_x=2, additional_index=0)
+
+
+def test_spell_burst_uses_the_announced_cast_for_stack_distinctness():
+    from pipeline.transforms.strategy.action_values import action_values
+
+    guard = dict(ceiling(), snapshot='objects', condition='candidate.objects.mana_value == action.chosen_x')
+    spell = {'kind': 'spell', 'controller': 'either', 'zone': 'stack', 'fragment': '', 'guards': [guard]}
+    target = named('prey', targeting=True, eligible=spell)
+    counter = dict(RESULT, event='spell-countered', subject=ref('prey'), unrestricted=True, optional=False)
+    source = card('Spell Burst', 'Instant', 'Counter target spell with mana value X.', mana_cost='{X}{U}')
+    graph = deck(
+        (source, archived_packet(dict(SPELL, targets=[target], effects=[counter]))),
+        (card('Other', 'Instant', mana_cost='{1}{U}') | {'cmc': 2}, packet()),
+    )
+    assert not graph.gaps
+    (edge,) = graph.select(Selector(0, 'spell-countered'))
+    receipt = action_values(graph, edge, actor='you', identity='cast', chosen_x=2)
+    use = values.ValueContext(edge.source_id, action=receipt)
+
+    def check(identity, proposal=use):
+        prey = Member(identity, 'spell', 1, zone='stack')
+        result = values.propose(graph, edge, proposal, {'prey': (prey,)})
+        assert result.selection.possible is result.possible
+        return result.possible
+
+    assert check('other', values.ValueContext(edge.source_id)) is None
+    assert check(None) is None
+    assert check('other') is True
+    assert check('cast') is False

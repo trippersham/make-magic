@@ -1,9 +1,11 @@
 """The keyword catalog remains authoritative when a model cites an individual clause."""
 
 import pytest
+from pydantic import ValidationError
 
 from pipeline.transforms.strategy.ability_compiler import compile_abilities
 from pipeline.transforms.strategy.direct_graph import compile_card
+from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.keyword_rules import KeywordUse
 from pipeline.transforms.strategy.tests.test_ability_compiler import ACT, BASE, DRAW, card, graph, packet, watcher
 from pipeline.transforms.strategy.token_rules import Cost
@@ -66,6 +68,32 @@ def test_activation_listener_reads_the_keyword_of_the_activated_ability(monkeypa
     assert lines('event.keyword == "equip"') == ([3], [1])
     # A keyword activation and its consequences are distinct observations.
     assert lines('event.keyword == "cycling"', 'discard') == ([], [2])
+
+
+@pytest.mark.parametrize(
+    'condition',
+    [
+        'event.keyword != "Cycling"',
+        '"cycle" == event.keyword',
+        'event.keyword in ["cycling", "Equip"]',
+        'event.keyword == (event.token ? "equip" : "cycle")',
+    ],
+)
+def test_listener_rejects_unknown_activation_ids_before_traversal(condition):
+    guard = {'fragment': '', 'slot': 'object', 'snapshot': 'objects', 'condition': condition}
+    with pytest.raises(ValidationError, match=r'Expected activation keyword.*cycling'):
+        watcher('ability-activated', guards=[guard])
+
+
+def test_unrecognized_keyword_evidence_cannot_prove_a_negative():
+    guard = {'fragment': '', 'slot': 'object', 'snapshot': 'objects', 'condition': 'event.keyword != "cycling"'}
+    _, doc = watcher('ability-activated', guards=[guard])
+    listener = compile_abilities(doc, ['Whenever this happens, draw a card.'], source_name='Listener')
+    (branch,) = listener.compile().branches
+    assert branch.trigger
+    for keyword, expected in [('equip', True), ('cycling', False), ('cycle', None), (None, None)]:
+        facts = {'actor': 'you', 'object': 'A', 'keyword': keyword}
+        assert Observation('ability-activated', facts, {}).check(branch.trigger, holder='B') is expected
 
 
 @pytest.mark.parametrize('builder', ['direct', 'reader'])

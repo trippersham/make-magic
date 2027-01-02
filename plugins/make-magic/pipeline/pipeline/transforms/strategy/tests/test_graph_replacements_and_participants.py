@@ -259,9 +259,10 @@ def test_unwitnessed_or_cross_line_copy_does_not_create_a_self_copy(override):
     assert not any(t.mana_value == 3 for t in view.tokens)
 
 
-@pytest.mark.parametrize('broken', [False, True])
+@pytest.mark.parametrize('broken', [None, 'line', 'requires_displaced'])
 def test_replacement_on_continuation_must_cite_that_same_operation(broken):
     from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ
+    from pipeline.transforms.strategy.tests.test_wc_pending_contract import document
 
     text = 'Return target creature card from your graveyard to your hand.'
     clause = (
@@ -279,10 +280,12 @@ def test_replacement_on_continuation_must_cite_that_same_operation(broken):
         subject=ref('chosen'),
         destination='hand',
     )
-    other = dict(move, line=2, result_id='to_play', destination='battlefield')
+    other: dict = dict(move, line=2, result_id='to_play', destination='battlefield')
+    if broken == 'requires_displaced':
+        other['after'] = [ref('to_hand', 'action')]
     change = dict(
         RESULT,
-        line=1 if broken else 2,
+        line=1 if broken == 'line' else 2,
         conditions=['if you have seven or more cards in your graveyard'],
         replace={
             'kind': 'local',
@@ -293,7 +296,7 @@ def test_replacement_on_continuation_must_cite_that_same_operation(broken):
             'clause': clause,
         },
     )
-    doc = packet(dict(SPELL, targets=[slot], effects=[move, other, change]))
+    doc = document(dict(SPELL, targets=[slot], effects=[move, other, change]))
     view = deck((card('Return', 'Sorcery', text + '\n' + line), doc))
     moves = view.select(Selector(0, 'recursion-from-graveyard'))
     if broken:

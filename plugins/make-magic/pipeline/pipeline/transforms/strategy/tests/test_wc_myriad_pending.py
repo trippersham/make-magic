@@ -193,3 +193,15 @@ def test_pending_attacker_must_attack_the_chosen_opponent_or_their_planeswalker(
         check(graph, edge, replace(candidate, facts=candidate.facts | change), False)
     check(graph, edge, replace(walker, trigger=attack()), None)
     check(graph, edge, walker, True)
+
+
+def test_pending_copy_uses_the_same_opponent_evidence_as_the_election():
+    graph = deck(gear(), body(), body('Other'), watcher('creature-enters-battlefield'))
+    edge = maker(graph)
+    pending = creation(graph, edge, attack())
+    assert proposal(graph, Choice('Eve', 'T')).possible is False
+    check(
+        graph, edge, replace(pending, facts=pending.facts | {'attack_target': 'Eve', 'defending_player': 'Eve'}), False
+    )
+    check(graph, edge, replace(pending, facts={k: v for k, v in pending.facts.items() if k != 'opponents'}), None)
+    check(graph, edge, pending, True)

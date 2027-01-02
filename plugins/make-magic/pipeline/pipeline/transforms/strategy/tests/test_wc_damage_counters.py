@@ -96,3 +96,20 @@ def test_missing_loyalty_does_not_obscure_an_unmodified_hit():
     result = graph.external_damage(pending, ())
     assert result.status == 'unchanged' and result.observed and not result.consequences
     assert graph.matches_outcome(listener, result) is None
+
+
+@pytest.mark.parametrize('subject', ['self', 'other'])
+def test_unknown_loyalty_only_leaves_removal_on_the_damaged_holder_open(subject):
+    graph = deck(removal(subject=subject), removal(subject=subject))
+    (first,) = graph.select(Selector(0, 'draw-a-card'))
+    (second,) = graph.select(Selector(1, 'draw-a-card'))
+    for victim, other in [(first, second), (second, first)]:
+        objects = {'spell': {'type_line': 'Instant'}, victim.object_id: {'type_line': 'Planeswalker'}}
+        eligible, excluded = (victim, other) if subject == 'self' else (other, victim)
+        for balance, expected in [(3, True), (0, False), (None, None)]:
+            pending = proposed(dealer='spell', object=victim.object_id, victim_type='planeswalker')
+            if balance is not None:
+                pending.facts.update(counter_kind='loyalty', counter_count=balance)
+            outcome = graph.external_damage(replace(pending, objects=objects), ())
+            assert graph.matches_outcome(eligible, outcome) is expected
+            assert graph.matches_outcome(excluded, outcome) is False

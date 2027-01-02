@@ -661,7 +661,9 @@ def last_self(maker: Ability, pending: CopyObservation) -> tuple[bool | None, di
 
 
 def copy_details(template: dict, proposed: dict | None) -> bool | None:
-    """Compare the supplied copiable fields beyond the common token checks."""
+    """Compare supplied copiable values even when a dynamic copy has no fixed token type."""
+    from pipeline.transforms.strategy.token_rules import token_type_line
+
     child = copiable_values(proposed)
     if not child:
         return None
@@ -669,6 +671,17 @@ def copy_details(template: dict, proposed: dict | None) -> bool | None:
     for key, value in child.items():
         if value is None or template.get(key) is None:
             checks.append(None)
-        elif key not in ('type_line', 'cmc', 'power', 'toughness', 'colors'):
+        elif key == 'type_line':
+            known = all(isinstance(t, str) and t.strip() for t in (value, template[key]))
+            checks.append(token_type_line(value) == token_type_line(template[key]) if known else None)
+        elif key == 'colors':
+            known = all(
+                isinstance(colors, (list, tuple)) and all(isinstance(c, str) for c in colors)
+                for colors in (value, template[key])
+            )
+            checks.append(set(value) == set(template[key]) if known else None)
+        elif key in ('cmc', 'power', 'toughness'):
+            checks.append(str(value) == str(template[key]))
+        else:
             checks.append(value == template[key])
     return conjunction(checks)

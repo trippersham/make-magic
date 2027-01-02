@@ -431,3 +431,27 @@ def test_printed_flash_and_an_alternative_price_have_distinct_roles():
         question = obs.RegulationRef(name, name, 1, 'cast', role)
         assert obs.discover_regulation(graph, question).operations[0] is route.edge
         assert obs.discover_regulation(without(graph, route.edge), question).status == 'missing'
+
+
+def test_chandra_red_spell_must_match_the_positioned_exile():
+    bolt = card('Lightning Bolt', 'Instant', colors=['R'])
+    graph = deck(chandra(), (bolt, packet()))
+    route = observed(graph, CHANDRA, 3, 'cast', 'cast-from-exile')
+    (move,) = graph.dependencies(route.edge)
+    assert move is not None
+    group = tuple(
+        Member(f'item-{i}', 'object', owner='a', zone='library', token=False, facts={'library_rank': i})
+        for i in range(1, 6)
+    )
+    for position, snapshot, spell_id, expected in [
+        (1, None, bolt['oracle_id'], True),
+        (1, None, 'another', False),
+        (1, {'oracle_id': 'another'}, 'another', False),
+        (None, None, bolt['oracle_id'], None),
+    ]:
+        selected = replace(group[0], position=position, resolution=snapshot)
+        request = exile.CastRequest('item-1', move, 'a', 'exile', {'oracle_id': spell_id, 'colors': ['R']})
+        offer = exile.offers(
+            graph, route.bound, (selected, *group[1:]), (request,), actor='a', during_resolution=False, same_turn=True
+        )
+        assert offer.possible is expected

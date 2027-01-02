@@ -7,7 +7,16 @@ import pytest
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.joint_selection import SHARED_PERMANENT_TYPE
 from pipeline.transforms.strategy.participant_assignments import Member
-from pipeline.transforms.strategy.tests.test_ability_compiler import ACTION, OBJ, RESULT, SPELL, card, packet, ref
+from pipeline.transforms.strategy.tests.test_ability_compiler import (
+    ACTION,
+    OBJ,
+    RESULT,
+    SPELL,
+    archived_packet,
+    card,
+    packet,
+    ref,
+)
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
 from pipeline.transforms.strategy.tests.test_wc_joint_selection import slots
@@ -42,7 +51,7 @@ def exchange(text, retarget=None, **changes):
 
 
 def pair():
-    doc = packet(dict(SPELL, targets=slots(SHARED_PERMANENT_TYPE, 't:permanent'), effects=[exchange(PAIR)]))
+    doc = archived_packet(dict(SPELL, targets=slots(SHARED_PERMANENT_TYPE, 't:permanent'), effects=[exchange(PAIR)]))
     return deck(
         (card('Role Reversal', 'Sorcery', PAIR), doc),
         (card('First', 'Legendary Artifact'), packet()),
@@ -107,7 +116,9 @@ def sudden():
         dict(named('peer', targeting=True), distinct_from=['anchor']),
     ]
     trade = dict(SPELL, line=2, targets=targets, effects=[exchange(TRADE, 'anchor')])
-    return card('Sudden Substitution', 'Instant', SPLIT + '\n' + TRADE, keywords=['Split second']), packet(split, trade)
+    return card('Sudden Substitution', 'Instant', SPLIT + '\n' + TRADE, keywords=['Split second']), archived_packet(
+        split, trade
+    )
 
 
 def stack_graph():
@@ -456,3 +467,100 @@ def test_ordinary_entry_requires_the_exchanged_spell_on_this_cast():
     assert result.matches_cast_entry(g, replace(entry, objects={'1': g.cards[2]})) is False
     assert result.matches_cast_entry(g, replace(entry, objects={})) is None
     assert result.matches_cast_entry(g, entry) is True
+
+
+@pytest.fixture
+def abrade():
+    text = 'Choose one —\n• Abrade deals 3 damage to target creature.\n• Destroy target artifact.'
+    choices = {
+        'minimum': 1,
+        'maximum': 1,
+        'repeatable': False,
+        'options': [{'id': 'damage', 'line': 2, 'cost': None}, {'id': 'destroy', 'line': 3, 'cost': None}],
+    }
+    targets = [
+        named(kind, mode=mode, targeting=True, eligible=dict(OBJ, zone='battlefield', fragment='t:' + kind))
+        for kind, mode in [('creature', 'damage'), ('artifact', 'destroy')]
+    ]
+    hit = dict(
+        RESULT, line=2, mode='damage', event='damage-dealt', source=ref('self'), recipient=ref('creature'), amount=3
+    )
+    destroy = dict(RESULT, line=3, mode='destroy', event='permanent-destroyed', subject=ref('artifact'), optional=False)
+    doc = archived_packet(dict(SPELL, choices=choices, targets=targets, effects=[hit, destroy]))
+    graph = deck(sudden(), (card('Abrade', 'Instant', text), doc), (card('Body', 'Artifact Creature'), packet()))
+    assert not graph.gaps, graph.gaps
+    return graph
+
+
+def test_exchange_choice_cannot_change_the_selected_spells_mode(abrade):
+    from pipeline.transforms.strategy.provision_exchange import TargetChoice
+
+    graph = abrade
+    announced = replace(STACK, facts={'choice': 'damage'})
+
+    def check(event, slot, member=announced):
+        (edge,) = graph.select(Selector(1, event))
+        old = {slot: (replace(B, identity='old'),)}
+        new = {slot: (replace(B, identity='new'),)}
+        result = run(graph, member, choice=TargetChoice(edge, 'first', 'C', old, new))
+        assert result.controllers == (('first', 'C'), ('second', 'B'))
+        return result.choice_allowed
+
+    assert check('damage-dealt', 'creature') is True
+    assert check('permanent-destroyed', 'artifact') is False
+    assert check('permanent-destroyed', 'artifact', STACK) is None
+    destroy_mode = replace(STACK, facts={'choice': 'destroy', 'cast_id': 'first'})
+    assert check('permanent-destroyed', 'artifact', destroy_mode) is True
+    foreign = replace(STACK, facts={'choice': 'damage', 'cast_id': 'other'})
+    assert check('damage-dealt', 'creature', foreign) is False
+
+
+def test_keeping_joint_targets_does_not_reselect_them_or_guarantee_exchange():
+    from pipeline.transforms.strategy.provision_copies import check_retarget
+
+    graph = pair()
+    (exchange_rule,) = graph.provisions
+    changed = replace(B, resolution={'type_line': 'Creature'})
+
+    def check(first, second):
+        return check_retarget(
+            graph,
+            exchange_rule.edge,
+            original_identity='acting',
+            stack_identity='acting',
+            old=choose(),
+            new=choose(first, second),
+            actor='A',
+            original_actor='A',
+        )
+
+    assert check(replace(A, identity='new'), changed) is False
+    assert check(A, replace(changed, identity='new')) is False
+    assert check(A, changed) is True
+    result = run(graph, current=choose(A, changed))
+    assert result.exchanged is False and result.controllers is None
+
+
+def test_current_snapshot_can_omit_but_cannot_contradict_the_selected_position():
+    graph = pair()
+    for position, expected in [(2, True), (1, False), (None, True)]:
+        current = replace(B, position=position, resolution={'type_line': 'Artifact'})
+        result = run(graph, current=choose(A, current))
+        assert result.exchanged is expected
+        assert result.controllers == ((('first', 'C'), ('second', 'B')) if expected else None)
+    missing = replace(B, position=None, resolution={})
+    assert run(graph, current=choose(A, missing)).exchanged is None
+
+
+def test_current_snapshot_cannot_let_a_new_target_change_the_peers_printing(abrade):
+    from pipeline.transforms.strategy.provision_exchange import TargetChoice
+
+    (edge,) = abrade.select(Selector(1, 'damage-dealt'))
+    spell = replace(STACK, facts={'choice': 'damage'})
+    peer = replace(B, position=None, resolution={'type_line': 'Creature'})
+    old = {'creature': (replace(B, identity='old'),)}
+    for position, expected in [(2, True), (1, False)]:
+        new = {'creature': (replace(B, controller='B', position=position),)}
+        choice = TargetChoice(edge, 'first', 'C', old, new)
+        result = run(abrade, spell, current=choose(spell, peer), choice=choice)
+        assert result.exchanged is True and result.choice_allowed is expected

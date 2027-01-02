@@ -340,12 +340,17 @@ def bound_attack(graph: CompiledGraph, edge: Ability, pending: Observation) -> b
     if pending.event == 'token-created':
         controller = _identity(attack.facts.get('object_controller'))
         opponent = _identity(facts.get('defending_player'))
+        # A relative label alone cannot identify an opponent in a team game.
+        opponents = facts.get('opponents')
         checks.extend(
             (
                 _copy_token(graph, edge) is not None,
                 compare_values('eq', _identity(facts.get('object_controller')), controller),
                 compare_values('ne', opponent, defender),
                 compare_values('ne', opponent, controller),
+                opponent in opponents and controller not in opponents
+                if isinstance(opponents, (tuple, list, frozenset)) and opponent and controller
+                else None,
                 compare_values('eq', facts.get('attack_target_actor'), 'opponent'),
                 _destination(attack, opponent, facts.get('attack_target_kind'), _identity(facts.get('attack_target'))),
                 compare_values('eq', facts.get('tapped'), edge.tapped),
@@ -443,6 +448,7 @@ def evidence(
                         'attack_target_kind': 'planeswalker' if choice.planeswalker else 'player',
                         'attack_target_actor': 'opponent',
                         'defending_player': choice.opponent,
+                        'opponents': tuple(sorted(opponents)) if opponents is not None else None,
                     }
                     if attacking
                     else {}

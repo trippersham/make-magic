@@ -58,6 +58,8 @@ def test_set_life_keeps_totals_and_changes_distinct():
         assert change.completed and change.producer_key == edge.key
         forged = replace(change, facts=change.facts | {'object': 'someone'})
         assert True not in hears(replace(result, consequences=(forged,)))
+    missing = Observation('life-total-set', {'actor': 'you'}, {}, resolution={'you': {'life': 4}})
+    assert hears(graph.replace_pending(edge, missing, ())) == (None, None)
     equal = run({'you': {'life': 4}})
     assert equal.observed and not equal.consequences and hears(equal) == (False, False)
     for evidence in (None, {'someone': {'life': 7}}, {'you': {'life': True}}):

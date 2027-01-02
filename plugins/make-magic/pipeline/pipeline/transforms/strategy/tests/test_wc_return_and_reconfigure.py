@@ -118,7 +118,7 @@ def entry(graph, **changes):
     return graph.replace_pending(edge(graph, 0, RETURN), proposal, ())
 
 
-def leave(graph, returned, identity='0', *, position=1, event=SACRIFICE, destination='graveyard'):
+def leave(graph, returned, identity='0', *, position=1, event=SACRIFICE, destination='graveyard', **changes):
     facts = {
         'actor': 'you',
         'object': identity,
@@ -129,7 +129,7 @@ def leave(graph, returned, identity='0', *, position=1, event=SACRIFICE, destina
         'destination_player': 'you',
         'token': False,
     }
-    pending = Observation(event, facts, {identity: graph.cards[0]})
+    pending = Observation(event, facts | changes, {identity: graph.cards[0]})
     return graph.replace_pending(edge(graph, position, event), pending, (), returned=returned)
 
 
@@ -153,6 +153,22 @@ def test_unearth_changes_the_move_without_erasing_the_sacrifice(moves):
             assert out.status == 'substituted' and out.observed.event == 'card-exiled'
             assert out.observed.facts['destination'] == 'exile' and 'destination_player' not in out.observed.facts
     assert moves.matches_outcome(death, leave(moves, None)) is True
+
+
+def test_unearth_replacement_stays_with_the_returned_incarnation(moves):
+    death = edge(moves, 2, 'draw-a-card')
+    returned = entry(moves, incarnation='raised')
+    for label, status, dies in (
+        ('raised', 'substituted', False),
+        ('blinked', 'unchanged', True),
+        (None, 'unknown', None),
+        ('raised', 'substituted', False),
+    ):
+        result = leave(moves, returned, incarnation=label)
+        assert result.status == status
+        assert moves.matches_outcome(death, result) is dies
+    assert leave(moves, returned).permitted is None
+    assert leave(moves, entry(moves), incarnation='blinked').permitted is None
 
 
 def test_unearth_requires_a_completed_return_from_this_graph(moves):
@@ -293,3 +309,44 @@ def test_beatrix_checks_lion_sash_at_resolution():
     assert move(active, position=3).permitted is False
     assert move(active, position=None).permitted is None
     assert move(active).permitted is True
+
+
+@pytest.mark.parametrize('color,allowed', [('U', False), ('R', True)])
+def test_ongoing_equipment_requires_legal_target_of_moving_spell(color, allowed):
+    gear = card(
+        'Sword',
+        'Artifact — Equipment',
+        'Equip legendary creature {2}\nWhenever equipped creature becomes tapped, draw a card.',
+        colors=[],
+    )
+    equip = dict(BASE, keyword={'name': 'equip', 'clause': 'Equip legendary creature {2}'})
+    attached = authored_guard('event.attached_to == event.object')
+    tapped = trigger('became-tapped', actor='either', fragment='t:creature', guards=[attached])
+    listen = dict(
+        ACTION,
+        kind='triggered',
+        line=2,
+        participants=[],
+        created_by=None,
+        missing_trigger=None,
+        triggers=[tapped],
+        effects=[effect(DRAW)],
+    )
+    body = card('Body', 'Creature', 'Protection from blue\n{T}: Draw a card.')
+    protection = dict(BASE, keyword={'name': 'protection', 'clause': 'Protection from blue'})
+    draw = dict(activate(dict(COST, events=[TAP])), line=2)
+    mover = card('Move', 'Instant', 'Attach an Equipment you control to target creature you control.', colors=[color])
+    item = named('item', eligible=dict(OBJ, zone='battlefield', controller='you', fragment='t:equipment'))
+    creature = named(
+        'body', targeting=True, eligible=dict(OBJ, zone='battlefield', controller='you', fragment='t:creature')
+    )
+    move = spell([item, creature], effect(event=ATTACH, source=ref('item'), recipient=ref('body')))
+    graph = deck(
+        (gear, packet(listen, keywords=[equip])), (body, packet(draw, keywords=[protection])), (mover, packet(move))
+    )
+    assert not graph.gaps
+    result = graph.traverse()
+    assert not result.unresolved
+    assert [(p.event, p.position, p.target.position) for p in result.paths] == (
+        [('became-tapped', 1, 0)] if allowed else []
+    )

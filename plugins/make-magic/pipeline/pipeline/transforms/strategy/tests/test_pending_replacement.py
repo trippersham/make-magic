@@ -15,6 +15,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     OBJ,
     RESULT,
     SPELL,
+    archived_packet,
     card,
     packet,
     ref,
@@ -57,7 +58,7 @@ def prohibitions():
         'counter-placed', actor='either', fragment='(t:artifact or t:creature or t:enchantment or t:land)'
     )
     player = trigger('counter-placed', actor='either', subject='player')
-    return card('Solemnity', 'Enchantment', PLAYERS + '\n' + OBJECTS), packet(
+    return card('Solemnity', 'Enchantment', PLAYERS + '\n' + OBJECTS), archived_packet(
         static(PLAYERS, player['match'], BAN), static(OBJECTS, subject['match'], BAN, line=2)
     )
 
@@ -141,13 +142,61 @@ def test_object_ban_never_targets_a_player_and_needs_type_evidence(body, eligibl
     assert graph.matches_replacement(players, edge, proposed(2, body=body)) is False
 
 
-def test_suspended_creature_gets_time_counters_unless_the_modifier_selects_cards_in_exile():
+def suspended_creature():
     clause = 'Suspend 2—{G}'
     keyword = dict(BASE, keyword={'name': 'suspend', 'clause': clause, 'mana': None, 'land_type': None, 'value': None})
-    source = card('Waiting', 'Creature', clause)
+    return card('Waiting', 'Creature', clause), archived_packet(keywords=[keyword])
+
+
+@pytest.mark.parametrize('scope,actor', [('a permanent', 'either'), ('a permanent you control', 'you')])
+def test_permanent_multiplier_excludes_suspend_counters(scope, actor):
+    clause = f'If one or more counters would be put on {scope}, twice that many counters are put on it instead.'
+    match = trigger('counter-placed', actor=actor)['match']
+    double = static(clause, match, {'kind': 'multiply', 'factor': 2})
+    source = card('Place', 'Sorcery', 'Put two time counters on target permanent.')
+    mark = dict(
+        RESULT,
+        event='counter-placed',
+        subject=dict(OBJ, zone='battlefield', controller='either'),
+        counter_kind='time',
+        quantity=2,
+        placer=None,
+    )
+    graph = deck(
+        suspended_creature(),
+        (source, archived_packet(dict(SPELL, effects=[mark]))),
+        (card('Double', 'Enchantment', clause), archived_packet(double)),
+    )
+    assert not graph.gaps
+    for position, zone, status, amount in [(1, 'battlefield', 'modified', 4), (0, 'exile', 'unchanged', 2)]:
+        (edge,) = graph.select(Selector(position, 'counter-placed'))
+        obj = 'body' if position else edge.object_id
+        facts = {'object': obj, 'actor': 'you', 'origin': zone}
+        pending = Observation('counter-placed', facts, {obj: dict(graph.cards[0], zone=zone)})
+        result = graph.replace_pending(edge, pending, graph.modifiers)
+        assert result.status == status and result.observed and result.observed.facts['amount'] == amount
+
+
+@pytest.mark.parametrize('origin,expected', [(None, False), ('exile', True)])
+def test_suspended_creature_only_fires_a_creature_listener_scoped_to_exile(origin, expected):
+    graph = deck(suspended_creature(), watcher('counter-placed', actor='either', fragment='t:creature', origin=origin))
+    assert not graph.gaps
+    (edge,) = graph.select(Selector(0, 'counter-placed'))
+    (listen,) = graph.select(Selector(1, 'draw-a-card'))
+    facts = {'object': edge.object_id, 'actor': 'you', 'origin': 'exile'}
+    pending = Observation('counter-placed', facts, {edge.object_id: dict(graph.cards[0], zone='exile')})
+    result = graph.replace_pending(edge, pending, [])
+    assert result.observed and graph.matches_outcome(listen, result) is expected
+    if origin is None:
+        unknown = graph.replace_pending(edge, replace(pending, objects={edge.object_id: graph.cards[0]}), [])
+        assert unknown.observed and graph.matches_outcome(listen, unknown) is None
+
+
+def test_suspended_creature_gets_time_counters_unless_the_modifier_selects_cards_in_exile():
+    source, doc = suspended_creature()
     selector = trigger('counter-placed', actor='either', fragment='t:creature', origin='exile')
     cards = modifier('Cards', "Counters can't be put on creature cards in exile.", selector['match'], BAN)
-    graph = deck((source, packet(keywords=[keyword])), prohibitions(), cards)
+    graph = deck((source, doc), prohibitions(), cards)
     (edge,) = graph.select(Selector(0, 'counter-placed'))
     _, permanents, exiled = graph.modifiers
     facts = {'object': edge.object_id, 'actor': 'you', 'origin': 'exile'}

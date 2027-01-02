@@ -219,3 +219,17 @@ def test_repair_cannot_hide_a_lost_independent_draw():
     assert proposal.after.gaps == proposal.new_gaps == proposal.lost_triggers == {2}
     (lost,) = proposal.lost_abilities
     assert lost.line == 2 and lost.quantity == 3
+
+
+def test_imperative_delayed_draw_preserves_its_caster_and_reports_the_actual_fault():
+    cast, offer, own = actions()
+    own['source_clause'] = f'Draw a card {WHEN}.'
+    own['effects'][0]['quantity'] = 1
+    data = card_input(card('Defer', 'Instant', f'Counter target spell. {OFFERED}\n{own["source_clause"]}'))
+    report = compile_card(packet(cast, offer, own), data['lines'], data, 0)
+    assert not report.gaps and not report.diagnostics
+    (draw,) = [edge for edge in report.abilities if edge.line == 2 and edge.next_upkeep_from]
+    assert draw.output and draw.output.actor == 'you' and draw.quantity == 1
+    own['effects'][0]['quantity'] = 2
+    invalid = compile_card(packet(cast, offer, own), data['lines'], data, 0)
+    assert [d.pointer for d in invalid.diagnostics] == ['/abilities/2/effects/0/quantity']

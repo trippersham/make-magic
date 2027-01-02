@@ -400,14 +400,14 @@ def _waiver_eligible(
     return evaluate_scoped(rule.eligibility, WaiverEligibility, {k: v for k, v in facts.items() if v is not None})
 
 
-def _price_count(
+def _price_counts(
     graph: CompiledGraph | None,
     bound: BoundProvision,
     eligible: p.Object,
     action: PriceAction,
     pool: CandidatePool | None,
-) -> int | None:
-    """Count a complete current snapshot. A printed face cannot supply a missing current characteristic."""
+) -> range | None:
+    """Bound the count in a complete pool without guessing unresolved current characteristics."""
     from pipeline.transforms.strategy.participant_assignments import _eligible
 
     if graph is None or pool is None or pool.complete is not True:
@@ -416,6 +416,7 @@ def _price_count(
         raise ValueError('Price must belong to the supplied graph')
     seen: set[str] = set()
     matches: list[str] = []
+    unresolved: list[str] = []
     for member in pool.members:
         if not member.identity or not member.identity.strip():
             return None
@@ -425,12 +426,16 @@ def _price_count(
         # Read Member.resolution as the supplied current view, including changed power.
         match = _eligible(graph, bound.edge, eligible, member, {}, action.actor, None, at_resolution=True)
         if match is None:
-            return None
-        if match:
+            if member.identity == action.identity:
+                return None
+            unresolved.append(member.identity)
+        elif match:
             if member.identity == action.identity:
                 raise ValueError('The proposed spell cannot also count as an object in another zone')
             matches.append(member.identity)
-    return population_size(tuple(matches))
+    minimum = population_size(tuple(matches))
+    maximum = population_size((*matches, *unresolved)) if unresolved else minimum
+    return range(minimum, maximum + 1)
 
 
 def quote(
@@ -528,12 +533,14 @@ def quote(
                     )
                 )
             eligible = per.eligible if isinstance(per, PriceThreshold) else per
-            amount = _price_count(graph, bound, eligible, action, pool) if possible is not False else None
+            counts = _price_counts(graph, bound, eligible, action, pool) if possible is not False else None
             if isinstance(per, PriceThreshold):
-                possible = conjunction((possible, per.matches(amount)))
-                amount = per.amount
-            if not possible:
-                amount = None
+                # CEL can test equality or a nonmonotone condition. The endpoints alone cannot settle it.
+                outcomes = {per.matches(n) for n in counts} if counts else set()
+                possible = conjunction((possible, outcomes.pop() if len(outcomes) == 1 else None))
+                amount = per.amount if possible else None
+            else:
+                amount = counts[0] if possible and counts and len(counts) == 1 else None
         elif count is None or count.per != rule.per:
             amount = None
         else:

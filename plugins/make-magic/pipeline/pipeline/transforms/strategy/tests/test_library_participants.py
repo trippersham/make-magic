@@ -321,3 +321,45 @@ def test_candidate_pool_cannot_replace_an_occurrence_at_the_same_rank():
     selected = row('selected-copy', 1)
     pool = CandidatePool((row('different-copy', 1),))
     assert assign(graph, edge, (selected,), pool=pool).possible is False
+
+
+@pytest.mark.parametrize('complete', [False, True])
+def test_single_library_ignores_only_unselected_foreign_rows(complete):
+    graph, edge = built(3)
+    prefix = tuple(row(str(i), i) for i in range(1, 4))
+    foreign = row('other', 1, owner='p1')
+    pool = CandidatePool((*prefix, foreign) if complete else (foreign,), complete=complete)
+    assert assign(graph, edge, (foreign, *prefix[1:]), pool=pool).possible is False
+    result = assign(graph, edge, prefix, pool=pool)
+    assert result.possible is True
+    assert result.library_groups['selected'] == {'p0': True}
+
+
+def test_library_prefix_cannot_reuse_its_battlefield_supplier():
+    graph, edge = built(owner=ref('target_1', via='controller-before-move'))
+    target = Member('bear', 'object', 2, owner='p0', controller='p2', zone='battlefield')
+
+    def check(identity):
+        assignments = {'target_1': (target,), 'selected': (row(identity, 1, owner='p2'),)}
+        return graph.participants(edge, assignments, actor='p0').possible
+
+    assert check('other-bear') is True
+    assert check(None) is None
+    assert check('bear') is False
+
+
+@pytest.mark.parametrize('complete', [False, True])
+def test_controller_before_move_must_agree_for_the_same_target(complete):
+    graph, edge = built(owner=ref('target_1', via='controller-before-move'))
+    target = Member('bear', 'object', 2, owner='p0', controller='p2', zone='battlefield')
+    other = replace(target, identity='other-bear', controller='p1')
+    pools = {'target_1': CandidatePool((target, other), complete=complete)}
+
+    def check(controller):
+        chosen = replace(target, controller=controller)
+        assignments = {'target_1': (chosen,), 'selected': (row('top', 1, owner=controller or 'p2'),)}
+        return graph.participants(edge, assignments, actor='p0', pools=pools).possible
+
+    assert check('p2') is True
+    assert check(None) is None
+    assert check('p1') is False

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, disjoint
 from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
 
 if TYPE_CHECKING:
@@ -181,6 +181,8 @@ def evaluate_library(
             else:
                 member = choices[0]
                 tests.extend((member.kind == 'object', None if member.zone is None else member.zone == 'battlefield'))
+                # The battlefield supplier cannot also be a card in the library prefix.
+                tests.append(disjoint((member.identity,), (m.identity for m in selected)))
                 who = member.controller
         tests.append(True if who and who != 'either' else None)
         owners = (who,) if who and who != 'either' else ()
@@ -195,6 +197,9 @@ def evaluate_library(
     unknown_pool = any(not m.owner or m.owner == 'either' for m in observed)
     for who in known:
         members = tuple(m for m in selected if m.owner == who)
+        if owner != 'each-player' and who not in owners and not members:
+            # A pool can contain other libraries without proposing any of their cards.
+            continue
         local = None
         if pool:
             from pipeline.transforms.strategy.participant_assignments import CandidatePool

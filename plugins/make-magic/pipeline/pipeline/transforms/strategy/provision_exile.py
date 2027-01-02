@@ -223,16 +223,17 @@ def offers(
         # Only an exact native spell can carry the waiver into allocation.
         # A position supplies characteristics, never a new occurrence ID.
         position = member.position
-        if (
-            type(position) is int
-            and 0 <= position < len(graph._cards)
-            and request.identity == str(position)
-            and request.spell == graph._cards[position]
-        ):
-            subjects.add(request.identity)
-        # Other face proposals can still be evaluated for eligibility.
         card_id = (member.resolution or {}).get('oracle_id')
         spell_id = (request.spell or {}).get('oracle_id')
+        if type(position) is int and 0 <= position < len(graph._cards):
+            if request.identity == str(position) and request.spell == graph._cards[position]:
+                subjects.add(request.identity)
+            # Other faces share the selected card's identity, not its characteristics.
+            printed_id = graph.card_at_rest(position).get('oracle_id')
+            if printed_id and card_id:
+                allowed.append(compare_values('eq', printed_id, card_id))
+            if spell_id and not card_id:
+                card_id = printed_id
         if card_id or spell_id:
             allowed.append(compare_values('eq', card_id, spell_id))
         allowed.extend(

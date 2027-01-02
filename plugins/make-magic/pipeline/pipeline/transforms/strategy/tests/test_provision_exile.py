@@ -245,3 +245,32 @@ def test_a_spell_face_cannot_borrow_an_unrelated_exile():
             offers(graph, bound, (selected,), (choice,), actor='p0', during_resolution=False, same_turn=True).possible
             is expected
         )
+
+
+def test_emblem_walk_needs_its_own_issuer_on_both_joins():
+    from pipeline.transforms.strategy.tests.test_ability_compiler import watcher
+
+    parent, maker, child = emblem()
+    doc = packet(maker, child)
+    graph = deck(
+        (parent, doc),
+        (card('Red', 'Instant', colors=['R']), packet()),
+        (card('Blue', 'Instant', colors=['U']), packet()),
+        watcher('damage-dealt', subject='player', actor='opponent', amount=None),
+        (dict(parent, name='Other', oracle_id='Other'), doc),
+    )
+    assert not graph.gaps
+    issuer, other = graph.provisions
+    remaining = replace(graph, abilities=tuple(e for e in graph.abilities if e is not issuer.edge))
+    for view in (graph, remaining):
+        walk = view.traverse()
+        for creator in (issuer.edge, other.edge):
+            supported = view is graph or creator is other.edge
+            paths = walk.paths if supported else walk.unresolved
+            (cast,) = [p for p in paths if p.target.command_source == creator.key and p.source.position in (1, 2)]
+            assert cast.source.position == 1
+            (hit,) = [p for p in paths if p.source.command_source == creator.key and p.target.position == 3]
+            if supported:
+                assert walk.downstream(cast) == (hit,)
+            else:
+                assert not any(creator.key in (p.source.command_source, p.target.command_source) for p in walk.paths)

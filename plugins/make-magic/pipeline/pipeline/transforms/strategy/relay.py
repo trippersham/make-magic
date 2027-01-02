@@ -258,12 +258,16 @@ def _cyclic_paths(graph: ConditionalGraph) -> set[int]:
     # than hashing their predicates or merging duplicate cards by name.
     # An activation target or a prerequisite for the next combat is not
     # a trigger. The player may still inspect those conditional paths.
+    # The selected face owns the label on its numbered line. Other pipes
+    # can delimit parts of the ability itself.
     indices = {
         id(p): i
         for i, p in enumerate(graph.paths)
         if p.source.trigger
         and p.target.output
-        and re.match(r'^(?:[^.:]+ — )?when(?:ever)? ', p.source.evidence, re.IGNORECASE)
+        and re.match(
+            r'^(?:[^.:]+ — )?when(?:ever)? ', p.source.evidence.removeprefix(f'{p.source.card} | '), re.IGNORECASE
+        )
     }
     links = {
         (i, indices[id(step)])
@@ -487,10 +491,16 @@ def elect_engine_units_with_relay(
     """
     carriers: dict[str, set[int]] = defaultdict(set)
     commander_return = None
-    if conditional and conditional.abilities:
-        cyclic = _cyclic_paths(conditional)
-        commander_return = any(cards[conditional.paths[i].target.position].get('role') == 'commander' for i in cyclic)
+    cyclic = _cyclic_paths(conditional) if conditional and conditional.abilities else set()
+    if conditional:
+        commanders = {i for i, card in enumerate(cards) if card.get('role') == 'commander'}
+        # Only commander evidence supersedes the catalog probe. A complete
+        # record can be empty, and a partial one can still supply a branch.
+        covered = commanders.difference(conditional.incomplete)
+        if covered or any(a.position in commanders for a in conditional.abilities):
+            commander_return = any(conditional.paths[i].target.position in commanders for i in cyclic)
 
+    if conditional and conditional.abilities:
         for pos, card in enumerate(cards):
             for attr in derive_full_card_attributes(card, assets):
                 carriers[attr].add(pos)
@@ -502,9 +512,6 @@ def elect_engine_units_with_relay(
         )
         assets = replace(assets, events=events)
         gate_carriers = frozenset(gates)
-    elif conditional and len(conditional.incomplete) < len(cards):
-        # A complete extraction can explicitly omit every branch.
-        commander_return = False
     augmented_edges = build_relay_augmented_event_edges(
         nodes, events, store=store, matched_store_attrs=matched_store_attrs, gate_carriers=gate_carriers
     )

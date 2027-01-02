@@ -199,3 +199,27 @@ def test_ordinary_untargeted_half_has_no_selection_or_exile_dependency():
     (draw,) = graph.select(Selector(0, 'draw-a-card'))
     proposal = Observation('draw-a-card', {'actor': 'you', 'object': 'you'}, {})
     assert not graph.gaps and graph.replace_pending(draw, proposal, ()).observed
+
+
+@pytest.mark.parametrize('zone, expected', [('graveyard', True), ('exile', False), (None, None)])
+def test_only_resolution_depends_on_the_current_zone_of_the_sole_target(zone, expected):
+    for event in ('became-target', 'spell-cast', 'token-created'):
+        listen = (
+            watcher(event, fragment='t:spirit')
+            if event == 'token-created'
+            else watcher(event, origin='graveyard', actor='either')
+        )
+        graph = build('Echo', listen)
+        (edge,) = graph.select(Selector(0, event))
+        proposal = replace(pending(graph, edge), resolution={'buried': {'zone': zone}})
+        allowed = expected if event == 'token-created' else True
+        assert heard(graph, edge, proposal) == (allowed, allowed is True, allowed is True)
+
+
+def test_selected_target_cannot_hide_a_move_with_a_conflicting_snapshot():
+    graph = build('Echo', watcher('token-created', fragment='t:spirit'))
+    (maker,) = graph.select(Selector(0, 'token-created'))
+    moved = pending(graph, maker, replace(LAND, resolution={'zone': 'exile'}))
+    assert heard(graph, maker, moved) == (False, False, False)
+    conflict = replace(moved, resolution={'buried': {'zone': 'graveyard'}})
+    assert heard(graph, maker, conflict) == (False, False, False)

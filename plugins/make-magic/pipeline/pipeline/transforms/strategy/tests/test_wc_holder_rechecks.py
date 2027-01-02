@@ -161,3 +161,42 @@ def test_ward_grant_is_checked_at_targeting_only(wards):
         if key == '0' or 'type_line' in change:
             assert graph.replace_pending(native, early, ()).permitted is True
         assert graph.replace_pending(extra, replace(proposal, objects=cards), ()).permitted is True
+
+
+def test_granted_and_printed_ward_send_only_an_opposing_spell_to_the_graveyard():
+    from pipeline.transforms.strategy.assets import load_assets
+    from pipeline.transforms.strategy.graph_observation import compile_graph
+    from pipeline.transforms.strategy.tests.test_ability_compiler import watcher
+    from pipeline.transforms.strategy.tests.test_trigger_links import record
+    from pipeline.transforms.strategy.tests.test_wc_target_eligibility import selection
+
+    issue = grant(
+        {'keyword': 'ward', 'amount': 2}, subject=dict(OBJ, zone='battlefield', controller='you', fragment='t:spider')
+    )
+    guide = card('Guide', 'Enchantment', 'Spiders you control have ward {2}.')
+    pairs = [
+        (guide, packet(dict(STATIC, effects=[issue]))),
+        property_card('Warder', 'Ward {2}', 'Creature — Spider'),
+        (card('Weaver', 'Creature — Spider'), packet()),
+        (card('Bystander', 'Creature — Elf'), packet()),
+        selection(),
+        watcher('card-enters-graveyard', actor='opponent', origin='stack', fragment='t:instant'),
+    ]
+    cards = [c for c, _ in pairs]
+    records = {c['oracle_id']: record(c, doc) for c, doc in pairs}
+
+    def arrivals(opposing):
+        graph = compile_graph(cards, records, set(load_assets().events), opposing_targeters=opposing)
+        assert not graph.gaps
+        (grantor,) = graph.select(Selector(0, 'ability-granted'))
+        (aim,) = graph.select(Selector(4, 'became-target'))
+        paths = [p for p in graph.traverse().paths if p.target.position == 5 and p.event == 'card-enters-graveyard']
+        for path in paths:
+            cause = graph.derived_from(path.source)
+            assert cause and cause.result_port('spell-countered') and cause.action_id == path.source.action_id
+            assert path.position == 4 and path.targeting_action == aim.key and path.source.mode == 'spell'
+            assert path.source.granted_by in (None, grantor.key)
+        return {(p.source.position, bool(p.source.granted_by)) for p in paths}
+
+    assert not arrivals(frozenset())
+    assert arrivals(frozenset({4})) == {(1, False), (1, True), (2, True)}

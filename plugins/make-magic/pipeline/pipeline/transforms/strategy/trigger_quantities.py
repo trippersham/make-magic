@@ -13,7 +13,7 @@ from pipeline.transforms.strategy.cel_predicates import compare_values, conjunct
 from pipeline.transforms.strategy.combat_events import _identity as player_identity
 from pipeline.transforms.strategy.combat_events import _supplier_matches
 from pipeline.transforms.strategy.command_holders import CommandObservation
-from pipeline.transforms.strategy.damage_rules import PreventionReceipt, listens
+from pipeline.transforms.strategy.damage_rules import DamageLife, PreventionReceipt, life_evidence, listens
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.participant_assignments import _side, selected_target
 
@@ -65,29 +65,31 @@ def _life_amount(
         checks.append(_side(port.actor, player, actor))
     if facts.get('quantity') is not None:
         checks.append(type(facts['quantity']) is int and compare_values('eq', facts['quantity'], amount, strict=True))
+    producer = None
     if incoming.producer_key is not None:
         producer = next((a for a in graph.abilities if a.key == incoming.producer_key), None)
         if not producer or producer.source_id != incoming.cause or not graph._available(producer):
             return False, None
-        if producer.output and producer.output.event == incoming.event:
-            checks.append(_supplier_matches(edge, incoming, (producer, producer.output)))
-        else:
-            # Damage and setting life totals supply a separate consequence.
-            # An exchange supplies both changes without a primary output.
-            from pipeline.transforms.strategy.provision_exchange import ExchangeLife
+    parent = incoming.trigger
+    output = producer.output if producer else None
+    if producer and output and output.event == incoming.event and not isinstance(incoming, DamageLife):
+        # A printed life effect can itself be triggered by damage.
+        checks.append(_supplier_matches(edge, incoming, (producer, output)))
+    elif isinstance(incoming, DamageLife) or (parent and parent.event in ('damage-dealt', 'combat-damage-dealt')):
+        checks.append(life_evidence(graph, edge, producer, incoming))
+    elif producer and output:
+        checks.append(
+            parent is not None
+            and parent.completed
+            and parent.producer_key == producer.key
+            and parent.event == output.event == 'life-total-set'
+        )
+    elif producer:
+        # An exchange supplies both changes without a primary output.
+        from pipeline.transforms.strategy.provision_exchange import ExchangeLife
 
-            parent = incoming.trigger
-            if producer.output:
-                checks.append(
-                    parent is not None
-                    and parent.completed
-                    and parent.producer_key == producer.key
-                    and parent.event == producer.output.event
-                    and parent.event in ('damage-dealt', 'combat-damage-dealt', 'life-total-set')
-                )
-            else:
-                checks.append(any(p.edge is producer and isinstance(p.rule, ExchangeLife) for p in graph.provisions))
-    elif edge.trigger_from:
+        checks.append(any(p.edge is producer and isinstance(p.rule, ExchangeLife) for p in graph.provisions))
+    if producer is None and edge.trigger_from:
         checks.append(None)
     return conjunction(checks), amount
 

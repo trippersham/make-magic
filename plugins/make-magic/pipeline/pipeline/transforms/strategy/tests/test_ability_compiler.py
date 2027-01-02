@@ -1,5 +1,7 @@
 """Exercise typed actions through CardRecord and the ordinary conditional graph."""
 
+import pytest
+
 from pipeline.transforms.strategy import machine_vocab
 from pipeline.transforms.strategy.ability_compiler import compile_abilities
 from pipeline.transforms.strategy.ability_contract import Extraction
@@ -427,6 +429,59 @@ def test_two_roles_survive_structured_store_replay(tmp_path):
         assert result.from_results == (victim.branch,)
 
 
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+def test_named_token_cannot_supply_a_dealer_or_abort_the_next_card(tmp_path, monkeypatch, builder):
+    import json
+
+    from pipeline.transforms.strategy.card_extraction import materialize_card_edges
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    text = 'Create two 1/1 white Spirit creature tokens. They each deal 1 damage to each opponent.'
+    cards = [card('Spirits', 'Sorcery', text), card('Study', 'Sorcery', 'Draw a card.')]
+    hit = dict(RESULT, event='damage-dealt', source=ref('group'), recipient=ref('opponent'), amount=1)
+    maker = packet(
+        dict(SPELL, effects=[MAKE, hit]), tokens=[{'definition': 'spirit', 'token': dict(SPIRIT, colors=['W'])}]
+    )
+    replies = {'Spirits': live_reply(maker), 'Study': live_reply(packet(dict(SPELL, effects=[DRAW])))}
+
+    class Saved:
+        def generate(self, prompt, *, schema):
+            return replies.pop(json.loads(prompt.splitlines()[-1])['name'])
+
+    for _ in range(2):
+        records = materialize_card_edges(cards, backend=Saved(), model_id='offline', store_dir=tmp_path)
+        result = conditional_graph(cards, records, set(load_assets().events))
+        assert result.incomplete == (0,)
+        assert [(a.position, a.output.event) for a in result.abilities if a.output] == [
+            (0, 'token-created'),
+            (1, 'draw-a-card'),
+        ]
+
+
+@pytest.mark.parametrize('earthbend', [False, True])
+def test_named_result_without_a_selection_fragment_reports_the_dependent_effect(earthbend):
+    from pipeline.transforms.strategy.direct_graph import compile_card
+
+    first = dict(RESULT, event='untap', subject=ref('body'), result_id='ready')
+    if earthbend:
+        second = dict(RESULT, rule='earthbend', participant=ref('ready'), quantity=2)
+        text = 'Untap target creature. Earthbend 2.'
+        reason = 'Earthbend selects a land you control'
+    else:
+        second = dict(RESULT, event='damage-dealt', source=ref('ready'), recipient=ref('opponent'), amount=1)
+        text = 'Untap target creature. It deals 1 damage to each opponent.'
+        reason = 'Unsupported restriction on the dealer role'
+    doc = packet(dict(SPELL, targets=[CREATURE], effects=[first, second]))
+    raw = compile_abilities(doc, [text], source_name='Ready')
+    assert [(d.line, d.reason) for d in raw.diagnostics] == [(1, f'Effect 2: {reason}')]
+    assert [b.output.event for b in raw.compile().branches if b.output] == ['became-target', 'untap']
+    report = compile_card(doc, [text], card('Ready', 'Sorcery', text), 0)
+    (issue,) = report.diagnostics
+    assert issue.code == ('invalid-effect' if earthbend else 'dealer-restriction')
+    assert (issue.line, issue.pointer, issue.reason) == (1, '/abilities/0/effects/1', f'Effect 2: {reason}')
+    assert [a.output.event for a in report.abilities if a.output] == ['became-target', 'untap']
+
+
 def test_earthbend_expands_the_single_declared_land_once():
     source = card('Earth', 'Artifact', '{T}: Earthbend 2.')
     land = dict(CREATURE, fragment='t:land', controller='you')
@@ -483,7 +538,9 @@ def test_unlinked_mandatory_payment_cannot_turn_into_a_free_result():
     assert raw.diagnostics and not raw.instructions
 
 
-def test_token_actions_are_local_and_not_owned_by_the_maker():
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+def test_token_actions_are_local_and_not_owned_by_the_maker(monkeypatch, builder):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
     ability = dict(ACT, cost=Cost(tap=True).model_dump(), effects=[DRAW])
     token = dict(SPIRIT, lines=['{T}: Draw a card.'], abilities=[ability])
     doc = packet(dict(SPELL, effects=[MAKE]), tokens=[{'definition': 'spirit', 'token': token}])
@@ -492,6 +549,9 @@ def test_token_actions_are_local_and_not_owned_by_the_maker():
     assert len(result.tokens) == 1
     (path,) = [p for p in result.paths if p.source.position == 0]
     assert path.source.holder == result.tokens[0].maker and path.source.cost == Cost(tap=True)
+    (declaration,) = doc.tokens[0].token.abilities
+    assert path.source.declaration == declaration
+    assert path.source.printed_result == declaration.effects[0]
 
 
 def test_alternative_earlier_results_remain_distinct_on_the_next_action():
@@ -662,6 +722,58 @@ def test_populate_keeps_the_selection_and_sacrifice_on_its_own_mode():
         a.mode == 'copy' and a.cost and a.cost.tap and a.cost.sacrifice == 't:creature' for a in result.abilities
     )
     assert len(graph((source, packet(dict(action, cost=Cost(tap=True).model_dump()))), other).tokens) == 1
+
+
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+def test_invalid_grant_reference_preserves_the_independent_activation(monkeypatch, builder):
+    from pipeline.transforms.strategy.direct_graph import compile_card
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    lines = ['{T}: Draw a card.', 'Equipped creature has "{T}: Add one mana of any color."']
+    source = card('Mantle', 'Artifact — Equipment', '\n'.join(lines))
+    use = dict(ACT, id='draw', cost=Cost(tap=True).model_dump(), effects=[DRAW])
+    grant = dict(
+        HASTE,
+        subject=ref('self', via='equipped'),
+        granted_keyword=None,
+        granted_ability='draw',
+        until='while-source-applies',
+    )
+    issuer = dict(ACTION, line=2, kind='static', modifies=None, effects=[grant])
+    doc = packet(use, issuer)
+    result = graph((source, doc))
+    tap, draw = result.abilities
+    assert tap.output and tap.output.event == 'became-tapped'
+    assert draw.output and draw.output.event == 'draw-a-card'
+    assert tap.payment_id == draw.payment_id and draw.payment_id
+    if builder == 'direct':
+        (issue,) = compile_card(doc, lines, source, 0).diagnostics
+        assert (issue.line, issue.code, issue.pointer) == (2, 'grant-reference', '/abilities/1/effects/0')
+    else:
+        assert compile_abilities(doc, lines, source_name='Mantle').unsupported == [2]
+
+    # A quoted draw cannot become an intrinsic activation when the grant fails.
+    quoted = dict(use, occurrence=2, source_clause=lines[0])
+    text = f'Equipped creature has "{lines[0]}"\n{lines[1]}'
+    assert not graph((dict(source, oracle_text=text), packet(quoted, issuer))).abilities
+
+
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+def test_unsupported_source_occurrence_cannot_duplicate_a_draw(monkeypatch, builder):
+    from pipeline.transforms.strategy.direct_graph import compile_card
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    source = card('Study', 'Sorcery', 'Draw a card.')
+    action = dict(SPELL, effects=[DRAW])
+    doc = packet(action, dict(action, occurrence=2))
+    result = graph((source, doc))
+    (draw,) = result.abilities
+    assert draw.output and draw.output.event == 'draw-a-card' and draw.source_id.occurrence == 1
+    assert result.incomplete == (0,)
+    if builder == 'direct':
+        (issue,) = compile_card(doc, ['Draw a card.'], source, 0).diagnostics
+        assert (issue.code, issue.pointer) == ('ability-occurrence', '/abilities/1/occurrence')
+    assert not graph((source, packet(dict(action, occurrence=2)))).abilities
 
 
 def test_granted_mana_needs_the_quoted_activation_price():

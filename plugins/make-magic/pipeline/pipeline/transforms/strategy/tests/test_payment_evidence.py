@@ -274,8 +274,15 @@ def test_token_holder_uses_the_same_compound_price():
         'became-tapped',
         'counter-removed',
         'permanent-returned',
+        'permanent-leaves-battlefield',
         'draw-a-card',
     ]
+    # A token leaving is observable, but only its return is charged.
+    tap, remove, returned, departure, _ = edges
+    assert view.payments == (tap, remove, returned, departure)
+    assert view.payment_components == (tap, remove, returned)
+    assert view.derived_from(departure) is returned
+    assert departure.payment_component is None
     assert all(a.cost == cost and a.payment_id == (a.holder, 1) for a in edges)
     assert all(a.output and a.output.subject == 'self' for a in edges[:-1])
     assert not read(cost.model_copy(update={'remove_counter': 'gold'})).tokens

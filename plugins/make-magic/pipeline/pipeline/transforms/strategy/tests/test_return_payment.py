@@ -11,7 +11,7 @@ COST = {'tap': True, 'remove_counter': 'charge', 'return_permanent': 't:artifact
 PAYMENTS = ('became-tapped', 'counter-removed', 'permanent-returned')
 
 
-def graph_for(tmp_path, partial, cost, price=PRICE):
+def graph_for(tmp_path, partial, cost, price=PRICE, *, counter=None):
     class Replay(Author):
         def synthesize(self, prompt):
             answer = json.loads(super().synthesize(prompt))
@@ -23,16 +23,17 @@ def graph_for(tmp_path, partial, cost, price=PRICE):
         card('Source', 'Artifact', f'{price}: Take an extra turn after this one.'),
         card('Other', 'Artifact'),
         card('Watcher', 'Enchantment', "Whenever an artifact is returned to its owner's hand, draw a card."),
-        card('Removal', 'Enchantment', 'Whenever a counter is removed from an artifact, draw a card.'),
+        card('Removal', 'Enchantment', f'Whenever {counter or "a"} counter is removed from an artifact, draw a card.'),
     ]
     paid = action(end('extra-turn', 'player'), kind='activated' if cost else None, cost=cost)
     if cost != COST and price == PRICE:
         paid['conditions'] = [PRICE]
     draw = end('draw-a-card', 'player')
+    guards = [{'bind': {'counter_kind': counter.split()[-1]}}] if counter else []
     author = Replay(
         Source=[paid],
         Watcher=[action(draw, trigger=end('permanent-returned', 'any', 't:artifact'))],
-        Removal=[action(draw, trigger=end('counter-removed', 'any', 't:artifact'))],
+        Removal=[action(draw, trigger=end('counter-removed', 'any', 't:artifact', guards=guards))],
     )
     graph = read(tmp_path, cards, author)
     assert read(tmp_path, cards, author) == graph and author.calls == 3
@@ -198,3 +199,10 @@ def test_counted_return_preserves_mana_and_the_selection(tmp_path, fragment):
     (returned,) = [a for a in rows if a.output and a.output.event == 'permanent-returned']
     assert returned.quantity == 2 and returned.output and returned.output.subject == 'deck'
     assert any(a.output and a.output.event == 'recursion-from-graveyard' and a.output.subject == 'self' for a in rows)
+
+
+@pytest.mark.parametrize(('counter', 'matched'), [('a charge', True), ('an age', False)])
+def test_counter_payment_supplies_the_removed_kind_to_listeners(tmp_path, counter, matched):
+    graph = graph_for(tmp_path, False, COST, counter=counter)
+    assert any(p.event == 'counter-removed' and p.position == 0 for p in graph.paths) is matched
+    assert not any(p.event == 'counter-removed' for p in graph.unresolved)

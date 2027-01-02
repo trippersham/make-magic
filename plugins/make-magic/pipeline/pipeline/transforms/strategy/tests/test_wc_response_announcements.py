@@ -10,7 +10,7 @@ from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
-from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ, card, packet, ref, trigger
+from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, OBJ, card, packet, ref, trigger
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_guard_traversal import ENTRY, authored_guard
 from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
@@ -27,15 +27,17 @@ def test_cast_checks_the_offered_targets_and_priority_independently_of_price():
     graph = deck(
         (card('Frost', 'Instant', 'Tap target creature.', mana_cost='{U}') | {'cmc': 1}, packet(spell([slot], result))),
         (card('Bear', 'Creature'), packet()),
+        (card('Insight', 'Instant', 'Draw a card.'), packet(spell([], effect(DRAW)))),
     )
+    (draw,) = graph.select(Selector(2, 'draw-a-card'))
     (edge,) = graph.select(Selector(0, 'became-tapped'))
     action = regulations.Cast(
         kind='cast', subject='0', actor='A', origin='hand', origin_player='A', mana_value=1, permanent_spell=False
     )
     bear = Member('bear', 'object', 1, 'A', 'A', 'battlefield', False)
 
-    def cost(group, seat='A'):
-        proof = ParticipantEvidence(edge, {} if group is None else {'chosen': group}, {}, seat)
+    def cost(group, seat='A', issuer=edge):
+        proof = ParticipantEvidence(issuer, {} if group is None else {'chosen': group}, {}, seat)
         proposal = Observation(
             'spell-cast',
             {'object': '0', 'actor': 'you', 'caster': 'A', 'origin': 'hand', 'cast_id': 'cast'},
@@ -48,6 +50,9 @@ def test_cast_checks_the_offered_targets_and_priority_independently_of_price():
     assert cost(()).paid is True
     assert cost(()).permitted is False
     assert cost(None).permitted is None
+    for issuer in (draw, replace(draw, position=0)):
+        foreign = cost(None, issuer=issuer)
+        assert foreign.paid is True and foreign.route is False
     assert cost((replace(bear, zone='graveyard'),)).permitted is False
     assert cost((bear,), seat='B').permitted is False
     assert cost((bear,)).permitted is True

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import immediate_exile, linked_exile, regulations
@@ -86,14 +86,23 @@ class Payment:
         if len(choices) != 1 or choices[0].keyword_rule != 'bargain':
             return None
         cast = choices[0]
-        # The bound position is the native spell port. Keep the new cast's
-        # occurrence and caster intact when checking that port's payments.
+        # The self port names a deck position. Check the offered identity
+        # before projecting receipts onto that port for the shared price check.
+        payments = []
+        for part in self.optional:
+            total = part.cast_payment
+            if total is not None:
+                if not isinstance(total, CastPaymentTotal) or total.spell != self.action.subject:
+                    return False
+                part = replace(part, cast_payment=replace(total, spell=cast.object_id))
+            payments.append(part)
         spell = Observation(
             'spell-cast',
-            {'object': cast.object_id, 'actor': 'you', 'caster': self.action.actor, 'cast_id': self.receipt.cast_id},
+            {'object': cast.object_id, 'actor': 'you'},
             {},
+            cast_payment=replace(self.receipt, spell=cast.object_id),
         )
-        return paid(graph, cast, spell, elected=True, payments=self.optional, modifiers=self.modifiers)
+        return paid(graph, cast, spell, elected=True, payments=payments, modifiers=self.modifiers)
 
     def qualifies(self, offer: Opportunity, tax: int | None, mandatory: str | None = '') -> bool | None:
         from pipeline.transforms.strategy.casting_costs import SelectedCost, mana_symbols
@@ -306,9 +315,10 @@ def evaluate(
 
 
 def compatible_payments(results: Sequence[Result]) -> bool | None:
-    """A hand payment enables a single choice. Every chosen spell needs a fresh receipt."""
+    """Each cast needs its own receipt, enabling payment and chosen exile occurrence."""
     payments: list[linked_exile.Payment] = []
     receipts: set[str] = set()
+    exiles: set[tuple[str, str]] = set()
     seen: set[tuple[int, int, int]] = set()
     hand_casts: set[str] = set()
     for result in results:
@@ -321,6 +331,13 @@ def compatible_payments(results: Sequence[Result]) -> bool | None:
             if result.cast.cast_id in receipts:
                 return False
             receipts.add(result.cast.cast_id)
+            if isinstance(result.member, (linked_exile.LinkedProposal, immediate_exile.ExiledProposal)):
+                occurrence = result.member.occurrence
+                if occurrence is not None:
+                    key = (result.cast.spell, occurrence)
+                    if key in exiles:
+                        return False
+                    exiles.add(key)
         if isinstance(result.member, linked_exile.LinkedProposal):
             price = result.member.payment
             hand_casts.update(result.member.hand_cast_ids)

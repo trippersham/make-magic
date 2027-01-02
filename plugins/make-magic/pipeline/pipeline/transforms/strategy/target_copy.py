@@ -9,7 +9,7 @@ from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
-from pipeline.transforms.strategy.entrant_copy import CopyDeparture, TargetCopy, _due, _subject
+from pipeline.transforms.strategy.entrant_copy import CopyDeparture, TargetCopy, _due, _subject, copy_details
 from pipeline.transforms.strategy.instructions import Effect
 from pipeline.transforms.strategy.participant_assignments import selected_token, token_controller
 
@@ -117,6 +117,8 @@ def bound_target_copy(graph: CompiledGraph, edge: Ability, pending: Observation)
         made.action == made.cause == prior.source_id if made.action and made.cause else None,
     ]
     if isinstance(result, ev.CreatureCopy):
+        if isinstance(token, str) and token in pending.objects:
+            checks.append(copy_details(made.objects.get(token, {}), pending.objects[token]))
         checks.extend(
             (
                 edge.action_id == prior.action_id and edge.after == (prior.branch,),

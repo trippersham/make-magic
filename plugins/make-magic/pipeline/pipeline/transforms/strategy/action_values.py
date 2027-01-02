@@ -685,6 +685,7 @@ def bind_selection(
 ) -> tuple[bool | None, Observation]:
     """Keep one named find attached to its entry. A shuffle does not depend on finding a card."""
     evidence = occurrence.announcement
+    identity = occurrence.facts.get(_identity_field(edge))
     # A stack move can describe the payment of the affected spell, not the acting spell.
     if (
         CANONICAL
@@ -698,6 +699,8 @@ def bind_selection(
 
         if not same_cast(edge.object_id, occurrence, (), ()):
             return False, replace(occurrence, selection=None)
+        # The verified total can identify this cast on both the find and its later use.
+        identity = occurrence.cast_payment.cast_id
     if isinstance(evidence, ActionValues):
         if not evidence.owns(graph, edge):
             return (False if valid is False else None), replace(occurrence, selection=None)
@@ -746,7 +749,6 @@ def bind_selection(
     facts = occurrence.facts
     member, actor = facts.get('object'), facts.get('actor')
     snapshot = (occurrence.resolution or {}).get(member) if isinstance(member, str) else None
-    identity = facts.get(_identity_field(edge))
     if _named_find(edge):
         if not actor or not member or (_reads_x(edge) and (not evidence or not identity)):
             return True, replace(occurrence, selection=None)

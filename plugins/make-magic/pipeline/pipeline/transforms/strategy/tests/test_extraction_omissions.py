@@ -46,6 +46,20 @@ def test_saved_tyrant_response_keeps_independent_branches_and_reports_gap(tmp_pa
     assert {p.target.branch for p in report.conditional.paths} == {'self-draw', 'self-gain'}
     assert any(a.rule == 'copy' and a.trigger and a.trigger.token is False for a in report.conditional.abilities)
 
+    def death(**facts):
+        return identify_engines({'cards': cards, 'death': {'victim': 0, **facts}}, store_dir=tmp_path).conditional
+
+    assert death().tokens[0].original is None
+    assert not death(actor='opponent').tokens
+    copied = death(actor='you')
+    (token,) = copied.tokens
+    assert token.original == 0
+    assert {
+        p.target.output.event
+        for p in copied.paths
+        if p.source.key == token.maker and p.target.holder == token.maker and p.target.output
+    } == {'lifegain', 'draw-a-card'}
+
 
 @pytest.mark.parametrize(
     'link', [{'mode': 'draw', 'ability_line': 1}, {'mode': 'draw'}, {}, {'mode': 'draw', 'ability_line': 2}]
@@ -61,6 +75,26 @@ def test_missing_header_cannot_supply_its_modes(tmp_path: Path, link: dict):
     )
     record = hydrate(tmp_path, [source], author)['Modes']
     assert record.extraction.unsupported == [1]
+    graph = identify_engines({'cards': [source]}, store_dir=tmp_path).conditional
+    assert [a.branch for a in graph.abilities] == ['independent']
+    assert graph.incomplete == (0,)
+
+
+def test_ignored_header_cannot_release_unlinked_modes(tmp_path: Path):
+    source = card('Modes', 'Creature', '{T}: Choose one —\n• Draw a card.\n• Proliferate.\nDraw a card.')
+
+    class Ignored(Recorded):
+        def synthesize(self, prompt: str) -> str:
+            return json.dumps({**json.loads(super().synthesize(prompt)), 'ignored': [1]})
+
+    author = Ignored(
+        Modes=[
+            branch('first', None, DRAW, 2),
+            branch('second', None, end('proliferate', 'player'), 3),
+            branch('independent', None, DRAW, 4),
+        ]
+    )
+    hydrate(tmp_path, [source], author)
     graph = identify_engines({'cards': [source]}, store_dir=tmp_path).conditional
     assert [a.branch for a in graph.abilities] == ['independent']
     assert graph.incomplete == (0,)

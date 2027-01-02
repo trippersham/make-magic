@@ -491,3 +491,27 @@ def test_created_holder_and_catalog_agree_on_the_entire_default_name():
         assert compile_fragment('!"Sand Warrior Token"')(subject) is True
         assert compile_fragment('!"Creature — Sand Warrior"')(subject) is False
         assert compile_fragment('t:warrior t:sand')(subject) is True
+
+
+@pytest.mark.parametrize('index,expected', [(1, True), (0, False)])
+def test_top_permission_checks_the_face_proposed_for_play(index, expected):
+    faces = [
+        {'name': 'Bala Ged Recovery', 'type_line': 'Sorcery', 'oracle_text': ''},
+        {'name': 'Bala Ged Sanctuary', 'type_line': 'Land', 'oracle_text': ''},
+    ]
+    modal = card(
+        'Bala Ged Recovery // Bala Ged Sanctuary',
+        'Sorcery // Land',
+        layout='modal_dfc',
+        card_faces=faces,
+        selected_face=faces[index]['name'],
+    )
+    graph = deck(oracle(), (modal, packet()))
+    assert not graph.gaps and graph.card_at_rest(1)['type_line'] == 'Sorcery'
+    allowance, top = graph.discover_regulations(PLAY)
+    assert isinstance(allowance, LandRegulation) and isinstance(top, LandRegulation)
+    member = Member('land', 'object', position=1, owner='p', token=False, zone='library', facts={'library_rank': 1})
+    assert top.evaluate(graph, PLAY, member, facts(top)) is expected
+    assert allowance.evaluate(graph, PLAY, member, facts(allowance)) is expected
+    assert top.evaluate(graph, PLAY, replace(member, owner='q'), facts(top)) is False
+    assert top.evaluate(graph, PLAY, replace(member, facts={}), facts(top)) is (None if expected else False)

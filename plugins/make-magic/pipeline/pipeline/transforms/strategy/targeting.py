@@ -83,6 +83,13 @@ def _flag(port: Endpoint, name: str, value: bool) -> bool:
     return any(g.requirements.get(name) is value for g in port.guards)
 
 
+def counterable(port: Endpoint | None, *, external: bool = False) -> bool | None:
+    """The original spell or ability keeps its restriction regardless of the target."""
+    if port and _flag(port, 'counterable', False):
+        return False
+    return None if external else True
+
+
 def assignments(
     source: Ability,
     port: Endpoint,
@@ -121,11 +128,9 @@ def assignments(
     if listener.keyword_rule == 'ward' and listener.mode in ('spell', 'ability') and listener.mode != kind:
         return
     cast = not external and kind == 'spell' if kind or external else None
-    counterable = None if external else True
+    can_counter = counterable(port, external=external)
     if _flag(port, 'targeting_cast', False):
         cast = False
-    if _flag(port, 'counterable', False):
-        counterable = False
     listener_actor = relative(need.actor, listener.keyword_rule == 'ward' and owner == 'opponent')
     for actor in ('you', 'opponent'):
         if relative(port.actor, opposing) not in (actor, 'either') or listener_actor not in (actor, 'either'):
@@ -135,10 +140,10 @@ def assignments(
         if listener.keyword_rule == 'ward' and owner == actor:
             continue
         if source.keyword_rule == 'equip':
-            yield Targeting(actor, actor, kind, external, cast, counterable, opposing)
+            yield Targeting(actor, actor, kind, external, cast, can_counter, opposing)
         else:
             for role in (owner,) if owner else ('you', 'opponent'):
-                yield Targeting(actor, role, kind, external, cast, counterable, opposing)
+                yield Targeting(actor, role, kind, external, cast, can_counter, opposing)
 
 
 def legal_target(
@@ -186,11 +191,95 @@ def selected_result(rules: AttachmentRules, source: Ability, out: Endpoint, fact
     if out.subject != 'deck' or out.origin not in (None, 'battlefield') or '-pay-' in source.branch:
         return True
     candidates = rules.selectors_for(source, out.fragment)
-    if not candidates:
+    if not candidates or _independent_choice(source):
         return True
-    if len(candidates) != 1:
-        return None
-    selector = candidates[0]
+    if len(candidates) == 1:
+        return _selected_object(rules, source, candidates[0], facts, objects)
+    # An archived bite can distinguish equal filters by the two required
+    # controllers. Neither selector can authorize the other object.
+    if (
+        len(candidates) == 2
+        and out.event == 'damage-dealt'
+        and not source.declaration
+        and not source.from_results
+        and (key := facts.get('dealer')) in objects
+        and key != source.object_id
+        and any(g.slot == 'dealer' and g.fragment == out.fragment and g.snapshot == 'objects' for g in out.guards)
+    ):
+        dealer = binding(out, 'dealer_controller')
+        by_side = {binding(port, 'object_controller'): port for port in candidates}
+        if {dealer, out.actor} == {'you', 'opponent'} and by_side.keys() == {dealer, out.actor}:
+            return conjunction(
+                (
+                    _selected_object(rules, source, by_side[out.actor], facts, objects),
+                    _selected_object(rules, source, by_side[dealer], _role_facts('dealer', facts, objects), objects),
+                )
+            )
+    return None
+
+
+def _independent_choice(source: Ability) -> bool:
+    """A typed object or non-target choice does not inherit a sibling's target."""
+    from pipeline.transforms.strategy.ability_contract import Selecting
+    from pipeline.transforms.strategy.ability_events import ObjectResult
+    from pipeline.transforms.strategy.ability_participants import Object, Ref
+    from pipeline.transforms.strategy.ability_selection import is_targeting
+
+    if not isinstance(source.declaration, Selecting) or source.from_results:
+        return False
+    result = source.printed_result
+    if not isinstance(result, ObjectResult):
+        return False
+    subject = result.subject
+    if isinstance(subject, Object):
+        return True
+    if isinstance(subject, Ref) and not subject.via and subject.role in (None, 'subject'):
+        return any(slot.id == subject.origin and not is_targeting(slot) for slot in source.declaration.targets)
+    return False
+
+
+def _role_facts(role: str, facts: dict, objects: dict) -> dict:
+    """Use the separately selected printed card, without the recipient's token or controller facts."""
+    key = facts[role]
+    return {
+        'source': facts['source'],
+        'object': key,
+        'object_name': objects[key].get('name'),
+        'object_owner': 'you' if key.isdecimal() else None,
+        'actor': facts.get(role + '_controller'),
+        'token': key.startswith('token:'),
+    }
+
+
+def selected_attachment(
+    rules: AttachmentRules, source: Ability, out: Endpoint, facts: dict, objects: dict
+) -> bool | None:
+    """Check a mover's separate targeting of the attachment, independently of the bearer.
+
+    Archived moves identify the second selector by its exact role filter.
+    Typed attachment sources are self or non-target choices, so an unrelated
+    targeting of the same type cannot constrain them.
+    """
+    key = facts.get('attachment')
+    if source.declaration or key is None or key == source.object_id:
+        return True
+    selected = _role_facts('attachment', facts, objects)
+    checks: list[bool | None] = []
+    for guard in out.guards:
+        if guard.slot != 'attachment' or not guard.fragment or guard.snapshot != 'objects':
+            continue
+        candidates = rules.selectors_for(source, guard.fragment)
+        if len(candidates) == 1:
+            checks.append(_selected_object(rules, source, candidates[0], selected, objects))
+        elif candidates:
+            checks.append(None)
+    return conjunction(checks)
+
+
+def _selected_object(
+    rules: AttachmentRules, source: Ability, selector: Endpoint, facts: dict, objects: dict
+) -> bool | None:
+    """Recheck a single object on a matching selector of the same action and mode."""
     key, actor = facts['object'], facts['actor']
     if key == source.object_id and (source.kind == 'spell' or actor != selector.actor != 'either'):
         return False

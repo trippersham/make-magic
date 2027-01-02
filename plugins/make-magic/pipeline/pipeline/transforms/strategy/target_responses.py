@@ -23,7 +23,7 @@ from pipeline.transforms.strategy.corpus_properties import enchant_eligible
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.participant_assignments import Member, named_participant
-from pipeline.transforms.strategy.targeting import assignments, relative
+from pipeline.transforms.strategy.targeting import assignments, counterable, relative
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 
@@ -282,7 +282,7 @@ def evaluate(
                 return ResponseResult(True, False, 'replacement')
             return ResponseResult(selected, None, 'missing-selector')
         matches = rule.protects_you and target == controller and player in ('either', target)
-        return ResponseResult(matches, matches, 'player')
+        return ResponseResult(matches, matches and counterable(action.output), 'player')
     if response.holder:
         # Only traversal knows the token's effective face, protections and creation routes.
         if not graph._subjects.get(response.holder) or graph._rules is None or graph._receipts is None:

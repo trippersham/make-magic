@@ -238,3 +238,60 @@ def test_token_query_preserves_creator_and_selection_independently(tmp_path):
             )
             answer.verify()
             assert (answer.status == 'supported') == (target == 5)
+
+
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+@pytest.mark.parametrize('side', ['you', 'opponent', 'either'])
+def test_food_activation_follows_the_verified_creator(monkeypatch, builder, side):
+    from pipeline.transforms.strategy.tests.test_controller_results import BODY, THEM, YOU
+    from pipeline.transforms.strategy.tests.test_controller_results import listener as reward
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    action = exchange(side).abilities[0].model_dump(by_alias=True)
+    action['effects'][1].update(rule='food', definition=None)
+    source = removal(side)
+    source['oracle_text'] = source['oracle_text'].replace('1/1 colorless Spirit creature', 'Food')
+    graph = deck((source, packet(action)), (BODY, packet()), (YOU, reward('you')), (THEM, reward('opponent')))
+    assert not graph.gaps
+    (maker,) = graph.select(Selector(0, 'token-created'))
+    assert {
+        (p.source.holder, p.target.position, p.player_role, p.subject)
+        for p in graph.traverse().paths
+        if p.event == 'lifegain'
+    } == {(maker.key, i, role, role) for i, role in enumerate(('you', 'opponent'), 2) if side in ('either', role)}
+
+
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+def test_opposing_creators_token_rewards_its_opponent_only_with_a_target_witness(monkeypatch, builder):
+    from pipeline.transforms.strategy.tests.test_controller_results import THEM, YOU
+    from pipeline.transforms.strategy.tests.test_controller_results import listener as reward
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    text = 'When this creature dies, each opponent gains 1 life.'
+    gain = dict(RESULT, event='lifegain', quantity=1, subject={'kind': 'player', 'player': 'opponent', 'guards': []})
+    dies = dict(TRIGGER, triggers=[trigger('permanent-dies', subject='self')], effects=[gain])
+    token = dict(SPIRIT, lines=[text], abilities=[dies])
+    action = exchange('opponent').abilities[0].model_dump(by_alias=True)
+    action['targets'][0]['fragment'] = 't:creature pow>=2'
+    source = card(
+        'Reward',
+        'Instant',
+        'Exile target nontoken creature with power 2 or greater an opponent controls. '
+        f'Its controller creates a 1/1 Spirit creature token with "{text}"',
+    )
+    doc = packet(action, tokens=[{'definition': 'spirit', 'token': token}])
+
+    def rewards(**power):
+        body = card('Body', 'Creature', **power)
+        graph = deck((source, doc), (body, packet()), (YOU, reward('you')), (THEM, reward('opponent')))
+        assert not graph.gaps
+        result = graph.traverse()
+        return [
+            {p.target.position for p in paths if p.event == 'lifegain'} for paths in (result.paths, result.unresolved)
+        ]
+
+    assert rewards(power='2') == [{2}, set()]
+    assert rewards(power='1') == [set(), set()]
+    assert rewards() == [set(), {2}]

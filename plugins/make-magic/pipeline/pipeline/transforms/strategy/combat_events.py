@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from pipeline.transforms.strategy.cel_predicates import adjust, compare_values, conjunction
+from pipeline.transforms.strategy.cel_predicates import adjust, compare_values, conjunction, disjunction
 from pipeline.transforms.strategy.fragments import PERMANENT, _number, compile_fragment
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
@@ -300,7 +300,11 @@ def _match_members(
     collection = _collection(edge)
     keyed_event = arrival or event == 'creature-attacks'
     suppliers: dict[AbilityKey, Port] = {}
-    if keyed_event and graph is not None and any(member.producer_key is not None for member in observations):
+    if (
+        keyed_event
+        and graph is not None
+        and any(member.producer_key is not None or member.cause is not None for member in observations)
+    ):
         suppliers = {
             producer.key: (producer, output)
             for producer, output in graph.supplies
@@ -319,8 +323,19 @@ def _match_members(
             continue
         bound = member
         receipt: bool | None = True
-        if keyed_event and member.producer_key is not None:
-            receipt = _supplier_matches(edge, member, suppliers.get(member.producer_key))
+        if keyed_event and (member.producer_key is not None or member.cause is not None):
+            if member.producer_key is not None:
+                receipt = _supplier_matches(edge, member, suppliers.get(member.producer_key))
+            elif graph is not None:
+                # A named action still has to supply this occurrence even
+                # when the caller omitted the particular producer port.
+                receipt = disjunction(
+                    _supplier_matches(edge, member, supply)
+                    for supply in suppliers.values()
+                    if supply[0].source_id == member.cause
+                )
+            else:
+                receipt = None
             if receipt is False:
                 continue
             # Preserve the original receipt in the group. Only the predicate

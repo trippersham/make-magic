@@ -240,3 +240,24 @@ def test_removing_a_payment_marker_cannot_free_a_result_with_unknown_optionality
     text = 'You may draw a card. If you do, gain 1 life.'
     g = joint(DRAW_OFFER, dict(GAIN, optional=None, conditions=['If you do']), text=text)
     assert g.gaps and not g.select(Selector(0, 'lifegain'))
+
+
+@pytest.mark.parametrize('amount', [2, 1])
+def test_two_accepted_offers_keep_their_own_consequences(amount):
+    text = f'You may draw a card. If you do, gain {amount} life. You may gain 1 life. If you do, draw a card.'
+    gain = dict(GAIN, quantity=amount, payment='offer', conditions=['If you do'])
+    life = dict(GAIN, optional=True, conditions=['You may gain 1 life'], result_id='life')
+    for payment in ('life', 'offer'):
+        draw = dict(DRAW, optional=False, payment=payment, conditions=['If you do'])
+        graph = joint(DRAW_OFFER, gain, life, draw, text=text)
+        (first,) = graph.select(Selector(0, 'draw-a-card', optional=True))
+        (reward,) = graph.select(Selector(0, 'lifegain', optional=False))
+        assert graph.dependency_roles(reward) == {'payment': (first,)}
+        (second,) = graph.select(Selector(0, 'lifegain', optional=True))
+        final = graph.select(Selector(0, 'draw-a-card', optional=False))
+        if payment == 'life':
+            assert not graph.gaps
+            (paid,) = final
+            assert graph.dependency_roles(paid) == {'payment': (second,)}
+        else:
+            assert graph.gaps and not final

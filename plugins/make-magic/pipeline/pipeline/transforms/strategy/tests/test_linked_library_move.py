@@ -163,3 +163,18 @@ def test_no_implicit_assignment_or_authority(proposal):
     assert check(replace(p, producer_key=(3, 1, 'foreign'))) is False
     invalid = replace(p.participants, pools={'body': CandidatePool((), complete=True)})
     assert graph.replace_pending(edge, replace(p, participants=invalid), ()).permitted is None
+
+
+def test_manifest_rechecks_shroud_on_the_target_at_resolution(proposal):
+    graph, edge, pending = proposal
+    for identity, keywords, expected in [
+        ('first', ['Shroud'], True),
+        ('victim', ['Shroud'], False),
+        ('victim', None, None),
+        ('victim', [], True),
+    ]:
+        current = dict(pending.objects)
+        current[identity] = dict(current[identity], keywords=keywords)
+        outcome = graph.replace_pending(edge, replace(pending, resolution=current), ())
+        assert outcome.permitted is expected
+        assert bool(outcome.observed) is (expected is True)

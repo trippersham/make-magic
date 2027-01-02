@@ -173,3 +173,13 @@ def test_shared_attacker_identity_and_each_player_use(monkeypatch, token):
     assert check(graph, edge, attacker(), attacker('q'), chosen=(P, Q)) is False
     assert check(graph, edge, attacker(), attacker(defender='other')) is False
     assert check(graph, edge, attacker(identity=None)) is None
+
+
+def test_missing_attacker_controller_cannot_hide_a_conflict(monkeypatch):
+    from itertools import permutations
+
+    graph, edges = reward(monkeypatch, token=False)
+    edge = next(e for e in edges if e.result_index == 1)
+    rows = (attacker(controller=None), attacker('p'), attacker('q'))
+    for order in permutations(rows):
+        assert check(graph, edge, *order, chosen=(P, Q)) is False

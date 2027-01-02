@@ -88,8 +88,12 @@ def offer(**changes):
 
 
 @pytest.mark.parametrize('optional', [False, True])
-def test_paid_regulation_is_a_conditional_grant_and_never_a_free_cast(optional):
-    graph = offer(payments=[dict(PRICE, line=3, optional=optional)])
+@pytest.mark.parametrize('timing', [RULE['timing'], '!(turn_player != controller)'])
+def test_paid_regulation_is_a_conditional_grant_and_never_a_free_cast(optional, timing):
+    graph = offer(
+        payments=[dict(PRICE, line=3, optional=optional)],
+        effects=[dict(RESULT, provision=dict(RULE, timing=timing), payment='fee')],
+    )
     assert not graph.gaps
     (route,) = graph.regulations
     (cost,) = [e for e in graph.payments if e.line == 3]
@@ -127,7 +131,13 @@ def test_paid_regulation_is_a_conditional_grant_and_never_a_free_cast(optional):
     assert allows() is True
     assert allows(prices=frozenset()) is False
     assert allows(prices=frozenset({cost.payment_id})) is True
-    for changes in ({'count': None}, {'uses': None}, {'origin_player': None}, {'permanent_spell': None}):
+    for changes in (
+        {'count': None},
+        {'uses': None},
+        {'turn': None},
+        {'origin_player': None},
+        {'permanent_spell': None},
+    ):
         assert allows(**changes) is None
     for changes in (
         {'count': 4},
@@ -155,6 +165,9 @@ def test_rejected_payment_or_missing_qualifier_cannot_leave_an_independent_grant
                 {'limit': None},
                 {'eligibility': None},
                 {'timing': None},
+                {'timing': 'actor == controller'},
+                {'timing': 'turn_player == turn_player'},
+                {'timing': 'actor == controller || actor == turn_player'},
                 {'consequence': {'kind': 'allow-origin', 'origin': 'exile'}},
             )
         ),

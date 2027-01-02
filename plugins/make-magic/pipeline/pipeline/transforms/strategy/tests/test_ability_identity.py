@@ -68,6 +68,48 @@ def test_same_outputs_wrong_payments_fails_independent_expectation(tmp_path):
     assert verify.verify_payments(replace(g, abilities=(draw,)), 0, expected)
 
 
+@pytest.mark.parametrize('first', [True, False])
+@pytest.mark.parametrize('shared', [[], ['Activate only if you control a Wizard.']])
+def test_activation_listener_only_inherits_shared_conditions(first, shared):
+    from pipeline.transforms.strategy.tests import test_ability_compiler as typed
+    from pipeline.transforms.strategy.tests.test_provision_prices import price
+
+    local = 'If you control a Desert'
+    gain = dict(typed.RESULT, event='lifegain', subject=typed.ref('you'), quantity=1, conditions=[local])
+    effects = [gain, typed.DRAW] if first else [typed.DRAW, gain]
+    clause = f'{local}, you gain 1 life.'
+    text = ' '.join([clause, 'Draw a card.', *shared] if first else ['Draw a card.', clause, *shared])
+    source = card('Engine', 'Artifact', '{2}: ' + text)
+    paid = dict(typed.ACT, moves_library=True, cost=price(mana='{2}').model_dump(), conditions=shared, effects=effects)
+    guard = {'fragment': '', 'slot': 'object', 'snapshot': 'objects', 'condition': '!event.mana_ability'}
+    listener = typed.watcher('ability-activated', fragment='t:artifact', guards=[guard])
+    result = typed.graph((source, typed.archived_packet(paid)), listener)
+    assert not result.incomplete and not result.unresolved
+    (activation,) = result.paths
+    (life,) = [a for a in result.abilities if a.output and a.output.event == 'lifegain']
+    assert activation.source.payment_id == life.payment_id == (0, 1)
+    assert life.conditions == (*shared, local)
+    assert activation.conditions == tuple(shared)
+    assert activation.source.output is None
+    assert activation.source.source_id == life.source_id
+    assert not verify.verify_payments(result, 0, [[(1, 'lifegain'), (1, 'draw-a-card')]])
+
+
+def test_a_single_conditional_result_cannot_restrict_the_archived_activation(tmp_path):
+    local = 'If you control a Wizard'
+    paid = action(DRAW, kind='activated', cost={'mana': '{2}'})
+    paid['effects'][0]['conditions'] = [local]
+    source = card('Engine', 'Artifact', '{2}: If you control a Wizard, draw a card.')
+    watcher = card('Watch', 'Creature', 'Whenever you activate an ability, you gain 1 life.')
+    hear = action(end('lifegain', 'player'), trigger=end('ability-activated', 'any'))
+    graph = read(tmp_path, [source, watcher], Author(Engine=[paid], Watch=[hear]))
+    (activation,) = graph.paths
+    assert activation.conditions == ()
+    assert activation.source.cost and activation.source.cost.mana == '{2}'
+    (draw,) = [a for a in graph.abilities if a.output and a.output.event == 'draw-a-card']
+    assert draw.conditions == (local,) and draw.payment_id == activation.source.payment_id
+
+
 def test_synthetic_witness_for_activation_separate_from_effect(tmp_path):
     activation = action(end('ability-activated', 'self'), kind='activated', cost={'mana': '{1}'})
     watcher = action(DRAW, trigger=end('ability-activated', 'any'))

@@ -113,3 +113,30 @@ def test_intervening_condition_requires_same_holder_at_both_windows(mine):
 def test_step_checks_can_only_read_holder_state(expression):
     with pytest.raises(ValidationError):
         draw_step(False, expression)
+
+
+def test_holder_balance_requires_separate_start_and_resolution_evidence():
+    text = (
+        'At the beginning of your draw step, if this artifact has three or more charge counters on it, '
+        'it deals 1 damage to you.'
+    )
+    _, ability = draw_step(False, 'holder.counters["charge"] >= 3')
+    graph = deck((card('Capacitor', 'Artifact', text), ability))
+    assert not graph.gaps
+    (edge,) = graph.select(Selector(0, 'damage-dealt'))
+    key = edge.object_id
+    facts = {
+        'actor': 'you',
+        'object': 'you',
+        'dealer': key,
+        'combat': False,
+        'dealer_controller': 'you',
+        'victim_type': 'player',
+    }
+    enough = {key: {'counters': {'charge': 3}}}
+    low = {key: {'counters': {'charge': 2}}}
+    hit = Observation('damage-dealt', facts, enough, enough)
+    assert graph.bind_pending(edge, hit)[0] is True
+    for window in ('objects', 'resolution'):
+        assert graph.bind_pending(edge, replace(hit, **{window: low}))[0] is False
+        assert graph.bind_pending(edge, replace(hit, **{window: {}}))[0] is None

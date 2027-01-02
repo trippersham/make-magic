@@ -87,6 +87,7 @@ def target_evidence(graph: CompiledGraph, producer: Ability, pending: Observatio
     from pipeline.transforms.strategy.ability_contract import SpellAbility
     from pipeline.transforms.strategy.event_evidence import CastPaymentTotal
     from pipeline.transforms.strategy.fuse_rules import selected_spell
+    from pipeline.transforms.strategy.participant_assignments import current_target, named_participant
 
     cast = printed(producer) and pending.event == 'spell-cast'
     if not cast and (not isinstance(producer.declaration, SpellAbility) or producer.holder or producer.granted_by):
@@ -155,6 +156,7 @@ def target_evidence(graph: CompiledGraph, producer: Ability, pending: Observatio
         if not target:
             return None
         uses = {(producer.result_index, 'subject'): (target,)}
+    context = pending.context()
     eligible = graph.participants(
         edge,
         evidence.assignments,
@@ -162,6 +164,15 @@ def target_evidence(graph: CompiledGraph, producer: Ability, pending: Observatio
         actor=evidence.actor,
         stack_identity=identity,
         uses=uses,
-        context=pending.context(),
+        context=context,
     ).possible
+    # CR 608.2b. A supplied resolution snapshot affects all results of
+    # the single-target spell, never its selection or cast.
+    chosen = evidence.assignments.get(name, ())
+    if producer.result_index is not None and isinstance(producer.declaration, SpellAbility) and len(chosen) == 1:
+        (member,) = chosen
+        if member.resolution is not None or member.identity in (context.resolution or {}):
+            target_slot = named_participant(producer.declaration.targets[0])
+            current = current_target(graph, edge, context, evidence.assignments, evidence.actor, target_slot, member)
+            eligible = conjunction((eligible, current))
     return conjunction((eligible, paid))

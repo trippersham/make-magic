@@ -17,6 +17,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     RESULT,
     SPELL,
     SPIRIT,
+    archived_packet,
     card,
     packet,
     ref,
@@ -71,7 +72,7 @@ def source(face='Echo', *, missing=False, slot='pick', subtype='Spirit', cost='{
         result_id=None,
         optional=False,
     )
-    return split, packet(
+    return split, archived_packet(
         dict(SPELL, line=1, targets=[victim], effects=[destroy]),
         dict(SPELL, line=3, targets=[] if missing else [target], effects=[move, make]),
         keywords=[dict(BASE, line=2, keyword=KeywordUse(name='aftermath', clause='Aftermath').model_dump())],
@@ -375,3 +376,18 @@ def test_prohibiting_the_selected_exile_does_not_charge_it_as_a_token_payment():
         if result.observed:
             (listener,) = graph.select(Selector(5, trigger='token-created'))
             assert graph.matches_outcome(listener, result) is True
+
+
+def test_graveyard_target_needs_an_identity_to_exclude_the_cast():
+    graph = build()
+    (edge,) = graph.select(Selector(0, 'became-target'))
+
+    def eligible(identity, stack=None):
+        pick = replace(LAND, identity=identity)
+        return graph.participants(edge, {'pick': (pick,)}, actor='Ada', stack_identity=stack).possible
+
+    assert eligible(LAND.identity) is True
+    assert eligible(edge.object_id) is False
+    assert eligible('cast', 'cast') is False
+    assert eligible(None, 'cast') is None
+    assert eligible(None) is None

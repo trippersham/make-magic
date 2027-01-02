@@ -155,3 +155,14 @@ def test_return_cannot_borrow_a_sibling_attempt():
     effects[-1]['after'] = [ref('sibling', 'action')]
     graph = deck((card('Redirect', 'Instant', TEXT), declaration(raw)))
     assert graph.gaps and not any(bound.rule.kind == 'return-original' for bound in graph.provisions)
+
+
+def test_unknown_copy_permission_preserves_only_an_independent_return():
+    original = replace(ORIGINAL, facts={'copyable': None})
+    independent = resolve(scenario(document=declaration(sequence())), original=original)
+    conditional = resolve(scenario(), original=original)
+    for result in (independent, conditional):
+        assert result.possible is result.targets_valid is result.copy is result.targets is None
+    assert conditional.returned is conditional.hand_owner is conditional.card_in_hand is None
+    assert independent.returned == 'selected' and independent.hand_owner == 'C'
+    assert independent.card_in_hand is True

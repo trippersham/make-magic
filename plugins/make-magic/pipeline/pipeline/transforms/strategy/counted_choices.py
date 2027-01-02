@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from pipeline.transforms.strategy.ability_contract import ConditionalChoices
 from pipeline.transforms.strategy.ability_events import CountedResult, is_effective_x
 from pipeline.transforms.strategy.ability_participants import BoundedCount, Offset
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
@@ -63,6 +64,7 @@ def propose_counts(graph: CompiledGraph, results: tuple[tuple[Ability, bool | No
         raise ValueError('A count proposal needs an action')
     first = results[0][0]
     choices = {}
+    modes: dict[SourceAbilityId, set[str]] = {}
     seen = set()
     draws = {}
     tests: list[bool | None] = []
@@ -72,6 +74,15 @@ def propose_counts(graph: CompiledGraph, results: tuple[tuple[Ability, bool | No
             raise ValueError('Expected a counted result from this graph')
         if not edge.action_id or edge.action_id != first.action_id or edge.route_index != first.route_index:
             raise ValueError('One proposal cannot cross actions or routes')
+        if edge.mode and edge.declaration and (bounds := edge.declaration.choices):
+            # A proposal may omit other instructions, so only the maximum can exclude it.
+            selected = modes.setdefault(edge.source_id, set())
+            selected.add(edge.mode)
+            allowed = len(selected) <= bounds.maximum
+            if isinstance(bounds, ConditionalChoices) and allowed != (len(selected) <= bounds.change.count.maximum):
+                tests.append(None)
+            else:
+                tests.append(allowed)
         if edge.key in seen:
             raise ValueError('Supply one count per instruction')
         seen.add(edge.key)

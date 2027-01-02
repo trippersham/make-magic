@@ -342,7 +342,7 @@ def _local_pair(
         pending = source.output.model_copy(update={'event': 'card-enters-graveyard', 'destination': 'graveyard'})
         role = 'cause'
     else:
-        if CANONICAL and source.branch in outcome.after:
+        if source.branch in outcome.after:
             raise ValueError('A substitute cannot require the displaced result to succeed')
         pending = source.output
         role = 'original'
@@ -888,10 +888,8 @@ def enabled(edge: Ability, observation: Observation) -> bool | None:
 
 
 def _counter_zone(port: Endpoint, observation: Observation) -> bool | None:
-    """Unqualified types select permanents, including entrants (CR 109.2, 122.6)."""
-    from pipeline.transforms.strategy.fragments import _tokens
-
-    if port.origin is not None or not any(t.startswith(('t:', 'type:')) for t in _tokens(port.fragment)):
+    """Unqualified object selectors include permanents of any type and entrants (CR 109.2, 122.6)."""
+    if port.origin is not None or port.subject == 'player':
         return True
     # An entry destination supersedes the card's starting zone (CR 614.17d).
     zone = observation.facts.get('destination')
@@ -1245,6 +1243,7 @@ class ReplacementOutcome:
     consequences: tuple[Observation, ...] = ()
     unresolved_result: str | None = None
     returned: ReplacementOutcome | None = None
+    cast: Assessment | None = None
 
     def precedes_spell_resolution(self, cast_id: str | None) -> bool | None:
         """Does this spell's own cast trigger precede resolution of the specified cast?
@@ -2310,6 +2309,12 @@ def bind_pending(
         pending, cause=producer.source_id, action=producer.source_id, producer_key=producer.key, facts=facts
     )
     amount = port.amount if port.amount is not None else producer.quantity
+    damage = result.amount if isinstance(result, ev.DamageResult) and result.event == port.event else None
+    if ev.is_power(damage):
+        from pipeline.transforms.strategy.damage_rules import dealer_power
+
+        valid, amount = dealer_power(graph, producer, occurrence, damage)
+        checks.append(valid)
     if (
         CANONICAL
         and isinstance(result, ev.PlacementResult)
@@ -2416,14 +2421,17 @@ def bind_pending(
     variable_creation = (
         isinstance(result, ev.TokenResult) and port.event == result.event and ev.is_effective_x(result.quantity)
     )
+    holder = pending.holder.identity if isinstance(pending, CommandObservation) else producer.object_id
     if variable_creation or factor is not None or (isinstance(result, ev.InvestigateResult) and producer.investigate):
         from pipeline.transforms.strategy.action_values import result_x
 
         valid, amount = result_x(graph, producer, occurrence)
-        if factor is None and amount is None:
-            return valid, occurrence
-        # Even an unresolved hit must still check the dealer and recipient.
         checks.append(valid)
+        if factor is None and amount is None:
+            # A missing X cannot bind this creation to a cast. The endpoint
+            # can still exclude the proposed token controller.
+            checks.append(occurrence.check(port, holder=holder, producer=True))
+            return conjunction(checks), occurrence
         if factor is not None and factor > 1 and amount is not None:
             amount = cel.scale(amount, factor)
     from pipeline.transforms.strategy.ability_selection import population_test
@@ -2464,6 +2472,7 @@ def bind_pending(
             checks.append(compare_values('eq', supplied, amount, strict=True))
         elif (
             producer.trigger_amount
+            or ev.is_power(damage)
             or variable_life
             or factor is not None
             or (isinstance(result, ev.PlacementResult) and isinstance(result.quantity, ev.CounterBalance))
@@ -2488,7 +2497,6 @@ def bind_pending(
 
         checks.append(selected_target(graph, producer, occurrence))
         port = fixed_group_port(producer, occurrence, port)
-    holder = pending.holder.identity if isinstance(pending, CommandObservation) else producer.object_id
     checks.extend((occurrence.check(port, holder=holder, producer=True), enabled(producer, occurrence)))
     if (producer.from_results and port.event in ('permanent-attached', 'permanent-sacrificed')) or (
         CANONICAL and port.event == 'permanent-sacrificed' and 'source_controller' in facts
@@ -2587,8 +2595,12 @@ def payment_permission(
     from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.named_counters import placement_alias
 
-    if not effect.payment_id or effect.payment_component:
+    # A standalone activation price still depends on the legality of its
+    # siblings. Cast allocation checks its own components together.
+    if not effect.payment_id or (effect.payment_component and (proposals or effect.kind != 'activated')):
         return not proposals, ()
+    if effect.payment_component and not any(isinstance(_disposition(m), ev.Prohibit) for m in modifiers):
+        return True, ()
     components = {p.key: p for p in graph.payment_components if p.payment_id == effect.payment_id}
     supplied: dict[AbilityKey, list[Observation]] = {key: [] for key in components}
     tapped: set[str] = set()
@@ -2607,7 +2619,7 @@ def payment_permission(
         supplied[key].append(proposal)
 
     payer = None
-    if CANONICAL and effect.kind == 'activated':
+    if CANONICAL and effect.kind == 'activated' and not effect.payment_component:
         uses = [(effect, occurrence)]
         uses.extend((edge, item) for key, edge in components.items() for item in supplied[key])
         compatible, payer, choice = payment_evidence.bind_activation(graph, uses)
@@ -2667,6 +2679,12 @@ def payment_permission(
             )
         )
     for key, component in components.items():
+        if component is effect:
+            # A known ban on this exact proposal outranks missing sibling evidence.
+            _, blocked = _prohibition(modifiers, occurrence, component)
+            if blocked:
+                return False, blocked
+            continue
         port = component.output
         assert port
         alias = placement_alias(component)
@@ -2693,7 +2711,7 @@ def payment_permission(
             if possible is False:
                 return False, ()
         if not contributions:
-            if component.requires_creature_tap:
+            if component.requires_creature_tap and not effect.payment_component:
                 # A conditional route can be discovered without selecting a
                 # creature. A completed activation still needs its own tap.
                 possible = None
@@ -2900,7 +2918,8 @@ def cast_departure(
         return ReplacementOutcome(producer, pending, None, valid, (), 'rejected' if valid is False else 'unknown')
     if edge is None or zone == 'exile':
         return apply_pending(producer, pending, modifiers)
-    return _exile_instead(producer, pending, modifiers, edge)
+    result = _exile_instead(producer, pending, modifiers, edge)
+    return replace(result, cast=cast) if result.permitted else result
 
 
 def returned_departure(
@@ -2976,6 +2995,15 @@ def returned_departure(
         return apply_pending(producer, pending, modifiers)
     if destination not in ('hand', 'graveyard', 'library', 'command'):
         return unavailable(False)
+    # The object key normally names the occurrence. When a printing is reused
+    # across zone changes, both sides must identify its battlefield incarnation.
+    if 'incarnation' in seen.facts or 'incarnation' in facts:
+        returned_id = _identity(seen.facts.get('incarnation'))
+        departing_id = _identity(facts.get('incarnation'))
+        if not returned_id or not departing_id:
+            return unavailable(None)
+        if returned_id != departing_id:
+            return apply_pending(producer, pending, modifiers)
     result = _exile_instead(producer, pending, modifiers, entry)
     return replace(result, returned=returned) if result.permitted else result
 
@@ -3194,6 +3222,9 @@ def _applied_move(graph: CompiledGraph, outcome: ReplacementOutcome) -> str | No
     from pipeline.transforms.strategy import aftermath_rules
     from pipeline.transforms.strategy.adventure_rules import AdventureExit
 
+    if outcome.cast is not None:
+        # matches_outcome replays the election before releasing this move.
+        return 'card-exiled'
     if outcome.returned is not None and outcome.returned.producer and outcome.returned.producer.key in outcome.applied:
         return 'card-exiled'
     if (
@@ -3272,24 +3303,32 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         or seen.facts.get('object') != outcome.proposed.facts.get('object')
         or seen.event != (substitute or outcome.proposed.event)
         or not _preserves_offer(outcome.proposed, seen, source)
-        or (port.origin == 'stack' and not _same_stack_occurrence(outcome.proposed, seen, source))
+        # Cast replay below checks all fields, including the displaced graveyard owner.
+        or (
+            port.origin == 'stack'
+            and outcome.cast is None
+            and not _same_stack_occurrence(outcome.proposed, seen, source)
+        )
     ):
         return False
-    if outcome.returned is not None or (
-        seen is not None and CANONICAL and (source.payment_component or ordinary_self(source))
+    if (
+        outcome.returned is not None
+        or outcome.cast is not None
+        or (seen is not None and CANONICAL and (source.payment_component or ordinary_self(source)))
     ):
         # Derive the permitted changes from the exact proposal, including
-        # the entry receipt when a returned permanent changes destination.
-        keys = outcome.applied[1:] if outcome.returned is not None else outcome.applied
+        # the entry or cast that supplied a replacement outside graph.modifiers.
+        keys = outcome.applied[1:] if outcome.returned or outcome.cast else outcome.applied
         modifiers = {edge.key: edge for edge in graph.modifiers} if keys else {}
         if any(key not in modifiers for key in keys):
             return False
         rules = [modifiers[key] for key in keys]
-        proven = (
-            returned_departure(graph, source, outcome.proposed, rules, outcome.returned)
-            if outcome.returned is not None
-            else apply_pending(source, outcome.proposed, rules)
-        )
+        if outcome.cast is not None:
+            proven = cast_departure(graph, source, outcome.proposed, rules, outcome.cast)
+        elif outcome.returned is not None:
+            proven = returned_departure(graph, source, outcome.proposed, rules, outcome.returned)
+        else:
+            proven = apply_pending(source, outcome.proposed, rules)
         from pipeline.transforms.strategy.payment_receipts import same_evidence
 
         if proven != outcome or not same_evidence(proven.observed, seen):
@@ -3307,7 +3346,8 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         return False
     if CANONICAL and port.event == 'life-total-set' and need.event in ('lifegain', 'life-loss-drain'):
         proposal = outcome.proposed
-        before = (proposal.resolution or {}).get(proposal.facts['object'], {}).get('life')
+        player = proposal.facts.get('object')
+        before = (proposal.resolution or {}).get(player, {}).get('life') if isinstance(player, str) else None
         if seen is None:
             if outcome.status != 'unknown':
                 return False
@@ -3454,4 +3494,5 @@ def _matches_survivor(
         eligible = conjunction(checks)
         seen = replace(seen, facts=graveyard_listener_facts(facts), payment_roles=None)
     bound = replace(seen, action=listener.source_id)
-    return conjunction((original, eligible, _card_witness(bound), bound.check(need, holder=listener.object_id)))
+    zone = _counter_zone(need, bound) if need.event == 'counter-placed' else True
+    return conjunction((original, eligible, zone, _card_witness(bound), bound.check(need, holder=listener.object_id)))

@@ -217,6 +217,7 @@ def expand[T: Branch | Ability](branch: T) -> list[T]:
     ordinal, object filter or identity relation across unrelated Events.
     """
     from pipeline.transforms.strategy.card_rules import Endpoint
+    from pipeline.transforms.strategy.event_evidence import Ability
 
     results = [branch]
     root = branch.output
@@ -224,6 +225,8 @@ def expand[T: Branch | Ability](branch: T) -> list[T]:
         return results
     event = root.event
     actor = root.actor
+    # Changing the affected object does not change who performs the action.
+    linked_player = isinstance(branch, Ability) and branch.player_link is not None
 
     def add(port: Endpoint, condition: str, *, same: bool = False, quantity: int | None = None) -> None:
         if len(branch.conditions) >= 16:
@@ -237,7 +240,7 @@ def expand[T: Branch | Ability](branch: T) -> list[T]:
                 output=port,
                 quantity=quantity,
                 relation=branch.relation if same else None,
-                from_results=branch.from_results if same else (),
+                from_results=branch.from_results if same or linked_player else (),
             )
         )
 

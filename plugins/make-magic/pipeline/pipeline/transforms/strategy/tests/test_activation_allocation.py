@@ -11,7 +11,7 @@ from pipeline.transforms.strategy.event_evidence import CastPaymentTotal, Observ
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.tests.test_ability_compiler import card, packet
-from pipeline.transforms.strategy.tests.test_cost_events import BASE, TAP
+from pipeline.transforms.strategy.tests.test_cost_events import BASE, PUT, TAP
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_produced_mana_allocation import production
 from pipeline.transforms.strategy.tests.test_wc_grant_shapes import ACTIVATE
@@ -128,6 +128,81 @@ def test_zero_treasures_require_a_choice_and_the_black_mana():
     assert propose(graph, effect, 'B', choice=replace(use, actor='opponent')) is False
 
 
+def production_offer(symbol):
+    facts = {'object': '0', 'source': '0', 'actor': 'you', 'activation_id': 'use', 'token': False}
+    return Observation('mana-produced', dict(facts, mana_symbol=symbol), {})
+
+
+@pytest.mark.parametrize('produces', [False, True])
+def test_counter_debit_needs_the_balance_on_this_holder(produces):
+    effect = 'Add {U}.' if produces else 'Draw a card.'
+    source = card('Archive', 'Artifact', f'Remove two charge counters from this artifact: {effect}')
+    price = dict(BASE, events=[dict(PUT, event='counter-removed', counter_kind='charge', quantity=2)])
+    graph = deck((source, packet(activate(price, mana('U', 1) if produces else None))))
+    (charge,) = graph.payment_components
+    (edge,) = graph.select(Selector(0, 'mana-produced' if produces else 'draw-a-card'))
+    facts = {
+        'object': '0',
+        'source': '0',
+        'actor': 'you',
+        'activation_id': 'use',
+        'counter_kind': 'charge',
+        'amount': 2,
+        'origin': 'battlefield',
+    }
+    debit = Observation('counter-removed', facts, {'0': source}, producer_key=charge.key)
+
+    def check(item):
+        if not produces:
+            return propose(graph, edge, (), item)
+        pending = production_offer('U')
+        result = graph.replace_pending(edge, pending, (), payments=(item,))
+        if not result.observed:
+            return result.permitted
+        return casting_payments.allocate_ability_mana(graph, '{U}', (result.observed,), actor='you')
+
+    for balance, expected in ((2, True), (1, False), (None, None)):
+        assert check(replace(debit, facts=dict(facts, counter_count=balance))) is expected
+    assert check(debit) is None
+    assert check(replace(debit, objects={'0': dict(source, counters={'charge': 2})})) is True
+
+
+def converter(price, symbol):
+    source = card('Prism', 'Artifact', f'{price}: Add {{{symbol}}}.')
+    graph = deck((source, packet(activate(dict(BASE, mana=price), mana(symbol, 1)))))
+    (edge,) = graph.select(Selector(0, 'mana-produced'))
+    return graph, edge, production_offer(symbol)
+
+
+def test_activation_cannot_spend_its_own_output():
+    graph, edge, pending = converter('{1}', 'G')
+    unit = graph.replace_pending(edge, pending, ()).observed
+    assert unit and propose(graph, edge, (unit,)) is False
+    paid = graph.replace_pending(edge, pending, (), mana=('C',)).observed
+    assert paid and propose(graph, edge, (paid,)) is False
+    assert propose(graph, edge, (paid,), activation_id='second') is True
+    assert graph.replace_pending(edge, pending, (), mana=(paid,)).permitted is False
+    other = replace(pending, facts=dict(pending.facts, activation_id='second'))
+    assert graph.replace_pending(edge, other, (), mana=(paid,)).permitted is True
+
+
+def test_converter_requires_its_mana_input_before_the_output_can_be_spent():
+    graph, edge, pending = converter('{G}', 'U')
+
+    def spend(**evidence):
+        result = graph.replace_pending(edge, pending, (), **evidence)
+        if result.permitted is False:
+            return False
+        assert result.observed
+        return casting_payments.allocate_ability_mana(graph, '{U}', (result.observed,), actor='you')
+
+    assert spend() is None
+    assert spend(mana=()) is False
+    assert spend(mana=('R',)) is False
+    assert spend(mana=(None,)) is None
+    assert spend(mana=('G',)) is True
+
+
 def test_completed_units_keep_their_source_and_cannot_pay_twice():
     source = card('Island', 'Land', '{T}: Add {U}.')
     target = card('Tome', 'Artifact', '{1}{U}: Draw a card.')
@@ -138,6 +213,7 @@ def test_completed_units_keep_their_source_and_cannot_pay_twice():
     (draw,) = graph.select(Selector(1, 'draw-a-card'))
     unit = production(graph, None, line=1, symbol='U')
     assert propose(graph, draw, ('C', unit)) is True
+    assert propose(graph, draw, ('C', unit), activation_id='tap') is True
     assert propose(graph, draw, (unit, unit)) is False
     other = RestrictionFacts(draw.source_id, '1', 'opponent', 'opponent', 'opponent', True, True)
     assert propose(graph, draw, ('C', unit), window=other, actor='opponent') is False

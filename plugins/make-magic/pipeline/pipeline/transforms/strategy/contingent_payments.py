@@ -86,6 +86,13 @@ def offer_conditions(effect: ev.Effect, source: str, conditions: tuple[str, ...]
     return conditions
 
 
+def _payment_consequence(effect: ev.Effect, quote: str, text: str) -> bool:
+    """With multiple acceptances, corroborate the result in this offer's own sentence."""
+    marker = '. if you do, '
+    _, found, rest = text.partition(quote + marker)
+    return bool(found) and (text.count(marker) == 1 or _cited(effect, rest.partition('.')[0]))
+
+
 def choice_source(
     ability: ac.Ability, effect: ev.Effect, source: str, offers: dict[str, tuple[ev.Effect, str]]
 ) -> str | None:
@@ -108,13 +115,16 @@ def choice_source(
         # A missing payment must not turn a named, conditional result into
         # an independent command. Keep the older unknown evidence unchanged.
         _, marker, consequence = text.partition('. if you do, ')
+        first, _, later = consequence.partition('.')
+        # A separately cited later offer can repeat the first reward verbatim.
+        later_offer = choice is True and any(quote + marker in later for quote in _offers(effect, text))
         if (
             offers
             and not effect.payment
             and marker
             and (
                 any(c.casefold().startswith('if you do') for c in effect.conditions)
-                or _cited(effect, consequence.partition('.')[0])
+                or (not later_offer and _cited(effect, first))
             )
         ):
             # Pregame consequences require a successful move, even if an
@@ -154,7 +164,7 @@ def choice_source(
         if choice is not False or supplier.payment or any(r.origin == name for r in effect.after):
             raise ValueError('Payment by choice cannot require its Event to occur')
         if not any(c.casefold().startswith('if you do') for c in effect.conditions) or not any(
-            f'{quote}. if you do, ' in text for quote in _offers(supplier, text)
+            _payment_consequence(effect, quote, text) for quote in _offers(supplier, text)
         ):
             raise ValueError('Expected a printed payment consequence of this offer')
     return branch

@@ -247,8 +247,11 @@ class CastingCost(_Receipt):
             k not in markers or not re.search(markers[k], clause) for k in parts
         ):
             raise ValueError('Additional payment conflicts with the cited cost')
-        if 'discard a card' in clause and cost.discard != 1:
-            raise ValueError('Expected a single discard')
+        if cost.discard:
+            from pipeline.transforms.strategy.contingent_payments import offer_bindings
+
+            # Verify the count on the whole fixed price, including compound payments.
+            offer_bindings(clause.removeprefix('you may '), cost, '', sacrifice_guards, conditions=conditions)
         noun = re.fullmatch(r'(?:you may )?sacrifice an? (\w+)', clause)
         if noun and (cost.sacrifice or '').casefold() != 't:' + noun[1].casefold():
             raise ValueError('Sacrifice filter conflicts with the named permanent type')

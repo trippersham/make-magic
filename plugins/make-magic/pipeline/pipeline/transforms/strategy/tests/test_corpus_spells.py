@@ -88,6 +88,46 @@ def test_spell_options(tmp_path, term, clause, neighbor, outlet, mana, detail):
         )
 
 
+def offspring(source, fragment):
+    from pipeline.transforms.strategy.keyword_rules import KeywordUse
+    from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, archived_packet, graph, watcher
+
+    use = KeywordUse(name='offspring', clause='Offspring {2}')
+    maker = (source, archived_packet(keywords=[dict(BASE, keyword=use.model_dump())]))
+    return graph(maker, watcher('creature-enters-battlefield', token=True, fragment=fragment))
+
+
+@pytest.mark.parametrize(
+    'name,types,cost,mv,color,power,toughness,match,miss',
+    [
+        ('Warren Warleader', 'Rabbit Knight', '{2}{W}{W}', 4, 'W', '4', '4', 't:rabbit t:knight', 't:lizard'),
+        ('Iridescent Vinelasher', 'Lizard Assassin', '{B}', 1, 'B', '1', '2', 't:lizard t:assassin', 't:rabbit'),
+    ],
+    ids=['warleader', 'vinelasher'],
+)
+def test_offspring_entry_uses_the_paid_creatures_types(name, types, cost, mv, color, power, toughness, match, miss):
+    source = card(
+        name, f'Creature — {types}', 'Offspring {2}', mana_cost=cost, colors=[color], power=power, toughness=toughness
+    )
+    source['cmc'] = mv
+    result = offspring(source, match)
+    assert not result.incomplete
+    (token,) = result.tokens
+    (entry,) = [p for p in result.paths if p.source.key == token.maker]
+    assert entry.participant == ('token', token.maker) and entry.position is None
+    assert entry.source.cost and entry.source.cost.mana == '{2}' and entry.source.payment_id
+    assert token.original == 0 and (token.power, token.toughness) == (1, 1)
+    assert (token.colors, token.mana_cost, token.mana_value) == ((color,), cost, mv)
+    excluded = offspring(source, miss)
+    assert not any(p.source.key == token.maker for p in (*excluded.paths, *excluded.unresolved))
+
+
+def test_offspring_missing_type_cannot_prove_a_negated_filter():
+    result = offspring(card('Unknown', '', 'Offspring {2}'), '-t:rabbit')
+    assert result.incomplete == (0,)
+    assert not result.tokens and not result.paths
+
+
 def test_kicked_is_a_condition_on_the_linked_effect(tmp_path):
     text = 'Kicker {4}\nThis spell deals 2 damage to any target. If this spell was kicked, it deals 4 damage instead.'
     effect = action(end('damage-dealt', 'player', actor='opponent', amount=2), line=2)

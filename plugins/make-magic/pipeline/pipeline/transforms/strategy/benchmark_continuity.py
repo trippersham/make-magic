@@ -669,6 +669,7 @@ class _Index:
             (row, 'trigger_from'),
             (row['output'], 'dealer_from'),
             (row['player_link'], 'selectors'),
+            (row['player_link'], 'results'),
         ):
             if item and item.get(field):
                 for name in item[field]:

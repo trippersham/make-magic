@@ -29,6 +29,24 @@ def burst(option, other='first'):
     return packet(dict(SPELL, targets=[first, second], effects=[*effects, MANA]))
 
 
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+@pytest.mark.parametrize('name', [None, 'hit', 'renamed'])
+def test_naming_any_target_damage_keeps_both_routes_on_one_action(monkeypatch, builder, name):
+    from pipeline.transforms.strategy.tests.test_scoped_participant_declarations import named
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    slot = named('victim', targeting=True, eligible={'one_of': {'player': PLAYER, 'permanent': PERMANENT}})
+    hit = dict(DAMAGE, recipient=ref('victim'), amount=1, result_id=name)
+    doc = packet(dict(SPELL, targets=[slot], effects=[hit]))
+    result = graph((card('Spark', 'Instant', 'This spell deals 1 damage to any target.'), doc))
+    assert not result.incomplete
+    (target,) = [a for a in result.abilities if a.output and a.output.event == 'became-target']
+    hits = [a for a in result.abilities if a.output and a.output.event == 'damage-dealt']
+    assert len(hits) == 2
+    assert all(a.action_id == target.action_id and a.printed_result == doc.abilities[0].effects[0] for a in hits)
+    assert {a.output.subject: a.from_results for a in hits if a.output} == {'player': (), 'deck': (target.branch,)}
+
+
 def test_duplicate_alternatives_never_supply_an_undeclared_permanent_or_duplicate_damage():
     from pydantic import ValidationError
 

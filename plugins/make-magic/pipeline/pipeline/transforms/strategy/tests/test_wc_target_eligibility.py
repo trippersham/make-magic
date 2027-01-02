@@ -199,3 +199,31 @@ def test_player_aura_selects_one_player_without_a_permanent_target():
     ]:
         offered = replace(target, facts=facts | fields)
         assert offered.check(player, holder='0', producer=True) is expected
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_sacrifice_uses_its_own_selection_even_with_the_same_creature_filter(shared):
+    eligible = dict(OBJ, fragment='t:creature', controller='either', zone='battlefield')
+    targets = [named('chosen', targeting=True, eligible=eligible)]
+    tap = dict(RESULT, event='became-tapped', subject=ref('chosen'))
+    if not shared:
+        targets.append(named('other', eligible=eligible))
+    sacrifice = dict(RESULT, event='permanent-sacrificed', subject=ref('chosen' if shared else 'other'))
+    text = 'Tap target creature. ' + (
+        'Its controller sacrifices it.' if shared else 'Each player sacrifices a creature.'
+    )
+    move = declaration(dict(SPELL, targets=targets, effects=[tap, sacrifice]))
+    listen = trigger('permanent-sacrificed', fragment='t:creature', actor='either')
+    listener = declaration(
+        dict(TRIGGER, triggers=[listen], effects=[dict(RESULT, event='draw-a-card', subject=ref('you'), quantity=1)])
+    )
+    graph = deck(
+        (card('Test', 'Sorcery', text), move),
+        property_card('Hidden', 'Shroud'),
+        (card('Bear', 'Creature'), packet()),
+        (card('Watch', 'Enchantment', 'Whenever a creature is sacrificed, draw a card.'), listener),
+    )
+    assert not graph.gaps
+    result = graph.traverse()
+    assert not result.unresolved
+    assert {p.position for p in result.paths} == ({2} if shared else {1, 2})

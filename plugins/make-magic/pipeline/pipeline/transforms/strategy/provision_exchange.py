@@ -478,7 +478,7 @@ def _same(before: tuple[Member, ...], after: tuple[Member, ...]) -> bool | None:
         (
             compare_values('eq', _identity(a.identity), _identity(b.identity)),
             a.kind == b.kind,
-            a.position == b.position,
+            a.position is None or b.position is None or a.position == b.position,
             compare_values('eq', a.owner, b.owner) if a.owner and b.owner else True,
         )
     )
@@ -566,7 +566,12 @@ def resolve(
             if choice:
                 from pipeline.transforms.strategy.provision_copies import stack_member
 
-                peer = current[rule.right if name == rule.left else rule.left][0]
+                other = rule.right if name == rule.left else rule.left
+                peer = current[other][0]
+                # A current snapshot can omit the printing, but a new target
+                # must still agree with the original occurrence.
+                if peer.position is None:
+                    peer = replace(peer, position=selected[other][0].position)
                 if recipients and peer.identity:
                     peer = replace(peer, controller=recipients[peer.identity])
                 source = stack_member(bound.edge, stack_identity)
@@ -591,10 +596,23 @@ def _choice(
         return None
     if spell.position != choice.spell.position:
         return False
+    # A proposed replacement cannot choose a different mode. The original
+    # stack occurrence supplies the election, including any explicit cast ID.
+    mode = True
+    if choice.spell.mode:
+        mode = conjunction(
+            (
+                compare_values('eq', spell.facts.get('choice'), choice.spell.mode),
+                compare_values('eq', spell.facts.get('cast_id', spell.identity), spell.identity),
+            )
+        )
+        if mode is False:
+            return False
     return conjunction(
         (
             compare_values('eq', _identity(choice.identity), spell.identity),
             compare_values('eq', _identity(choice.actor), chooser),
+            mode,
             check_retarget(
                 graph,
                 choice.spell,

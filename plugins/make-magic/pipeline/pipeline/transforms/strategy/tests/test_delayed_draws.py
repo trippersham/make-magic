@@ -312,3 +312,21 @@ def test_delayed_alias_cannot_turn_a_scoped_walk_into_an_unrestricted_one():
     assert graph.delayed_draws(wrong) == ()
     with pytest.raises(ValueError):
         graph.traverse(upkeep=wrong)
+
+
+@pytest.mark.parametrize('maximum', [1, 2])
+def test_count_proposal_respects_mode_limit(maximum):
+    header = 'Choose one' if maximum == 1 else 'Choose one or both'
+    source = card('Modes', 'Sorcery', f'{header} —\n• Draw a card.\n• You gain 3 life.')
+    options = [{'id': 'draw', 'line': 2, 'cost': None}, {'id': 'gain', 'line': 3, 'cost': None}]
+    choices = {'minimum': 1, 'maximum': maximum, 'repeatable': False, 'options': options}
+    effects = [dict(DRAW, line=2, mode='draw'), dict(GAIN, line=3, mode='gain', quantity=3)]
+    graph = deck((source, packet(dict(SPELL, choices=choices, effects=effects))))
+    assert not graph.gaps
+    (draw,) = graph.select(Selector(0, 'draw-a-card'))
+    (gain,) = graph.select(Selector(0, 'lifegain'))
+    assert graph.propose_counts((draw, True, 1)).draws == {draw.key: range(1, 2)}
+    assert graph.propose_counts((gain, True, 3)).possible is True
+    joint = graph.propose_counts((draw, True, 1), (gain, True, 3))
+    assert joint.possible is (maximum == 2)
+    assert joint.draws == ({draw.key: range(1, 2)} if maximum == 2 else {})

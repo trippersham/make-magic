@@ -358,6 +358,7 @@ def _allocate(
     face: dict | None = None,
     actor: str | None = 'you',
     total: int | None = None,
+    activating: tuple[SourceAbilityId, str] | None = None,
     contribute: Callable[[Observation, str | None], bool | None] | None = None,
 ) -> bool | None:
     """Check one exact allocation, generic slots first, then printed symbols in order."""
@@ -375,7 +376,8 @@ def _allocate(
         return False
     spent = 0
     checks: list[bool | None] = []
-    spent_units: set[tuple[SourceAbilityId, str]] = set()
+    # The pending activation cannot spend its own output, even through a sibling result.
+    spent_units: set[tuple[SourceAbilityId, str]] = {activating} if activating else set()
     for index, unit in enumerate(units):
         symbol = None if index < generic else colored[index - generic]
         if CANONICAL and isinstance(unit, Observation) and unit.event == 'mana-produced':
@@ -455,13 +457,23 @@ def allocate_ability_mana(
     *,
     actor: str | None,
     total: int | None = None,
+    activating: tuple[SourceAbilityId, str] | None = None,
 ) -> bool | None:
     """Check the proposed spend on an ability, including a fee at resolution.
 
     A mana receipt must remain available to this payer and cannot already
     name a cast. The caller supplies the occasion and the printed price.
     """
-    return _allocate(graph, price, units, actor=actor, total=total)
+    return _allocate(graph, price, units, actor=actor, total=total, activating=activating)
+
+
+def can_pay_counter_cost(part: Ability, proposal: Observation) -> bool | None:
+    """An exact self debit needs the balance even when a removal proposal alone is legal."""
+    from pipeline.transforms.strategy.named_counters import can_spend
+
+    if part.output and part.output.event == 'counter-removed' and part.output.subject == 'self':
+        return can_spend(proposal, amount=part.quantity)
+    return True
 
 
 def assess_activation(
@@ -553,17 +565,20 @@ def assess_activation(
         checks.append(compare_values('eq', use.actor, actor))
     if chosen_x is not None:
         price = price.replace('{X}', '{' + str(chosen_x) + '}')
-    supplied = {item.producer_key for item in payments}
+    supplied = {item.producer_key: item for item in payments}
     for part in parts:
         # Zero selected objects means no Event. Only this action's choice can prove zero.
         if payment_selection.sacrifice_x(part):
             checks.append(None if chosen_x is None else (part.key in supplied) == (chosen_x > 0))
         elif part.key not in supplied:
             return False
+        else:
+            checks.append(can_pay_counter_cost(part, supplied[part.key]))
     total = facts.get('mana_spent')
     if total is not None and (type(total) is not int or total < 0):
         return False
     checks.append(payment_permission(graph, edge, activation, modifiers, payments)[0])
+    activating = (edge.source_id, identity) if isinstance(identity, str) else None
     if (
         not edge.mode
         and facts.get('choice') == 'life'
@@ -615,9 +630,11 @@ def assess_activation(
                 )
             )
 
-        checks.append(_allocate(graph, price, units, actor=actor, total=total, contribute=contribute))
+        checks.append(
+            _allocate(graph, price, units, actor=actor, total=total, activating=activating, contribute=contribute)
+        )
     else:
-        checks.append(allocate_ability_mana(graph, price, units, actor=actor, total=total))
+        checks.append(allocate_ability_mana(graph, price, units, actor=actor, total=total, activating=activating))
     return conjunction(checks)
 
 
@@ -947,7 +964,7 @@ def assess(
         battlefield = choice.battlefield
     base = card.get('mana_cost')
     selected: bool | None = True
-    waived = False
+    alternative = False
     elected: Ability | None = None
     if via is not None:
         from pipeline.transforms.strategy import adventure_rules
@@ -1006,14 +1023,14 @@ def assess(
                     if any(snapshot.get(k, card.get(k)) != card.get(k) for k in ('oracle_id', 'mana_cost')):
                         return Assessment(spell, False, False)
                     elected = cast
-            waived = True
+            alternative = True
         elif isinstance(via, adventure_rules.Permission):
             selected = via.allows(graph, action, identity, facts)
             elected = cast
         elif isinstance(via, CastOffer):
             selected = via.waives(graph, action)
             base = '{0}'
-            waived = True
+            alternative = True
         elif (
             isinstance(via, Ability)
             and via.object_id == action.subject
@@ -1076,18 +1093,17 @@ def assess(
             return Assessment(spell, False, False)
         source = proof.edge
         declaration = source.declaration
-        if isinstance(declaration, SpellAbility):
+        # Establish the issuer before consulting its list of required targets.
+        if source.object_id != cast.object_id or not any(source is a for a in graph.abilities):
+            route = False
+        elif isinstance(declaration, SpellAbility):
             # CR 601.2c. Reuse the selected spell's assignment checks. Its
             # library choices and other resolution participants can wait.
             slots = selected_slots(declaration, source.mode, modes)
             targets = [s.id for s in slots if is_targeting(s)]
             if targets:
-                if (
-                    source.object_id != cast.object_id
-                    or not any(source is a for a in graph.abilities)
-                    or proof.actor not in (action.actor, 'you')
-                    or (set(proof.assignments) | set(proof.pools)) - {s.id for s in slots}
-                ):
+                supplied = set(proof.assignments) | set(proof.pools)
+                if proof.actor not in (action.actor, 'you') or supplied - {s.id for s in slots}:
                     route = False
                 else:
                     assignment = graph.participants(
@@ -1101,7 +1117,7 @@ def assess(
                     )
                     route = conjunction((route, *(assignment.participants.get(name) for name in targets)))
     route = conjunction((route, face, selected))
-    if not compatible or (waived and selected is False):
+    if not compatible or (alternative and selected is False):
         return Assessment(spell, False, route)
     if choice and choice.kicker_count is not None and identity is None:
         return Assessment(spell, None, route)
@@ -1120,10 +1136,10 @@ def assess(
         evidence,
         proposed,
     )
-    if waived:
-        # A missing window or announcement cannot prove the zero base price.
-        zero_x = compare_values('eq', chosen_x, 0, strict=True) if printed_x else True
-        paid = conjunction((paid, selected, zero_x))
+    if alternative:
+        # CR 107.3b. Granted Blitz retains the X in the spell's mana cost.
+        zero_x = printed_x and '{X}' not in (base or '')
+        paid = conjunction((paid, selected, compare_values('eq', chosen_x, 0, strict=True) if zero_x else True))
     result = Assessment(spell, paid, route, price)
     if via is None or isinstance(via, Ability):
         elected = via or cast
@@ -1233,14 +1249,17 @@ def paid_blitz(
     # The shared keyword template also includes a cast. That operation is
     # already elected and must never be granted a second time.
     _, *rows = corpus_spells._permanent('Blitz', {'mana': face['mana_cost']}, 1, granted=True)
+    # Scope the granted actions to this cast while retaining the printed grant.
+    owner = (pos, grant.line, f'grant@{(grant.key, total.cast_id, total.caster)}')
     return tuple(
         replace(
             edge,
-            branch=f'grant@{grant.key}-{edge.branch}',
+            branch=f'{owner[2]}-{edge.branch}',
+            cast_payment=total,
             line=grant.line,
             source_clause=grant.source_clause,
             granted_by=grant.key,
-            action_id=(grant.key, number),
+            action_id=(owner, number),
         )
         for number, row in enumerate(rows, 1)
         for edge in rule_edges(row, [grant.evidence], face, pos, number, keyword='blitz', occurrence=grant.occurrence)

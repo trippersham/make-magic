@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from pydantic import ConfigDict, Field, PositiveInt
@@ -195,7 +196,9 @@ def evaluate(
         raise ValueError('Land evidence must belong to the same admitted result and position')
     edge, rule = bound.edge, bound.rule
     source = RestrictionFacts(edge.source_id, facts.source, charge_counters=charge_counters)
-    face = card.resolution if card.resolution is not None else _member_card(graph, card)
+    # Test the proposed face for play. The origin zone selects the card at
+    # rest only for the earlier selection, checked separately below.
+    face = card.resolution if card.resolution is not None else _member_card(graph, replace(card, zone=None))
     tests: list[bool | None] = [
         action.kind == rule.operation,
         card.kind == 'object',

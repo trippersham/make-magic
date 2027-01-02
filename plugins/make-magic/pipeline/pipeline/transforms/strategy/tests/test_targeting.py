@@ -391,3 +391,30 @@ def test_conflicting_action_metadata_cannot_supply_a_target(fields):
 
     with pytest.raises(ValueError, match='consistent targeting action'):
         Instruction.model_validate(action(end(TARGET, 'deck', 't:creature'), **fields))
+
+
+@pytest.mark.parametrize('dealer_position', [None, '1', '2'])
+def test_opposing_target_selectors_check_both_damage_roles(tmp_path, dealer_position):
+    text = 'Target creature you control deals damage equal to its power to target creature an opponent controls.'
+    cards = [
+        card('Bite', 'Sorcery', text),
+        card('Wolf', 'Creature'),
+        card('Bear', 'Creature'),
+        card('Hidden', 'Creature', 'Shroud'),
+        card('Watch', 'Enchantment', 'Whenever a creature is dealt damage, draw a card.'),
+    ]
+    dealer = {'slot': 'dealer', 'fragment': 't:creature', 'bind': {'dealer_controller': 'you'}}
+    hit = end('damage-dealt', 'deck', 't:creature', 'opponent', guards=[dealer])
+    bite = action(hit, kind='spell', targets=True)
+    for actor in ('you', 'opponent'):
+        guard = {'object_controller': actor}
+        if actor == 'you' and dealer_position:
+            guard['object'] = dealer_position
+        select = end('became-target', 'deck', 't:creature', origin='battlefield', guards=[{'bind': guard}])
+        bite['effects'].insert(0, {'output': select})
+    watch = action(end('draw-a-card', 'player'), trigger=end('damage-dealt', 'any', 't:creature', 'either'))
+    graph = read(tmp_path, cards, Author(Bite=[bite], Watch=[watch], Hidden=[keyword('shroud', 'Shroud')]))
+    assert not graph.incomplete and not graph.unresolved
+    assert {(p.linked.object_id, p.position) for p in graph.paths if p.linked} == {
+        pair for pair in [('1', 2), ('2', 1)] if dealer_position in (None, pair[0])
+    }

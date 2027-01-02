@@ -7,8 +7,19 @@ import pytest
 
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.engine_report import identify_engines
+from pipeline.transforms.strategy.machine_vocab import empty_store
 from pipeline.transforms.strategy.strategy_graph import elect_engine_units
+from pipeline.transforms.strategy.tests.test_ability_compiler import (
+    DRAW,
+    RESULT,
+    SPELL,
+    TRIGGER,
+    archived_packet,
+    ref,
+    trigger,
+)
 from pipeline.transforms.strategy.tests.test_conditional_edges import Recorded, branch, card, end, hydrate
+from pipeline.transforms.strategy.tests.test_trigger_links import record
 
 A, B, C = 'repeatable-proliferate', 'counters-matter', 'counter-fuel'
 AB = (A, B, 'proliferate')
@@ -45,9 +56,33 @@ def test_derived_commander_consumer_can_receive_an_actual_edge():
     assert probe['closes']
 
 
-def test_tapping_kilo_does_not_witness_a_return(tmp_path: Path):
+@pytest.mark.parametrize('with_ability', [True, False])
+def test_unrelated_record_preserves_missing_commanders_catalog_path(with_ability: bool):
     kilo = card('Kilo', 'Legendary Artifact Creature', 'Whenever Kilo becomes tapped, proliferate.', role='commander')
     kilo['otags'] = [A, B]
+    study = card('Study', 'Sorcery', 'Draw a card.')
+    bear = card('Bear', 'Creature')
+    deck = {'cards': [kilo, study, bear]}
+    store = empty_store()
+    catalog = identify_engines(deck, store=store).commander_loop
+    assert catalog and catalog['closes']
+
+    if with_ability:
+        store.cards['Study'] = record(study, archived_packet(dict(SPELL, effects=[DRAW])))
+    else:
+        store.cards['Bear'] = record(bear, archived_packet())
+    report = identify_engines(deck, store=store)
+    assert report.conditional.incomplete == ((0, 2) if with_ability else (0, 1))
+    assert not report.conditional.paths
+    assert report.commander_loop == catalog
+    assert 'requires a catalog path' in report.raw_isolation['note']
+
+
+@pytest.mark.parametrize('extra', ['', '\nFlying'])
+def test_tapping_kilo_does_not_witness_a_return(tmp_path: Path, extra: str):
+    kilo = card('Kilo', 'Legendary Artifact Creature', 'Whenever Kilo becomes tapped, proliferate.', role='commander')
+    kilo['otags'] = [A, B]
+    kilo['oracle_text'] += extra  # An uncovered sibling cannot turn this ability into a return.
     tap = card('Tap', 'Enchantment', 'Tap enchanted creature.')
     backend = Recorded(
         Kilo=[branch('grow', end('became-tapped', 'self'), end('proliferate', 'player'))],
@@ -56,11 +91,39 @@ def test_tapping_kilo_does_not_witness_a_return(tmp_path: Path):
     hydrate(tmp_path, [kilo, tap], backend)
     for cards, sources in [([kilo], []), ([kilo, tap], ['Tap'])]:
         report = identify_engines({'cards': cards}, store_dir=tmp_path)
+        assert report.conditional.incomplete == ((0,) if extra else ())
         assert [p.source.card for p in report.conditional.paths] == sources
         probe = report.commander_loop
         assert probe is not None
         assert B in probe['reaches_back_to']
         assert not probe['closes']
+
+
+@pytest.mark.parametrize(('face', 'closes'), [('Gain', True), ('Back', False)])
+def test_return_uses_only_the_selected_commander_face(face: str, closes: bool):
+    commander = card(
+        'Gain // Back',
+        'Creature // Creature',
+        role='commander',
+        selected_face=face,
+        card_faces=[
+            card('Gain', 'Creature', 'Whenever you draw a card, you gain 1 life.'),
+            card('Back', 'Creature'),
+        ],
+    )
+    draw = card('Draw', 'Creature', 'Whenever you gain life, draw a card.')
+    gain = dict(RESULT, event='lifegain', subject=ref('you'), quantity=1)
+    store = empty_store()
+    for source, event, result in [(commander, 'draw-a-card', gain), (draw, 'lifegain', DRAW)]:
+        action = dict(TRIGGER, triggers=[trigger(event, subject='player')], effects=[result])
+        store.cards[source['oracle_id']] = record(source, archived_packet(action))
+
+    report = identify_engines({'cards': [commander, draw]}, store=store)
+    assert not report.conditional.incomplete
+    assert {p.event for p in report.conditional.paths} == ({'lifegain', 'draw-a-card'} if closes else set())
+    assert report.commander_loop and report.commander_loop['closes'] is closes
+    recursive = {e['event'] for e in report.raw_isolation['engines'] if e['kind'] == 'recursive-engine'}
+    assert recursive == ({'lifegain', 'draw-a-card'} if closes else set())
 
 
 def test_return_must_include_the_commander_branch(tmp_path: Path):

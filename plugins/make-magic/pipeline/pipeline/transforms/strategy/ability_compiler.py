@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, PrivateAttr, ValidationError
 
 from pipeline.transforms.strategy import ability_contract as ac
 from pipeline.transforms.strategy import ability_events as ev
@@ -444,10 +444,24 @@ def _token_rows(card: ResolvedCard) -> list[dict]:
     return rows
 
 
+class ReaderToken(TokenSpec):
+    """Keep the maker's local receipts out of serialized instructions and the shared catalog key."""
+
+    _source: ResolvedCard = PrivateAttr()
+
+    @classmethod
+    def bind(cls, token: ac.TokenDefinition, source: ResolvedCard) -> 'ReaderToken':
+        spec = cls(name=token.name, lines=token.lines, keywords=token.keywords, instructions=_token_rows(source))
+        spec._source = source
+        return spec
+
+    def cite(self, edge: Ability, action: int | None) -> Ability:
+        return self._source.cite(edge, action)
+
+
 def _custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
     if token.captures:
         raise ValueError('Token captures require an outer assignment')
-    rows = []
     if token.abilities:
         child = ac.Extraction(abilities=token.abilities, keywords=[], tokens=[], unsupported=[], ignored=[])
         compiled = resolve_card(child, token.lines, source_name=token.name or token.type_line, token_definition=True)
@@ -463,14 +477,16 @@ def _custom(token: ac.TokenDefinition) -> tuple[dict, TokenSpec]:
             for r in compiled.evidence.values()
         ):
             raise ValueError('Incomplete or unrepresentable token action')
-        rows = _token_rows(compiled)
+        spec = ReaderToken.bind(token, compiled)
+    else:
+        spec = TokenSpec(name=token.name, lines=token.lines, keywords=token.keywords)
     fields = {
         'token_type': token.type_line,
         'token_colors': token.colors,
         'token_power': token.power,
         'token_toughness': token.toughness,
     }
-    return fields, TokenSpec(name=token.name, lines=token.lines, keywords=token.keywords, instructions=rows)
+    return fields, spec
 
 
 def simple_mana(row: ac.Ability, e: ev.Effect | None) -> ev.ManaResult | None:
@@ -903,7 +919,7 @@ def _assignments(scope: Scope, values: list[tuple[int, ev.Effect]]) -> Iterator[
                 for route in routes:
                     yield i, e, replace(scope, names={**scope.names, key: [route]})
                 continue
-        if CANONICAL and (arms := damage_assignments(scope, e)):
+        if arms := damage_assignments(scope, e):
             for arm in arms:
                 yield i, e, arm
             continue
@@ -2101,6 +2117,38 @@ class Routes(ABC):
     def visit(self) -> None:
         """Resolve source identity and participant scope once, in declaration order."""
         actions = self.declarations.values()
+        grant_refs = {
+            (e.granted_ability, e.line or a.line)
+            for a in actions
+            for e in a.effects
+            if isinstance(e, ev.GrantResult) and e.granted_ability
+        }
+        # Exclude an invented source before it can duplicate names or join a
+        # shared cast. Embedded clauses, linked triggers and quoted grants
+        # have separate source checks. Static rules can have distinct scopes
+        # on one line, such as grants in different zones.
+        for index, a in list(self.declarations.items()):
+            if a.occurrence == 1 or a.source_clause or (a.id, a.line) in grant_refs:
+                continue
+            if isinstance(a, ac.TriggeredAbility) and a.created_by:
+                continue
+            if isinstance(a, ac.StaticAbility) and any(
+                isinstance(other, ac.StaticAbility)
+                and other.line == a.line
+                and other.occurrence == a.occurrence - 1
+                and other.effects != a.effects
+                for other in actions
+            ):
+                continue
+            self.gap(
+                a.line,
+                'No separate source for this ability occurrence',
+                pointer=f'/abilities/{index}/occurrence',
+                code='ability-occurrence',
+                expected='Use occurrence 1 for the line itself. Cite a distinct embedded ability separately.',
+                observed=str(a.occurrence),
+            )
+            del self.declarations[index]
         self.results = Counter(e.result_id for a in actions for e in a.effects if e.result_id)
         identities = Counter((a.line, a.source_clause, a.occurrence) for a in actions)
         token_names = Counter(t.definition for t in self.doc.tokens)
@@ -2111,15 +2159,18 @@ class Routes(ABC):
                 except ValueError:
                     # The using result will report a missing token on its maker's line.
                     continue
-        granted = {
-            e.granted_ability for a in actions for e in a.effects if isinstance(e, ev.GrantResult) and e.granted_ability
-        }
+        granted = {name for name, _ in grant_refs}
         ids = Counter(a.id for a in actions if a.id)
         for index, a in self.declarations.items():
             if a.id and a.id in granted and ids[a.id] == 1:
                 try:
                     self.grants[a.id] = self.grant_definition(a)
                 except ValueError as error:
+                    # An invalid reference on another line cannot claim an
+                    # independent action. Never release a rejected quotation.
+                    if not a.source_clause and (a.id, a.line) not in grant_refs:
+                        granted.remove(a.id)
+                        continue
                     self.gap(a.line, _reason(error), pointer=f'/abilities/{index}', error=error)
         for index, a in self._actions():
             # One action cannot span two faces, even if each paragraph

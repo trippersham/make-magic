@@ -27,6 +27,30 @@ def issuer(name: str, amount: int) -> tuple[dict[str, Any], Extraction]:
     return source, packet(dict(STATIC if CANONICAL else LEGACY_STATIC, effects=[result]))
 
 
+def test_granted_servo_can_pay_the_recipients_own_activation() -> None:
+    from pipeline.transforms.strategy.ability_migration import cost_declaration
+    from pipeline.transforms.strategy.tests.test_ability_compiler import ACT, DRAW, archived_packet, watcher
+    from pipeline.transforms.strategy.token_rules import Cost
+
+    cost = cost_declaration(Cost(sacrifice='t:artifact', sacrifice_count=1).model_dump())
+    recipient = card('Recipient', 'Creature', 'Sacrifice an artifact: Draw a card.')
+    paid = archived_packet(dict(ACT, moves_library=True, cost=cost, effects=[DRAW]))
+    guide, grant_doc = issuer('Guide', 1)
+    guide['type_line'] = 'Enchantment'
+    tap = cost_declaration(Cost(tap=True).model_dump())
+    extra = archived_packet(dict(ACT, moves_library=True, cost=tap, effects=[DRAW]))
+    second = packet(*extra.abilities, grant_doc.abilities[0].model_copy(update={'line': 2}))
+    shifted = dict(guide, oracle_text='{T}: Draw a card.\n' + guide['oracle_text'])
+    for giver in ((shifted, second), (guide, grant_doc)):
+        graph = deck((recipient, paid), giver, watcher('permanent-sacrificed'))
+        assert not graph.gaps
+        (grant_edge,) = graph.select(Selector(1, 'ability-granted'))
+        (path,) = [p for p in graph.traverse().paths if p.event == 'permanent-sacrificed']
+        assert path.source.position == 0 and path.source.payment_component == 1
+        assert path.subject == 'Artifact Creature — Servo'
+        assert path.support and path.support.granted_by == grant_edge.key
+
+
 def test_fabricate_quantities() -> None:
     """Each issuer supplies its own alternatives. Removing one leaves the other and the printed pair."""
     keyword: dict[str, Any] = {'name': 'fabricate', 'value': 3}

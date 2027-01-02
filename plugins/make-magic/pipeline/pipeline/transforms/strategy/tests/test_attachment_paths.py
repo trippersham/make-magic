@@ -265,6 +265,61 @@ def test_third_party_can_supply_an_ongoing_equipment(tmp_path, move):
     assert paths == ([('became-tapped', 'Body', 'Sword'), ('permanent-attached', 'Mover', 'Watch')] if move else [])
 
 
+def targeted_move(gear_guard):
+    gear = end('became-target', 'deck', 't:equipment', origin='battlefield', guards=[{'bind': gear_guard}])
+    body = end(
+        'became-target', 'deck', 't:creature', origin='battlefield', guards=[{'bind': {'object_controller': 'you'}}]
+    )
+    attach = end('permanent-attached', 'deck', 't:creature', guards=[EQUIPMENT])
+    move = action(gear, kind='spell', targets=True)
+    move['effects'].extend([{'output': body}, {'output': attach}])
+    return move
+
+
+@pytest.mark.parametrize('selected', [1, 2])
+def test_move_checks_the_targeted_equipment_at_its_own_listener(tmp_path, selected):
+    mover = card('Mover', 'Instant', 'Attach target Equipment to target creature you control.')
+    gear = card('Blade', GEAR, 'Whenever this Equipment becomes attached to a creature, draw a card.')
+    guard = {**EQUIPMENT, 'bind': {'attachment': '$listener'}}
+    listen = draw_on(end('permanent-attached', 'any', 't:creature', 'either', guards=[guard]))
+    author = Author(Mover=[targeted_move({'object': str(selected)})], Blade=[listen])
+    graph = read(tmp_path, [mover, gear, gear, BEAR], author)
+    assert not graph.incomplete and not graph.unresolved
+    assert [(p.position, p.target.position) for p in graph.paths] == [(3, selected)]
+
+
+@pytest.mark.parametrize(
+    'colors,selected,expected',
+    [(['U'], '0', False), (['R'], '0', True), (None, '0', None), (None, '3', False)],
+)
+def test_targeted_move_must_reach_the_tapper_before_supplying_equipment(tmp_path, colors, selected, expected):
+    gear = card(
+        'Sword',
+        GEAR,
+        'Equip legendary creature {2}\nWhenever equipped creature becomes tapped, draw a card.',
+        colors=[],
+    )
+    body = card('Body', 'Creature', 'Protection from blue\n{T}: You gain 1 life.')
+    mover = card(
+        'Mover', 'Instant', 'Attach target Equipment you control to target creature you control.', colors=colors
+    )
+    tapped = end('became-tapped', 'any', 't:creature', 'either', guards=ATTACHED)
+    author = Author(
+        Sword=[keyword('equip', 'Equip legendary creature {2}'), draw_on(tapped, 2)],
+        Mover=[targeted_move({'object_controller': 'you', 'object': selected})],
+        Body=[
+            keyword('protection', 'Protection from blue'),
+            action(end('lifegain', 'player'), line=2, kind='activated', cost={'tap': True}),
+        ],
+    )
+    graph = read(tmp_path, [gear, body, mover, card('Other', GEAR)], author)
+    assert not graph.incomplete
+    assert [(p.event, p.target.card) for p in graph.paths] == ([('became-tapped', 'Sword')] if expected else [])
+    assert [(p.event, p.target.card) for p in graph.unresolved] == (
+        [('became-tapped', 'Sword')] if expected is None else []
+    )
+
+
 def test_one_aura_one_recipient(tmp_path):
     aura = card(
         'Aura',

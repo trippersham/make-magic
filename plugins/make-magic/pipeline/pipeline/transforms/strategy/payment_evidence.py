@@ -415,7 +415,9 @@ def eligible(
 ) -> bool | None:
     """A holder can supply the participant. Do not ignore conflicting facts about it."""
     port = port or edge.output
-    if not CANONICAL or not edge.payment_component or not port:
+    if not edge.payment_component or not port:
+        return True
+    if not CANONICAL and not (port.event == 'counter-placed' and port.subject == 'self'):
         return True
     facts = proposal.facts
     if port.event == 'discard' or (port.event == 'card-exiled' and port.origin in ('graveyard', 'hand')):

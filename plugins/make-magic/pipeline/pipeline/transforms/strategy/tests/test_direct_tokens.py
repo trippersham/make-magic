@@ -106,3 +106,31 @@ def test_invalid_holder_cannot_supply_a_creation(monkeypatch, change):
     token = ac.TokenDefinition.model_validate(dict(SPIRIT, lines=[TEXT], **change))
     with pytest.raises(ValueError):
         custom(token)
+
+
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+def test_token_mill_reaches_the_same_library_listener_as_printed_mill(monkeypatch, builder):
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.tests.test_ability_compiler import RESULT, TRIGGER, trigger
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    text = 'When this creature dies, mill two cards.'
+    mill = dict(RESULT, event='mill', quantity=2, subject=ref('you'))
+    action = dict(TRIGGER, triggers=[trigger('permanent-dies', subject='self')], effects=[mill], moves_library=True)
+    token = dict(SPIRIT, lines=[text], abilities=[action])
+    doc = packet(dict(SPELL, effects=[MAKE]), tokens=[{'definition': 'spirit', 'token': token}])
+    source = card('Maker', 'Sorcery', f'Create two 1/1 Spirit creature tokens with "{text}"')
+    graph = deck(
+        (source, doc),
+        (card('Printed', 'Creature', text), packet(action)),
+        watcher('card-enters-graveyard', origin='library', fragment='t:land'),
+        (card('Forest', 'Basic Land — Forest'), packet()),
+    )
+    assert not graph.gaps
+    (maker,) = graph.select(Selector(0, 'token-created'))
+    paths = [p for p in graph.traverse().paths if p.target.position == 2 and p.event == 'card-enters-graveyard']
+    assert {(p.source.position, p.source.holder, p.position) for p in paths} == {(1, None, 3), (0, maker.key, 3)}
+    for path in paths:
+        cause = graph.derived_from(path.source)
+        assert cause and cause.result_port('mill') and cause.holder == path.source.holder

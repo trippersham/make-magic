@@ -7,7 +7,7 @@ import pytest
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
-from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
+from pipeline.transforms.strategy.participant_assignments import CandidatePool, Member, ParticipantEvidence
 from pipeline.transforms.strategy.tests.test_ability_compiler import BASE as LINE
 from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, OBJ, card, packet
 from pipeline.transforms.strategy.tests.test_cost_events import BASE, TAP
@@ -106,6 +106,12 @@ def test_assignment_checks_each_selected_permanent(count, word):
     proof = ParticipantEvidence(tap, {'object': group}, {}, 'you')
     paid = Observation(EVENT, {'actor': 'you'}, CREATURES, producer_key=tap.key, participants=proof)
     verify(graph, paid, True)
+    for pool, expected in (
+        (CandidatePool(group, complete=True), True),
+        (CandidatePool(group[:-1], complete=True), False),
+        (CandidatePool(group[:-1], complete=False), True),
+    ):
+        verify(graph, replace(paid, participants=replace(proof, pools={'object': pool})), expected)
     for index, slot in enumerate(('tapped', 'second_tapped')):
         partial = list(group)
         partial[index] = replace(partial[index], facts={})

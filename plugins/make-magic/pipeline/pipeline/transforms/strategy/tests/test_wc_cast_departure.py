@@ -12,6 +12,7 @@ from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.participant_assignments import Member
 from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, SPELL, card
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+from pipeline.transforms.strategy.tests.test_sacrifice_graveyard import _listener
 from pipeline.transforms.strategy.tests.test_wc_default_roles import declaration
 from pipeline.transforms.strategy.tests.test_wc_keyword_cast import keyword, propose
 from pipeline.transforms.strategy.tests.test_wc_pending_contract import counterspell, document
@@ -32,6 +33,14 @@ def board():
         (face, ability.model_copy(update={'keywords': [printed]})),
         (card('Negate', 'Instant', 'Counter target noncreature spell.'), document(action)),
         (card("Narset's Reversal", 'Instant', TEXT), source()),
+        (
+            card('Exile', 'Enchantment', 'Whenever a card is exiled, draw a card.'),
+            _listener('card-exiled', actor='either'),
+        ),
+        (
+            card('Grave', 'Enchantment', 'Whenever a card is put into a graveyard from anywhere, draw a card.'),
+            _listener('card-enters-graveyard', actor='either'),
+        ),
     )
 
 
@@ -69,7 +78,21 @@ def test_selected_keyword_replaces_only_the_same_stack_move(board):
     assert result.observed and result.observed.event == 'card-exiled'
     assert result.observed.facts['object'] == 'c' and result.producer is move
     assert result.proposed.event == 'card-enters-graveyard'
-    assert counter(payment(board, False)).observed.event == 'card-enters-graveyard'
+    ordinary = counter(payment(board, False))
+    assert ordinary.observed.event == 'card-enters-graveyard'
+    (exile,) = board.select(Selector(3, 'draw-a-card'))
+    (grave,) = board.select(Selector(4, 'draw-a-card'))
+    assert board.matches_outcome(grave, ordinary) is True
+    assert board.matches_outcome(exile, ordinary) is False
+    assert board.matches_outcome(exile, result) is True
+    assert board.matches_outcome(grave, result) is False
+    assert board.matches_outcome(exile, counter(paid, destination_player='A')) is True
+    assert board.matches_outcome(exile, replace(result, cast=payment(board, False))) is False
+    assert board.matches_outcome(exile, replace(result, applied=())) is False
+    forged = replace(ordinary, observed=result.observed, applied=result.applied, status='substituted')
+    assert board.matches_outcome(exile, forged) is False
+    swapped = replace(result.observed, cast_payment=ordinary.observed.cast_payment)
+    assert board.matches_outcome(exile, replace(result, observed=swapped)) is False
     assert counter(payment(board, units=('C', 'C', 'C'))).observed is None
     assert counter(paid, object='other').observed is None
     assert counter(paid, caster='B').observed is None

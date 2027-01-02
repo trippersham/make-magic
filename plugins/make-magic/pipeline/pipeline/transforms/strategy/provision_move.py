@@ -55,7 +55,11 @@ def validate(rule: CounterMove, ability: Ability, index: int) -> None:
     """Resolve each name in this mode. Never infer a move from two ordinary effects."""
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy.ability_selection import slot_bounds
+    from pipeline.transforms.strategy.branch_coverage import counter_kind
 
+    printed_kind = counter_kind(rule.clause)
+    if printed_kind and printed_kind != rule.counter_kind:
+        raise ValueError('The moved counter kind conflicts with the cited instruction')
     if not isinstance(ability, (ac.ActivatedAbility, ac.SpellAbility)):
         raise ValueError('A counter move needs an activation or spell')
     result = ability.effects[index]

@@ -315,6 +315,10 @@ def payment_resolution(
             bound.authentic(),
             compare_values('eq', source.position, bound.position),
             compare_values('eq', source.result, rule.mana.origin),
+            # Token activations share the printed position and local result names.
+            # Bind their creation route as well as the runtime activation receipt.
+            compare_values('eq', source.holder, bound.edge.object_id) if bound.edge.holder else True,
+            compare_values('eq', payment.mana.holder, bound.edge.object_id) if bound.edge.holder else True,
             _identity(source, payment.mana),
             compare_values('eq', payment.paid, True),
             compare_values('eq', payment.purpose, 'casting'),

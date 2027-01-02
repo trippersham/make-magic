@@ -125,6 +125,16 @@ def test_only_the_first_matching_hit_for_this_cast_is_eligible():
     assert check(cast_id='cast-b').prevented == check().prevented == 3
 
 
+def test_unpreventable_hit_survives_without_a_source_choice():
+    graph = deck(mirror())
+    (rule,) = graph.modifiers
+    assert graph.external_damage(incoming(), [rule]).status == 'unknown'
+    for choices in ([], [scope(rule)]):
+        result = graph.external_damage(incoming(preventable=False), [rule], preventions=choices)
+        assert result.observed and result.observed.facts['amount'] == 3
+        assert result.prevented == 0 and all(e.event != 'damage-prevented' for e in result.consequences)
+
+
 def test_prevention_schema_exposes_only_the_choice_and_duration():
     from pipeline.transforms.strategy.card_extraction import ability_prompt, card_input
 

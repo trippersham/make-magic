@@ -489,3 +489,38 @@ def test_only_an_applied_replacement_supplies_an_exile_identity():
         )
         assert result.replacement is applied
         assert result.exile_occurrence == ('exile-1' if applied else None)
+
+
+def test_paid_exile_requires_the_mana_producing_token_route():
+    from pipeline.transforms.strategy.tests.test_ability_compiler import MAKE, SPELL, SPIRIT, card
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    m, producer, source, payment, move = setup()
+    line = '{T}: Add {U}. ' + producer.rule.clause
+    token = dict(SPIRIT, lines=[line], abilities=[producer.declaration])
+    create = f'Create two Spirit creature tokens with "{line}"'
+    doc = packet(
+        dict(SPELL, effects=[MAKE]),
+        dict(SPELL, line=2, effects=[dict(MAKE, result_id='second')]),
+        tokens=[{'definition': 'spirit', 'token': token}],
+    )
+    graph = deck((card('Pair', 'Sorcery', create + '\n' + create), doc))
+    assert not graph.gaps
+    first, second = graph.provisions
+    (mana_a,), (mana_b,) = graph.dependencies(first.edge), graph.dependencies(second.edge)
+    assert mana_a and mana_b and mana_a.action_id != mana_b.action_id
+    a, b = (replace(source, holder=e.object_id) for e in (mana_a, mana_b))
+    assert a.holder != b.holder
+    for bound, own, other in [(first, a, b), (second, b, a)]:
+        missing = replace(own, holder=None)
+        for origin, spent, expected in [
+            (own, own, True),
+            (missing, own, None),
+            (other, other, False),
+            (missing, other, False),
+        ]:
+            result = m.payment_resolution(
+                bound, source=origin, payment=replace(payment, mana=spent), move=move, spell=stack_spell(), actor='p0'
+            )
+            assert result.payment_linked is expected
+            assert result.replacement is expected

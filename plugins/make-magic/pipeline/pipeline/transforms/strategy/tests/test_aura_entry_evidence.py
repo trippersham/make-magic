@@ -73,6 +73,8 @@ def test_cast_entry_uses_current_recipient_and_keeps_controllers_separate(board)
     assert check('1', '2', None) is None
     assert check('1', None, objects) is None
     assert check('1', '4', objects) is False
+    assert check('1', 'mongoose-7', objects | {'mongoose-7': objects['4']}) is False
+    assert check('1', 'bear-7', objects | {'bear-7': objects['2']}) is True
     assert check('1', '2', objects | {'2': dict(objects['2'], zone='exile')}) is False
     assert check('1', '2', objects, attached_to='3') is False
     assert check('5', '2', objects) is None
@@ -113,6 +115,7 @@ def test_return_targets_the_aura_but_only_attaches_to_the_recipient(board, ident
     check(None, None)
     check(identity, False)
     check('4', True)
+    check('mongoose-7', True, objects | {'mongoose-7': objects['4']})
     check('2', True)
     # The printed creature and its earlier type cannot prove an attachment at resolution.
     incomplete = Observation(RETURN, dict(facts, recipient='2'), objects)

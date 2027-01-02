@@ -312,6 +312,10 @@ def test_custom_activation_cannot_supply_an_unpaid_draw(tmp_path):
     author = Author(Fabric=[create], Observer=[listener])
     with pytest.raises(ValueError, match='activation'):
         read(tmp_path, cards, author)
+    inner.update(kind='activated', cost={'mana': '{1}'})
+    incomplete = read(tmp_path / 'partial', cards, author)
+    assert not incomplete.paths and not any(a.holder for a in incomplete.abilities)
+    assert incomplete.incomplete == (0,)
     inner.update(kind='activated', cost={'mana': '{1}', 'sacrifice_self': True})
     graph = read(tmp_path, cards, author)
     (path,) = graph.paths
@@ -325,3 +329,50 @@ def test_definition_round_trip_keeps_payment_and_source_evidence():
 
     for row in definitions().values():
         assert Definition.model_validate_json(row.model_dump_json()) == row
+
+
+def test_token_property_is_separate_from_the_makers_printed_properties(tmp_path):
+    from pipeline.transforms.strategy.tests.test_instructions import action
+
+    shroud = {'line': 1, 'keyword': {'name': 'shroud', 'clause': 'Shroud'}}
+    create = action(end('token-created', 'created', token_type='Creature — Spirit', token_power=1, token_toughness=1))
+    create['effects'][0]['token_card'] = {'lines': ['Shroud'], 'instructions': [shroud]}
+    cards = [
+        card('Maker', 'Sorcery', 'Create a 1/1 Spirit creature token with "Shroud"'),
+        card('Body', 'Creature', 'Shroud'),
+    ]
+    graph = read(tmp_path, cards, Author(Maker=[create], Body=[shroud]))
+    (token,) = graph.tokens
+    assert not graph.with_property('shroud', 0)
+    (printed,) = graph.with_property('shroud', 1)
+    assert printed.holder is None
+    assert {a.holder for a in graph.with_property('shroud')} == {None, token.maker}
+
+
+def test_token_destruction_keeps_the_printed_artifact_restriction(tmp_path):
+    from pipeline.transforms.strategy.tests.test_instructions import action
+
+    text = 'When this creature dies, destroy target artifact.'
+    destroy = action(
+        end('permanent-destroyed', 'deck', 't:artifact', 'either', origin='battlefield'),
+        kind='triggered',
+        trigger=end('permanent-dies', 'self'),
+        targets=True,
+    )
+    create = action(end('token-created', 'created', token_type='Creature — Pest', token_power=1, token_toughness=1))
+    create['effects'][0]['token_card'] = {'lines': [text], 'instructions': [destroy]}
+    hear = action(end('draw-a-card', 'player'), trigger=end('permanent-dies', 'any', actor='either'))
+    cards = [
+        card('Maker', 'Sorcery', f'Create a 1/1 Pest creature token with "{text}"'),
+        card('Printed', 'Creature', text),
+        card('Watcher', 'Enchantment', 'Whenever a permanent dies, draw a card.'),
+        card('Rock', 'Artifact'),
+    ]
+    result = read(tmp_path, cards, Author(Maker=[create], Printed=[destroy], Watcher=[hear]))
+    assert not result.incomplete
+    (token,) = result.tokens
+    assert {
+        (p.source.position, p.source.holder, p.subject)
+        for p in result.paths
+        if p.target.position == 2 and p.event == 'permanent-dies'
+    } == {(0, token.maker, 'Rock'), (1, None, 'Rock')}

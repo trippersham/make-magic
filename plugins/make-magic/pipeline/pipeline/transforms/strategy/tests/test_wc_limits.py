@@ -6,7 +6,7 @@ import pytest
 
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.regulations import Activate, compatible_uses, resolve
-from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, card, packet
+from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, archived_packet, card, packet
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_direct_siblings import ACTIVATE, ADD, MANA
 from pipeline.transforms.strategy.tests.test_restrictions import activation
@@ -237,3 +237,34 @@ def test_omitting_a_player_restriction_cannot_license_an_excess_use():
     changed = bind(graph, limit, cast(), active=False)
     assert compatible_uses(graph, [active, changed, *uses]) is None
     assert compatible_uses(graph, [*uses, changed, active]) is None
+
+
+def test_single_activation_cannot_evade_a_spent_limit_by_omitting_the_ability():
+    from pipeline.transforms.strategy.ability_migration import cost_declaration
+
+    bell = card('Bell', 'Artifact', f'{{T}}: Draw a card. {TEXT}\n{{T}}: Draw a card.')
+    cost = ACTIVATE['cost']
+    assert isinstance(cost, dict)
+    draw = dict(ACTIVATE, cost=cost_declaration(cost), moves_library=True, effects=[DRAW])
+    graph = deck((bell, archived_packet(dict(draw, requires=[CAP]), dict(draw, line=2))))
+    (limit,) = graph.regulations
+    (sibling,) = graph.select(Selector(0, 'draw-a-card', line=2))
+
+    def check(ability, holder=limit.edge.object_id, count=1):
+        action = Activate(kind='activate', actor='a', subject=holder, ability=ability, mana_ability=False)
+        decisions = [bind(graph, rule, action) for rule in graph.regulations_for(action)]
+        return resolve(graph, action, decisions, ordinary=True, prior=[(d, count) for d in decisions])
+
+    assert check(limit.edge.source_id) is False
+    assert check(sibling.source_id) is True
+    assert check(None, holder='other') is True
+    assert check(None, count=0) is True
+    assert check(None) is None
+
+
+def test_single_activation_missing_an_ability_and_limit_decision_is_unresolved():
+    graph = activation(CAP, text=TEXT)
+    (limit,) = graph.regulations
+    action = Activate(kind='activate', actor='a', subject=limit.edge.object_id, mana_ability=False)
+    assert resolve(graph, action, (), ordinary=False) is False
+    assert resolve(graph, action, (), ordinary=True) is None

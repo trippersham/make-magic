@@ -7,7 +7,7 @@ import pytest
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
-from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, card, packet
+from pipeline.transforms.strategy.tests.test_ability_compiler import BASE, archived_packet, card, packet, watcher
 from pipeline.transforms.strategy.tests.test_ability_contract import accepted
 from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_linked_token_controller import (
@@ -122,3 +122,36 @@ def test_creator_is_one_player_even_when_two_opponents_qualify():
     without = replace(graph, abilities=tuple(a for a in graph.abilities if a is not selection))
     assert without.bind_pending(maker, legal)[0] is None
     assert graph.bind_pending(maker, legal)[0] is True
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_linked_token_uses_the_controller_immediately_before_the_move(route):
+    level = leveler(CREATOR)
+    graph = deck(
+        (LEVELER, archived_packet(*level.pop('abilities'), **level)),
+        (card('Rock', 'Artifact'), packet()),
+        watcher(ARTIFACT, actor='you', token=True),
+    )
+    (maker,) = graph.select(Selector(0, 'token-created', trigger=route))
+    (heard,) = graph.select(Selector(2, trigger=ARTIFACT))
+    incoming = Observation(route, {'object': '0', 'actor': 'you', 'declared': True}, {'0': LEVELER})
+    target = Member(
+        'rock', 'object', 1, zone='battlefield', controller='B', owner='C', resolution={'type_line': 'Artifact'}
+    )
+    proposal = creation(maker, 'target_1', target, 'Artifact — Powerstone', incoming)
+
+    def check(controller, actor, seat, expected):
+        facts = proposal.facts | {'actor': actor, 'object_controller': seat}
+        pending = replace(proposal, facts=facts, resolution={'rock': {'controller': controller}})
+        outcome = graph.replace_pending(maker, pending, ())
+        assert outcome.permitted is expected
+        assert (outcome.observed is not None) is (expected is True)
+        if expected is True:
+            assert graph.matches_outcome(heard, outcome) is (actor == 'you')
+
+    check('B', 'opponent', 'B', True)
+    check('A', 'opponent', 'B', False)
+    check('A', 'you', 'A', True)
+    check('C', 'opponent', 'B', False)
+    check('C', 'opponent', 'C', True)
+    check(None, 'opponent', 'B', None)

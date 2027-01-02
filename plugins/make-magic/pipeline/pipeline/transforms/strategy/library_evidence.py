@@ -20,6 +20,7 @@ from pipeline.transforms.strategy.ability_participants import (
 from pipeline.transforms.strategy.ability_permissions import cites_look
 from pipeline.transforms.strategy.ability_resolution import PlayerLink
 from pipeline.transforms.strategy.ability_selection import is_targeting, slot_bounds
+from pipeline.transforms.strategy.attachment_rules import unshrouded
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
@@ -111,6 +112,7 @@ class LibraryEndpoint(Endpoint):
             (
                 qualifies(move.objects.get(source.identity, {})),
                 qualifies(current) if current else None,
+                unshrouded(current),
                 compare_values('eq', current.get('zone', source.zone), 'battlefield'),
                 compare_values('ne', source.identity, row.identity),
             )

@@ -276,3 +276,44 @@ def test_self_timing_agrees_with_printed_flash_for_the_proposed_spell():
         action = cast(subject='0', origin='hand', mana_value=mv, permanent_spell=permanent)
         decision = route.bind(graph, action, source(route))
         assert resolve(graph, action, [decision], ordinary=True, timing=window) is expected
+
+
+def test_timing_permission_needs_its_own_draw_even_when_active():
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.regulations import resolve
+    from pipeline.transforms.strategy.tests.test_ability_compiler import DRAW, packet
+    from pipeline.transforms.strategy.tests.test_wc_participant_contract import effect, spell
+
+    clause = 'you may cast spells this turn as though they had flash.'
+    rule = {
+        'operation': 'cast',
+        'clause': clause,
+        'disposition': {'kind': 'allow-timing'},
+        'eligibility': 'actor == controller',
+        'duration': 'end-of-turn',
+        'timing': None,
+        'limit': None,
+    }
+    row = spell([], effect(DRAW, result_id='drawn'))
+    row['effects'].append(effect(regulate=rule, requires=[{'succeeded': 'drawn'}]))
+    graph = deck(
+        (card('Emergence effect', 'Instant', 'Draw a card. If you do, ' + clause), packet(row)),
+        (card('Other draw', 'Sorcery', 'Draw a card.'), packet(spell([], effect(DRAW)))),
+    )
+    assert not graph.gaps
+    action = cast(origin='hand')
+    (route,) = graph.regulations_for(action)
+    (draw,) = graph.select(Selector(0, 'draw-a-card'))
+    assert graph.requires(route.edge) == (draw,)
+    remaining = tuple(e for e in graph.abilities if e is not draw)
+    witness = source(route, current_turn='t', effect_turn='t')
+    decision = route.bind(graph, action, witness)
+    for extra, expected in [((draw,), True), ((), None), ((replace(draw),), None), ((draw,), True)]:
+        view = replace(graph, abilities=remaining + extra)
+        assert resolve(view, action, [decision], timing=False, ordinary=True) is expected
+        assert route.bind(view, action, witness).permits() is expected
+        expired = source(route, current_turn='later', effect_turn='t')
+        assert route.bind(view, action, expired).permits() is False
+        assert resolve(view, action, [decision], timing=False, ordinary=False) is False

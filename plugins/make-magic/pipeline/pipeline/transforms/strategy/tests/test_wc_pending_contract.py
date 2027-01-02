@@ -176,6 +176,29 @@ def test_dealer_multiplier_reaches_the_hit_and_its_consequences(name, clause, fa
     assert rule.replacement.pending.guards[0].slot == 'dealer'
 
 
+def test_token_multiplier_keeps_the_guarded_producers_binding():
+    text = 'Whenever this creature attacks, if its power is 3 or greater, create two 1/1 Spirit creature tokens.'
+    maker = card('Maker', 'Creature', text)
+    result = dict(MAKE, guards=[guard('source.objects.power >= 3')])
+    action = dict(TRIGGER, triggers=[trigger('creature-attacks', subject='self')], effects=[result])
+    creator = document(action, tokens=[{'definition': 'spirit', 'token': SPIRIT}])
+    double = document(static(TOKENS, TOKEN_MATCH, MULTIPLY))
+    graph = deck((maker, creator), (card('Double', 'Enchantment', TOKENS), double))
+    assert not graph.gaps
+    (producer,) = graph.select(Selector(0, 'token-created'))
+    (modifier,) = graph.modifiers
+    facts = {'actor': 'you', 'object': 'new', 'token': True}
+    objects = {'new': SPIRIT, producer.object_id: {'power': '3'}}
+    for supplied in (dict(facts, source=producer.object_id), facts):
+        pending = Observation('token-created', supplied, objects)
+        assert graph.matches_replacement(modifier, producer, pending) is True
+        projected = graph.modified_creation(producer, pending, [modifier])
+        assert projected and projected.result.quantity == 4
+    for holder in ({'power': '2'}, {}):
+        pending = Observation('token-created', facts, {**objects, producer.object_id: holder})
+        assert graph.modified_creation(producer, pending, [modifier]) is None
+
+
 def test_two_token_sources_apply_once_each_and_keep_the_creating_ability():
     maker = card('Dragon Fodder', 'Sorcery', 'Create two 1/1 red Goblin creature tokens.')
     goblin = dict(SPIRIT, type_line='Creature — Goblin', colors=['R'])

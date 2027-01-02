@@ -277,3 +277,103 @@ def test_wrong_result_cannot_replace_symbolic_gain(tmp_path, change):
     with pytest.raises(ValueError, match='Incomplete evidence'):
         materialize_card_edges([SWORDS], backend=backend, model_id='saved', store_dir=tmp_path, force=True)
     assert machine_vocab.load_store(tmp_path).cards[SWORDS['oracle_id']].packet == spell()
+
+
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+@pytest.mark.parametrize('side', ['either', 'opponent'])
+@pytest.mark.parametrize('event', ['card-milled', 'card-enters-graveyard'])
+def test_milled_card_keeps_the_exiled_creatures_controller(monkeypatch, builder, side, event):
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    action = spell(side).abilities[0].model_dump(by_alias=True)
+    action['moves_library'] = True
+    action['effects'][1] = dict(RESULT, event='mill', subject=ref('body', via='controller-before-move'), quantity=2)
+    restriction = ' an opponent controls' if side == 'opponent' else ''
+    source = card('Loss', 'Instant', f'Exile target creature{restriction}. Its controller mills two cards.')
+
+    def listens(actor):
+        entry = trigger(event, actor=actor, origin='library', fragment='t:artifact')
+        return card(actor, 'Enchantment', 'Whenever this happens, draw a card.'), packet(
+            dict(TRIGGER, triggers=[entry], effects=[DRAW])
+        )
+
+    graph = deck((source, packet(action)), (BODY, packet()), (ROCK, packet()), listens('you'), listens('opponent'))
+    assert not graph.gaps
+    assert {
+        (p.target.position, p.player_role, p.prior_object, p.position)
+        for p in graph.traverse().paths
+        if p.source.position == 0 and p.event == event
+    } == {(i, role, ('printed', 1), 2) for i, role in enumerate(('you', 'opponent'), 3) if side in ('either', role)}
+    (derived,) = graph.select(Selector(0, event))
+    assert graph.dependencies(derived) == graph.select(Selector(0, 'became-target'))
+
+
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+@pytest.mark.parametrize('tap_first', [False, True])
+def test_named_exile_can_only_reward_the_controller_of_a_qualifying_target(monkeypatch, builder, tap_first):
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    action = spell(alias='gone', recipient='gone').abilities[0].model_dump(by_alias=True)
+    guard = {'fragment': 't:artifact', 'slot': 'object', 'snapshot': 'objects', 'condition': None}
+    action['effects'][0]['guards'] = [guard]
+    if tap_first:
+        action['effects'][0]['subject'] = ref('tapped')
+        action['effects'].insert(0, dict(RESULT, event='became-tapped', result_id='tapped', subject=ref('body')))
+    verb = 'Tap' if tap_first else 'Choose'
+    source = card(
+        'Conditional exile',
+        'Instant',
+        f'{verb} target creature. If it is an artifact, exile it. Its controller gains life equal to its power.',
+    )
+    construct = card('Construct', 'Artifact Creature', power='2')
+
+    def watches(event):
+        entry = trigger(event, actor='either')
+        return card(event, 'Enchantment', 'Whenever this happens, draw a card.'), packet(
+            dict(TRIGGER, triggers=[entry], effects=[DRAW])
+        )
+
+    graph = deck(
+        (source, packet(action)),
+        (BODY, packet()),
+        (construct, packet()),
+        (YOU, listener('you')),
+        watches('became-target'),
+        watches('card-exiled'),
+    )
+    assert not graph.gaps
+    paths = graph.traverse().paths
+    assert {p.position for p in paths if p.event == 'became-target'} == {1, 2}
+    assert {p.position for p in paths if p.event == 'card-exiled'} == {2}
+    assert gains(graph) == {(3, 'you', ('printed', 2))}
+
+
+@pytest.mark.parametrize('builder', ['reader', 'direct'])
+def test_named_move_needs_the_same_controller_and_keeps_missing_power_unknown(monkeypatch, builder):
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    action = spell(alias='gone', recipient='gone').abilities[0].model_dump(by_alias=True)
+    action['effects'][0]['guards'] = [
+        {'fragment': 'pow>=2', 'slot': 'object', 'snapshot': 'objects', 'condition': 'event.actor == "opponent"'}
+    ]
+    source = card(
+        'Test of strength',
+        'Instant',
+        'Exile target creature if an opponent controls it and its power is 2 or greater. '
+        'Its controller gains life equal to its power.',
+    )
+    graph = deck(
+        (source, packet(action)),
+        (BODY, packet()),
+        (card('Unknown', 'Creature'), packet()),
+        (YOU, listener('you')),
+        (THEM, listener('opponent')),
+    )
+    assert not graph.gaps
+    assert gains(graph) == {(4, 'opponent', ('printed', 1))}
+    assert {
+        (p.target.position, p.player_role, p.prior_object) for p in graph.traverse().unresolved if p.event == 'lifegain'
+    } == {(4, 'opponent', ('printed', 2))}

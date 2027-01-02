@@ -163,6 +163,17 @@ def test_token_choice_requires_both_makers_and_only_the_departing_smaug_hears_it
         assert graph.matches_outcome(left, result) is True
 
 
+def test_one_token_route_does_not_identify_distinct_legendary_occurrences(monkeypatch):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
+    graph = deck(saga())
+    (dragon,) = graph.select(Selector(0, 'token-created', trigger=DIES))
+    a = replace(FIRST, token=True, identity=dragon.object_id)
+    choice = LegendChoice(a, replace(a), a.identity, True)
+    result = graph.departure(choice)
+    assert result.possible is None and not result.events
+    assert graph.departure(replace(choice, second=replace(a, controller='opponent'))).possible is False
+
+
 def test_subtype_setting_on_the_same_source_is_required(monkeypatch):
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
     graph = build(*entry(False))
@@ -224,7 +235,12 @@ def test_failed_cast_and_unattached_permanent_are_distinct(name):
         'target_count': 1,
     }
     target = Observation('became-target', facts, before, after, action=enchant.source_id)
+    protected = {'1': dict(before['1'], keywords=['Hexproof'])}
+    friendly = {'1': dict(protected['1'], controller='you')}
     for aim, expected in (
+        (replace(target, resolution=protected), True),
+        (replace(target, objects=protected), False),
+        (replace(target, resolution=friendly), False),
         (target, True),
         (replace(target, resolution=before), False),
         (replace(target, resolution=None), None),

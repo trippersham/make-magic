@@ -141,12 +141,14 @@ def _legend(graph: CompiledGraph, choice: LegendChoice) -> tuple[bool | None, Me
     right, second = _holder(graph, b)
     names = [(c['name'],) if c.get('name') else None for c in (first, second)]
     legendary = compile_fragment(f't:legendary {PERMANENT}')
+    # A maker key identifies a creation route, not one particular token.
+    same_route = a.identity == b.identity and (a.identity or '').startswith('token:')
     possible = conjunction(
         (
             left,
             right,
             compare_values('eq', choice.state_check, True),
-            compare_values('ne', a.identity, b.identity),
+            None if same_route else compare_values('ne', a.identity, b.identity),
             disjunction(compare_values('eq', keep, x.identity) for x in (a, b)),
             # The opponent role can denote two different seats.
             None if a.controller == b.controller == 'opponent' else _same_seat(a.controller, b.controller),
@@ -209,7 +211,8 @@ def _failed(graph: CompiledGraph, cast: AuraSpell, face: dict) -> bool | None:
         return None
     if before.get('oracle_id') and after.get('oracle_id') and before['oracle_id'] != after['oracle_id']:
         return False
-    rules = AttachmentRules(graph.abilities)
+    announced = AttachmentRules(graph.abilities, effective={target: before} if 'keywords' in before else None)
+    resolving = AttachmentRules(graph.abilities, effective={target: after} if 'keywords' in after else None)
     pair = next(assignments(edge, port, edge, port, owner=controller, opposing=False), None)
     if not pair:
         return None
@@ -217,7 +220,7 @@ def _failed(graph: CompiledGraph, cast: AuraSpell, face: dict) -> bool | None:
     eligible = conjunction(
         (
             compare_values('eq', after.get('zone', port.origin), port.origin),
-            legal_target(rules, current, edge, face, after, target, token),
+            legal_target(resolving, current, edge, face, after, target, token),
         )
     )
     return conjunction(
@@ -233,7 +236,7 @@ def _failed(graph: CompiledGraph, cast: AuraSpell, face: dict) -> bool | None:
             compare_values('eq', facts.get('targeting_cast'), pair.cast),
             compare_values('eq', facts.get('cast_id'), spell.identity),
             compare_values('eq', facts.get('actor'), spell.controller),
-            legal_target(rules, pair, edge, face, before, target, token),
+            legal_target(announced, pair, edge, face, before, target, token),
             compare_values('eq', eligible, False),
         )
     )

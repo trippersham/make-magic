@@ -460,6 +460,8 @@ class PlayerLink(p.Closed):
     role: Literal['controller', 'owner', 'controller-before-move']
     selectors: tuple[str, ...]
     moved: bool
+    # A named result can impose additional eligibility on the selected object.
+    results: tuple[str, ...] = ()
 
 
 def _entry_owner(trigger: Endpoint) -> Supply | None:
@@ -658,8 +660,8 @@ class Scope:
         """A hit supplies its own dealer. A selected object is a different witness."""
         return ref.via == 'controller' and self.damage_source(ref.model_copy(update={'via': None}))
 
-    def selectors(self, ref: p.Ref, *, player_link: bool = False) -> tuple[str, ...]:
-        """Return the original selecting ports for each alternative, with mode and row checks."""
+    def _selected(self, ref: p.Ref, *, player_link: bool) -> tuple[list[Supply], tuple[str, ...]]:
+        """Keep the named result alongside the original selecting ports for each alternative."""
         origins = self.resolve(ref.model_copy(update={'via': None}) if player_link else ref, {'object'})
         if not origins or any(not obj.selected_by for obj in origins):
             raise RuleViolation(
@@ -671,7 +673,11 @@ class Scope:
                     f'selection counts per object={[len(obj.selected_by) for obj in origins]!r}'
                 ),
             )
-        return tuple(dict.fromkeys(key for obj in origins for key in obj.selected_by))
+        return origins, tuple(dict.fromkeys(key for obj in origins for key in obj.selected_by))
+
+    def selectors(self, ref: p.Ref, *, player_link: bool = False) -> tuple[str, ...]:
+        """Return the original selecting ports for each alternative, with mode and row checks."""
+        return self._selected(ref, player_link=player_link)[1]
 
     def project_group(self, ability: ac.Ability, effect: ev.Effect) -> ev.Effect:
         """Bind a side for each selected player. The declaration retains the membership test.
@@ -727,7 +733,7 @@ class Scope:
             return None
         if isinstance(effect, ev.DamageResult) and self.damage_controller(ref):
             return None
-        selectors = self.selectors(ref, player_link=True)
+        origins, selectors = self._selected(ref, player_link=True)
         removed = [key in moved for key in selectors]
         if any(removed) != all(removed) or (ref.via == 'controller-before-move' and not all(removed)):
             raise ValueError('Missing or ambiguous participant before a move')
@@ -737,7 +743,10 @@ class Scope:
             and self.selectors(effect.quantity.origin) != selectors
         ):
             raise ValueError('Power and player require the same selected object')
-        return PlayerLink(role=ref.via, selectors=selectors, moved=all(removed))
+        results = (
+            tuple(obj.receipt for obj in origins if obj.receipt) if any(not obj.selection for obj in origins) else ()
+        )
+        return PlayerLink(role=ref.via, selectors=selectors, moved=all(removed), results=results)
 
     def linked_player(self, link: PlayerLink) -> p.Player:
         """Expose a fixed side only if every original selection proves it.

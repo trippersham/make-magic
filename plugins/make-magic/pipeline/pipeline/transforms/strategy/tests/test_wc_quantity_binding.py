@@ -508,3 +508,15 @@ def test_exile_observations_cannot_change_the_selected_cards(explicit):
             outcome = graph.replace_pending(move, replace(proposal, event=event), ())
             assert outcome.permitted is allowed
             assert (outcome.observed is not None) is (allowed is True)
+
+
+def test_missing_investigate_x_does_not_hide_a_wrong_clue_controller():
+    graph, _, clue = inquiry()
+    for actor, expected in [('you', None), ('opponent', False)]:
+        pending = Observation(
+            'token-created',
+            {'object': 'token', 'actor': actor, 'token': True},
+            {'token': {'type_line': 'Artifact — Clue'}},
+        )
+        assert graph.bind_pending(clue, pending)[0] is expected
+        assert graph.replace_pending(clue, pending, []).permitted is expected

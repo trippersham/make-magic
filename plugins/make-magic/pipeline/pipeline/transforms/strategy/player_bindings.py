@@ -70,7 +70,7 @@ def attacking(player: str | None, defender: str | None, attackers: CandidatePool
     if attackers is None:
         return None
     matches: list[bool | None] = []
-    known: dict[str, tuple[object, ...]] = {}
+    known: dict[tuple[str, int], str] = {}
     for attacker in attackers.members:
         if attacker.kind != 'object':
             raise ValueError('An attacker must be an object')
@@ -81,9 +81,12 @@ def attacking(player: str | None, defender: str | None, attackers: CandidatePool
         # different controllers or destinations in the same snapshot.
         controller = None if attacker.controller == 'either' else attacker.controller
         row = (controller, attacker.facts.get('attack_target_kind'), attacker.facts.get('attack_target'))
-        prior = known.setdefault(attacker.identity, row)
-        if any(compare_values('ne', a, b, strict=True) is True for a, b in zip(prior, row, strict=True)):
-            return False
+        # Keep known fields for conflict detection only. A match still needs one complete row.
+        for index, value in enumerate(row):
+            if isinstance(value, str) and value.strip():
+                prior = known.setdefault((attacker.identity, index), value)
+                if compare_values('ne', prior, value, strict=True) is True:
+                    return False
         matches.append(
             conjunction(
                 (

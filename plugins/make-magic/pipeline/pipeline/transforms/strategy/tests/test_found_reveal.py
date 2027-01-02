@@ -2,6 +2,7 @@
 
 import pytest
 
+from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.fragments import PERMANENT
 from pipeline.transforms.strategy.graph_observation import Selector, observe
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
@@ -227,3 +228,39 @@ def test_incomplete_library_criteria_cannot_supply_a_reveal(monkeypatch, fragmen
         (card('Other', 'Snow Instant'), packet()),
     )
     assert view.gaps and not view.select(Selector(0, 'card-revealed'))
+
+
+@pytest.mark.parametrize('builder', ['direct', 'reader'])
+@pytest.mark.parametrize(
+    'conditions,expected',
+    [
+        (['event.actor == "you"', 'candidate.resolution.power <= 2'], 'supported'),
+        (['event.actor == "you" && candidate.resolution.power <= 2'], 'supported'),
+        (['candidate.resolution.power <= 2 && ("you" == event . actor && event.origin == "library")'], 'supported'),
+        (['event.actor == "opponent" && candidate.resolution.power <= 2'], 'incompatible'),
+        (['event.paid && candidate.resolution.power <= 2'], 'unknown'),
+        (['candidate.resolution.power <= 2 && action.effective_x > 0'], 'unknown'),
+        (['event.actor == "opponent" || candidate.resolution.power <= 2'], 'unknown'),
+    ],
+)
+def test_searcher_does_not_need_a_qualifying_find(monkeypatch, builder, conditions, expected):
+    monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', builder)
+    find = _search('you')
+    guards = [{'slot': 'object', 'fragment': '', 'snapshot': 'resolution', 'condition': c} for c in conditions]
+    find['found'].update(fragment='t:creature', snapshot='resolution', guards=guards)
+    text = 'Search your library for a creature card with power 2 or less and put it into your hand.'
+    doc = packet(dict(SPELL, moves_library=True, effects=[find]))
+    graph = deck((card('Seek', 'Sorcery', text), doc), watcher('search-library', subject='player', destination=None))
+    assert not graph.gaps
+    search = Selector(0, 'search-library', subject='player')
+    result = observe(graph, search, Selector(1, 'draw-a-card'), participant='you')
+    result.verify()
+    assert result.status == expected
+    if expected == 'supported':
+        (edge,) = graph.select(Selector(0, 'search-library', subject='deck'))
+        assert edge.output
+        facts = {'actor': 'you', 'object': 'C', 'origin': 'library', 'destination': 'hand', 'object_owner': 'you'}
+        for power, valid in [(None, None), (3, False), (2, True)]:
+            current = {'C': {'type_line': 'Creature', 'power': power}}
+            found = Observation('search-library', facts, {}, current)
+            assert found.check(edge.output, holder=edge.object_id, producer=True) is valid

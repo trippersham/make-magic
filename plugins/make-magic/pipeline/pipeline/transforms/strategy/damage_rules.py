@@ -189,6 +189,46 @@ def selections(graph: CompiledGraph, producer: Ability, pending: Observation) ->
     )
 
 
+def dealer_power(
+    graph: CompiledGraph, producer: Ability, hit: Observation, value: ev.Power
+) -> tuple[bool | None, int | None]:
+    """Lowering binds the power reference to the dealer. Read only that occurrence at resolution."""
+    dealer = _identity(hit.facts.get('dealer'))
+    if dealer is None:
+        return None, None
+    state = (hit.resolution or {}).get(dealer)
+    power = state.get('power') if isinstance(state, dict) else None
+    evidence = hit.participants
+    if evidence and producer.dealer_from:
+        if evidence.edge is not producer:
+            return False, None
+        slot = value.origin.origin
+        if not isinstance(slot, str) or producer.result_index is None:
+            return None, None
+        assignment = graph.participants(
+            producer,
+            evidence.assignments,
+            pools=evidence.pools,
+            actor=evidence.actor,
+            context=hit.context(),
+            stack_identity=_identity(hit.facts.get('stack_identity')),
+            uses={(producer.result_index, 'source'): (dealer,)},
+        )
+        if assignment.possible is not True:
+            return assignment.possible, None
+        for member in evidence.assignments[slot]:
+            if member.identity == dealer and member.resolution and 'power' in member.resolution:
+                current = member.resolution['power']
+                if power is not None:
+                    consistent = compare_values('eq', power, current, strict=True)
+                    if consistent is not True:
+                        return consistent, None
+                power = current
+    if type(power) is not int:
+        return None, None
+    return compare_values('gt', power, 0), power
+
+
 def hit_evidence(hit: Observation, *, literal: bool = False) -> bool | None:
     """Check supplied damage before projecting combat damage to the general Event."""
     facts = hit.facts
@@ -392,6 +432,104 @@ def counter_balance(hit: Observation, kind: str) -> int | None:
     return next(iter(counts)) if len(counts) == 1 else None
 
 
+@dataclass(kw_only=True)
+class DamageLife(Observation):
+    """Keep the original damage and the life proposal separate from their surviving amounts."""
+
+    damage: Observation
+    change: Observation
+    applied: tuple[AbilityKey, ...]
+
+    def matches_amount(self, graph: CompiledGraph, hit: Observation) -> bool | None:
+        """An adjustment to this change does not modify the hit or any other consequence."""
+        if self.change.event != self.event:
+            return False
+        if not self.applied:
+            return compare_values('eq', self.facts.get('amount'), hit.facts.get('amount'), strict=True)
+        modifiers = {rule.key: rule for rule in graph.modifiers}
+        if any(key not in modifiers for key in self.applied):
+            return False
+        replay = rules.apply_pending(None, self.change, [modifiers[key] for key in self.applied])
+        if not replay.observed:
+            return None if replay.status == 'unknown' else False
+        return conjunction(
+            (
+                replay.applied == self.applied,
+                compare_values('eq', self.facts.get('amount'), replay.observed.facts.get('amount'), strict=True),
+            )
+        )
+
+
+def _beneficiary(hit: Observation) -> tuple[str | None, str | None]:
+    """CR 120.3f. Only an explicitly uncontrolled source uses its owner."""
+    facts = hit.facts
+    if facts.get('dealer_uncontrolled') is True:
+        return facts.get('dealer_owner'), facts.get('dealer_owner')
+    side = facts.get('dealer_controller')
+    return _identity(facts.get('dealer_controller_id')) or side, side
+
+
+def life_evidence(graph: CompiledGraph, listener: Ability, producer: Ability | None, life: Observation) -> bool | None:
+    """Bind a life quantity to the surviving hit, then replay only this child's modifiers."""
+    from pipeline.transforms.strategy.combat_events import _supplier_matches
+
+    hit = life.trigger
+    if not hit or not hit.completed or hit.pending_damage or hit.event not in ('damage-dealt', 'combat-damage-dealt'):
+        return False
+    if hit.producer_key != life.producer_key:
+        return False
+    facts = hit.facts
+    amount = facts.get('amount')
+    checks = [hit_evidence(hit), compare_values('gt', amount, 0, strict=True)]
+    if hit.cause != life.cause:
+        checks.append(None if hit.cause is None or life.cause is None else False)
+    if producer:
+        port = producer.output
+        if not port or hit.event != port.event or hit.action not in (None, producer.source_id):
+            return False
+        # The printed amount constrains the original proposal, before prevention or multiplication.
+        if isinstance(life, DamageLife):
+            valid, _ = graph.bind_pending(producer, life.damage)
+            checks.append(valid)
+        else:
+            # A missing amount cannot contradict the printed literal or establish the hit.
+            if amount is None:
+                port = port.model_copy(update={'amount': None})
+            checks.extend((_supplier_matches(listener, hit, (producer, port)), selections(graph, producer, hit)))
+    if life.event == 'life-loss-drain':
+        player, side = facts.get('object'), facts.get('actor')
+        checks.extend(
+            (
+                compare_values('eq', facts.get('victim_type'), 'player'),
+                compare_values('eq', facts.get('infect', False), False, strict=True),
+            )
+        )
+    else:
+        player, side = _beneficiary(hit)
+        checks.append(compare_values('eq', facts.get('lifelink', False), True, strict=True))
+    checks.extend(
+        (
+            compare_values('eq', life.facts.get('object'), player),
+            compare_values('eq', life.facts.get('actor'), side),
+        )
+    )
+    source = producer.object_id if producer else facts.get('source')
+    checks.append(life.facts.get('source', source) == source)
+    if isinstance(life, DamageLife):
+        checks.extend(
+            compare_values('eq', facts.get(role), life.damage.facts.get(role))
+            for role in ('dealer', 'object', 'actor', 'source')
+            if role in life.damage.facts or role in facts
+        )
+        checks.append(compare_values('eq', amount, life.change.facts.get('amount'), strict=True))
+        checks.append(life.matches_amount(graph, hit))
+        valid = conjunction(checks)
+        # Incomplete evidence stays unresolved. Even two equal completed hits are distinct.
+        return life.change.trigger is hit if valid else valid
+    checks.append(compare_values('eq', life.facts.get('amount'), amount, strict=True))
+    return conjunction(checks)
+
+
 def _surviving(
     hit: Observation, producer: Ability | None, as_wither: bool
 ) -> tuple[Observation, list[Observation], bool]:
@@ -451,8 +589,8 @@ def _surviving(
                 details = _counter_facts(dealt, kind, min(balance, amount))
                 outputs.append(_child(dealt, 'counter-removed', producer, **details))
     if facts.get('lifelink'):
-        beneficiary = facts['dealer_owner'] if facts.get('dealer_uncontrolled') is True else dealer_side
-        outputs.append(_child(dealt, 'lifegain', producer, object=beneficiary, actor=beneficiary, amount=amount))
+        beneficiary, side = _beneficiary(dealt)
+        outputs.append(_child(dealt, 'lifegain', producer, object=beneficiary, actor=side, amount=amount))
     return dealt, outputs, unknown
 
 
@@ -510,7 +648,10 @@ def resolve_damage(
         if outcome.status == 'unknown':
             unknown = True
         if outcome.observed:
-            results.append(outcome.observed)
+            seen = outcome.observed
+            if child.event in ('life-loss-drain', 'lifegain'):
+                seen = DamageLife(**vars(seen), damage=pending, change=child, applied=outcome.applied)
+            results.append(seen)
 
     for modifier in modifiers:
         if hit.facts['amount'] == 0:
@@ -540,6 +681,9 @@ def resolve_damage(
             else:
                 match = None
         if match is False:
+            continue
+        if match is None and isinstance(change, ev.PreventNext) and preventable is False:
+            # This shield has no independent instruction, even if the source choice matches.
             continue
         if match is None or (isinstance(change, (ev.Prevent, ev.PreventNext)) and preventable is None):
             return rules.ReplacementOutcome(
@@ -703,7 +847,11 @@ def matches(graph: CompiledGraph, listener: Ability, outcome: rules.ReplacementO
     source = outcome.producer
     if outcome.proposed.producer_key != (source.key if source else None):
         return False
-    if outcome.observed and outcome.observed.event != outcome.proposed.event:
+    if outcome.observed and (
+        outcome.observed.event != outcome.proposed.event
+        or outcome.observed.producer_key != outcome.proposed.producer_key
+        or outcome.observed.cause != outcome.proposed.cause
+    ):
         return False
     if source and outcome.proposed.cause != source.source_id:
         return False
@@ -719,6 +867,11 @@ def matches(graph: CompiledGraph, listener: Ability, outcome: rules.ReplacementO
     # An unknown balance leaves the removal open without obscuring the
     # resolved hit, its status or any independent consequence.
     unresolved = outcome.unresolved_result == port.event and port.subject != 'player'
+    if unresolved and outcome.observed and port.subject in ('self', 'other'):
+        # The unknown number of counters cannot change which permanent was hit.
+        victim = outcome.observed.facts.get('object')
+        if isinstance(victim, str):
+            unresolved = victim == listener.object_id if port.subject == 'self' else victim != listener.object_id
     checks: list[bool | None] = [None] if outcome.status == 'unknown' or unresolved else []
     for receipt in (outcome.observed, *outcome.consequences):
         if receipt is None or not receipt.completed:

@@ -39,6 +39,7 @@ from pipeline.transforms.strategy.card_rules import (
     RequiredEvent,
 )
 from pipeline.transforms.strategy.casting_costs import SelectedCost
+from pipeline.transforms.strategy.cel_program import Program, search_condition
 from pipeline.transforms.strategy.combat_events import COMBAT_GROUPS, COMBAT_PROJECTIONS
 from pipeline.transforms.strategy.copy_holders import CopySource, bind_actions
 from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
@@ -55,7 +56,7 @@ from pipeline.transforms.strategy.event_evidence import Observation as Observati
 from pipeline.transforms.strategy.fragments import PERMANENT as _PERMANENT
 from pipeline.transforms.strategy.fragments import compile_fragment, has_positive_type
 from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
-from pipeline.transforms.strategy.instructions import CardRecord
+from pipeline.transforms.strategy.instructions import CardRecord, Instructions
 from pipeline.transforms.strategy.named_counters import PLAYER_COUNTERS, declared_counter_kind, placement_alias
 from pipeline.transforms.strategy.provision_exchange import JointOutcome
 from pipeline.transforms.strategy.rule_departures import Departure, DepartureEvidence, departure
@@ -65,6 +66,7 @@ from pipeline.transforms.strategy.targeting import (
     assignments,
     legal_target,
     relative,
+    selected_attachment,
     selected_result,
     selections,
 )
@@ -78,7 +80,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Step
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.ability_restrictions import RestrictionCheck, RestrictionFacts
-    from pipeline.transforms.strategy.casting_payments import Assessment
+    from pipeline.transforms.strategy.casting_payments import Assessment, Unit
     from pipeline.transforms.strategy.combat_events import CombatMatches, EntryEvidence, TriggerMatches
     from pipeline.transforms.strategy.copy_holders import EntryChoice
     from pipeline.transforms.strategy.counted_choices import CountProposal
@@ -295,9 +297,11 @@ class ConditionalGraph:
         return evaluate(self, response, action, target, replacement)
 
     def with_property(self, slug: str, position: int | None = None) -> tuple[Ability, ...]:
-        """Return exact, source-bound properties without synthesizing an Event."""
+        """A deck position selects its printed properties. The full inventory includes other holders."""
         return tuple(
-            a for a in self.abilities if a.property_name == slug and (position is None or a.position == position)
+            a
+            for a in self.abilities
+            if a.property_name == slug and (position is None or (a.position == position and not a.holder))
         )
 
     def action_branches(self, branch: Ability) -> tuple[Ability, ...]:
@@ -505,7 +509,7 @@ def _occurrence(path: Path, subject: dict) -> dict:
         }
     if path.event == 'damage-dealt' and path.producer.amount is not None:
         return {'amount': path.producer.amount}
-    if path.event == 'counter-placed':
+    if path.event in ('counter-placed', 'counter-removed'):
         return {'counter_kind': path.source.counter_kind}
     if (
         path.event == 'draw-a-card'
@@ -555,7 +559,9 @@ def _qualifies(
     out, need = path.producer, path.listener
     if not receipts and any(a.after or a.after_filters or a.counted_exile for a in (path.source, path.target)):
         return None
-    if path.target.binds_mana_source and path.source.spends_holder:
+    if path.target.binds_mana_source and (
+        path.source.spends_holder or (receipts and path.source.payment_id in receipts.returned_holders)
+    ):
         return False
     if receipts and any(
         a.holder in receipts.creators and not receipts.creators[a.holder]
@@ -637,6 +643,9 @@ def _qualifies(
     owner = 'either'
     if path.support and path.support.output and path.support.output.event == 'token-created':
         owner = path.support.output.actor
+    if receipts:
+        out = receipts.holder_port(path.source, out)
+        need = receipts.holder_port(path.target, need)
     if path.event != 'permanent-dies':
         death = None
     if death:
@@ -758,6 +767,8 @@ def _qualifies(
                 if rules and linked
                 else None
             )
+            if rules and linked:
+                legal = conjunction((legal, selected_attachment(rules, path.source, out, facts, objects)))
 
         elif out.is_battlefield_entry and rules:
             if linked and linked.role == 'recipient':
@@ -802,7 +813,8 @@ def _qualifies(
             # A definition is not a creation witness. Use the maker's own
             # assignment, never the target or controller of this later action.
             if receipts and ability.key in receipts.creators:
-                return conjunction((eligible, controlling in receipts.creators[ability.key]))
+                role = receipts.creators[ability.key].get(controlling, False) if controlling is not None else None
+                return conjunction((eligible, role))
             if not ability.from_results:
                 return eligible
             support_path = replace(path, source=ability, producer=port, event=port.event, targeting=None)
@@ -916,7 +928,7 @@ def _qualifies(
         )
         routes: list[Ability] = []
         selected, binds_input = _selection(path, receipts, rules, facts, objects)
-        actor_match = None if path.source.unresolved_actor and out is path.source.output else True
+        actor_match = None if path.source.unresolved_actor and path.producer is path.source.output else True
         if receipts and receipts.draws:
             if draw := receipts.draws.get(path.source.key):
                 actor_match = draw.matches(actor)
@@ -931,6 +943,8 @@ def _qualifies(
                 None if path.source.requires_spent_mana else True,
                 None if path.targeting and path.target.unqualified_target else True,
                 actor_match,
+                receipts.holder_match(path.source, path.producer, actor) if receipts else True,
+                receipts.holder_match(path.target, path.listener, actor) if receipts else True,
                 selected,
                 receipts.prerequisite(path.source, cards, path.participant) if receipts else True,
                 trigger_target,
@@ -969,7 +983,7 @@ def _qualifies(
             in_place = out.origin in (None, 'battlefield') and out.event in _IN_PLACE
             enters = out.is_battlefield_entry or out.event == 'token-created'
             controller = controlling if path.targeting or in_place or enters else None
-            matches.append(_Match(result, binds_input, controller, facts.get('object_owner')))
+            matches.append(_Match(result, binds_input, controller, facts.get('object_owner'), actor))
         return result
 
     if path.targeting:
@@ -1087,13 +1101,16 @@ def _extend_direct(
         )
         if goal := counter_goal(primary):
             primary = replace(primary, requires=(*primary.requires, goal))
-        abilities.append(primary)
-        for result in replacement_rules.expand(primary):
-            if result is primary:
-                continue
+        abilities.extend(_expanded(primary, card, causes))
+
+
+def _expanded(primary: Ability, card: dict, causes: dict[AbilityKey, Ability]) -> Iterator[Ability]:
+    """Expand a bound action once, retaining its actual holder on every consequence."""
+    for result in replacement_rules.expand(primary):
+        if result is not primary:
             result = replace(result, counter_kind=_counter_kind(result, card, result.evidence))
             causes[result.key] = primary
-            abilities.append(result)
+        yield result
 
 
 def _bind(
@@ -1169,13 +1186,22 @@ def _granted_mana_quantity(grant: Ability, record: CardRecord) -> int | None:
     return None
 
 
+def _needs_creator(maker: Ability) -> bool:
+    """These makers need a creation witness before their holders can act."""
+    return bool(maker.trigger_from or maker.player_link or maker.after or maker.unresolved_actor)
+
+
 def _token_abilities(
     token: Token, definition: TokenCard, maker: Ability, card: dict, gaps: set[int]
 ) -> Iterator[Ability]:
     """The definition supplies the text. The creation route supplies the controller and provenance."""
 
     def relative(port: Endpoint | None) -> Endpoint | None:
+        # Keep a benefit relative to the holder until traversal supplies
+        # the creator. Self operations use the holder's actual controller.
         if not port or token.actor == 'you' or port.actor == 'either':
+            return port
+        if port.subject != 'self' and _needs_creator(maker):
             return port
         actor = token.actor if port.actor == 'you' else 'either'
         return port.model_copy(update={'actor': actor})
@@ -1184,15 +1210,6 @@ def _token_abilities(
         from pipeline.transforms.strategy.direct_tokens import holder_edges
 
         for edge in holder_edges(definition, maker, card):
-            # Traversal checks the immediate maker's assignment. A second holder
-            # cannot inherit a receipt that belongs to the first maker's action.
-            if (
-                edge.output
-                and edge.output.event == 'token-created'
-                and (maker.trigger_from or maker.player_link or maker.after or maker.unresolved_actor)
-            ):
-                gaps.add(maker.position)
-                continue
             trigger = edge.trigger
             if trigger and edge.kind == 'triggered':
                 try:
@@ -1205,6 +1222,8 @@ def _token_abilities(
             )
         return
 
+    from pipeline.transforms.strategy.ability_compiler import ReaderToken
+
     for branch in definition.branches():
         trigger = branch.trigger
         if trigger and branch.kind == 'triggered':
@@ -1216,7 +1235,17 @@ def _token_abilities(
                 gaps.add(maker.position)
                 continue
         action = _bind(branch, maker.position, card, definition.lines[branch.line - 1], relative(trigger), maker)
+        if isinstance(maker.token_card, ReaderToken):
+            action = maker.token_card.cite(action, branch.action)
         yield replace(action, output=relative(action.output), activation=relative(action.activation))
+
+
+class _SearchGuard(Guard):
+    """Keep the cited condition while evaluating only the searcher's conjuncts."""
+
+    @property
+    def program(self) -> Program | None:
+        return search_condition(self.condition) if self.condition else None
 
 
 def _searcher(selection: Endpoint) -> Endpoint:
@@ -1230,21 +1259,12 @@ def _searcher(selection: Endpoint) -> Endpoint:
         if guard.slot != 'object':
             guards.append(guard)
             continue
-        # A search happens even if no card qualifies. Discard only isolated
-        # candidate requirements. Mixed predicates need their full evidence.
-        if (
-            guard.condition
-            and all(
-                n.startswith('candidate.')
-                or n in ('event.object_name', 'announcement.X', 'action.chosen_x', 'action.effective_x')
-                for n in guard.names
-            )
-            and any(n.startswith('candidate.') or n == 'event.object_name' for n in guard.names)
-            and not guard.any_of
-        ):
-            continue
-        if guard.condition or guard.any_of:
+        if guard.any_of:
             guards.append(guard.model_copy(update={'fragment': ''}))
+        elif guard.condition:
+            projected = _SearchGuard.model_validate(guard.model_dump() | {'fragment': ''})
+            if projected.program:
+                guards.append(projected)
     return Endpoint(
         event='search-library',
         subject='player',
@@ -1443,7 +1463,11 @@ class CompiledGraph:
             r
             for r in self.regulations
             if (
-                isinstance(action, Activate) and r.edge.source_id == action.ability
+                isinstance(action, Activate)
+                and (
+                    r.edge.source_id == action.ability
+                    or (action.ability is None and action.subject == r.edge.object_id)
+                )
                 if isinstance(r.rule, ActivationLimit)
                 else r.rule.operation == action.kind
             )
@@ -1978,6 +2002,7 @@ class CompiledGraph:
         modifiers: Sequence[Ability],
         *,
         payments: Sequence[Observation] = (),
+        mana: Sequence[Unit] | None = None,
         preventions: Sequence[NextPrevention] = (),
         upkeep: Upkeep | None = None,
         cast: Assessment | None = None,
@@ -1989,6 +2014,8 @@ class CompiledGraph:
 
         Pass selected price objects as pending observations keyed by the
         corresponding graph payment. Do not supply completed payments.
+        For a mana-producing activation, supply its input units in mana.
+        Without its price the result can be observed but cannot be spent.
         For a linked return, exiles supplies the original move outcomes.
         Supply the completed Unearth return in returned to check its
         replacement on a proposed departure of the same permanent.
@@ -1999,7 +2026,7 @@ class CompiledGraph:
         to test a result of that stack use independently of its payments.
         """
         outcome = self._replace_pending(
-            producer, pending, modifiers, None, payments, preventions, upkeep, cast, exiles, counter, returned
+            producer, pending, modifiers, None, payments, preventions, upkeep, cast, exiles, counter, returned, mana
         )
         if CANONICAL and producer.payment_component and outcome.permitted:
             from pipeline.transforms.strategy.payment_receipts import snapshot
@@ -2025,6 +2052,7 @@ class CompiledGraph:
         exiles: Sequence[replacement_rules.ReplacementOutcome] | None = None,
         counter: replacement_rules.ReplacementOutcome | None = None,
         returned: replacement_rules.ReplacementOutcome | None = None,
+        mana: Sequence[Unit] | None = None,
     ) -> replacement_rules.ReplacementOutcome:
         """Use the same evidence and modifier checks for allocation and retained observations."""
         if any(not any(m is member for member in self.modifiers) for m in modifiers):
@@ -2054,15 +2082,32 @@ class CompiledGraph:
                 producer, occurrence, None, None, (), 'unknown', unresolved_result=possible
             )
         if CANONICAL and occurrence.event == 'mana-produced' and producer.kind == 'activated':
-            # A permission-only check may omit sibling prices. Preserve that
-            # distinction on both sides of the receipt, even without a cast.
+            from pipeline.transforms.strategy.casting_payments import allocate_ability_mana, can_pay_counter_cost
+
+            # A permission-only check may omit prices. Only a full allocation
+            # can fund the unit, even when no cast has claimed it yet.
             activation = occurrence.facts.get('activation_id')
-            components = {p.key for p in self.payment_components if p.payment_id == producer.payment_id}
+            price = producer.cost.mana if producer.cost else None
+            paid = True
+            if price or mana is not None:
+                paid = allocate_ability_mana(
+                    self,
+                    price or '{0}',
+                    mana,
+                    actor=occurrence.facts.get('actor'),
+                    activating=(producer.source_id, activation) if isinstance(activation, str) else None,
+                )
+                if paid is False:
+                    return replacement_rules.ReplacementOutcome(producer, occurrence, None, False, (), 'rejected')
+            parts = {p.key: p for p in self.payment_components if p.payment_id == producer.payment_id}
+            supplied = {item.producer_key: item for item in payments}
             funded = (
-                isinstance(activation, str)
+                paid is True
+                and isinstance(activation, str)
                 and bool(activation.strip())
-                and components == {p.producer_key for p in payments}
+                and parts.keys() == supplied.keys()
                 and all(p.facts.get('activation_id') == activation for p in payments)
+                and all(can_pay_counter_cost(part, supplied[key]) is True for key, part in parts.items())
             )
             occurrence = replace(occurrence, funded_by=(producer.key, activation) if funded else None)
         if occurrence.event in ('damage-dealt', 'combat-damage-dealt'):
@@ -2111,11 +2156,14 @@ class CompiledGraph:
         """Check a proposed stack on one creation without choosing or enumerating replacement orders."""
         if not modifiers or pending.event != 'token-created':
             return None
+        valid, bound = self.bind_pending(producer, pending)
         occurrence = replacement_rules.ModifiedOccurrence(producer, producer, ())
         for modifier in modifiers:
-            if self.matches_replacement(modifier, producer, pending) is not True:
+            if not any(modifier is m for m in self.modifiers):
+                raise ValueError('Modifier must belong to this graph')
+            if valid is not True or replacement_rules.matches_pending(modifier, producer, bound) is not True:
                 return None
-            step = replacement_rules.apply_modifier(modifier, occurrence.result, pending, applied=occurrence.applied)
+            step = replacement_rules.apply_modifier(modifier, occurrence.result, bound, applied=occurrence.applied)
             if step is None:
                 return None
             occurrence = replace(step, producer=producer)
@@ -2133,6 +2181,72 @@ class CompiledGraph:
         if upkeep and not draws:
             raise ValueError('No scheduled draw for the supplied creator')
         return _traverse(self, on_failure, player, draws)
+
+
+def _activation_source(
+    edge: Ability, records: dict[str, CardRecord], holders: dict[AbilityKey, Token], definitions: dict[str, TokenCard]
+) -> Ability:
+    """A price without payment Events still precedes every result-local condition."""
+    from pipeline.transforms.strategy.ability_contract import ActivatedAbility
+    from pipeline.transforms.strategy.ability_events import DurationRestriction
+    from pipeline.transforms.strategy.ability_lowering import requirements
+
+    if edge.payment_component or not edge.payment_id or edge.keyword_rule:
+        return edge
+    number = edge.payment_id[1]
+    # Typed actions retain their declaration. Archived instruction numbers are
+    # local to the printed card or the token definition on this creation route.
+    record = records.get(edge.oracle_id or '')
+    definition = definitions.get(holders[edge.holder].card_id or '') if edge.holder else None
+    if isinstance(edge.declaration, ActivatedAbility):
+        action = edge.declaration
+    elif definition and 1 <= number <= len(definition.instructions):
+        action = definition.instructions[number - 1]
+    elif not edge.holder and record and isinstance(record.packet, Instructions):
+        action = dict(record.packet.numbered()).get(number)
+    else:
+        return edge
+    if not action or not any(effect.conditions or effect.requires for effect in action.effects):
+        return edge
+
+    if isinstance(action, ActivatedAbility):
+        shared = requirements(action)
+        conditions, required = shared['conditions'], shared['requires']
+    else:
+        conditions, required = action.conditions, action.requires
+    lines = definition.lines if definition else record.lines if record and not edge.holder else ()
+    evidence = lines[action.line - 1] if action.line <= len(lines) else edge.evidence
+    # The grant precedes activation. A result's success dependencies do not.
+    grant = edge.granted_by
+    after = (grant[2],) if grant and grant[2] in edge.after else ()
+    # Register an action citation, without adding a payment component or a result.
+    return Ability(
+        edge.card,
+        edge.position,
+        action.line,
+        f'instruction-{number}-activation',
+        evidence,
+        edge.oracle_id,
+        conditions=tuple(conditions),
+        requires=(required,) if required else (),
+        cost=edge.cost,
+        payment_id=edge.payment_id,
+        action_id=edge.action_id,
+        kind=edge.kind,
+        holder=edge.holder,
+        command_source=edge.command_source,
+        granted_by=grant,
+        after=after,
+        source_clause=edge.source_clause,
+        occurrence=edge.occurrence,
+        declaration=edge.declaration,
+        route_index=edge.route_index,
+        is_mana_ability=edge.is_mana_ability,
+        restrictions=tuple(r for r in edge.restrictions if not isinstance(r, DurationRestriction)),
+        targets=edge.targets,
+        single_target=edge.single_target,
+        target_player=edge.target_player,
+    )
 
 
 def compile_graph(
@@ -2168,6 +2282,9 @@ def compile_graph(
         record = records.get(card.get('oracle_id', ''))
         if record is None or not fresh(record, card_input(card)):
             missing.append(Gap(pos, 'missing' if record is None else 'stale'))
+            # CR 305.6 needs only the current type line. Never use an unresolved face.
+            if direct and CANONICAL and not card.get('card_faces'):
+                abilities.extend(mana_rules.land_abilities(card, pos))
             continue
         normal = None
         lines = set(range(1, len(record.lines) + 1))
@@ -2309,6 +2426,7 @@ def compile_graph(
                     selection_id=primary.selection_id,
                     trigger_from=primary.trigger_from,
                     player_link=primary.player_link,
+                    from_results=primary.from_results if primary.player_link else consequence.from_results,
                 )
                 causes[consequence.key] = primary
                 abilities.append(consequence)
@@ -2331,13 +2449,28 @@ def compile_graph(
         abilities.extend(myriad_rules.granted(abilities, cards, rule_edges))
         from pipeline.transforms.strategy.token_derivation import granted_ward
 
-        abilities.extend(list(granted_ward(abilities, cards)))
+        for ward in list(granted_ward(abilities, cards)):
+            abilities.extend(_expanded(ward, cards[ward.position], causes))
 
     from pipeline.transforms.strategy.death_copy import DeathCopy, copy_event
 
     observed = death.observe(cards) if death else None
     token_cards: dict[str, TokenCard] = {}
-    abilities, derived, gaps = expand_tokens(abilities, cards, observed, token_cards=token_cards, bind=_token_abilities)
+
+    def bind_token(
+        token: Token, definition: TokenCard, maker: Ability, card: dict, gaps: set[int]
+    ) -> Iterator[Ability]:
+        subject = definition.subject()
+        for primary in _token_abilities(token, definition, maker, card, gaps):
+            for edge in _expanded(primary, subject, causes):
+                # A second holder cannot inherit the first maker's assignment,
+                # even when creation is a consequence of another action.
+                if edge.output and edge.output.event == 'token-created' and _needs_creator(maker):
+                    gaps.add(maker.position)
+                    continue
+                yield edge
+
+    abilities, derived, gaps = expand_tokens(abilities, cards, observed, token_cards=token_cards, bind=bind_token)
     holders = {token.maker: token for token in derived if not token.unresolved_rule}
     subjects = {
         key: token_cards[token.card_id].subject() if token.card_id else token.subject()
@@ -2349,7 +2482,7 @@ def compile_graph(
         if isinstance(out := maker.output, DeathCopy):
             abilities.append(copy_event(maker))
             activation = TokenCard.from_effect(out, out.activation, ())
-            abilities.extend(_token_abilities(holders[key], activation, maker, cards[maker.position], gaps))
+            abilities.extend(bind_token(holders[key], activation, maker, cards[maker.position], gaps))
     missing.extend(Gap(pos, 'token') for pos in sorted(gaps))
 
     # A delayed effect belongs to the maker. It is neither an intrinsic
@@ -2459,6 +2592,7 @@ def compile_graph(
         if ref.activation and ref.payment_id not in activations:
             activations.add(ref.payment_id)
             supplies.append((ref, ref.activation))
+    action_sources = []
     for ref in abilities:
         if ref.kind not in ('activated', 'loyalty') or not ref.payment_id or ref.payment_id in activations:
             continue
@@ -2476,7 +2610,11 @@ def compile_graph(
         ):
             zone = 'battlefield'
         activation = Endpoint(event='ability-activated', subject='self', actor=actor, fragment='', origin=zone)
-        supplies.append((ref, activation))
+        source = _activation_source(ref, records, holders, token_cards)
+        if source is not ref:
+            action_sources.append(source)
+        supplies.append((source, activation))
+    abilities.extend(action_sources)
 
     if direct:
         from pipeline.transforms.strategy.direct_graph import exhaust_payment
@@ -2690,10 +2828,11 @@ def _joins(
                     continue
             result = _qualifies(bound, subject, cards, subjects, observed, rules, evidence, receipts, matches)
             if receipt and bound.target is _RECEIPT:
-                if preparing and source.key in receipts.creators and result:
+                if preparing and source.key in receipts.creators:
+                    roles = receipts.creators[source.key]
                     for match in matches or ():
-                        if match.eligible and match.controller:
-                            receipts.creators[source.key].add(match.controller)
+                        if match.controller and not roles.get(match.controller):
+                            roles[match.controller] = match.eligible
                 # A copy supplies the spell Event. Its position gives provenance
                 # but cannot supply a physical card for a named result (CR 707.10).
                 if out.event != 'spell-copied' and bound.participant is not None and matches:
@@ -2761,6 +2900,16 @@ def _traverse(
         for cost in deck.payment_components
         if cost.payment_id and cost.output and any(g.needs_evidence for g in cost.output.guards)
     )
+    # Use the verified payment port. A selector for another land may
+    # have exactly the same fragment as a return of the source itself.
+    returned_holders = frozenset(
+        cost.payment_id
+        for cost in deck.payment_components
+        if cost.payment_id
+        and cost.output
+        and cost.output.event == 'permanent-returned'
+        and cost.output.subject == 'self'
+    )
     # Crew requires the granted type on the attacker, never an ordinary attack by the printed Vehicle.
     supplies = deck._ordinary
     consumers: dict[str, list[Port]] = defaultdict(list)
@@ -2771,6 +2920,7 @@ def _traverse(
     rules = AttachmentRules(
         abilities,
         missing_enchant=deck._missing_enchant,
+        cards=cards,
         holders={k: t.actor for k, t in holders.items()},
         shrouded_tokens=(k for k, t in holders.items() if 'shroud' in t.keywords),
     )
@@ -2781,37 +2931,53 @@ def _traverse(
     ]
     # A later action can consume a token even if no card listens for its
     # creation. Prove those routes first, independent of deck ordering.
-    pending: dict[AbilityKey, set[str]] = {
-        k: set() for k, a in makers.items() if a.trigger_from or a.player_link or a.after or a.unresolved_actor
-    }
+    pending: dict[AbilityKey, dict[str, bool | None]] = {k: {} for k, a in makers.items() if _needs_creator(a)}
     selections: dict[_ResultKey, _Receipt | None] = {
         _result_key(a, branch): None for a in abilities for branch in (*a.from_results, *a.dealer_from, *a.after)
     }
-    # A chapter grant belongs to the issuer's action. Collect its ordinary
-    # result receipt even if no card explicitly listens for the grant.
+    # An emblem is a command-zone operation with no Event port. Keep the
+    # exact admitted issuer separate from ordinary selection receipts.
+    emblems = {}
+    if any(a.command_source for a in abilities):
+        from pipeline.transforms.strategy.provision_exile import Emblem
+
+        emblems = {
+            p.edge.key: p.edge for p in deck.provisions if isinstance(p.rule, Emblem) and deck._available(p.edge)
+        }
+    # Named results and chapter grants need their own receipts even without listeners.
     for edge in abilities:
+        if edge.player_link:
+            for name in edge.player_link.results:
+                selections[_result_key(edge, name)] = None
         if edge.kind == 'activated' and edge.granted_by and edge.after == (edge.granted_by[2],):
             selections[edge.position, None, None, edge.granted_by[2]] = None
     if pending:
         linked = {e: [(a, p) for a, p in pairs if a.trigger_from] for e, pairs in consumers.items()}
         linked = {e: pairs for e, pairs in linked.items() if pairs}
         relevant = {**selections, **{_result_key(makers[k], makers[k].branch): None for k in pending}}
-        # Every successful round adds at least one of two controller roles
-        # per maker. A cycle without an independent input cannot seed itself.
+        # Each role can advance from absent to unknown to verified. A cycle
+        # without an independent input cannot seed itself.
         while True:
-            count = sum(map(len, pending.values()))
+            previous = {key: roles.copy() for key, roles in pending.items()}
             trial = _Receipts(
-                dict(relevant), creators=pending, movements=deck._movements, unresolved_payments=unresolved_payments
+                dict(relevant),
+                creators=pending,
+                emblems=emblems,
+                movements=deck._movements,
+                returned_holders=returned_holders,
+                unresolved_payments=unresolved_payments,
             )
             for _ in _joins(deck, rules, linked, trial, None, preparing=True):
                 pass
-            if count == sum(map(len, pending.values())):
+            if previous == pending:
                 break
     receipts = _Receipts(
         selections,
         creators=pending,
+        emblems=emblems,
         movements=deck._movements,
         draws={draw.ability.key: draw for draw in draws},
+        returned_holders=returned_holders,
         unresolved_payments=unresolved_payments,
     )
     # A native input can precede the listener's prerequisite or mana
@@ -2997,6 +3163,7 @@ class _Match:
     binds_input: bool
     controller: str | None
     owner: str | None
+    actor: str
 
 
 @dataclass
@@ -3013,13 +3180,65 @@ class _Receipts:
 
     selections: dict[_ResultKey, _Receipt | None]
     unresolved_payments: frozenset[ActionId] = frozenset()
+    returned_holders: frozenset[ActionId] = frozenset()
     triggers: TriggerWitnesses = field(default_factory=TriggerWitnesses)
-    creators: dict[AbilityKey, set[str]] = field(default_factory=dict)
+    emblems: dict[AbilityKey, Ability] = field(default_factory=dict)
+    creators: dict[AbilityKey, dict[str, bool | None]] = field(default_factory=dict)
     draws: dict[AbilityKey, DelayedDraw] = field(default_factory=dict)
     movements: Mapping[AbilityKey, tuple[bool | None, Member | None]] = field(default_factory=dict)
 
+    def holder_port(self, ability: Ability, port: Endpoint) -> Endpoint:
+        """Interpret an intrinsic role in the frame of this creation route alone."""
+        if not ability.holder or port.actor == 'either' or not (roles := self.creators.get(ability.holder)):
+            return port
+        actor = 'either' if len(roles) > 1 else relative(port.actor, 'opponent' in roles)
+        return port if actor == port.actor else port.model_copy(update={'actor': actor})
+
+    def holder_match(self, ability: Ability, port: Endpoint, actor: str) -> bool | None:
+        """A possible but unproved creation cannot authorize its holder's ability."""
+        if not ability.holder or not (roles := self.creators.get(ability.holder)):
+            return True
+        if port.actor == 'either':
+            return True if any(roles.values()) else None
+        return roles.get(relative(actor, port.actor == 'opponent'), False)
+
+    def player_result(self, source: Ability, selector: str, obj: tuple, controller: str | None) -> bool | None:
+        """The named result must qualify for the very object that supplied the player."""
+        if not source.player_link or not source.player_link.results or selector in source.player_link.results:
+            return True
+        unknown = False
+        for name in source.player_link.results:
+            if name in source.player_link.selectors:
+                continue
+            receipt = self.selections.get(_result_key(source, name))
+            if receipt is None:
+                unknown = True
+                continue
+            # The receipt already proves the intervening selections. The named
+            # move can follow another result on the same object, such as a tap.
+            if receipt.source.action_id != source.action_id:
+                continue
+            for match in receipt.matches.get(obj, ()):
+                if match.actor != controller:
+                    continue
+                if match.eligible:
+                    return True
+                unknown = True
+        return None if unknown else False
+
     def prerequisite(self, ability: Ability, cards: list[dict], selected: tuple | None = None) -> bool | None:
         """Filter the actual earlier witness. A shared selection cannot borrow a sibling."""
+        if ability.command_source:
+            issuer = self.emblems.get(ability.command_source)
+            if not issuer or issuer.position != ability.position or ability.after[-1:] != (issuer.branch,):
+                return None
+            if issuer.unresolved_actor or issuer.payment_id in self.unresolved_payments or issuer.command_source:
+                return None
+            ready = self.prerequisite(issuer, cards)
+            # Only the final link names the issuer. Check any earlier local
+            # prerequisite against the child's own action below.
+            if ready is not True or len(ability.after) == 1:
+                return ready
         if not ability.after:
             return None if ability.counted_exile or ability.after_filters else True
         if ability.kind == 'activated' and ability.granted_by and ability.after == (ability.granted_by[2],):
@@ -3208,9 +3427,11 @@ def _selection(
                         and match.controller != path.linked.controller
                     ):
                         continue
-                    if match.eligible and dealer and direct:
+                    supplied = receipts.player_result(source, branch, path.prior_object, match.controller)
+                    outcome = conjunction((match.eligible, dealer, direct, supplied))
+                    if outcome is True:
                         return True, False
-                    unknown = True
+                    unknown |= outcome is None
             continue
         for match in receipt.matches.get(path.participant, ()):
             selected = direct
@@ -3314,7 +3535,7 @@ def _candidates(
                         for bound in _controller_bindings(path, receipts):
                             yield bound, subject
                     else:
-                        for bound in _player_bindings(path):
+                        for bound in _player_bindings(path, receipts):
                             yield bound, subject
 
 
@@ -3431,13 +3652,18 @@ def _controller_bindings(path: Path, receipts: _Receipts | None) -> Iterator[Pat
                 yield replace(path, prior_object=obj, player_role=player)
 
 
-def _player_bindings(path: Path) -> Iterator[Path]:
+def _player_bindings(path: Path, receipts: _Receipts | None) -> Iterator[Path]:
     """A continuing player must keep the same role across successive relays."""
+    held = bool(receipts and path.source.holder and path.source.holder in receipts.creators)
     if path.producer.subject == path.listener.subject == 'player' and (
-        path.target is _RECEIPT or path.source.from_results or path.source.binds_input or path.target.binds_input
+        held
+        or path.target is _RECEIPT
+        or path.source.from_results
+        or path.source.binds_input
+        or path.target.binds_input
     ):
         for role in ('you', 'opponent'):
-            yield replace(path, player_role=role)
+            yield replace(path, player_role=role, subject=role if held else path.subject)
     else:
         yield path
 
@@ -3658,5 +3884,7 @@ def _participants(
                     and source.action_id is not None
                     and source.action_id == makers[key].action_id
                 )
-                if named or source.holder or key[:2] != source.key[:2] or created_first:
+                # A grant cites the issuer's line, even when its recipient owns the token.
+                same_line = key[:2] == source.key[:2] and makers[key].granted_by == source.granted_by
+                if named or source.holder or not same_line or created_first:
                     yield None, token, makers[key]

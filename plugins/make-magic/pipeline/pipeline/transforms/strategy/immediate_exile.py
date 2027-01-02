@@ -571,7 +571,7 @@ def search(graph: CompiledGraph, decision: Decision, found: Member | None, *, no
     identity = found.identity
     if identity is None or pos is None:
         return None
-    snapshot = {identity: graph._cards[pos]}
+    snapshot = {identity: graph.card_at_rest(pos)}
     facts = {'object': identity, 'actor': 'you', 'object_owner': 'you', 'origin': found.zone, 'token': found.token}
     pending = Observation('search-library', facts, snapshot, snapshot)
     valid, _ = graph.bind_pending(edge, pending)

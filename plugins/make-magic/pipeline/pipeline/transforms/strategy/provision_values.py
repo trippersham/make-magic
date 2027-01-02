@@ -327,7 +327,9 @@ def propose(
     elif context and context.announcement is not None:
         raise ValueError('Pass the action receipt on the proposal')
     if isinstance(edge.declaration, ac.Selecting) and edge.declaration.targets:
-        selection = graph.participants(edge, assignments, actor=actor, pools=pools, context=context)
+        selection = graph.participants(
+            edge, assignments, actor=actor, pools=pools, context=context, stack_identity=use.identity if use else None
+        )
     elif assignments or pools:
         raise ValueError('No selections on this action')
     else:

@@ -553,3 +553,26 @@ def test_a_known_deposit_cannot_borrow_another_cards_casting_face(position, expe
     changed = replace(selected, card=replace(card, position=position))
     assert check(graph, changed, mana_value=3) is expected
     assert check(graph, selected, mana_value=3) is True
+
+
+@pytest.mark.parametrize('previous', [False, True])
+def test_distinct_hand_casts_cannot_spend_the_same_exiled_card_twice(previous):
+    from pipeline.transforms.strategy.regulations import compatible_uses
+
+    graph = deck(issuer())
+    seed = proposal(graph, previous=previous)
+    first = _attempt(graph, replace(seed, payment=_identified(seed.payment, 'hand')))
+    other = _identified(payment(graph, 'other'), 'next-hand')
+
+    def later(member):
+        return _attempt(graph, replace(member, payment=other), resolution='next', window='next', tender='second')
+
+    second = later(seed)
+    assert first.cast and second.cast
+    assert compatible_uses(graph, [first, replace(first)]) is True
+    assert compatible_uses(graph, [first, later(proposal(graph, previous=not previous))]) is True
+    returned = replace(seed, deposit=replace(seed.deposit, occurrence='again'), occurrence='again')
+    assert compatible_uses(graph, [first, later(returned)]) is True
+    assert compatible_uses(graph, [first, later(replace(seed, occurrence=None))]) is None
+    assert compatible_uses(graph, [first, second]) is False
+    assert compatible_uses(graph, [second, first]) is False

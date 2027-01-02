@@ -468,7 +468,7 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
         or source.fields.get('origin') not in (None, 'battlefield')
         or source.fields.get('destination')
         or (role != 'attachment' and source.fields.get('snapshot', 'objects') != 'objects')
-        or not source.fields['fragment']
+        or not source.fields.get('fragment')
         or (source.receipt and (not source.selection or role != 'dealer'))
     ):
         raise RuleViolation(
@@ -646,7 +646,7 @@ def _keyword(value: ev.KeywordEffect, scope: Scope, extra: dict) -> Effect:
     if value.rule == 'earthbend':
         land = scope.single(value.participant, {'object'})
         if (
-            land.fields['fragment'] != 't:land'
+            land.fields.get('fragment') != 't:land'
             or land.fields['actor'] != 'you'
             or land.fields.get('guards')
             or land.fields.get('origin') not in (None, 'battlefield')

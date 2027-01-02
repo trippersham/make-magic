@@ -152,22 +152,32 @@ def test_payment_from_another_zone_is_not_a_battlefield_return(zone):
     assert not g.select(Selector(0, LEAVE))
 
 
-@pytest.mark.parametrize('spent', [True, False])
+@pytest.mark.parametrize('spent', ['sacrifice', 'return', 'other', None])
 def test_mana_witness_preserves_the_controller_and_cannot_spend_the_land_twice(spent):
     from pipeline.transforms.strategy.tests.test_direct_siblings import MANA
 
-    cost = Cost(tap=True, sacrifice_self=spent)
-    text = ('{T}, Sacrifice this land' if spent else '{T}') + ': Add one mana of any color.'
+    cost = Cost(
+        tap=True,
+        sacrifice_self=spent == 'sacrifice',
+        return_permanent='t:land' if spent in ('return', 'other') else None,
+    )
+    price = {
+        'sacrifice': ', Sacrifice this land',
+        'return': ", Return this land to its owner's hand",
+        'other': ", Return another land you control to its owner's hand",
+        None: '',
+    }
+    text = '{T}' + price[spent] + ': Add one mana of any color.'
     source = card('Land', 'Land', text), packet(dict(ACT, cost=cost.model_dump(), effects=[MANA]))
 
     def listener(actor):
         c, doc = watcher(LEAVE, actor=actor, origin='battlefield')
         return dict(c, oracle_id=actor, name=actor), doc
 
-    g = deck(restriction(), source, listener('you'), listener('opponent'))
+    g = deck(restriction(), source, listener('you'), listener('opponent'), (card('Other', 'Land'), packet()))
     tr = g.traverse()
     assert [p.target.card for p in tr.paths if p.event == LEAVE and p.source.position == 0] == (
-        [] if spent else ['you']
+        [] if spent in ('sacrifice', 'return') else ['you']
     )
     if spent:
         assert any(p.event == LEAVE and p.source.position == 1 for p in tr.paths)

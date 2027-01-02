@@ -397,3 +397,15 @@ def test_result_subset_cannot_double_one_occurrence_even_with_an_unused_member(m
     assert result('b') is True
     assert result('b', 'b') is False
     assert result('b', 'a') is True
+
+
+def test_if_possible_counts_distinct_known_choices_in_a_partial_pool(monkeypatch):
+    graph, edge = built(monkeypatch, named(count={'kind': 'if-possible', 'amount': 2}))
+
+    def check(*candidates):
+        pools = {'chosen': CandidatePool(candidates)}
+        return graph.participants(edge, {'chosen': (A,)}, pools=pools).possible
+
+    assert check(A) is None
+    assert check(replace(B, identity=None)) is None
+    assert check(B) is False

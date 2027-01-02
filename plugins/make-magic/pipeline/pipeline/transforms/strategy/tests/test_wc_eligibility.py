@@ -8,6 +8,7 @@ from pipeline.transforms.strategy import casting_payments as payments
 from pipeline.transforms.strategy import corpus_properties as properties
 from pipeline.transforms.strategy import provision_prices as prices
 from pipeline.transforms.strategy.ability_provisions import BoundProvision
+from pipeline.transforms.strategy.action_values import action_values
 from pipeline.transforms.strategy.event_evidence import CastPaymentTotal, Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
@@ -17,9 +18,45 @@ from pipeline.transforms.strategy.tests.test_provision_prices import price
 from pipeline.transforms.strategy.tests.test_wc_grant_shapes import ACTIVATE, effect
 from pipeline.transforms.strategy.tests.test_wc_granted_price import HENZIE, MYREL, henzie
 from pipeline.transforms.strategy.tests.test_wc_keyword_cast import keyword
+from pipeline.transforms.strategy.tests.test_wc_modify_x import native
 from pipeline.transforms.strategy.tests.test_wc_regulate_routes import cast
 
 pytestmark = pytest.mark.skipif(not CANONICAL, reason='Direct keyword and price evidence')
+
+
+def test_granted_blitz_prices_the_announced_x():
+    creature = dict(card('Hydra', 'Creature — Hydra', mana_cost='{X}{G}'), cmc=1)
+    graph = deck((HENZIE, packet(*henzie())), (creature, packet()))
+    grant, _ = graph.provisions
+    use = prices.PriceAction(grant.edge.source_id, 'c', 'a', 'a', 'granted-blitz', card=creature, dependencies=True)
+    action = cast(subject='1', origin='hand', mana_value=4)
+    facts = {'object': '1', 'actor': 'you', 'caster': 'a', 'cast_id': 'c', 'origin': 'hand'}
+
+    def pay(units):
+        receipt = CastPaymentTotal('c', '1', 'a', len(units))
+        choice = action_values(graph, native(graph, 1), identity='c', actor='a', chosen_x=3, payment=receipt)
+        event = Observation('spell-cast', facts, {'1': creature}, announcement=choice, cast_payment=receipt)
+        return payments.assess(graph, action, (), event, units, via=(grant, use), timing=True)
+
+    assert pay('CCG').paid is False
+    paid = pay('CCCG')
+    assert paid.route is True and paid.price == '{3}{G}'
+    assert paid.permitted is True
+
+
+def test_waiving_the_mana_cost_still_requires_zero_x():
+    from pipeline.transforms.strategy.tests.test_wc_waiver import CLAUSE, POOL, compile_board, waiver
+
+    face = dict(card('Hydra', 'Creature — Hydra', CLAUSE, mana_cost='{X}{G}'), cmc=1)
+    graph, via = compile_board(face, packet(waiver()))
+    total = CastPaymentTotal('first', '0', 'a', 0)
+    facts = {'object': '0', 'actor': 'you', 'caster': 'a', 'cast_id': 'first', 'origin': 'hand'}
+    for x, expected in ((0, True), (3, False)):
+        choice = action_values(graph, native(graph, 0), identity='first', actor='a', chosen_x=x, payment=total)
+        event = Observation('spell-cast', facts, {'0': face}, announcement=choice, cast_payment=total)
+        action = cast(subject='0', origin='hand', mana_value=1 + x)
+        result = payments.assess(graph, action, (), event, (), via=via, timing=True, battlefield=POOL)
+        assert result.route is True and result.paid is expected
 
 
 def test_paid_keyword_keeps_caster_spell_and_elected_grant():
@@ -34,12 +71,13 @@ def test_paid_keyword_keeps_caster_spell_and_elected_grant():
         units: tuple[payments.Unit, ...] = ('C', 'C', 'C', 'W'),
         *,
         stamp='cast-1',
+        identity='cast-1',
         timing=True,
         actor='a',
         reduction=0,
     ):
-        receipt = CastPaymentTotal('cast-1', '2', 'a', len(units))
-        spell = Observation('spell-cast', facts, {'2': MYREL}, cast_payment=receipt)
+        receipt = CastPaymentTotal(identity, '2', 'a', len(units))
+        spell = Observation('spell-cast', dict(facts, cast_id=identity), {'2': MYREL}, cast_payment=receipt)
         choice = None
         if via:
             (gift,) = graph.dependencies(via.edge)
@@ -101,6 +139,12 @@ def test_paid_keyword_keeps_caster_spell_and_elected_grant():
     ):
         assert invalid.permitted is False and effects(invalid) is None
     assert effects(paid) == first
+    again = allocate(stamp='cast-2', identity='cast-2')
+    repeated = effects(again, 'cast-2')
+    assert repeated and {e.key for e in first}.isdisjoint(e.key for e in repeated)
+    assert {e.action_id for e in first}.isdisjoint(e.action_id for e in repeated)
+    for edges, result in ((first, paid), (repeated, again)):
+        assert all(e.cast_payment == result.spell.cast_payment for e in edges)
 
 
 def test_hidden_self_discard_identifies_announcement_before_payment():

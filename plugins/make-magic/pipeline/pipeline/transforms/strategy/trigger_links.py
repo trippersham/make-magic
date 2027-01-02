@@ -102,8 +102,9 @@ def upkeep_continuation(action: ac.TriggeredAbility, trigger: ac.Trigger, text: 
                 'subject and via to controller-before-move.',
                 f'created_by.from={action.created_by.origin!r}, subject={subject.model_dump(by_alias=True)!r}',
             )
-    elif clause.startswith('You ') and text == clause:
-        prefix, verb, occurrence = 'You ', 'draw ', 1
+    elif text == clause and clause.startswith(('You ', 'Draw ')):
+        prefix, verb = ('You ', 'draw ') if clause.startswith('You ') else ('', 'Draw ')
+        occurrence = 1
         if not p.is_unguarded_you(result.subject):
             raise _upkeep_error(
                 'effects/0/subject',

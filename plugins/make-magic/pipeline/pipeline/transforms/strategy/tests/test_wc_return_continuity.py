@@ -208,3 +208,27 @@ def test_return_under_your_control_can_select_another_owners_card_when_unrestric
     assert graph.bind_pending(edge, other)[0] is True
     assert graph.bind_pending(edge, pending)[0] is False
     assert graph.bind_pending(edge, other)[0] is True
+
+
+def test_self_cast_return_requires_consistent_cast_citations():
+    graph, edge = build()
+    casts = {a.position: a for a, port in graph.native if port.event == 'spell-cast'}
+    own, other = casts[0], casts[1]
+    selected = Member('selected', 'object', 1, owner='Ada', zone='graveyard', token=False)
+    valid = proposal(graph, edge, selected)
+
+    trigger = valid.trigger
+    assert trigger is not None
+
+    def check(cause, key, expected):
+        incoming = replace(trigger, cause=cause, producer_key=key)
+        outcome = graph.replace_pending(edge, replace(valid, trigger=incoming), ())
+        assert outcome.permitted is expected
+        assert (outcome.observed is not None) is expected
+
+    check(own.source_id, own.key, True)
+    check(other.source_id, other.key, False)
+    check(other.source_id, own.key, False)
+    check(own.source_id, other.key, False)
+    check(own.source_id, None, True)
+    check(None, own.key, True)

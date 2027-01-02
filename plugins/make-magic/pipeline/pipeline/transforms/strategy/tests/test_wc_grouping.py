@@ -274,6 +274,8 @@ def test_group_completed_mill_receipts_without_rewriting_the_supplier(mill_graph
         replace(first, action=draw.source_id),
         replace(first, action=None, facts=first.facts | {'source': draw.object_id}),
         replace(first, cause=draw.source_id),
+        replace(first, action=None, producer_key=None, cause=draw.source_id),
+        replace(arrival('a'), cause=draw.source_id),
     ):
         assert not graph.occurrence_triggers(draw, [wrong]).triggers
 
@@ -295,6 +297,7 @@ def test_keyed_attacks_need_the_native_attacker_and_its_own_cause(query):
     for wrong in (
         replace(receipt, cause=draw.source_id),
         replace(receipt, producer_key=draw.key),
+        replace(receipt, producer_key=None, cause=draw.source_id),
         replace(receipt, facts=receipt.facts | {'source': '0'}),
         replace(receipt, facts=receipt.facts | {'object': '0'}, objects={'0': TEO}),
         replace(receipt, completed=False),

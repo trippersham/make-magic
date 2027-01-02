@@ -5,12 +5,13 @@ from pipeline.transforms.strategy.ability_compiler import _cost
 from pipeline.transforms.strategy.ability_events import RegulateResult, RequiredEvent, RuleResult, SpellResult
 from pipeline.transforms.strategy.ability_participants import Spell
 from pipeline.transforms.strategy.card_rules import payment_bindings
+from pipeline.transforms.strategy.cel_program import compile_scoped
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.conditional_edges import _PERMANENT
 from pipeline.transforms.strategy.contingent_payments import _component
 from pipeline.transforms.strategy.fragments import _CARD_TYPES
 from pipeline.transforms.strategy.graph_builder import CANONICAL
-from pipeline.transforms.strategy.provision_regulation import AllowOrigin, CastRule
+from pipeline.transforms.strategy.provision_regulation import AllowOrigin, CastRule, Timing
 from pipeline.transforms.strategy.source_citations import citation_body
 
 _PERMANENT_SPELL = f'{_PERMANENT} -t:land'
@@ -63,14 +64,24 @@ def _regulation(result: RuleResult, body: str) -> None:
     origin = _ORIGIN.get(rule.disposition.origin)
     if not origin or not offer.endswith(f' from {origin}'):
         raise ValueError('The paid origin grant must identify the casting zone')
-    if ' '.join(offer.partition(',')[0].split()) == 'once during each of your turns' and (
-        not rule.timing
+    if ' '.join(offer.partition(',')[0].split()) != 'once during each of your turns':
+        return
+    # Eligibility alone cannot establish a turn window. Require a turn
+    # relationship on every successful arm, leaving the comparison to CEL.
+    timing = compile_scoped(rule.timing, Timing) if rule.timing else None
+    if (
+        not timing
+        or not any(
+            timing.requires_same('turn_player', player, different=different)
+            for player in ('actor', 'controller')
+            for different in (False, True)
+        )
         or not rule.limit
         or rule.limit.scope != 'grant'
         or rule.limit.maximum != 1
         or rule.limit.reset != 'turn'
     ):
-        raise ValueError('A once-per-own-turn offer needs timing and a turn limit on this grant')
+        raise ValueError('A once-per-own-turn offer needs a turn_player comparison and a turn limit on this grant')
 
 
 def validate(ability: ac.Ability, text: str) -> ac.StaticAbility | None:

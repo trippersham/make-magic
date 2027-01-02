@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from pipeline.transforms.strategy.event_evidence import Observation
+from pipeline.transforms.strategy.event_evidence import CastPaymentTotal, Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.tests.test_ability_compiler import OBJ, card, packet, ref
 from pipeline.transforms.strategy.tests.test_cost_events import BASE, TAP
@@ -148,3 +148,20 @@ def test_direct_entry_preserves_the_found_role_on_one_action(activated):
     assert entry.output
     pending = Observation(entry.output.event, {'object': 'a', 'actor': 'you', 'origin': 'library'}, {})
     assert graph.bind_pending(entry, pending)[0] is None
+
+
+def test_entry_reuses_the_cast_identified_by_the_search_payment():
+    graph = library(False)
+    search = edge(graph, 'search-library')
+    entry = edge(graph, 'land-enters-battlefield')
+    pool = {'a': {'type_line': 'Basic Land — Forest'}}
+    facts = {'actor': 'you', 'object': 'a', 'token': False, 'object_owner': 'you', 'origin': 'library'}
+    total = CastPaymentTotal('first', '0', 'you', 4)
+    pending = Observation('search-library', facts, pool, pool, cast_payment=total)
+    valid, found = graph.bind_pending(search, pending)
+    assert valid and found.selection
+    move = replace(found, event='land-enters-battlefield', producer_key=entry.key)
+    assert graph.bind_pending(entry, move)[0] is True
+    assert graph.bind_pending(entry, replace(move, cast_payment=replace(total, cast_id='other')))[0] is False
+    assert graph.bind_pending(entry, replace(move, cast_payment=None))[0] is None
+    assert graph.bind_pending(entry, change(replace(move, cast_payment=None), cast_id='first'))[0] is True

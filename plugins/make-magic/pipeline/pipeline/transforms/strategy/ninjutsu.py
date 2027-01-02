@@ -261,9 +261,14 @@ def pending_payment(edge: Ability, entry: Observation, payments: Sequence[Observ
         if event == 'card-revealed':
             checks.append(compare_values('eq', part.facts.get('origin'), facts.get('origin')))
         elif facts.get('attacking') is True:
-            # A lost defender still permits a plain entry. Do not publish
-            # an affirmative attack unless its destination also checks out.
             checks.append(_attacking(part.facts, facts))
+        elif facts.get('attacking') is False:
+            # A lost defender permits a plain entry. Any supplied destination
+            # or combat must still refer to the returned attacker's combat.
+            checks.append(compare_values('eq', facts.get('defender_present'), False))
+            for key in ('attack_target', 'attack_target_kind', 'occurrence'):
+                if facts.get(key) is not None:
+                    checks.append(compare_values('eq', facts[key], part.facts.get(key)))
     if edge.granted_by:
         checks.append(compare_values('eq', facts.get('grant_active'), True))
     return conjunction(checks)

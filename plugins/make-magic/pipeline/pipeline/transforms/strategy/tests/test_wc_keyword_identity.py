@@ -493,3 +493,29 @@ def test_unknown_attack_destination_cannot_establish_a_pending_attack():
     assert pending_entry(graph, edge, events).permitted is None
     events['returned'].facts['attack_target'] = 'B'
     assert pending_entry(graph, edge, events).permitted is True
+
+
+@pytest.mark.parametrize(
+    'changes,expected',
+    [
+        ({'defender_present': True}, False),
+        ({'defender_present': None}, None),
+        ({'defender_present': False}, True),
+        ({'defender_present': False, 'attack_target': 'other'}, False),
+        ({'defender_present': False, 'attack_target_kind': 'battle'}, False),
+        ({'defender_present': False, 'occurrence': 'other'}, False),
+    ],
+)
+def test_pending_nonattacking_entry_requires_a_lost_defender(changes, expected):
+    from pipeline.transforms.strategy.keyword_rules import KeywordUse
+    from pipeline.transforms.strategy.tests.test_ability_compiler import archived_packet
+
+    keyword = dict(BASE, keyword=KeywordUse(name='commander-ninjutsu', clause=COMMAND).model_dump())
+    graph = deck((card('Agent', 'Creature — Ninja', COMMAND), archived_packet(keywords=[keyword])))
+    edge = entrant(graph)
+    events = observations(edge)
+    events['returned'].facts['occurrence'] = 'combat'
+    events['entry'].facts.update({'attacking': False, 'occurrence': 'combat'} | changes)
+    outcome = pending_entry(graph, edge, events)
+    assert outcome.permitted is expected
+    assert bool(outcome.observed and outcome.observed.completed) is (expected is True)

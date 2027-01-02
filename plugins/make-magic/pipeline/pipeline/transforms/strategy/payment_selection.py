@@ -524,7 +524,7 @@ def bind(edge: Ability, proposal: Observation) -> tuple[bool | None, Observation
     if assignment:
         checks.append(compare_values('eq', assignment.actor, actor, strict=True))
         pool = assignment.pools.get('object')
-        if (port.event == 'permanent-sacrificed' or edge.requires_creature_tap) and pool and pool.complete:
+        if (port.event == 'permanent-sacrificed' or tapping) and pool and pool.complete:
             # A complete pool can rule out a payment, but never selects a payer.
             candidates = [m.identity for m in pool.members if m.kind == 'object']
             if count is not None and len(candidates) < count:

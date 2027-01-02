@@ -39,6 +39,7 @@ class Death(BaseModel):
     def observe(self, cards: list[dict]) -> Observation:
         facts = self.model_dump(exclude_none=True)
         facts['object'] = facts.pop('victim')
+        facts['token'] = False  # A deck position identifies a printed card, never a created holder.
         objects = {}
         for role in ('object', 'dealer', 'damaged'):
             if role in facts:
@@ -501,6 +502,18 @@ def _derive(
             continue
         original = None
         lineage = copied_source(source)
+        if source.keyword_rule == 'offspring':
+            # CR 702.175. The printed holder supplies the copy, but the keyword
+            # fixes its stats at 1/1 even when the original is larger.
+            face = cards[source.position]
+            types = face.get('type_line')
+            if source.holder or source.granted_by or not types or '//' in types:
+                gaps.add(source.position)
+                abilities.append(replace(source, trigger=None, output=None))
+                continue
+            lineage = source.position
+            out = out.model_copy(update={'token_type': types, 'token_colors': face.get('colors')})
+            source = replace(source, output=out)
         if lineage is not None:
             # A copied permanent keeps its own mana cost. A generic token
             # definition would incorrectly make even a known copy cost zero.

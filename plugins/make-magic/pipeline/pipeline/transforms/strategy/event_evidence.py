@@ -166,6 +166,8 @@ class Ability:
     starting_deck: ability_contract.StartingDeckCondition | None = None
     # A single alternative price can remove restrictions on several exact results.
     bracketed: tuple[AbilityKey, ...] = ()
+    # Only a projection from a paid cast carries the occurrence that earned it.
+    cast_payment: CastPaymentTotal | None = None
 
     @cached_property
     def exile_port(self) -> Endpoint | None:
@@ -391,7 +393,7 @@ class Observation:
     selection: SearchWitness | None = None
     participants: ParticipantEvidence | None = None
     payment_roles: PaymentRoles | None = None
-    # Only a completed production with all its submitted event payments may
+    # Only a completed production with its mana and Event payments may
     # be allocated. A legal output in isolation can still be observed.
     funded_by: tuple[AbilityKey, str] | None = None
     # The entrant's own rule can read a different collection from the effect putting it into play.

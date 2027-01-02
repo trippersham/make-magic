@@ -304,3 +304,32 @@ def test_the_new_spell_needs_its_own_occurrence_and_its_own_optional_payment():
         is False
     )
     assert use(graph, window, member, free).cast is free.receipt
+
+
+@pytest.mark.parametrize(
+    'change,expected',
+    [
+        ({}, True),
+        ({'spell': '1'}, False),
+        ({'caster': 'b'}, False),
+        ({'cast_id': 'old'}, False),
+        ({'mana_spent': 1}, False),
+    ],
+)
+def test_bargain_receipt_belongs_to_the_offered_cast(change, expected):
+    from pipeline.transforms.strategy.graph_observation import Selector
+    from pipeline.transforms.strategy.tests.test_wc_bargain import offer, study
+    from pipeline.transforms.strategy.tests.test_wc_immediate_exile import build, route, use
+
+    subject, doc = study()
+    graph = build((dict(subject, cmc=2, name='Apprentice', oracle_id='Apprentice'), doc))
+    window, member, price = route(graph, 2, False)
+    (component,) = graph.select(Selector(1, 'permanent-sacrificed'))
+    receipt = replace(price.receipt, mana_spent=0)
+    sacrifice = offer(component, token=True, cast_id=receipt.cast_id)
+    charge = replace(sacrifice, cast_payment=replace(receipt, **change))
+    paid = replace(price, receipt=receipt, additional_mana=0, optional=(charge,))
+    result = use(graph, window, member, paid)
+    assert result.available is True
+    assert result.possible is expected
+    assert (result.cast is receipt) is expected

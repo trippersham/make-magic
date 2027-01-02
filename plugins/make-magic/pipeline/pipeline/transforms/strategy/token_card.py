@@ -14,7 +14,7 @@ from typing import Any
 
 from pipeline.transforms.strategy.assets import load_assets
 from pipeline.transforms.strategy.bindings import Guard
-from pipeline.transforms.strategy.card_rules import Branch, Endpoint
+from pipeline.transforms.strategy.card_rules import Branch, Endpoint, payment_bindings
 from pipeline.transforms.strategy.cel_program import FieldRef
 from pipeline.transforms.strategy.direct_tokens import DirectSpec
 from pipeline.transforms.strategy.fragments import compile_fragment
@@ -53,6 +53,29 @@ def compile_token(spec: TokenSpec) -> tuple[Instruction, ...]:
     if missing or result.unsupported or any(branch.rule for branch in result.branches):
         raise ValueError('Incomplete or recursive token instructions')
     return tuple(raw.instructions)
+
+
+def _unverified_prices(spec: TokenSpec, instructions: tuple[Instruction, ...]) -> tuple[int, ...]:
+    """A holder activation must corroborate its own price, independent of its maker."""
+    gaps = set()
+    for ins in instructions:
+        if ins.kind != 'activated':
+            continue
+        body = ins.activation_source(spec.lines) or spec.lines[ins.line - 1]
+        price, colon, _ = body.partition('"')[0].partition(':')
+        cost = ins.cost
+        if cost and ins.sacrifice_token is not None:
+            cost = cost.model_copy(update={'sacrifice_token': ins.sacrifice_token})
+        proof = payment_bindings(
+            price,
+            cost,
+            source_name=spec.name,
+            conditions=tuple(ins.conditions),
+            sacrifice_guards=tuple(ins.sacrifice_guards),
+        )
+        if not colon or proof is None:
+            gaps.add(ins.line)
+    return tuple(sorted(gaps))
 
 
 def _catalog_key(value: Any) -> Any:
@@ -112,6 +135,9 @@ class TokenCard:
         """Color and keyword order do not distinguish two otherwise equal tokens."""
         assert out.token_type
         instructions = spec.compiled if spec.instructions else ()
+        unsupported = tuple(range(1, len(spec.lines) + 1)) if partial or not spec.has_actions else ()
+        if instructions and not rules and not partial:
+            unsupported = _unverified_prices(spec, instructions)
         keywords = {kw.lower() for kw in spec.keywords}
         keywords.update(ins.keyword.name for ins in instructions if ins.keyword)
         return cls(
@@ -125,7 +151,7 @@ class TokenCard:
             instructions=instructions,
             rules=rules,
             direct=spec if isinstance(spec, DirectSpec) and spec.has_actions else None,
-            unsupported=tuple(range(1, len(spec.lines) + 1)) if partial or not spec.has_actions else (),
+            unsupported=unsupported,
         )
 
     def __post_init__(self) -> None:
@@ -161,7 +187,10 @@ class TokenCard:
     @cached_property
     def _branches(self) -> tuple[Branch, ...]:
         raw = Instructions(instructions=list(self.instructions), unsupported=list(self.unsupported))
-        return tuple(project(raw, list(self.lines)).branches)
+        branches = project(raw, list(self.lines)).branches
+        if self.rules or not self.unsupported:
+            return tuple(branches)
+        return tuple(b for b in branches if b.kind != 'activated' or (b.ability_line or b.line) not in self.unsupported)
 
     def branches(self) -> tuple[Branch, ...]:
         """A payment number belongs to the instruction on one holder."""

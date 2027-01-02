@@ -297,3 +297,24 @@ def test_author_controls_the_comparison_and_the_consumer_exposes_a_wrong_bound()
         assert not graph.gaps
         window, member, price = route(graph, 4, True)
         assert (use(graph, window, member, price).cast is price.receipt) is eligible
+
+
+@pytest.mark.parametrize(
+    'front,back,eligible,castable',
+    [('Land', 'Creature', False, False), ('Creature', 'Land', True, False), ('Creature', 'Instant', True, True)],
+)
+def test_creature_search_checks_the_library_face_before_offering_the_back(front, back, eligible, castable):
+    owner, data = draft(explicit=True, cited=False)
+    owner['oracle_text'] = owner['oracle_text'].replace('for a card', 'for a creature card')
+    data['abilities'][0]['effects'][0]['found']['fragment'] = 't:creature'
+    faces = [
+        {'name': name, 'type_line': kind, 'oracle_text': '', 'cmc': 0 if kind == 'Land' else 2}
+        for name, kind in [('Front', front), ('Back', back)]
+    ]
+    subject = card('Front // Back', f'{front} // {back}', layout='modal_dfc', card_faces=faces, selected_face='Back')
+    graph = deck((owner, Extraction.model_validate(data)), (subject, packet()))
+    assert not graph.gaps
+    window, member, price = route(graph, faces[1]['cmc'], back != 'Instant')
+    assert immediate_exile.search(graph, window.decision, member.found, nonempty=True) is eligible
+    assert bool(member.exiled and member.exiled.observed) is eligible
+    assert (use(graph, window, member, price).cast is price.receipt) is castable

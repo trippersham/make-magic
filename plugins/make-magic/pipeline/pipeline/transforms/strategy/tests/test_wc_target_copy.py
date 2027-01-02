@@ -94,6 +94,43 @@ def test_target_supplies_one_template_and_the_creation_supplies_the_copy(spell):
     assert graph.bind_pending(link, replace(copied, facts=pending.facts | {'object': 'other'}))[0] is False
 
 
+@pytest.mark.parametrize('spell', [False, True])
+def test_target_copy_requires_consistent_copiable_values(spell):
+    graph = build(spell=spell)
+    (make,) = graph.select(Selector(0, 'token-created'))
+    (link,) = graph.select(Selector(0, 'creature-copied'))
+    original = dict(FACE, power='2', toughness='2', colors=['G'], tapped=True)
+    pending = proposal(make, current=original)
+    child = dict(original, type_line='Token Creature — Bear', power=2, tapped=False)
+    valid = replace(pending, objects={'copy': child})
+    made = graph.replace_pending(make, valid, ()).observed
+    assert made and made.completed
+    copied = Observation('creature-copied', pending.facts, valid.objects, trigger=made)
+    for change in (
+        {'type_line': 'Creature — Wolf'},
+        {'power': '3'},
+        {'toughness': '1'},
+        {'colors': []},
+        {'name': 'Wolf'},
+    ):
+        objects = {'copy': child | change}
+        denied = graph.replace_pending(make, replace(valid, objects=objects), ())
+        assert denied.permitted is False and not denied.observed
+        forged = replace(copied, trigger=replace(made, objects=objects))
+        assert graph.bind_pending(link, forged)[0] is False
+        assert graph.bind_pending(link, replace(copied, objects=objects))[0] is False
+    assert graph.bind_pending(link, copied)[0] is True
+
+
+@pytest.mark.parametrize('missing', [{'type_line': None}, {'type_line': 1}, {'colors': 4}, {'power': '2'}])
+def test_target_copy_cannot_verify_missing_or_malformed_characteristics(missing):
+    graph = build()
+    (make,) = graph.select(Selector(0, 'token-created'))
+    pending = proposal(make, current=dict(FACE, colors=['G']))
+    unknown = graph.replace_pending(make, replace(pending, objects={'copy': missing}), ())
+    assert unknown.permitted is None and not unknown.observed
+
+
 def test_a_named_token_supplies_success_and_the_selector_checks_the_original_at_both_times():
     for spell in (True, False):
         graph = build(spell=spell, success=None)

@@ -227,6 +227,19 @@ class Regulation:
         ):
             raise ValueError('The proposal needs an admitted regulation on this exact holder')
         evidence: list[bool | None] = []
+        if self.edge.after and isinstance(self.rule, terms.CastRule):
+            # Active describes this grant's lifetime. A projected graph still
+            # needs the original producer of its named prerequisite.
+            for supplier in graph.dependency_roles(self.edge)['after']:
+                if (
+                    supplier is None
+                    or supplier.action_id != self.edge.action_id
+                    or supplier.declaration is not self.edge.declaration
+                    or supplier.route_index != self.edge.route_index
+                    or not graph._available(supplier)
+                    or not any(edge is supplier for edge, _ in graph.supplies)
+                ):
+                    evidence.append(None)
         if (
             isinstance(action, Cast)
             and isinstance(self.rule, terms.CastRule)
@@ -277,6 +290,8 @@ class Decision:
     def applicable(self) -> bool | None:
         rule = self.regulation.rule
         if isinstance(rule, terms.ActivationLimit):
+            if isinstance(self.action, Activate) and self.action.ability is None:
+                return None
             return self.source.active
         facts = self.action.model_dump() | self.source.model_dump()
         if self._announcement and facts.get('mana_value') is None:
@@ -330,9 +345,18 @@ class Decision:
             return _unless_matched(check, compare_values('eq', mana_spent, 0, strict=True))
         limit = self.limit
         room = True if limit is None else terms.under_limit(prior, limit.maximum)
-        if not isinstance(rule, terms.ActivationLimit) and isinstance(rule.disposition, terms.Prohibit):
+        if isinstance(rule, terms.ActivationLimit):
+            return self._activation_allowed(room)
+        if isinstance(rule.disposition, terms.Prohibit):
             return _unless_matched(check, False if limit is None else room)
         return conjunction((check, room))
+
+    def _activation_allowed(self, room: bool | None) -> bool | None:
+        # An unidentified sibling might not use this allowance at all.
+        allowed = conjunction((self.source.active, room))
+        if isinstance(self.action, Activate) and self.action.ability is None:
+            return _unless_matched(None, allowed)
+        return allowed
 
 
 def _unless_matched(match: bool | None, room: bool | None) -> bool | None:
@@ -460,9 +484,16 @@ def resolve(
     supplied = {id(d.regulation.edge) for d in decisions}
     decisions = list(decisions)
     for route in expected:
-        if route.printed_flash and id(route.edge) not in supplied:
+        if id(route.edge) in supplied:
+            continue
+        if route.printed_flash:
             source = Source(holder=route.edge.object_id, controller=None, active=True)
-            decisions.append(Decision(route, action, source))
+        elif isinstance(action, Activate) and action.ability is None and isinstance(route.rule, terms.ActivationLimit):
+            # Without the ability ID, a cap on this holder may apply. Its usage is unknown.
+            source = Source(holder=route.edge.object_id, controller=None, active=None)
+        else:
+            continue
+        decisions.append(Decision(route, action, source))
     if len(decisions) != len(expected) or {id(r.edge) for r in expected} != {id(d.regulation.edge) for d in decisions}:
         raise ValueError('Supply every relevant rule exactly once, including prohibitions')
     counts = {}
@@ -703,7 +734,7 @@ def _compatible_decisions(
             raise ValueError('Conflicting evidence for the same proposal and regulation')
         rule = d.regulation.rule
         if isinstance(rule, terms.ActivationLimit):
-            checks.append(d.applicable)
+            checks.append(d._activation_allowed(True))
         elif isinstance(rule.disposition, (terms.AllowTiming, terms.AllowOrigin, terms.AllowImmediate)):
             choices.setdefault((action, rule.disposition.kind), []).append(d)
 

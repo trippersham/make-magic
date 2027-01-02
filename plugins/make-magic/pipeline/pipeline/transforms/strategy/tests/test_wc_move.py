@@ -64,6 +64,7 @@ def test_move_has_one_owner_and_no_independent_producers():
     for quantity in (0, 2, True, None):
         reject(rack(dict(RULE, quantity=quantity)))
     for action in (
+        rack(dict(RULE, counter_kind='charge')),
         rack(dict(RULE, donor='absent')),
         rack(dict(RULE, recipient='self')),
         rack(dict(RULE, clause=FLUX)),

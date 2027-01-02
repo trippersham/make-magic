@@ -16,12 +16,15 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     BASE,
     DRAW,
     EMPTY,
+    MAKE,
     OBJ,
     RESULT,
     card,
+    packet,
     trigger,
 )
 from pipeline.transforms.strategy.tests.test_death_copy import declaration
+from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 from pipeline.transforms.strategy.tests.test_trigger_links import record
 from pipeline.transforms.strategy.tests.test_wc_action_permissions import migrate
 from pipeline.transforms.strategy.token_derivation import Death
@@ -35,7 +38,7 @@ def document(*rows, **extra):
     return Extraction.model_validate(migrate(raw))
 
 
-def steel():
+def steel(*other):
     text = 'You may have this artifact enter as a copy of any artifact on the battlefield.'
     term = {
         'kind': 'copy-entry',
@@ -45,8 +48,9 @@ def steel():
         'added_ability': None,
         'clause': text,
     }
-    row = dict(ACTION, kind='static', modifies=None, effects=[dict(RESULT, replace=term)])
-    return card('Sculpting Steel', 'Artifact', text), document(row)
+    row = dict(ACTION, line=len(other) + 1, kind='static', modifies=None, effects=[dict(RESULT, replace=term)])
+    source = card('Mirror' if other else 'Sculpting Steel', 'Artifact', '\n'.join([*(t for t, _ in other), text]))
+    return source, document(*(action for _, action in other), row)
 
 
 SACRIFICE = Cost(sacrifice_self=True)
@@ -212,9 +216,88 @@ def test_incomplete_or_removed_evidence_cannot_enable_a_holder():
         assert activation(view, '2', 'draw-a-card') is not True
 
 
-def test_a_copy_cannot_supply_its_own_original():
-    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+def test_accepting_entry_replaces_the_recipients_printed_activation():
+    tap = dict(ACT, cost=Cost(tap=True).model_dump(), moves_library=True, effects=[dict(DRAW, optional=False)])
+    sacrifice = dict(tap, cost=SACRIFICE.model_dump())
+    relic = card('Relic', 'Artifact', 'Sacrifice this artifact: Draw a card.')
+    g = deck(steel(('{T}: Draw a card.', tap)), (relic, document(sacrifice)))
+    assert not g.gaps
+    (modifier,) = [e for e in g.abilities if e.replacement]
+    original = Member('1', 'object', 1, zone='battlefield', controller='you', token=False)
+    assert g.copy_entry(modifier, original, actor='you', accept=False).graph is g
+    copied = g.copy_entry(modifier, original, actor='you', accept=True).graph
+    assert copied and activation(g, '0', 'draw-a-card') is True
+    assert not any(e.object_id == '0' and p.event == 'became-tapped' for e, p in copied.supplies)
+    assert activation(copied, '0', 'draw-a-card') is True
+    assert activation(copied, '1', 'draw-a-card') is True
 
+
+@pytest.mark.parametrize('keyword', ['Shroud', 'Hexproof'])
+def test_entry_copy_inherits_the_originals_targeting_restriction(keyword):
+    from pipeline.transforms.strategy.tests.test_wc_target_eligibility import property_card, selection
+
+    g = deck(steel(), property_card('Guard', keyword, 'Artifact Creature'), selection())
+    assert not g.gaps
+    (modifier,) = [e for e in g.abilities if e.replacement]
+    original = Member('1', 'object', 1, zone='battlefield', controller='B', token=False)
+    copied = g.copy_entry(modifier, original, actor='A', accept=True).graph
+    assert copied
+    (spell,) = [e for e in g.abilities if e.output and e.output.event == 'card-exiled']
+    recipient = replace(original, identity='0', position=0)
+    for target in (original, recipient):
+        for actor, legal in [('A', False), ('B', keyword == 'Hexproof')]:
+            assert copied.participants(spell, {'chosen': (target,)}, actor=actor).possible is legal
+    stale = replace(copied, abilities=tuple(e for e in copied.abilities if e.position != 1))
+    assert stale.participants(spell, {'chosen': (recipient,)}, actor='A').possible is None
+
+
+def test_entry_copy_uses_the_ordinary_token_and_its_own_price():
+    from pipeline.transforms.strategy.tests.test_wc_mana_quantity import check_units
+    from pipeline.transforms.strategy.tests.test_wc_participant_contract import effect, spell
+
+    source = card('Strike It Rich', 'Sorcery', 'Create a Treasure token.', mana_cost='{R}')
+    create = effect(MAKE, definition=None, rule='treasure', quantity=1, subject=dict(OBJ, token=True, controller='you'))
+    maker = source, packet(spell([], create))
+    g = deck(steel(), maker, maker)
+    assert not g.gaps
+    token, other = g.tokens
+    (modifier,) = [e for e in g.abilities if e.replacement]
+    original = Member(f'token:{token.maker}', 'object', zone='battlefield', controller='you', token=True)
+    copied = g.copy_entry(modifier, original, actor='you', accept=True).graph
+    assert copied and copied.cards[0]['type_line'] == 'Artifact — Treasure'
+    for who in ('0', original.identity):
+        assert activation(copied, who, 'mana-produced') is True
+        (mana,) = [e for e in copied.abilities if e.object_id == who and e.output and e.output.event == 'mana-produced']
+        check_units(copied, mana, 1)
+    for missing in (
+        {'_makers': {other.maker: g._makers[other.maker]}},
+        {'_makers': {token.maker: g._makers[other.maker]}},
+        {'_subjects': {}},
+        {'tokens': (other,)},
+        {'token_cards': ()},
+        {'_withheld': frozenset({token.maker})},
+    ):
+        assert replace(g, **missing).copy_entry(modifier, original, actor='you', accept=True).possible is None
+        assert activation(replace(copied, **missing), '0', 'mana-produced') is not True
+    assert activation(copied, '0', 'mana-produced') is True
+
+
+def test_copy_of_a_nested_treasure_still_requires_its_makers_holder():
+    from pipeline.transforms.strategy.tests.test_rule_departures import saga
+
+    graph = deck(steel(), saga())
+    (modifier,) = [e for e in graph.abilities if e.replacement]
+    (treasure,) = [t for t in graph.tokens if t.quantity == 14]
+    parent = graph._makers[treasure.maker].holder
+    assert parent
+    item = Member(f'token:{treasure.maker}', 'object', zone='battlefield', controller='you', token=True)
+    chosen = graph.copy_entry(modifier, item, actor='you', accept=True)
+    assert chosen.graph and activation(chosen.graph, '0', 'mana-produced') is True
+    partial = replace(chosen.graph, _withheld=frozenset({parent}))
+    assert activation(partial, '0', 'mana-produced') is not True
+
+
+def test_a_copy_cannot_supply_its_own_original():
     g = deck(steel(), steel())
     first, second = g.abilities
     child = g.copy_entry(first, Member('1', 'object', 1, zone='battlefield'), actor='you', accept=True).graph
@@ -247,7 +330,7 @@ def test_linked_grant_and_copy_must_survive_on_the_same_route():
 
 
 def test_public_response_uses_the_original_selector_against_each_actual_holder():
-    from pipeline.transforms.strategy.tests.test_ability_compiler import archived_packet, packet
+    from pipeline.transforms.strategy.tests.test_ability_compiler import archived_packet
     from pipeline.transforms.strategy.tests.test_linked_token_controller import CREATOR, LEVELER, leveler
     from pipeline.transforms.strategy.tests.test_wc_response_shapes import DIRECTED, SOURCE, responding
     from pipeline.transforms.strategy.tests.test_wc_target_eligibility import selection
@@ -281,7 +364,6 @@ def test_public_response_uses_the_original_selector_against_each_actual_holder()
 
 def test_copy_artifact_keeps_the_added_type_when_copied_again():
     from pipeline.transforms.strategy.tests.test_copy_values import changes, face
-    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
 
     source = face('Copy Artifact')
     _, template = steel()
@@ -317,7 +399,6 @@ def test_a_standalone_modifier_cannot_invent_a_grant():
 
 
 def test_the_same_copiable_projection_is_used_by_the_creating_and_entry_routes():
-    from pipeline.transforms.strategy.tests.test_ability_compiler import packet
     from pipeline.transforms.strategy.tests.test_wc_response_shapes import DIRECTED, SOURCE, responding
 
     face = dict(SOURCE, power='0', toughness='4', tapped=True, counters=2)

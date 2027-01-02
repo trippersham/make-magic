@@ -11,6 +11,11 @@ from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Act
 from pipeline.transforms.strategy.fragments import compile_fragment
 
 
+def unshrouded(current: dict) -> bool | None:
+    """An explicit resolution keyword list can supply Shroud gained by this occurrence."""
+    return compile_fragment('-kw:shroud')(current) if 'keywords' in current else True
+
+
 def _reconfigure(printed: dict | None, current: dict) -> bool | None:
     """CR 301.5c. Check the native ability and its retention on this Equipment separately."""
     keyword = compile_fragment('kw:reconfigure')
@@ -39,6 +44,7 @@ class AttachmentRules:
         abilities: Iterable[Ability],
         *,
         missing_enchant: Iterable[str] = (),
+        cards: list[dict] | None = None,
         holders: Mapping[AbilityKey, str] | None = None,
         shrouded_tokens: Iterable[AbilityKey] = (),
         effective: Mapping[str, dict] | None = None,
@@ -54,6 +60,7 @@ class AttachmentRules:
         # A token can carry a copiable keyword without a separate ability.
         # Each copy has its own maker key, even when it shares a definition.
         self._shroud = {f'token:{key}' for key in shrouded_tokens}
+        self._printed_shroud: set[str] = set()
         self._hexproof: dict[str, bool] = {}
         # Resolved grants are supplied on the particular recipient. An
         # ability offering a keyword cannot protect every eligible creature.
@@ -62,9 +69,12 @@ class AttachmentRules:
             if protection is not False:
                 self._hexproof[identity] = protection is True
         self._moves: list[Ability] = []
+        self._movers: dict[str, dict] = {}
         for ability in abilities:
             if ability.property_name == 'shroud':
                 self._shroud.add(ability.object_id)
+                if ability.oracle_id and not ability.holder and not ability.granted_by:
+                    self._printed_shroud.add(ability.oracle_id)
             if ability.property_name == 'hexproof':
                 unconditional = (ability.source_clause or '').casefold() == 'hexproof' and not (
                     ability.conditions or ability.trigger or ability.granted_by
@@ -92,6 +102,8 @@ class AttachmentRules:
                     and any(g.slot == 'attachment' and g.fragment and g.snapshot == 'objects' for g in port.guards)
                 ):
                     self._moves.append(ability)
+                    if cards is not None:
+                        self._movers[ability.object_id] = ability.subject(cards, {})
 
     def selectors_for(self, ability: Ability, fragment: str) -> list[Endpoint]:
         if ability.action_id is None:
@@ -178,6 +190,9 @@ class AttachmentRules:
         allowed = self.legal(holder, aura, subject, recipient_id=recipient, actor=relative, token=None)
         if not targeted:
             return allowed
+        # An occurrence alias can still identify an admitted intrinsic restriction.
+        if _identity(subject.get('oracle_id')) in self._printed_shroud:
+            return False
         target = self.target_legal(recipient, source=aura, controller='you', object_controller=relative or 'either')
         return conjunction((allowed, target))
 
@@ -311,6 +326,8 @@ class AttachmentRules:
         token: bool,
     ) -> tuple[bool | None, tuple[Ability, ...]]:
         """Return the verdict and each independently sufficient action, including its payment identity."""
+        from pipeline.transforms.strategy.targeting import selected_attachment, selected_result
+
         source = holder.object_id
         legal = self.legal(source, attachment, recipient, recipient_id=recipient_id, actor=actor, token=token)
         if legal is False:
@@ -359,11 +376,22 @@ class AttachmentRules:
                 # Token endpoints use the maker's frame. Here the actor is
                 # already relative to the Equipment's controller.
                 port = port.model_copy(update={'actor': 'you'})
-            event = Observation('permanent-attached', {**facts, 'source': action.object_id}, objects)
+            # A third party targets with its own characteristics. The attachment
+            # independently has to pass the pair's protection check above.
+            participants = {action.object_id: self._movers.get(action.object_id, {}), **objects} if outside else objects
+            event = Observation('permanent-attached', {**facts, 'source': action.object_id}, participants)
             match = event.check(port, holder=None, producer=True)
+            if outside and match is not False:
+                match = conjunction(
+                    (
+                        match,
+                        selected_result(self, action, port, event.facts, participants),
+                        selected_attachment(self, action, port, event.facts, participants),
+                    )
+                )
             if match is False:
                 continue
-            # Outside movements lack per-role targeting evidence.
+            # Shroud alone cannot settle a move without an explicit selector.
             uncertain_target = outside and (
                 (port.subject != 'self' and not self.targeted_allowed(recipient_id))
                 or not self.targeted_allowed(source)
