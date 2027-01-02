@@ -27,7 +27,7 @@ sibling. Never omit a restriction to make an operation representable.
   damage, counters or abilities as a creature. You control it. The receiving
   subject or damage recipient is this object, narrowed further as printed.
 
-{"kind":"object","zone":"battlefield","destination":null,"controller":"you","token":null,"fragment":"t:creature","guards":[],"snapshot":"objects"}
+{{controlled_creature}}
 
 - For "you and permanents you control", make two distinct assignments, a
   player and an object. For spells gaining abilities choose a spell subject.
@@ -75,7 +75,7 @@ sibling. Never omit a restriction to make an operation representable.
 {{cost_example}}
 
 - Use payments for contingent costs and refer to them on dependent results.
-  Keep modal choices separate from costs. Cite printed thresholds in conditions.
+  Keep modal choices separate from costs. {{threshold_evidence}}
   Use conditions only for verbatim Oracle citations, including limitations.
   Prose cannot establish eligibility. Encode each supported restriction in
   its own structured field. Report a gap for an unsupported restriction.
@@ -121,8 +121,7 @@ sibling. Never omit a restriction to make an operation representable.
   number including zero, each for all, if-possible for a required choice
   when available. {{bounds}}
   Use total-mana-value for a shared limit across the chosen group.
-  For additional selections use a named payment count and plus for a printed
-  offset. Counts do not assert how many objects actually change zones.
+  {{payment_count_guidance}}
   Set group_by only when the count applies separately per owner
   or controller. Never invent a bound or estimate a board state.
 - For an ordered library selection use count kind library. Set owner to
@@ -138,7 +137,7 @@ sibling. Never omit a restriction to make an operation representable.
   Set targeting false, distinct_from empty and group_by null. The owner
   partitions each-player selections. Do not add a separate search or target.
   For example, exile the top five cards of your library:
-{"id":"selected","eligible":{"kind":"object","zone":"library","destination":"exile","controller":null,"token":false,"fragment":"","guards":[],"snapshot":"objects"},"count":{"kind":"library","owner":"you","top":5},"targeting":false,"mode":null,"distinct_from":[],"group_by":null}
+{"id":"selected","eligible":{{library_card}},"count":{"kind":"library","owner":"you","top":5},"targeting":false,"mode":null,"distinct_from":[],"group_by":null}
   Results use {"from":"selected","role":null,"via":null}. Preserve that
   result's identity for later uses. Keep casting permissions, restrictions
   and costs on their own results. Selection alone grants no permission.
@@ -273,7 +272,7 @@ sibling. Never omit a restriction to make an operation representable.
   the mana result as well as its spell_filter. Preserve any separately
   unsupported effect as unavailable.
 - Encode counts, thresholds, durations and retained mana restrictions
-  with the available typed fields. Keep the printed evidence in conditions.
+  with the available typed fields. {{count_evidence}}
   Mark an unrepresentable eligibility rule unavailable. Leave an unknown
   quantity null. A dynamic count alone does
   not prevent recording a result. For an amount based on a payment such
@@ -295,9 +294,7 @@ sibling. Never omit a restriction to make an operation representable.
 - Quote the full cumulative upkeep keyword and its cost, excluding reminders.
   A scheduled effect created by a spell uses a separate triggered ability
   citing the literal scheduled sentence with created_by referencing the spell.
-  For "unless you pay", put the payment in payments and the verbatim unless
-  clause on the consequence of declining. Only a paid result references
-  that payment. Never make the decline pay the price.
+  {{decline_guidance}}
 
 ## Guards on bound participants
 
@@ -457,14 +454,11 @@ The guard qualifies the incoming activation. The draw is mandatory.
 - For a Saga chapter granting a quoted activation, cite the chapter numeral
   in the grant's conditions and match lore placement on self. The rule
   supplies the threshold. Cite the quotation on the linked activation.
-- A modal header owns its effects. Preserve an extra permission to choose
-  both instead in conditions. Keep selections local to their mode.
+- {{choice_guidance}}
 - Use one_of for distinct eligible alternatives. For example a target player OR
   planeswalker takes these two distinct alternatives in the same slot
   {"player":{"kind":"player","player":"either","guards":[]},
-   "permanent":{"kind":"object","zone":"battlefield","destination":null,
-    "fragment":"t:planeswalker","controller":"either","token":null,
-    "snapshot":"objects","guards":[]}}.
+   "permanent":{{planeswalker}}}.
   Use an array for other unions such as a spell or ability on the stack,
   or different whole sets of conditions on one selected object.
   Do not duplicate one option. Preserve the narrower set for "any target" above.

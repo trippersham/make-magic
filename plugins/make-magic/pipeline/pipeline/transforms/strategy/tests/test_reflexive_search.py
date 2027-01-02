@@ -106,7 +106,7 @@ def test_only_the_entry_sacrifice_triggers_the_search(name, kinds, success):
     assert graph.dependency_roles(put) == {
         'trigger': (sacrifice,),
         'subject': (search,),
-        **({'after': (search,)} if success else {}),
+        **({'after': (search,)} if CANONICAL or success else {}),
     }
     paid, benefit = graph.select(Selector(1))
     assert paid.payment_id and paid.payment_id == benefit.payment_id
@@ -114,10 +114,13 @@ def test_only_the_entry_sacrifice_triggers_the_search(name, kinds, success):
         assert observe(graph, Selector(position, SAC), Selector(2, 'draw-a-card'), participant=0).status == 'supported'
 
 
+@pytest.mark.parametrize(
+    'explicit', [True, pytest.param(False, marks=pytest.mark.skipif(not CANONICAL, reason='Implicit find'))]
+)
 @pytest.mark.parametrize('snapshot,expected', [('objects', 'supported'), ('resolution', 'unknown')])
-def test_reflexive_search_is_checked_before_its_dependent_entry(snapshot, expected):
-    """An explicit success test must see the search on the same reflexive action."""
-    land = fetch(*CYCLE[0], event=ENTER, snapshot=snapshot)
+def test_reflexive_search_is_checked_before_its_dependent_entry(explicit, snapshot, expected):
+    """The dependent entry must see the search on the same reflexive action."""
+    land = fetch(*CYCLE[0][:2], success=explicit, event=ENTER, snapshot=snapshot)
     graph = deck(land, watcher(ENTER), (card('Plains', 'Basic Land — Plains'), packet()), orb())
     assert not graph.gaps
     move = Selector(0, ENTER, line=1)

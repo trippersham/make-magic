@@ -628,13 +628,19 @@ def last_self(maker: Ability, pending: CopyObservation) -> tuple[bool | None, di
         checks.append(source.resolution == use.entry.objects[maker.object_id])
     values = _copiable(template)
     checks.append(True if values.get('type_line') else None)
-    child = copiable_values(pending.objects.get(use.token)) if use.token else {}
+    checks.append(copy_details(values, pending.objects.get(use.token) if use.token else None))
+    return conjunction(checks), values
+
+
+def copy_details(template: dict, proposed: dict | None) -> bool | None:
+    """Compare the supplied copiable fields beyond the common token checks."""
+    child = copiable_values(proposed)
     if not child:
-        checks.append(None)
+        return None
+    checks: list[bool | None] = []
     for key, value in child.items():
-        if value is None or values.get(key) is None:
+        if value is None or template.get(key) is None:
             checks.append(None)
         elif key not in ('type_line', 'cmc', 'power', 'toughness', 'colors'):
-            # The common token checks normalize types, numbers and colors.
-            checks.append(value == values[key])
-    return conjunction(checks), values
+            checks.append(value == template[key])
+    return conjunction(checks)

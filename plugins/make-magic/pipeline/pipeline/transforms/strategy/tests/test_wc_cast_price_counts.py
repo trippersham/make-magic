@@ -160,3 +160,18 @@ def test_threshold_requires_a_count_condition_and_a_price_time_selector():
     ):
         graph = deck((source, declaration(BOLT, per)))
         assert graph.gaps and not graph.provisions
+
+
+def test_conditional_discount_guidance_uses_the_wire_discriminator_and_a_single_predicate():
+    from pipeline.transforms.strategy import card_extraction
+    from pipeline.transforms.strategy.ability_contract import Extraction
+    from pipeline.transforms.strategy.tests.test_ability_author import SOURCE
+
+    schema = Extraction.model_json_schema()['$defs']['PriceThreshold']
+    assert next(iter(schema['properties'])) == schema['required'][0] == 'kind'
+    prompt = card_extraction.ability_prompt(card_extraction.card_input(SOURCE))
+    assert schema['description'] in prompt
+    assert 'Cite printed thresholds in conditions.' not in prompt
+    assert 'Keep the printed evidence in conditions.' not in prompt
+    reduction = prices.PriceThreshold.model_validate(threshold(POWER, 1, 3))
+    assert [reduction.matches(n) for n in (None, 0, 1, 2)] == [None, False, True, True]

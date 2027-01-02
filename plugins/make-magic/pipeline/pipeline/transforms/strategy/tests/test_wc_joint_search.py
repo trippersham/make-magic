@@ -40,6 +40,8 @@ def landscape(**fields):
         ),
     )
     entry = effect(event='land-enters-battlefield', subject=ref('lands', 'found'), tapped=True)
+    if fields.pop('explicit', False):
+        entry['requires'] = [{'succeeded': 'lands'}]
     cost = dict(BASE, mana='{2}', events=[TAP, {'event': 'permanent-sacrificed', 'subject': ref('self')}])
     action = dict(
         activate(cost), effects=[search | fields, entry, effect(event='library-shuffled', subject=ref('you'))]
@@ -86,3 +88,18 @@ def test_pair_needs_a_bounded_search_and_matching_snapshot():
     ):
         with pytest.raises(ValueError):
             landscape(**fields)
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_identifying_the_found_cards_implies_success_of_that_search_only(explicit):
+    from pipeline.transforms.strategy.graph_observation import Selector
+
+    graph = landscape(explicit=explicit)
+    (search,) = graph.select(Selector(0, 'search-library'))
+    (entry,) = graph.select(Selector(0, 'land-enters-battlefield', 1))
+    (shuffle,) = graph.select(Selector(0, 'library-shuffled'))
+    assert graph.requires(entry) == (search,)
+    assert graph.dependencies(entry) == (search,)
+    assert graph.dependency_roles(entry) == {'subject': (search,), 'after': (search,)}
+    assert entry.printed_result and bool(entry.printed_result.after) is explicit
+    assert not graph.requires(shuffle)

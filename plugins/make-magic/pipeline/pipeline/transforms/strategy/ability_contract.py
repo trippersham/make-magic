@@ -5,6 +5,7 @@ for intake. The caller owns card identity and numbered lines across faces. The
 compiler resolves references, checks citations and derives the qualified results.
 """
 
+from copy import deepcopy
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import ConfigDict, Field, RootModel, model_validator
@@ -22,12 +23,14 @@ from pipeline.transforms.strategy.ability_participants import (
     Guards,
     Line,
     NamedParticipant,
+    Object,
     ObjectRef,
     Operation,
     Ref,
     Role,
     Side,
     Text,
+    author_example,
 )
 from pipeline.transforms.strategy.casting_costs import _SYMBOL
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
@@ -211,65 +214,74 @@ class Trigger(
         strict=True,
         json_schema_extra={
             'examples': [
-                {
-                    'match': {
-                        'event': 'permanent-enters-battlefield',
-                        'subject': 'self',
-                        'actor': 'you',
-                        'fragment': '',
-                        'origin': None,
-                        'token': None,
-                        'snapshot': 'objects',
-                        'guards': [],
-                        'ordinal': None,
+                author_example(
+                    SubjectTrigger,
+                    {
+                        'match': {
+                            'event': 'permanent-enters-battlefield',
+                            'subject': 'self',
+                            'actor': 'you',
+                            'fragment': '',
+                            'origin': None,
+                            'token': None,
+                            'snapshot': 'objects',
+                            'guards': [],
+                            'ordinal': None,
+                        },
+                        'role': None,
+                        'same_as': None,
                     },
-                    'role': None,
-                    'same_as': None,
-                },
+                ),
                 {
-                    'match': {
-                        'event': 'became-target',
-                        'subject': 'any',
-                        'actor': 'opponent',
-                        'fragment': '',
-                        'origin': 'battlefield',
-                        'token': None,
-                        'snapshot': 'objects',
-                        'guards': [
-                            {
-                                'slot': 'object',
-                                'fragment': '',
-                                'snapshot': 'objects',
-                                'condition': 'event.object_controller == "you"',
-                            }
-                        ],
-                        'ordinal': None,
-                    },
+                    'match': author_example(
+                        ev.EventMatch[Literal['became-target']],
+                        {
+                            'event': 'became-target',
+                            'subject': 'any',
+                            'actor': 'opponent',
+                            'fragment': '',
+                            'origin': 'battlefield',
+                            'token': None,
+                            'snapshot': 'objects',
+                            'guards': [
+                                {
+                                    'slot': 'object',
+                                    'fragment': '',
+                                    'snapshot': 'objects',
+                                    'condition': 'event.object_controller == "you"',
+                                }
+                            ],
+                            'ordinal': None,
+                        },
+                    ),
                     'role': 'target',
                     'same_as': None,
                 },
-                {
-                    'match': {
-                        'event': 'spell-cast',
-                        'subject': 'any',
-                        'actor': 'either',
-                        'fragment': '',
-                        'origin': 'hand',
-                        'token': None,
-                        'snapshot': 'objects',
-                        'guards': [
-                            {
-                                'slot': 'object',
-                                'fragment': '',
-                                'snapshot': 'objects',
-                                'condition': 'event.object_owner == event.actor',
-                            }
-                        ],
-                        'ordinal': None,
+                author_example(
+                    SubjectTrigger,
+                    {
+                        'match': {
+                            'event': 'spell-cast',
+                            'subject': 'any',
+                            'actor': 'either',
+                            'fragment': '',
+                            'origin': 'hand',
+                            'token': None,
+                            'snapshot': 'objects',
+                            'guards': [
+                                {
+                                    'slot': 'object',
+                                    'fragment': '',
+                                    'snapshot': 'objects',
+                                    'condition': 'event.object_owner == event.actor',
+                                }
+                            ],
+                            'ordinal': None,
+                        },
+                        'role': None,
+                        'same_as': None,
                     },
-                    'role': None,
-                    'same_as': None,
-                },
+                ),
             ]
         },
     )
@@ -297,6 +309,12 @@ class Step(Closed):
 class Payment(Closed):
     """Declare one price once. Paying it can enable several results even if a payment Event is replaced."""
 
+    if CANONICAL:
+        __doc__ = """Declare a payment once. Only a paid result references it.
+        For a triggered sacrifice unless paid, cite the exact unless clause on the
+        result of declining. If another player's decline cannot be linked, mark
+        the dependent result unavailable. Keep independent results."""
+
     id: ResultName = Field(description='Local name used by results that depend on accepting this price.')
     line: Line = Field(description='One-based line printing the price, even when the result is on another line.')
     cost: Cost
@@ -321,6 +339,11 @@ class Mode(Closed):
 
 class Choices(Closed):
     """Record the allowed choices without choosing modes for the player."""
+
+    if CANONICAL:
+        __doc__ = """Keep selections and effects local to their mode. Declare the base mode bounds.
+        Cite any conditional increase in conditions and report the unsupported
+        change of bounds. A citation alone cannot authorize another mode."""
 
     options: list[Mode] = Field(min_length=1, description='Printed modes of this ability in source order.')
     minimum: int = Field(ge=0, description='Fewest modes the player must choose.')
@@ -418,16 +441,19 @@ class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
             [
                 {
                     'id': 'target_1',
-                    'eligible': {
-                        'kind': 'object',
-                        'zone': 'battlefield',
-                        'destination': None,
-                        'controller': 'either',
-                        'token': None,
-                        'fragment': 't:creature',
-                        'guards': [],
-                        'snapshot': 'objects',
-                    },
+                    'eligible': author_example(
+                        Object,
+                        {
+                            'kind': 'object',
+                            'zone': 'battlefield',
+                            'destination': None,
+                            'controller': 'either',
+                            'token': None,
+                            'fragment': 't:creature',
+                            'guards': [],
+                            'snapshot': 'objects',
+                        },
+                    ),
                     'count': {'kind': 'exact', 'amount': 1},
                     'targeting': True,
                     'mode': None,
@@ -436,16 +462,19 @@ class Selecting[LibraryMove: bool | None](Shared[LibraryMove]):
                 },
                 {
                     'id': 'chosen',
-                    'eligible': {
-                        'kind': 'object',
-                        'zone': 'battlefield',
-                        'destination': None,
-                        'controller': 'you',
-                        'token': None,
-                        'fragment': 't:artifact',
-                        'guards': [],
-                        'snapshot': 'objects',
-                    },
+                    'eligible': author_example(
+                        Object,
+                        {
+                            'kind': 'object',
+                            'zone': 'battlefield',
+                            'destination': None,
+                            'controller': 'you',
+                            'token': None,
+                            'fragment': 't:artifact',
+                            'guards': [],
+                            'snapshot': 'objects',
+                        },
+                    ),
                     'count': {'kind': 'any'},
                     'targeting': False,
                     'mode': None,
@@ -509,21 +538,24 @@ class TriggeredAbility(Selecting[bool | None], _AbilityKind[Literal['triggered']
         description='List every alternative Event or step. Use same_as to bind the specific result observed.',
         examples=[
             [
-                {
-                    'match': {
-                        'event': 'permanent-sacrificed',
-                        'actor': 'you',
-                        'subject': 'self',
-                        'fragment': '',
-                        'guards': [],
-                        'snapshot': 'objects',
-                        'origin': None,
-                        'ordinal': None,
-                        'token': None,
+                author_example(
+                    SubjectTrigger,
+                    {
+                        'match': {
+                            'event': 'permanent-sacrificed',
+                            'actor': 'you',
+                            'subject': 'self',
+                            'fragment': '',
+                            'guards': [],
+                            'snapshot': 'objects',
+                            'origin': None,
+                            'ordinal': None,
+                            'token': None,
+                        },
+                        'role': None,
+                        'same_as': {'from': 'paid', 'role': None, 'via': None},
                     },
-                    'role': None,
-                    'same_as': {'from': 'paid', 'role': None, 'via': None},
-                }
+                )
             ]
         ],
     )
@@ -639,6 +671,12 @@ class Gap(Closed):
 
 class _AuthorSchema(GenerateJsonSchema):
     """Keep field documentation outside bare references for strict structured output."""
+
+    def sort(self, value: JsonSchemaValue, parent_key: str | None = None) -> JsonSchemaValue:
+        """Preserve declaration order in examples as well as properties."""
+        if CANONICAL:
+            return deepcopy(value)
+        return super().sort(value, parent_key)
 
     def handle_ref_overrides(self, json_schema: JsonSchemaValue) -> JsonSchemaValue:
         field = super().handle_ref_overrides(json_schema)

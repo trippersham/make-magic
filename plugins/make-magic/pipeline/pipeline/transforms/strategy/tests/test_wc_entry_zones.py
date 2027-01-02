@@ -19,7 +19,7 @@ def guard(condition):
     return {'fragment': '', 'slot': 'object', 'snapshot': 'resolution', 'condition': condition}
 
 
-def entry_graph(*, typed, reverse=False, entry_origin='hand'):
+def entry_graph(*, typed, reverse=False, entry_origin='hand', form='guards', checked='lands'):
     # The land mode of Riveteers Confluence. Keep the targeting and mode
     # machinery out of this check of the two movement routes.
     source = card(
@@ -28,7 +28,11 @@ def entry_graph(*, typed, reverse=False, entry_origin='hand'):
         'You may put a land card from your hand or graveyard onto the battlefield tapped.',
     )
     participant, put, back = routes(typed, reverse, entry_origin, 1)
-    spell = dict(ACTION, kind='spell', additional=None, participants=[participant], effects=[put, back])
+    results = [dict(put, guards=[])] if form == 'combined' else [put, back]
+    if form == 'requires':
+        for result in results:
+            result['requires'] = [{'participant': ref(checked), 'guard': result['guards'].pop()}]
+    spell = dict(ACTION, kind='spell', additional=None, participants=[participant], effects=results)
     return deck((source, packet(spell)))
 
 
@@ -67,8 +71,9 @@ def routes(typed, reverse, entry_origin, amount):
 
 
 @pytest.mark.parametrize('typed,reverse', [(True, False), (True, True), (False, False)])
-def test_one_choice_is_checked_on_the_correct_entry(typed, reverse):
-    graph = entry_graph(typed=typed, reverse=reverse)
+@pytest.mark.parametrize('form', ['guards', 'combined', 'requires'])
+def test_one_choice_is_checked_on_the_correct_entry(typed, reverse, form):
+    graph = entry_graph(typed=typed, reverse=reverse, form=form)
     assert not graph.gaps
     for event, zone, other in [
         ('land-enters-battlefield', 'hand', 'graveyard'),
@@ -105,13 +110,21 @@ def test_one_choice_is_checked_on_the_correct_entry(typed, reverse):
         assert enters(zone) is True
 
 
+def test_entry_cannot_borrow_a_requirement_on_another_participant():
+    graph = entry_graph(typed=True, form='requires', checked='self')
+    assert graph.gaps
+    assert not graph.select(Selector(0, 'land-enters-battlefield'))
+    assert not graph.select(Selector(0, 'recursion-from-graveyard'))
+
+
 def test_missing_zone_arm_cannot_supply_an_entry():
     graph = entry_graph(typed=True, entry_origin='exile')
     assert graph.gaps
     assert not graph.select(Selector(0, 'land-enters-battlefield'))
 
 
-def test_untargeted_entries_still_need_a_legal_damage_target():
+@pytest.mark.parametrize('combined', [False, True])
+def test_untargeted_entries_still_need_a_legal_damage_target(combined):
     from pipeline.transforms.strategy.action_values import action_values
 
     source = card(
@@ -136,7 +149,8 @@ def test_untargeted_entries_still_need_a_legal_damage_target():
         },
     )
     hit = effect(event='damage-dealt', recipient=ref('victim'), source=ref('self'), amount=value, optional=False)
-    spell = dict(ACTION, kind='spell', additional=None, participants=[target, lands], effects=[hit, put, back])
+    entries = [dict(put, guards=[])] if combined else [put, back]
+    spell = dict(ACTION, kind='spell', additional=None, participants=[target, lands], effects=[hit, *entries])
     graph = deck((source, packet(spell)))
     assert not graph.gaps
     permanent = Member('victim', 'object', zone='battlefield', controller='opponent')

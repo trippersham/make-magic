@@ -256,6 +256,21 @@ def _operation_guidance() -> dict[str, str]:
         return {
             'land_guidance': 'An additional land play uses actor you and subject.controller null.',
             'regulation_key': 'provision',
+            'decline_guidance': (
+                'For "unless you pay", put the payment in payments and the verbatim unless\n  '
+                'clause on the consequence of declining. Only a paid result references\n  that'
+                ' payment. Never make the decline pay the price.'
+            ),
+            'choice_guidance': (
+                'A modal header owns its effects. Preserve an extra permission to choose\n  '
+                'both instead in conditions. Keep selections local to their mode.'
+            ),
+            'payment_count_guidance': (
+                'For additional selections use a named payment count and plus for a printed'
+                '\n  offset. Counts do not assert how many objects actually change zones.'
+            ),
+            'threshold_evidence': 'Cite printed thresholds in conditions.',
+            'count_evidence': 'Keep the printed evidence in conditions.',
             'regulation_guidance': (
                 '- A cast or activation regulation belongs to the granting Ability as a\n'
                 '  provision. Its duration governs the grant. Eligibility and timing\n'
@@ -291,6 +306,7 @@ def _operation_guidance() -> dict[str, str]:
         return f'{field.description} {examples}'
 
     from pipeline.transforms.strategy import ability_costs, provision_prices, provision_regulation
+    from pipeline.transforms.strategy.ability_participants import BoundedCount
     from pipeline.transforms.strategy.provision_land import ExiledLand, LandRule
 
     land = LandRule.model_config.get('json_schema_extra')
@@ -304,6 +320,11 @@ def _operation_guidance() -> dict[str, str]:
             f'\n- {inspect.getdoc(ExiledLand)}'
         ),
         'regulation_key': 'regulate',
+        'decline_guidance': inspect.getdoc(ability_contract.Payment) or '',
+        'choice_guidance': inspect.getdoc(ability_contract.Choices) or '',
+        'payment_count_guidance': inspect.getdoc(BoundedCount) or '',
+        'threshold_evidence': inspect.getdoc(provision_prices.PriceThreshold) or '',
+        'count_evidence': inspect.getdoc(ability_events.CountedResult) or '',
         'regulation_guidance': (
             f'- Use effects[].regulate on the granting Ability. {inspect.getdoc(ability_events.RegulateResult)} '
             f'{ability_events.RegulateResult.model_fields["regulate"].description} '
@@ -353,7 +374,13 @@ def ability_prompt(data: dict[str, Any]) -> str:
     """Supply grounding separately from the provider-enforced response shape."""
     check_author()
     CardSource.model_validate(data)
-    from pipeline.transforms.strategy.ability_participants import GUARD_EXAMPLES, BoundedCount, Guard, Object
+    from pipeline.transforms.strategy.ability_participants import (
+        GUARD_EXAMPLES,
+        BoundedCount,
+        Guard,
+        LibraryCard,
+        Object,
+    )
     from pipeline.transforms.strategy.cel_program import compile_condition
     from pipeline.transforms.strategy.joint_selection import JointParticipant
     from pipeline.transforms.strategy.provision_meld import Meld
@@ -361,6 +388,32 @@ def ability_prompt(data: dict[str, Any]) -> str:
     rules = _PROMPT.with_name('extract_abilities.md').read_text(encoding='utf-8')
     if CANONICAL:
         rules = f'{ability_contract.Extraction.__doc__}\n{rules}'
+    # Validate full participant demonstrations with their wire types. Retain the
+    # original formatting for archived requests, including the multi-line example.
+    for marker, participant, example in (
+        (
+            'controlled_creature',
+            Object,
+            '{"kind":"object","zone":"battlefield","destination":null,"controller":"you",'
+            '"token":null,"fragment":"t:creature","guards":[],"snapshot":"objects"}',
+        ),
+        (
+            'library_card',
+            LibraryCard,
+            '{"kind":"object","zone":"library","destination":"exile","controller":null,'
+            '"token":false,"fragment":"","guards":[],"snapshot":"objects"}',
+        ),
+        (
+            'planeswalker',
+            Object,
+            '{"kind":"object","zone":"battlefield","destination":null,'
+            '\n    "fragment":"t:planeswalker","controller":"either","token":null,'
+            '\n    "snapshot":"objects","guards":[]}',
+        ),
+    ):
+        if CANONICAL:
+            example = participant.model_validate_json(example).model_dump_json(by_alias=True)
+        rules = rules.replace('{{' + marker + '}}', example)
     for marker, text in (_dependency_guidance() | _operation_guidance()).items():
         rules = rules.replace('{{' + marker + '}}', text)
     rules = rules.replace('{{action_examples}}', _action_examples())

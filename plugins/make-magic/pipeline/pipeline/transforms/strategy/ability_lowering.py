@@ -1040,7 +1040,9 @@ def lower(
                 # members from its required zone, without splitting the count.
                 origin = ev.entry_origin(value)
                 if origin:
-                    options = [o for o in options if o.get('origin') in (None, origin)]
+                    # Keep the required zone on the compiled port even when
+                    # only a local CEL guard names it in the declaration.
+                    options = [dict(o, origin=origin) for o in options if o.get('origin') in (None, origin)]
                     if not options:
                         raise ValueError('No selected alternative supplies the required origin')
                     fields = options[0]
@@ -1109,6 +1111,9 @@ def lower(
         if isinstance(value, ev.EntryResult):
             # A conditional state needs the population at entry, never just a deck.
             extra['tapped'] = value.tapped if isinstance(value.tapped, bool) else None
+            if CANONICAL and fields.get('origin') == 'graveyard':
+                fields['destination'] = 'battlefield'
+                event = 'recursion-from-graveyard'
             if isinstance(subject, p.Ref) and subject.role == 'found':
                 fields['actor'] = _found_controller(fields['actor'], guards, text)
         if event == 'discover':

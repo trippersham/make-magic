@@ -51,10 +51,18 @@ class CommanderPriceCount(p.Closed):
 type OwnSpell = p.Spell[Literal['you']]
 
 
-class PriceThreshold(p.CountCondition):
-    """Reduce once when the qualifying count satisfies the condition at cost determination."""
-
+# Pydantic emits rightmost base fields first. Let the provider select the
+# price kind before filling the CEL operand, as on the other price variants.
+class _Threshold(p.Closed):
     kind: Literal['threshold']
+
+
+class PriceThreshold(p.CountCondition, _Threshold):
+    """Reduce once when the count qualifies at cost determination.
+
+    regulate.disposition.clause already cites the threshold. Encode it once in per (kind threshold).
+    Leave conditions empty on both the ability and the result for this predicate."""
+
     spell: Literal['self'] | OwnSpell
     eligible: p.Object[Literal['battlefield', 'graveyard'], None, Literal['you', 'either']]
     amount: PositiveInt
@@ -69,7 +77,7 @@ class GenericPriceReduction[Count: ControlledPriceCount | CastPriceCount](p.Clos
     """Reduce by one generic mana per witness, with a floor of zero generic."""
 
     if CANONICAL:
-        __doc__ = """Reduce generic mana only. For this spell, use an object per battlefield match.
+        __doc__ = """Reduce generic mana only. For a discount per battlefield match, use an object in per.
         For a static cast discount use regulate.operation cast, disposition generic-price-reduction.
         Put the qualifying spell selector in per for a fixed one-mana discount on your spells.
         Use controller you, zone stack, guards [] and a Scryfall color or type fragment.

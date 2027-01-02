@@ -39,6 +39,7 @@ from pipeline.transforms.strategy.ability_participants import (
     Text,
     TrueFlag,
     Zone,
+    author_example,
 )
 from pipeline.transforms.strategy.cel_program import Condition, compile_scoped, evaluate_scoped
 from pipeline.transforms.strategy.fragments import object_fragment
@@ -336,12 +337,15 @@ class DamageMatch(_FlexibleMatch, _Event[Literal['damage-dealt', 'damage-prevent
         ),
         examples=[
             [
-                {
-                    'fragment': '',
-                    'condition': 'event.source_controller == "you"',
-                    'slot': 'source',
-                    'snapshot': 'objects',
-                }
+                author_example(
+                    Guard,
+                    {
+                        'fragment': '',
+                        'condition': 'event.source_controller == "you"',
+                        'slot': 'source',
+                        'snapshot': 'objects',
+                    },
+                )
             ]
         ],
     )
@@ -557,12 +561,15 @@ class Test(Closed):
     guard: Guard = Field(
         description='Bind each operand to its own source and snapshot. Missing evidence leaves the comparison unknown.',
         examples=[
-            {
-                'fragment': '',
-                'condition': 'candidate.resolution.mana_value <= trigger.resolution.mana_value',
-                'slot': 'object',
-                'snapshot': 'objects',
-            }
+            author_example(
+                Guard,
+                {
+                    'fragment': '',
+                    'condition': 'candidate.resolution.mana_value <= trigger.resolution.mana_value',
+                    'slot': 'object',
+                    'snapshot': 'objects',
+                },
+            )
         ],
     )
 
@@ -800,6 +807,11 @@ if not TYPE_CHECKING and not CANONICAL:
 class CountedResult(Outcome, _Event[CountedEvent]):
     """Preserve the operation when its magnitude is unknown."""
 
+    if CANONICAL:
+        __doc__ = """A collection count supplies a quantity. Do not repeat the scale as a prerequisite in conditions.
+        For each member, bind a named non-targeted each selection. Leave conditions empty for that scale
+        on both the ability and the result. Preserve separate prerequisites and required citations."""
+
     subject: Player | PlayerRef = Field(description='Player drawing, gaining, losing or handling cards.')
     quantity: _Units | Power | Incoming | BoundedCount | SelectedValue | None = Field(
         description=(
@@ -811,6 +823,7 @@ class CountedResult(Outcome, _Event[CountedEvent]):
             {'from': 'trigger', 'property': 'amount'},
             {'from': 'trigger', 'property': 'mana-spent'},
             {'from': 'top_card', 'property': 'mana_value'},
+            *([{'from': 'members', 'property': 'count'}] if CANONICAL else []),
         ],
     )
 
@@ -1720,12 +1733,18 @@ class PendingReplacement(Closed):
         __doc__ = """Match a pending Event in effects[].replace before its listeners.
 
         For a continuous rule use a static Ability. A temporary shield belongs
-        to the spell or trigger establishing it. Cite its duration. The actor
+        to the spell or trigger establishing it. For prevent this turn, cite
+        "this turn" once in conditions. For prevent-next, use duration this-turn
+        and leave ability and result conditions empty. The actor
         identifies the affected side, including the recipient's controller.
         Use a source guard for the dealer and `!event.combat` for noncombat.
         Choose subject other to exclude the holder. For prevent-next name one
-        unrestricted, non-targeted source with exact count one. For exile in
-        place of a move, substitute an unconditional exile of the same subject.
+        unrestricted, non-targeted source with exact count one.
+        For an exile substitution match a pending battlefield entry or
+        card-enters-graveyard. A permanent-dies observation cannot supply the
+        move. Use unconditional card-exiled on the same trigger subject.
+        If a modifier cannot share its action with ordinary results, mark
+        that modifier unavailable and retain the independent results.
         """
 
     kind: Literal['pending'] = Field(description='Modify one eligible occurrence supplied by another operation.')

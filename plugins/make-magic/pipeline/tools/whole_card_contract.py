@@ -150,6 +150,8 @@ def _validate(schema: dict) -> dict:
             first = next(iter(fields), None)
             if ('event' in fields and first != 'event') or (f'#/$defs/{path}' in abilities and first != 'kind'):
                 raise ValueError(f'{path} must lead with its discriminator')
+            if CANONICAL and 'operation' in fields and 'disposition' in fields and first != 'operation':
+                raise ValueError(f'{path} must lead with its discriminator')
             if 'event' in fields:
                 for left, right in combinations(fields, 2):
                     if (right, left) in event_order:
@@ -171,6 +173,16 @@ def _validate(schema: dict) -> dict:
         raise ValueError(f'unreachable definitions {sorted(missing)}')
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema)
+    if CANONICAL:
+        from jsonschema import ValidationError, validators
+
+        def ordered(validator, properties, instance, schema):
+            # Check demonstrations only. Provider replies remain ordinary unordered JSON.
+            if isinstance(instance, dict) and list(instance) != list(properties):
+                yield ValidationError('Example must follow the declared property order')
+            yield from Draft202012Validator.VALIDATORS['properties'](validator, properties, instance, schema)
+
+        validator = validators.extend(Draft202012Validator, {'properties': ordered})(schema)
     for path, node in examples:
         local = validator.evolve(schema=node)
         for i, value in enumerate(node['examples']):

@@ -100,7 +100,8 @@ def test_the_caster_and_the_active_opponent_are_separate_evidence():
         assert result.possible is result.at_trigger is expected
 
 
-def test_once_each_turn_requires_the_same_departure_listener_and_turn():
+@pytest.mark.parametrize('on_trigger', [False, True])
+def test_once_each_turn_requires_the_same_departure_listener_and_turn(on_trigger):
     source = card(
         'Suki, Courageous Rescuer',
         'Legendary Creature — Human Warrior Ally',
@@ -132,7 +133,13 @@ def test_once_each_turn_requires_the_same_departure_listener_and_turn():
 
     for bad in ([cap, cap], [own, dict(cap, condition='event.own_turn')]):
         assert not build(*bad).abilities
-    graph = build(cap, own)
+    if on_trigger:
+        departure['match']['guards'] = [
+            {'slot': 'object', 'snapshot': 'objects', 'fragment': '', 'condition': 'event.own_turn'}
+        ]
+        graph = build(cap)
+    else:
+        graph = build(cap, own)
     (edge,) = graph.abilities
     use = RestrictionFacts(edge.source_id, edge.object_id, 'A', 'A', turn='t')
     first = TurnUses(edge.source_id, 't', 0)
@@ -147,6 +154,7 @@ def test_once_each_turn_requires_the_same_departure_listener_and_turn():
         result = graph.check_restrictions(edge, replace(use, uses=uses))
         assert result.possible is result.at_trigger is expected
     assert graph.check_restrictions(edge, replace(use, turn_player='B')).at_trigger is False
+    assert graph.check_restrictions(edge, replace(use, uses=first, turn_player=None)).at_trigger is None
     with pytest.raises(ValueError, match='nonnegative'):
         graph.check_restrictions(edge, replace(use, uses=replace(first, count=True)))
 
@@ -183,3 +191,29 @@ def test_both_benefits_follow_the_equipment_controller_even_on_an_opposing_creat
         assert graph.check_restrictions(edge, replace(use, turn_player='B')).possible is False
         assert graph.check_restrictions(edge, replace(use, source_remained=...)).possible is None
         assert graph.check_restrictions(edge, replace(use, source_remained=False)).possible is False
+
+
+def test_turn_guard_uses_listener_controller_even_when_an_opponent_casts():
+    source = card(
+        'Hermit of the Natterknolls',
+        'Creature — Human Werewolf',
+        'Whenever an opponent casts a spell during your turn, draw a card.',
+    )
+    window = {'slot': 'object', 'snapshot': 'objects', 'fragment': '', 'condition': 'event.own_turn == true'}
+    cast = trigger('spell-cast', actor='opponent', guards=[window])
+    action = dict(
+        ACTION,
+        kind='triggered',
+        participants=[],
+        triggers=[cast],
+        created_by=None,
+        missing_trigger=None,
+        effects=[effect(event='draw-a-card', quantity=1, subject=ref('you'))],
+    )
+    graph = deck((source, packet(action)))
+    assert not graph.gaps
+    (edge,) = graph.abilities
+    assert edge.trigger and edge.trigger.actor == 'opponent' and not edge.trigger.guards
+    for player, expected in [('A', True), ('B', False), (None, None)]:
+        facts = RestrictionFacts(edge.source_id, edge.object_id, 'A', player)
+        assert graph.check_restrictions(edge, facts).at_trigger is expected

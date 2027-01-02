@@ -1815,6 +1815,13 @@ class CompiledGraph:
                 if matched is not True:
                     return matched, pending
                 expected_type = known['type_line']
+            elif replacement_rules.ordinary_self(producer):
+                from pipeline.transforms.strategy.entrant_copy import copy_details
+
+                # The ordinary case uses the same comparison as a last-known
+                # template. Types and numeric fields are checked below.
+                if copy_details(self.card_at_rest(producer.position), observed) is False:
+                    return False, pending
             if (
                 actual
                 and producer.rule == 'copy'
@@ -2111,18 +2118,25 @@ def compile_graph(
             if not selection:
                 missing.append(Gap(pos, 'face'))
                 continue
-            from pipeline.transforms.strategy.selected_face import card_at_rest
+            from pipeline.transforms.strategy.selected_face import bind_front_value, card_at_rest
 
             if CANONICAL:
                 from pipeline.transforms.strategy.selected_face import adventurer
 
                 normal = adventurer(card, record.lines, selection[0])
             outside_stack[pos] = normal or card_at_rest(card)
+            faces = card.get('card_faces') or []
+            # CR 712. Selecting a transforming back face establishes its
+            # battlefield abilities, never an ordinary play from hand.
+            transforming = CANONICAL and card.get('layout') == 'transform' and len(faces) == 2
+            if transforming and 'cmc' not in selection[0] and faces[0].get('cmc', card.get('cmc')) == card.get('cmc'):
+                bind_front_value(faces[0].get('mana_cost'), card.get('cmc'), selection[0])
             card, lines = selection
             if CANONICAL and 'role' in cards[pos]:
                 card = dict(card, role=cards[pos]['role'])
             cards[pos] = card
-            supplies.extend(_native(card, pos))
+            back = transforming and card['name'] == faces[1]['name']
+            supplies.extend((a, port) for a, port in _native(card, pos) if not back or port.event == 'creature-attacks')
         citations[pos] = Source(pos, record.oracle_id, record.fingerprint, card['name'], tuple(sorted(lines)))
         if direct:
             primary_edges, unsupported = record.direct_evidence(

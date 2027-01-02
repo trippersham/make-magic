@@ -836,9 +836,42 @@ def _graveyard_owner(
     return port, projected
 
 
+def _entry_choices(options: list[Supply]) -> list[Supply]:
+    """Partition a shared selection by evidenced origin without partitioning its allowance."""
+    by_zone: dict[str, Supply] = {}
+    for item in options:
+        fields = item.fields
+        if not item.selection or item.kind != 'object' or fields.get('destination') != 'battlefield':
+            return []
+        origins = {fields.get('origin'), *(g.requirements.get('origin') for g in fields.get('guards', []))}
+        origins.discard(None)
+        if len(origins) != 1:
+            return []
+        zone = origins.pop()
+        if zone in by_zone:
+            return []
+        by_zone[zone] = replace(item, fields={**fields, 'origin': zone})
+    return [by_zone['hand'], by_zone['graveyard']] if by_zone.keys() == {'hand', 'graveyard'} else []
+
+
 def _assignments(scope: Scope, values: list[tuple[int, ev.Effect]]) -> Iterator[tuple[int, ev.Effect, Scope]]:
-    """Any target is a single slot. Its alternative roles share one action and price."""
+    """Alternative roles and movement routes share one participant, action and price."""
     for i, e in values:
+        if (
+            CANONICAL
+            and type(e) is ev.EntryResult
+            and not e.result_id
+            and not e.guards
+            and isinstance(e.subject, p.Ref)
+            and isinstance(e.subject.origin, str)
+            and not e.subject.via
+            and not any(isinstance(other, ev.ReturnToPlay) and other.subject == e.subject for _, other in values)
+        ):
+            key = e.subject.origin
+            if routes := _entry_choices(scope.names.get(key, [])):
+                for route in routes:
+                    yield i, e, replace(scope, names={**scope.names, key: [route]})
+                continue
         if isinstance(e, ev.DamageResult) and not e.result_id and isinstance(e.recipient, p.Ref):
             key = e.recipient.origin
             if isinstance(key, str):
@@ -862,6 +895,50 @@ def _uses_empty(value: object, names: set[str]) -> bool:
     if isinstance(value, list):
         return any(_uses_empty(item, names) for item in value)
     return False
+
+
+def _template(
+    a: ac.Ability,
+    value: ev.TokenResult,
+    assignment: Scope,
+    ordinal: int,
+    card: dict,
+    source: str,
+    extras: dict,
+    self_links: set[int],
+) -> Effect:
+    """Resolve a copy on its declared source and retain only a corroborated local link."""
+    from pipeline.transforms.strategy.entrant_copy import lower_entrant
+
+    # Resolve first so broken references still reach repair. A payment
+    # alone says nothing about which event supplied the template.
+    assert isinstance(value.subject, p.Ref)
+    templates = assignment.resolve(value.subject, {'object'})
+    if (
+        CANONICAL
+        and value.subject.origin == 'self'
+        and isinstance(a, ac.TriggeredAbility)
+        and isinstance(value.quantity, int)
+    ):
+        from pipeline.transforms.strategy.replacement_rules import ordinary_self_copy
+
+        port, receipt = ordinary_self_copy(a, value, ordinal, card, source)
+        self_links.add(receipt)
+        return Effect(output=port, quantity=value.quantity, tapped=value.tapped, **extras)
+    if (
+        value.subject.origin != 'trigger'
+        or not isinstance(a, ac.TriggeredAbility)
+        or not a.payments
+        or len(templates) != 1
+        or templates[0].event not in BATTLEFIELD_ENTRY_EVENTS
+    ):
+        raise RuleViolation(
+            'The graph cannot bind this token copy template on this action',
+            code='copy-template-unsupported',
+            expected='Keep the template reference. Do not substitute a fixed token definition.',
+            observed=f'action={a.kind}, subject={value.subject.model_dump(by_alias=True)}',
+        )
+    return lower_entrant(a, value, extras, source)
 
 
 class Routes(ABC):
@@ -1159,6 +1236,22 @@ class Routes(ABC):
         supplier = self.doc.abilities[prior.ability].effects[prior.effect]
         return not supplier.payment or supplier.payment == value.payment
 
+    def _required_results(
+        self, value: ev.Effect, after: tuple[str, ...], links: tuple[str, ...], receipts: dict[str, Receipt]
+    ) -> tuple[str, ...]:
+        """A found card or newly created token requires its own supplier to have succeeded."""
+        if not CANONICAL:
+            return after
+        if isinstance(value, ev.EntryResult) and isinstance(value.subject, p.Ref) and value.subject.role == 'found':
+            return tuple(dict.fromkeys((*after, *links)))
+        # Multiple possible suppliers are alternatives. Never require all of them.
+        prior = receipts.get(links[0]) if len(links) == 1 else None
+        if prior and prior.effect is not None:
+            supplier = self.doc.abilities[prior.ability].effects[prior.effect]
+            if isinstance(supplier, ev.TokenResult) and self._same_payment(prior, value):
+                return tuple(dict.fromkeys((*after, *links)))
+        return after
+
     def route(
         self,
         index: int,
@@ -1437,6 +1530,7 @@ class Routes(ABC):
 
         offers: dict[str, tuple[ev.Effect, str]] = {}
         folded: int | None = None
+        self_links: set[int] = set()
         for ordinal, value, assignment in _assignments(scope, values):
             if ordinal == folded:
                 continue
@@ -1533,25 +1627,12 @@ class Routes(ABC):
                     and not value.definition
                     and isinstance(value.subject, p.Ref)
                 ):
-                    from pipeline.transforms.strategy.entrant_copy import lower_entrant
-
-                    # Resolve first so broken references still reach repair. A payment
-                    # alone says nothing about which event supplied the template.
-                    templates = assignment.resolve(value.subject, {'object'})
-                    if (
-                        value.subject.origin != 'trigger'
-                        or not isinstance(a, ac.TriggeredAbility)
-                        or not a.payments
-                        or len(templates) != 1
-                        or templates[0].event not in BATTLEFIELD_ENTRY_EVENTS
-                    ):
-                        raise RuleViolation(
-                            'The graph cannot bind this token copy template on this action',
-                            code='copy-template-unsupported',
-                            expected='Keep the template reference. Do not substitute a fixed token definition.',
-                            observed=f'action={a.kind}, subject={value.subject.model_dump(by_alias=True)}',
-                        )
-                    effect, links = lower_entrant(a, value, extras, source), ()
+                    effect = _template(a, value, assignment, ordinal, self.card, source, extras, self_links)
+                    links = ()
+                elif ordinal in self_links and isinstance(value, ev.CreatureCopy) and after:
+                    # The exact success dependency passed the ordinary receipt and scope checks above.
+                    port = Endpoint(event='creature-copied', subject='self', actor='you', fragment='')
+                    effect, links = Effect(output=port, **extras), ()
                 elif self.independent_prerequisites and isinstance(value, ev.GrantResult) and value.inherit:
                     from pipeline.transforms.strategy.ability_inheritance import admit_grant
 
@@ -1618,7 +1699,7 @@ class Routes(ABC):
                         choice_from=choice,
                         trigger_checks=checks,
                         created_from=links,
-                        after=after,
+                        after=self._required_results(value, after, links, receipts),
                         after_filters=after_filters,
                         player_link=player_link,
                         dealer_from=dealer,

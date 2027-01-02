@@ -59,6 +59,10 @@ class Supply:
                 if fields.get('origin') != 'library' or not self.selection:
                     raise ValueError('A hand transfer must identify the selected library card')
                 fields['destination'] = implied
+            elif CANONICAL and event == 'discard' and fields.get('origin') == 'hand':
+                # The operation supplies the ordinary destination. Replacements
+                # still apply to the pending discard before anything observes it.
+                fields['destination'] = implied
             elif event == 'card-revealed' or (implied and event not in ('discard', 'permanent-returned')):
                 fields.pop('destination', None)
             return fields

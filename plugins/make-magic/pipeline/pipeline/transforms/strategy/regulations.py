@@ -18,6 +18,7 @@ from pipeline.transforms.strategy.event_evidence import Ability, ActionId, Sourc
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.immediate_cast import Result
+    from pipeline.transforms.strategy.participant_assignments import CandidatePool
 
 
 class Proposal(Closed):
@@ -381,6 +382,37 @@ def _requirements(
     )
 
 
+def _legendary_cast(action: Cast, battlefield: CandidatePool | None) -> bool | None:
+    """CR 205.4. A single permanent controlled by the caster must qualify as the spell is proposed."""
+    from pipeline.transforms.strategy.ability_restrictions import _same_seat
+    from pipeline.transforms.strategy.combat_events import _identity
+    from pipeline.transforms.strategy.fragments import compile_fragment
+
+    if battlefield is None:
+        return None
+    qualifies = compile_fragment('t:legendary (t:creature or t:planeswalker)')
+    matches: list[bool | None] = []
+    seen = {}
+    for member in battlefield.members:
+        identity = _identity(member.identity)
+        if identity and seen.setdefault(identity, member) != member:
+            return False
+        matches.append(
+            conjunction(
+                (
+                    member.kind == 'object',
+                    compare_values('ne', identity, action.subject),
+                    compare_values('eq', member.zone, 'battlefield'),
+                    _same_seat(member.controller, action.actor),
+                    qualifies(member.resolution or {}),
+                )
+            )
+        )
+    if not battlefield.complete:
+        matches.append(None)
+    return disjunction(matches)
+
+
 def resolve(
     graph: CompiledGraph,
     action: Action,
@@ -394,9 +426,12 @@ def resolve(
     bans: Sequence[BanEvidence] = (),
     origin_prices: frozenset[ActionId] | None = None,
     chosen_x: int | None = None,
+    battlefield: CandidatePool | None = None,
 ) -> bool | None:
     """Combine all routes. Pair prior counts with the exact decisions for this proposal.
 
+    For legendary instants and sorceries, supply the battlefield at casting.
+    Each member's resolution field holds its effective characteristics at that window.
     Supply chosen_x only for the printed cost of this exact proposed spell.
     An eligibility query can use its bound choice. An allocation requires the spell's own announcement.
     Omit origin_prices for an eligibility query. For an allocation, an empty
@@ -455,9 +490,13 @@ def resolve(
     required: list[bool | None] = []
     if isinstance(action, Cast):
         from pipeline.transforms.strategy import aftermath_rules
+        from pipeline.transforms.strategy.fragments import compile_fragment
+        from pipeline.transforms.strategy.graph_builder import CANONICAL
 
         face = _face(graph, action, subject_position)
         if face is not None:
+            if CANONICAL and compile_fragment('t:legendary (t:instant or t:sorcery)')(face) is True:
+                required.append(_legendary_cast(action, battlefield))
             if announcement is None and (subject_position is not None or face.get('aftermath') or chosen_x is not None):
                 required.append(action.matches_face(face))
             if face.get('aftermath'):
@@ -503,6 +542,7 @@ def may_begin_cast(
     timing: bool | None = True,
     prior: Sequence[tuple[Decision, int | None]] = (),
     bans: Sequence[BanEvidence] = (),
+    battlefield: CandidatePool | None = None,
 ) -> bool | None:
     """Can this native cast clear the restrictions before X is chosen (CR 601.3a)?
 
@@ -543,6 +583,7 @@ def may_begin_cast(
             prior=prior,
             bans=bans,
             chosen_x=value,
+            battlefield=battlefield,
         )
 
     initial = check(None)

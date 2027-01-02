@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
     from pipeline.transforms.strategy.adventure_rules import Permission
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.participant_assignments import CandidatePool
     from pipeline.transforms.strategy.provision_exile import CastOffer
 
 # These methods contribute units to the same spell's locked price (CR 702.51b, 702.66b).
@@ -792,6 +793,7 @@ def assess(
     modifiers: Sequence[Ability] = (),
     prior: Sequence[tuple[regulations.Decision, int | None]] = (),
     bans: Sequence[regulations.BanEvidence] = (),
+    battlefield: CandidatePool | None = None,
 ) -> Assessment:
     """Propose generic units first, then colored symbols in printed order.
 
@@ -800,6 +802,7 @@ def assess(
     A pending payment names its graph component.
     None hides one unit's supplier. An omitted unit leaves a known shortfall.
     Supply mandatory nonmana Events separately, even after a full reduction.
+    Supply the same battlefield as for regulations.resolve at casting.
     Bind printed X through the same cast's ActionValues on spell.announcement.
     A receipt checks the allocation but cannot supply a missing choice.
     Pass an admitted keyword cast or a selected immediate exile offer as via.
@@ -1000,6 +1003,7 @@ def assess(
         decisions,
         ordinary=ordinary,
         origin_prices=prices,
+        battlefield=battlefield,
         chosen_x=chosen_x,
         timing=timing,
         mana_spent=spent,

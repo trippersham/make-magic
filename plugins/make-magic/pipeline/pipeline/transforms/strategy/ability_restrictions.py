@@ -322,6 +322,29 @@ def bind_restrictions(edge: Ability, lines: list[str]) -> Ability:
     action = edge.declaration
     body = _body(lines[action.line - 1], action.source_clause)
     declared = action.restrictions
+    if CANONICAL and edge.trigger and isinstance(action, ac.TriggeredAbility):
+        # A standalone turn predicate needs the restriction consumer's clock,
+        # not a second, independent fact on the departing object.
+        kept = []
+        for guard in edge.trigger.guards:
+            window = next((key for key in ('own_turn', 'opponent_turn') if guard.names == {f'event.{key}'}), None)
+            if (
+                not window
+                or guard.fragment
+                or guard.selection
+                or guard.any_of
+                or not guard.program
+                or not guard.program.exact
+                or guard.requirements.get(window) is not True
+            ):
+                kept.append(guard)
+                continue
+            kind = window.replace('_', '-')
+            if not any(rule.kind == kind for rule in declared):
+                rule = ev.ActionRestriction.model_validate({'kind': kind, 'condition': guard.condition, 'clause': body})
+                declared = (*declared, rule)
+        if len(kept) != len(edge.trigger.guards):
+            edge = replace(edge, trigger=edge.trigger.model_copy(update={'guards': kept}))
     # Validate declared windows by source, role and available operands. Whether the
     # chosen predicate captures the printed meaning is an extraction review question.
     windows = tuple(

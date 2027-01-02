@@ -12,13 +12,23 @@ from pipeline.transforms.strategy.ability_selection import is_targeting, single_
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 
-def _local_checks(effect: ev.Effect, targets: set[str]) -> ev.Effect:
+def _local_checks(effect: ev.Effect, targets: set[str], selections: set[str]) -> ev.Effect:
     """A check on this exact recipient qualifies this effect alone.
 
     Sibling effects still see the original target. A reference to a different
     role or an earlier operation must pass the ordinary dependency checks.
     """
-    if not isinstance(
+    # A requirement on the entering card can name a non-targeting choice.
+    # Keep the guard on this movement, never on a sibling sharing the choice.
+    if CANONICAL and isinstance(effect, (ev.EntryResult, ev.ReturnToPlay)):
+        if (
+            not isinstance(effect.subject, p.Ref)
+            or effect.subject.via is not None
+            or effect.subject.role not in (None, 'subject')
+        ):
+            return effect
+        targets = selections
+    elif not isinstance(
         effect,
         (ev.ObjectResult, ev.StatChangeResult, ev.PlacementResult, ev.GrantResult, ev.TypeGrantResult, ev.SpellResult),
     ):
@@ -96,7 +106,8 @@ def participants(ability: ac.Ability, text: str) -> ac.Ability:
         if isinstance(ability, ac.Selecting)
         else set()
     )
-    results = [_local_checks(_selected_creator(e, ability, text), targets) for e in ability.effects]
+    selections = {s.id for s in ability.targets} if isinstance(ability, ac.Selecting) else set()
+    results = [_local_checks(_selected_creator(e, ability, text), targets, selections) for e in ability.effects]
     if isinstance(ability, ac.SpellAbility):
         for i, effect in enumerate(results):
             if isinstance(effect, ev.ObjectResult) and effect.event == 'card-exiled':

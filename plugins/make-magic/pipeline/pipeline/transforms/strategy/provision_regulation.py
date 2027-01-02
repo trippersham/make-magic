@@ -281,7 +281,7 @@ class AllowImmediate(Closed):
         return self
 
 
-class Rule(Closed):
+class Rule[Operation](Closed):
     """Supply one regulation as a provision. Neither the rule nor a query is a cast or activation."""
 
     if TYPE_CHECKING or not CANONICAL:
@@ -289,6 +289,8 @@ class Rule(Closed):
     else:
         __doc__ = 'A rule on a proposed action, owned by the issuing Ability.'
         kind: ClassVar[Literal['regulate']] = 'regulate'
+    if TYPE_CHECKING or CANONICAL:
+        operation: Operation
     clause: Text = Field(description='Exact printed clause granting or restricting this action on the owning Ability.')
     duration: Literal['while-source-applies', 'while-on-stack', 'end-of-turn', 'during-resolution'] = Field(
         description='Lifetime of the rule at its source. A separate timing condition restricts when it may be used.'
@@ -299,6 +301,9 @@ class Rule(Closed):
     limit: Allowance | None = Field(
         description='Printed allowance or null. Put an intrinsic activation cap on its Ability instead.'
     )
+
+    if not (TYPE_CHECKING or CANONICAL):
+        operation: Operation
 
     @model_validator(mode='after')
     def check_scope(self) -> Self:
@@ -321,12 +326,14 @@ class Rule(Closed):
         return self
 
 
-class CastRule(Rule):
+class CastRule(Rule[Literal['cast']]):
     """Regulate a proposed cast. Test the chosen face and origin. A permission grants only its stated exception."""
 
     if CANONICAL:
         __doc__ = """Regulate a proposed cast. Test the chosen face and origin.
-        Choose the disposition by what supplies the spell.
+        A limit on casts per player uses prohibit with limit.scope player.
+        A limit on a permission uses limit.scope grant. A limit on casts
+        never changes mana cost. Use price reductions only for a lower price.
         Use allow-origin for permission to cast from a zone. Link a required
         payment on the granting effect. Keep timing and limits on the grant.
         Use allow-immediate when a resolving ability offers a specific cast.
@@ -342,11 +349,11 @@ class CastRule(Rule):
                 'examples': [
                     {
                         **({} if CANONICAL else {'kind': 'regulate'}),
+                        'operation': 'cast',
                         'clause': 'During each of your turns, you may cast one spell from your graveyard.',
                         'duration': 'while-source-applies',
                         'timing': 'actor == turn_player',
                         'limit': {'scope': 'grant', 'maximum': 1, 'reset': 'turn'},
-                        'operation': 'cast',
                         'eligibility': 'actor == controller && actor == origin_player',
                         ('disposition' if CANONICAL else 'consequence'): {
                             'kind': 'allow-origin',
@@ -357,7 +364,6 @@ class CastRule(Rule):
             }
         }
     )
-    operation: Literal['cast']
     eligibility: Text | None = Field(
         description=f'Boolean CEL over {names(Casting)}. Null matches every cast. '
         'Use opponent for an opponent of the source controller.'
@@ -390,7 +396,7 @@ class CastRule(Rule):
         return self
 
 
-class ActivationRule(Rule):
+class ActivationRule(Rule[Literal['activate']]):
     """Regulate activations. Excluding mana abilities requires evidence about the selected activation."""
 
     model_config = ConfigDict(
@@ -399,11 +405,11 @@ class ActivationRule(Rule):
                 'examples': [
                     {
                         **({} if CANONICAL else {'kind': 'regulate'}),
+                        'operation': 'activate',
                         'clause': 'Players cannot activate nonmana abilities.',
                         'duration': 'while-source-applies',
                         'timing': None,
                         'limit': None,
-                        'operation': 'activate',
                         'eligibility': '!mana_ability',
                         ('disposition' if CANONICAL else 'consequence'): {'kind': 'prohibit'},
                     }
@@ -411,7 +417,6 @@ class ActivationRule(Rule):
             }
         }
     )
-    operation: Literal['activate']
     eligibility: Text | None = Field(
         description=f'Boolean CEL over {names(Activating)}. Null matches every activation. '
         'Use opponent for an opponent of the source controller.'

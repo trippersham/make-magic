@@ -31,7 +31,7 @@ def test_isolated_probe_preserves_the_canonical_author() -> None:
         timeout=60,
     )
     report = json.loads(raw)
-    assert (report['extraction'], report['derivation']) == (39, 63)
+    assert (report['extraction'], report['derivation']) == (42, 68)
 
 
 def test_probe_rejects_an_author_switch_after_import(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -197,3 +197,71 @@ def test_author_contract_rejects_missing_guidance(shape, field):
     del node['examples']
     with pytest.raises(ValueError, match='guidance'):
         gate._validate(schema)
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical author guidance')
+@pytest.mark.parametrize('shape', ['CastRule', 'ActivationRule'])
+def test_regulation_selects_the_operation_before_its_terms(shape):
+    schema = Extraction.model_json_schema()
+    rule = schema['$defs'][shape]
+    assert next(iter(rule['properties'])) == 'operation'
+    fields = rule['properties']
+    fields['operation'] = fields.pop('operation')
+    rule['required'] = list(fields)
+    with pytest.raises(ValueError, match='discriminator'):
+        gate._validate(schema)
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical author guidance')
+def test_examples_show_the_same_order_as_the_issued_fields():
+    schema = Extraction.model_json_schema()
+    guard = schema['$defs']['Test']['properties']['guard']['examples'][0]
+    assert list(guard) == list(schema['$defs']['Guard']['properties'])
+    guard['fragment'] = guard.pop('fragment')
+    with pytest.raises(ValueError, match='examples'):
+        gate._validate(schema)
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical author guidance')
+def test_binding_and_scope_guidance_reaches_the_author():
+    from inspect import getdoc
+
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy import provision_regulation as rules
+    from pipeline.transforms.strategy.ability_participants import BoundedCount
+
+    prompt = ability_prompt(card_input(SOURCE))
+    for model, topic in [
+        (BoundedCount, 'keyword'),
+        (ac.Payment, 'decline'),
+        (ac.Choices, 'conditional'),
+        (rules.CastRule, 'limit.scope'),
+        (ev.PendingReplacement, 'card-enters-graveyard'),
+    ]:
+        guidance = getdoc(model)
+        assert guidance and topic in guidance and guidance in prompt
+    assert '{{' not in prompt
+
+
+def test_mutating_a_provider_example_does_not_change_later_requests():
+    schema = Extraction.model_json_schema()
+    examples = schema['$defs']['Cost']['examples']
+    before = json.dumps(examples)
+    examples[-1]['extra'] = True
+    assert json.dumps(Extraction.model_json_schema()['$defs']['Cost']['examples']) == before
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical author guidance')
+def test_embedded_object_examples_follow_the_issued_schema():
+    prompt = ability_prompt(card_input(SOURCE))
+    definitions = Extraction.model_json_schema()['$defs']
+    decoder = json.JSONDecoder()
+    seen = set()
+    marker = '{"kind":"object",'
+    for chunk in prompt.split(marker)[1:]:
+        obj, _ = decoder.raw_decode(marker + chunk)
+        shape = 'LibraryCard' if obj['zone'] == 'library' else 'Object'
+        seen.add(shape)
+        assert list(obj) == list(definitions[shape]['properties'])
+    assert seen == {'Object', 'LibraryCard'}

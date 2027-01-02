@@ -165,18 +165,20 @@ def bind_transform_value(card: dict, selected: dict, lines: list[str], edges: li
         for edge in edges
     ):
         return
-    # The single front cost must independently agree with the catalog value.
-    # The reverse face does not acquire that cost.
+    bind_front_value(card.get('mana_cost'), card.get('cmc'), selected)
+
+
+def bind_front_value(mana: object, cmc: object, selected: dict) -> None:
+    """CR 202.3b. Corroborate the value of a transforming face without copying the front cost."""
     from pipeline.transforms.strategy.casting_costs import SelectedCost
 
-    mana = card.get('mana_cost')
-    if not isinstance(mana, str) or type(card.get('cmc')) not in (int, float):
+    if not isinstance(mana, str) or type(cmc) not in (int, float):
         return
     try:
         value = SelectedCost(base_mana=mana, modes=(), additional=()).total_mana
     except ValueError:
         return
-    if value is not None and value == card['cmc']:
+    if value is not None and value == cmc:
         selected['cmc'] = value
 
 

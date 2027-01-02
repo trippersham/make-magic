@@ -1985,6 +1985,9 @@ def evaluate_participants(
                 origin = 'graveyard' if isinstance(result, ev.ReturnToZone) else None
                 if isinstance(result, (ev.EntryResult, ev.ReturnToPlay)):
                     origin = ev.entry_origin(result)
+                    if not origin and ordinal == edge.result_index and edge.output:
+                        # The same printed result can supply distinct routes from a shared selection.
+                        origin = edge.output.origin
                 if origin:
                     role_tests.extend(
                         compare_values('eq', member.zone, origin) for member in selected if member.identity in proposed

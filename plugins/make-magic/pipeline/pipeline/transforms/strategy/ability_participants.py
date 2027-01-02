@@ -57,6 +57,13 @@ class Closed(typed_guards.Closed):
     """All keys appear on the wire. An explicit null preserves unknown evidence."""
 
 
+def author_example(model: type[Closed], fields: dict) -> dict:
+    """Use the same wire order in the prompt and the example. Preserve archived prompt bytes."""
+    if not CANONICAL:
+        return fields
+    return model.model_validate(fields).model_dump(mode='json', by_alias=True)
+
+
 class PopulationFacts(Closed):
     """Bound size of a qualifying selection at its declared snapshot."""
 
@@ -366,6 +373,11 @@ type CountOperand = Annotated[int, Field(ge=0)] | NamedValue
 
 class BoundedCount(Closed):
     """Keep the printed bound separate from the actual number chosen."""
+
+    if CANONICAL:
+        __doc__ = """For additional selections use a payment id from this ability or action for
+        an independently supplied spell payment count. A keyword name cannot supply
+        that count. Use plus for a printed offset. Never invent a payment."""
 
     kind: Literal['exact', 'up-to'] = Field(description='Use up-to when zero through the bound are legal.')
     amount: CountOperand = Field(

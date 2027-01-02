@@ -474,6 +474,21 @@ def copied_event(creation: Ability, ordinal: int) -> Ability:
     )
 
 
+def ordinary_self(edge: Ability) -> bool:
+    """The holder is the template. The new token belongs to the resolving actor."""
+    result = edge.printed_result
+    return bool(
+        CANONICAL
+        and not edge.replacement
+        and isinstance(result, ev.TokenResult)
+        and result.rule == 'copy'
+        and _direct_reference(result.subject, 'self')
+        and edge.output
+        and edge.output.event == 'token-created'
+        and edge.output.token_type
+    )
+
+
 def copied_source(edge: Ability) -> int | AbilityKey | None:
     """Resolve the original holder of a shared Myriad rule or a verified self-copy."""
     if edge.keyword_rule == 'myriad' and edge.output and edge.output.event == 'token-created':
@@ -482,10 +497,9 @@ def copied_source(edge: Ability) -> int | AbilityKey | None:
     if (
         isinstance(result, ev.TokenResult)
         and result.rule == 'copy'
-        and edge.replacement
-        and edge.replacement.role == 'replacement'
+        and ((edge.replacement and edge.replacement.role == 'replacement') or ordinary_self(edge))
     ):
-        if _direct_reference(result.subject, 'self'):
+        if edge.replacement and _direct_reference(result.subject, 'self'):
             return edge.holder if edge.holder is not None else edge.position
         if edge.declaration and edge.result_index is not None:
             linked = copy_receipts(
@@ -494,6 +508,64 @@ def copied_source(edge: Ability) -> int | AbilityKey | None:
             if edge.result_index in linked:
                 return edge.holder if edge.holder is not None else edge.position
     return None
+
+
+def _copy_fields(card: dict) -> dict:
+    """Share intrinsic characteristics between replacement and ordinary self-copies."""
+    type_line = card.get('type_line')
+    if not isinstance(type_line, str) or not type_line.strip():
+        raise ValueError('A copy needs the intrinsic type of its source')
+
+    def stat(name):
+        raw = card.get(name)
+        return int(raw) if isinstance(raw, (str, int)) and re.fullmatch(r'-?[0-9]+', str(raw)) else None
+
+    return {
+        'token_type': type_line,
+        'token_colors': card.get('colors'),
+        'token_power': stat('power'),
+        'token_toughness': stat('toughness'),
+    }
+
+
+def ordinary_self_copy(
+    action: ac.TriggeredAbility, value: ev.TokenResult, ordinal: int, card: dict, text: str
+) -> tuple[Endpoint, int]:
+    """Bind an explicitly linked self-copy without inventing a replacement or another token."""
+    from pipeline.transforms.strategy.ability_selection import population_test
+
+    receipts = copy_receipts(list(enumerate(action.effects)), [(ordinal, value)], text)
+    link = receipts.get(ordinal)
+    if (
+        link is None
+        or not action.effects[link].after
+        or action.effects[link].optional is not False
+        or not _direct_reference(value.subject, 'self')
+        or len(action.triggers) != 1
+        or sum(isinstance(e, ev.TokenResult) and e.rule == 'copy' for e in action.effects) != 1
+        or action.payments
+        or action.choices
+        or action.created_by
+        or action.source_clause
+        or value.quantity != 1
+        or value.optional is not False
+        or value.mode
+        or value.payment
+        or value.line not in (None, action.line)
+        or value.guards
+        or value.after
+        or value.requires
+        or (value.check and not population_test(value))
+        or bool(value.conditions) != bool(value.check)
+        or len(value.conditions) > 1
+    ):
+        raise RuleViolation(
+            'Expected one directly linked self-copy',
+            code='copy-template-unsupported',
+            expected='One ordinary creation with a direct self reference and its own successful result.',
+            observed=f'link={link}',
+        )
+    return Endpoint(event='token-created', subject='created', actor='you', fragment='', **_copy_fields(card)), link
 
 
 def self_copy(
@@ -533,22 +605,7 @@ def self_copy(
     if not template.output or template.output.event != 'token-created':
         raise ValueError('Copy alternative must replace a token creation')
 
-    type_line = card.get('type_line')
-    if not isinstance(type_line, str) or not type_line.strip():
-        raise ValueError('A replacement copy needs the intrinsic type of its source')
-
-    def stat(name):
-        raw = card.get(name)
-        return int(raw) if isinstance(raw, (str, int)) and re.fullmatch(r'-?[0-9]+', str(raw)) else None
-
-    output = template.output.model_copy(
-        update={
-            'token_type': type_line,
-            'token_colors': card.get('colors'),
-            'token_power': stat('power'),
-            'token_toughness': stat('toughness'),
-        }
-    )
+    output = template.output.model_copy(update=_copy_fields(card))
     return replace(
         template,
         branch=f'{template.branch}-copy-{ordinal}',
@@ -650,13 +707,19 @@ def _temporary_prevention(
             raise ValueError('Expected an independent resolving spell')
         expected = command
     else:
+        if CANONICAL:
+            from pipeline.transforms.strategy.conditional_edges import _self_entry
+
+            trigger = _self_entry(trigger, card)
+        expected_entry = Endpoint(event='creature-enters-battlefield', subject='self', actor='you', fragment='')
         if (
             action.created_by
             or action.missing_trigger
             or len(action.triggers) != 1
             or not isinstance(entry := action.triggers[0], ac.Trigger)
             or entry.same_as
-            or trigger != Endpoint(event='creature-enters-battlefield', subject='self', actor='you', fragment='')
+            or trigger is None
+            or trigger.model_dump() != expected_entry.model_dump()
             or compile_fragment('t:creature')(card) is not True
         ):
             raise ValueError('Expected one verified self entry trigger')
@@ -1700,6 +1763,15 @@ def bind_pending(
         if source_id is None or facts.get('source') is None:
             return None, pending
     result = producer.printed_result
+    # This edge describes the same creation. Its evidence is the maker's
+    # receipt, never a second, independently proposed copy occurrence.
+    if (
+        CANONICAL
+        and isinstance(result, ev.CreatureCopy)
+        and producer.after
+        and any(edge and ordinary_self(edge) for edge in graph.dependency_roles(producer).get('after', ()))
+    ):
+        return None, pending
     stack: bool | None = True
     if port and port.origin == 'stack':
         from pipeline.transforms.strategy.participant_assignments import bind_stack_subject
@@ -2030,7 +2102,10 @@ def bind_pending(
     # A shared selection supplies the original. The creator still controls the new token.
     # Entrant copies bind both participants through their own payment evidence.
     if ordinary and (
-        producer.template or not isinstance(result, ev.TokenResult) or not isinstance(result.subject, participants.Ref)
+        producer.template
+        or ordinary_self(producer)
+        or not isinstance(result, ev.TokenResult)
+        or not isinstance(result.subject, participants.Ref)
     ):
         from pipeline.transforms.strategy.participant_assignments import (
             linked_token_target,
@@ -2040,6 +2115,16 @@ def bind_pending(
         checks.append(token_controller(producer, pending))
         if producer.template:
             checks.append(_copy_original(graph, producer, pending))
+        elif ordinary_self(producer):
+            cause = pending.trigger
+            if cause and producer.trigger:
+                checks.append(cause.action in (None, producer.source_id))
+                checks.append(cause.check(producer.trigger, holder=producer.object_id))
+            else:
+                checks.append(None)
+            child = facts.get('object')
+            checks.append(compare_values('ne', child, producer.object_id))
+            checks.append(compare_values('eq', facts.get('original', producer.object_id), producer.object_id))
         if (
             isinstance(result, ev.TokenResult)
             and isinstance(result.subject, participants.LinkedToken)
@@ -3102,7 +3187,9 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         or (port.origin == 'stack' and not _same_stack_occurrence(outcome.proposed, seen, source))
     ):
         return False
-    if outcome.returned is not None or (CANONICAL and source.payment_component and seen is not None):
+    if outcome.returned is not None or (
+        seen is not None and CANONICAL and (source.payment_component or ordinary_self(source))
+    ):
         # Derive the permitted changes from the exact proposal, including
         # the entry receipt when a returned permanent changes destination.
         keys = outcome.applied[1:] if outcome.returned is not None else outcome.applied
@@ -3210,7 +3297,11 @@ def _matches_survivor(
             and seen.participants
             and seen.participants.edge is source
             and isinstance(source.printed_result, ev.TokenResult)
-            and (source.template or not isinstance(source.printed_result.subject, participants.Ref))
+            and (
+                source.template
+                or ordinary_self(source)
+                or not isinstance(source.printed_result.subject, participants.Ref)
+            )
         ):
             seen = replace(seen, facts=seen.facts | {'object_controller': actor})
     if seen.event == port.event and port.is_battlefield_entry and need.event in BATTLEFIELD_ENTRY_EVENTS:
