@@ -10,9 +10,12 @@ matching the sibling `test_check_versions.py` / `test_check_pr.py` style.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _GUARD = _REPO_ROOT / 'scripts' / 'check_base.py'
@@ -67,3 +70,30 @@ def test_missing_open_heads_file_treated_as_no_open_prs(tmp_path: Path) -> None:
         text=True,
     )
     assert result.returncode == 1
+
+
+def test_workflow_finds_a_parent_on_a_later_page(tmp_path: Path) -> None:
+    """Exercise the lookup and decision together without calling GitHub."""
+    workflow = yaml.safe_load((_REPO_ROOT / '.github/workflows/ci.yml').read_text())
+    steps = workflow['jobs']['base-guard']['steps']
+    lookup = next(step['run'] for step in steps if 'check_base.py' in step.get('run', ''))
+    # Simulate a first page of unrelated PRs. Only pagination exposes the parent.
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts/check_base.py').write_bytes(_GUARD.read_bytes())
+    stub = """
+    gh() {
+        echo feat/other
+        for arg in "$@"; do
+            if [ "$arg" = --paginate ]; then echo feat/parent; fi
+        done
+    }
+    """
+    result = subprocess.run(
+        ['bash', '-ec', stub + lookup],
+        cwd=tmp_path,
+        env={'PATH': os.environ['PATH'], 'REPO': 'example/repo', 'BASE_REF': 'feat/parent'},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'base: PASS' in result.stdout
