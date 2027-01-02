@@ -144,7 +144,7 @@ GROUP_CLAUSE = f'Return the exiled cards to the battlefield tapped {GROUP_OWNER}
 GROUP_ENTRY = 'permanent-enters-battlefield'
 
 
-def _group_return(*, schedule=None, result=None, snapshot='objects'):
+def group_declarations(*, schedule=None, result=None, snapshot='objects'):
     """A named X group and the investigation share a cast, but only the exile supplies the return."""
     text = f'Exile X target creatures, then investigate X times. {GROUP_CLAUSE}'
     source = card('Inquiry', 'Instant', text, mana_cost='{X}{U}') | {'cmc': 1}
@@ -173,6 +173,11 @@ def _group_return(*, schedule=None, result=None, snapshot='objects'):
     entry = dict(RETURN, event=GROUP_ENTRY, conditions=[GROUP_OWNER], guards=[guard]) | (result or {})
     later = dict(LATER, source_clause=GROUP_CLAUSE, conditions=[], effects=[entry]) | (schedule or {})
     tapped = dict(guard, condition='event.tapped', snapshot='objects')
+    return source, spell, later, tapped
+
+
+def _group_return(**changes):
+    source, spell, later, tapped = group_declarations(**changes)
     return deck(
         (source, packet(spell, later)),
         (card('Body', 'Creature'), packet()),

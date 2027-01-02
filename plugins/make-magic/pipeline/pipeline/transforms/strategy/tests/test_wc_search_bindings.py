@@ -85,10 +85,12 @@ def test_search_uses_the_cast_identity_without_replacing_relative_card_facts(lib
     for attempt, expected in (
         (put, True),
         (change(put, caster='Ben'), None),
-        (change(put, cast_id='second'), None),
+        (change(put, cast_id='second'), False),
         (change(put, object_controller='opponent'), False),
         (change(put, object_owner=None), None),
-        (replace(change(put, object='B'), resolution={'B': current}), None),
+        (replace(change(put, object='B'), resolution={'B': current}), False),
+        (change(put, cast=True), False),
+        (change(put, cast=False), True),
         (replace(put, selection=None), None),
         (put, True),
     ):

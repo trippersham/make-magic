@@ -193,6 +193,7 @@ def main(argv: list[str] | None = None) -> None:
                         ledger,
                         registration=rubric_pin,
                         judgments=verdict,
+                        work=work,
                         subjects=selected,
                         held=plan.held if plan else None,
                     )
@@ -322,7 +323,7 @@ def main(argv: list[str] | None = None) -> None:
             row['id']: {key: row[key] for key in ('original', 'diagnostics', 'reason')} for row in controls['controls']
         }
         restored = sorted(row['id'] for row in controls['controls'] if row['restored'])
-        record(work / 'semantic.json', {**context, 'version': 'semantic-v1', 'replays': replays})
+        record(work / 'probes.json', {**context, 'version': 'probes-v1', 'replays': replays})
         record(
             work / 'operational.json',
             {**context, 'version': 'operational-v1', 'controls': statuses, 'provider_calls': 0},

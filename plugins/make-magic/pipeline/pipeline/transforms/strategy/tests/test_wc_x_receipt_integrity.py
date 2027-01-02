@@ -62,7 +62,9 @@ def test_changed_search_witness_does_not_authorize_a_different_entry(library, sw
         changed = replace(change(put, cast_id='other'), announcement=sibling)
         forged = replace(receipt, identity='other', evidence=sibling)
 
-    assert permitted(library, changed) is None
+    # A verified selection disproves a different object or cast. A
+    # changed image alone cannot establish when that image was valid.
+    assert permitted(library, changed) is (None if swap == 'snapshot' else False)
     assert permitted(library, replace(changed, selection=forged)) is None
     assert permitted(library, put) is True
 
@@ -88,7 +90,7 @@ def test_selection_removal_and_an_independent_eligible_member(library):
     alternate = entry_for(library, search_for(library, member='B'))
     assert permitted(library, first) is True
     assert permitted(library, replace(first, selection=None)) is None
-    assert permitted(library, replace(first, selection=alternate.selection)) is None
+    assert permitted(library, replace(first, selection=alternate.selection)) is False
     assert permitted(library, alternate) is True
     assert permitted(library, first) is True
 

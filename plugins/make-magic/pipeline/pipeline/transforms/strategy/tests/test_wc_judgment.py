@@ -9,7 +9,7 @@ import pytest
 from pipeline.transforms.strategy.tests.test_wc_grading import bench, trial
 from pipeline.transforms.strategy.tests.test_wc_references import digest, store
 from pipeline.transforms.strategy.tests.test_wc_release import REPLY
-from tools.whole_card_grading import grade
+from tools.whole_card_grading import check_probes
 from tools.whole_card_judgment import scorer_digest
 
 
@@ -50,9 +50,11 @@ def fixture():
 
 def test_reusing_a_proof_on_a_different_repeat_cannot_certify_a_second_delivery():
     # The underlying single-layer grader has no delivery identity.
-    assert grade(bench(), trial())['complete'] == ['one', 'two']
+    assert check_probes(bench(), trial())['intact'] == ['one', 'two']
     judge, book, _, receipts, packet = fixture()
-    assert judge.score(book, 'graph', ['one', 'two'], receipts, packet)['complete'] == ['one', 'two']
+    report = judge.score(book, 'graph', ['one', 'two'], receipts, packet)
+    assert report['complete'] == ['one']
+    assert report['audit']['without_controls'] == ['q2']
     with pytest.raises(ValueError, match='receipt'):
         judge.score(book, 'graph', ['one', 'two'], dict(receipts, one='3' * 64), packet)
 
@@ -79,7 +81,7 @@ def test_extras_must_be_reviewed_and_proof_must_be_more_than_a_pass_label():
     judge, book, _, receipts, packet = fixture()
     packet['extras_checked'].remove('one')
     report = judge.score(book, 'graph', ['one', 'two'], receipts, packet)
-    assert report['complete'] == ['two']
+    assert report['complete'] == []
     assert report['unchecked_extras'] == ['one']
     assert judge.score(book, 'graph', ['one'], receipts, packet)['complete'] == []
     for detail in (None, 'a', ' '):
@@ -100,7 +102,7 @@ def test_losing_a_delivery_does_not_award_credit_or_delete_a_frozen_positive():
     packet['evidence'].pop('r')
     packet['extras_checked'].remove('two')
     report = judge.score(book, 'graph', ['one', 'two'], receipts, packet)
-    assert report['expected_positives'] == 2 and report['coverage'] == 0.5
+    assert report['expected_positives'] == 2 and report['passed'] == ['p']
     assert report['complete'] == ['one'] and report['undelivered'] == ['two']
     assert report['passed_exclusions'] == ['n']
 
@@ -109,36 +111,66 @@ def register_study(work, monkeypatch, invoke):
     root = work.parent
     questions = json.loads((root / 'q.json').read_text())['questions']
     campaign = (root / 'campaign.json').read_bytes()
+    from tools.whole_card_inventory import inventory
+
+    panel = inventory(root)
     refs = {
-        'format': 'reviewed-references-v1',
+        'format': 'reviewed-references-v2',
         'inventory': json.loads(campaign)['inventory'],
         'questions': json.loads(campaign)['questions']['sha256'],
-        'documents': {'c': REPLY},
+        'scope': store(root, 'scope.json', {'context': [], 'audit': [q['id'] for q in questions]}),
+        'linked': {
+            'oracle_id': panel.linked,
+            'document': REPLY,
+            'sha256': digest(REPLY),
+            'reviewer': 'independent',
+            'evidence': 'The linked definition also draws two cards.',
+        },
+        'documents': dict.fromkeys(panel.inputs, REPLY),
         'reviews': {
-            'c': {
+            key: {
+                'oracle_id': card['oracle_id'],
+                'source_reviewer': 'first',
                 'reviewer': 'independent',
                 'sha256': digest(REPLY),
+                'extras': [],
                 'decisions': {
-                    q['id']: {'disposition': 'supported', 'paths': [['abilities', 0]], 'proof': q['evidence']}
+                    q['id']: {'status': 'supported', 'evidence': q['evidence'], 'reason': 'Reviewed declared subject'}
                     for q in questions
-                    if q['key'] == 'c'
+                    if q['key'] == key
                 },
             }
+            for key, card in panel.inputs.items()
         },
     }
     pin = store(root, 'references.json', refs)['sha256']
+    checks = []
+    for q in questions:
+        uid = q['id']
+        positive = {
+            'id': uid + '/yes',
+            'source': q['key'],
+            'questions': [uid],
+            'expect': 'compatible',
+            'calibration': {'expected': True, 'original': True, 'changed': False, 'restored': True},
+            'witness': q['citations'][0],
+            'test': 'Resolve the selected object independently',
+        }
+        checks.append(positive)
+        checks.append(
+            dict(
+                positive,
+                id=uid + '/other',
+                expect='incompatible',
+                calibration={'expected': False, 'original': False, 'changed': True, 'restored': False},
+                witness=positive['witness'] + '/other',
+                control=uid + '/yes',
+                test='Reject a different object.',
+            )
+        )
     book = {
-        'checks': [
-            {
-                'id': q['id'],
-                'source': q['key'],
-                'questions': [q['id']],
-                'expect': 'compatible',
-                'witness': q['citations'][0],
-                'test': 'Resolve the selected object independently',
-            }
-            for q in questions
-        ],
+        'checks': checks,
+        'audit': {q['id']: {'source': q['key'], 'test': q['evidence']} for q in questions},
         'context': {},
     }
     spec = {
@@ -188,8 +220,11 @@ def test_verify_full_review_before_filtering_to_cohort(bad):
         judge.score(book, 'graph', ['one'], receipts, packet)
 
 
-def test_qualitative_audit_needs_supported_suppliers_and_never_inflates_case_metrics():
+def test_authored_obligations_need_supported_suppliers_independent_of_probe_counts():
     judge, original, questions, receipts, packet = fixture()
+    packet['observations']['layer'] = 'extraction'
+    for item in packet['evidence'].values():
+        item['layer'] = 'extraction'
     q = dict(questions, q4={'key': 'one', 'depends': ['q3']})
     checks = {
         'q3': {'source': 'one', 'test': 'Grant is conditional'},
@@ -199,10 +234,10 @@ def test_qualitative_audit_needs_supported_suppliers_and_never_inflates_case_met
     book.verify(q)
     packet['findings'] = {key: {'status': 'supported', 'detail': 'Inspect printed clause ' + key} for key in checks}
     for key in checks:
-        packet['evidence'][key] = {'receipt': receipts['one'], 'layer': 'graph', 'location': 'consumer/' + key}
+        packet['evidence'][key] = {'receipt': receipts['one'], 'layer': 'extraction', 'location': 'consumer/' + key}
 
     def result():
-        return judge.score(book, 'graph', ['one', 'two'], receipts, packet)
+        return judge.score(book, 'extraction', ['one', 'two'], receipts, packet)
 
     assert result()['complete'] == ['one', 'two']
     packet['findings']['q3']['status'] = 'unresolved'
@@ -210,7 +245,7 @@ def test_qualitative_audit_needs_supported_suppliers_and_never_inflates_case_met
     assert value['complete'] == ['two'] and value['passed'] == ['p', 'r']
     assert value['audit']['dependent'] == ['q4']
     assert value['audit']['unresolved'] == ['q3']
-    assert value['precision'] == 1 and value['recall'] == 1
+    assert value['blocked'] == [] and value['passed_exclusions'] == ['n']
     del book.audit['q4'].depends[:]
     with pytest.raises(ValueError, match='depend'):
         book.verify(q)
@@ -275,4 +310,75 @@ def test_source_obligation_requires_a_real_observation():
             judge.score(book, 'graph', ['one'], receipts, packet)
     packet['findings']['q3']['detail'] = 'The activated payment supplies one self-tap.'
     scored = judge.score(book, 'graph', ['one'], receipts, packet)
-    assert scored['audit']['supported'] == ['q3'] and scored['complete'] == ['one']
+    assert scored['audit']['untested'] == ['q3'] and scored['complete'] == []
+    assert scored['audit']['without_controls'] == ['q3']
+
+
+def record_execution(work, judgments):
+    """Supply the independently measured fixture, with a separate record for each arm and receipt."""
+    arms = {}
+    for arm, review in judgments['graph'].items():
+        arms[arm] = {
+            row['id']: {
+                'receipt': review['receipts'][row['source']],
+                'source': row['source'],
+                'witness': row['proof'],
+                'location': review['evidence'][row['id']]['location'],
+                'observed': not row['id'].endswith('/other'),
+            }
+            for row in review['observations']['observations']
+        }
+    raw = json.dumps({'registration': judgments['registration'], 'arms': arms}).encode()
+    pin = sha256(raw).hexdigest()
+    (work / f'graph-{pin}.json').write_bytes(raw)
+    judgments['execution'] = pin
+
+
+@pytest.mark.parametrize(
+    ('change', 'reason'),
+    [
+        ('partial', 'independent review'),
+        ('context', 'independent scope'),
+        ('exclusion', 'exclusion controls'),
+        ('mutation', 'working reference'),
+        ('restoration', 'working reference'),
+    ],
+)
+def test_registration_preserves_independent_scope_and_requires_sensitive_controls(
+    tmp_path, monkeypatch, change, reason
+):
+    from pipeline.transforms.strategy.tests.test_wc_questions import fixture as questions_fixture
+    from tools.whole_card_judgment import register
+
+    panel, questions = questions_fixture(tmp_path)
+    work = tmp_path / 'work'
+    work.mkdir()
+    (work / 'requests.json').write_bytes(b'{}')
+    index = {q['id']: q for q in questions['questions']}
+    (tmp_path / 'q.json').write_text(json.dumps(questions))
+    (tmp_path / 'campaign.json').write_text(json.dumps({'inventory': panel.digest, 'questions': {'sha256': '1' * 64}}))
+
+    def exercise(*_args):
+        path = tmp_path / 'judgment-plan.json'
+        book = json.loads(path.read_text())
+        if change == 'partial':
+            book['references'] = store(tmp_path, 'references.json', {'format': 'reviewed-references-v1'})['sha256']
+        elif change == 'context':
+            uid = next(iter(index))
+            for layer in ('graph', 'extraction'):
+                rubric = book[layer]
+                del rubric['audit'][uid]
+                rubric['context'][uid] = 'Retire a hard example.'
+                rubric['checks'] = [p for p in rubric['checks'] if uid not in p['questions']]
+        elif change == 'exclusion':
+            book['graph']['checks'].pop()
+        else:
+            key = 'changed' if change == 'mutation' else 'restored'
+            book['graph']['checks'][0]['calibration'][key] = change == 'mutation'
+        pin = store(tmp_path, 'judgment-plan.json', book)['sha256']
+        register(tmp_path, work, index, pin=pin, references=book['references'], create=True)
+        pytest.fail('Accepted an incomplete release')
+
+    with pytest.raises(ValueError, match=reason):
+        register_study(work, monkeypatch, exercise)
+    assert not (work / 'scoring.json').exists()

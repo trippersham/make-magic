@@ -11,7 +11,7 @@ from pipeline.transforms.strategy.ability_proof import activation_source, is_hol
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.event_evidence import Ability
-from pipeline.transforms.strategy.token_rules import Cost
+from pipeline.transforms.strategy.token_rules import Cost, token_type_line
 
 _NUMERALS = ('I', 'II', 'III', 'IV', 'V', 'VI')
 
@@ -113,7 +113,7 @@ def _creation(doc: ac.Extraction, name: str, body: str) -> bool:
     if len(definitions) != 1:
         return False
     token = definitions[0]
-    types, _, subtype = token.type_line.removeprefix('Token ').partition(' — ')
+    types, _, subtype = token_type_line(token.type_line).partition(' — ')
     if (
         token.name
         or token.colors != []

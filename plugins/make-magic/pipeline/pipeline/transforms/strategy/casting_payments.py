@@ -76,16 +76,25 @@ def _price(
 def additional_mana(
     graph: CompiledGraph, holder: str, *, selected: bool = False, election: ActionValues | None = None
 ) -> str | None:
-    """Count each mandatory price once, including when the base mana cost is waived."""
+    """Count each mandatory or elected price once, even when the base mana cost is waived."""
     prices = {}
     for edge in graph.abilities:
         if edge.object_id != holder or not edge.casting:
             continue
-        if selected and edge.casting.kind == 'optional':
-            # The optional component is accounted for separately on the selected route.
-            continue
         cost = edge.casting.cost
-        if edge.casting.kind != 'additional' or not cost:
+        if edge.casting.kind == 'optional':
+            if selected:
+                # The selected route accounts for its own optional component.
+                continue
+            if not election or election.graph is not graph or election.edge.object_id != holder:
+                return None
+            if election.pay_optional is False:
+                continue
+            if election.pay_optional is None or election.price.additional != (cost,):
+                return None
+        elif edge.casting.kind != 'additional':
+            return None
+        if not cost:
             return None
         if cost.additional:
             # The selected price already represents exactly one payment.
@@ -251,13 +260,13 @@ def _paid(
         for index, payment in enumerate(edge.declaration.additional.cost.events, 1)
     }
     # A partial view can lose both the payment and every result citing it.
-    # Keep the admitted spell's mandatory Events, never optional contributions.
+    # Match the admitted components before filtering out a declined payment.
     declared.update(
         (p.payment_id, p.payment_component, p.output.event)
         for p in graph._admitted_payments
         if p.object_id == cast.object_id
         and p.casting
-        and p.casting.kind == 'additional'
+        and p.casting.kind in ('additional', 'optional')
         and p.output
         and p.payment_component
     )
@@ -272,7 +281,7 @@ def _paid(
     checks.append(evidence.compatible)
     materials = evidence.materials
     election = evidence.election
-    if election and election.choice == 'mana':
+    if election and (election.choice == 'mana' or election.pay_optional is False):
         required = {key for key in required if not payment_evidence.excluded_by_choice(components[key], election)}
     # An unresolved mana allocation cannot authorize an explicitly
     # declined payment, even if the base price contains no X.
@@ -413,11 +422,9 @@ def assess(
     ):
         return Assessment(spell, False, None)
     card = graph._cards[cast.position]
-    face = action.matches_face(card)
-    if action.origin in ('hand', 'graveyard') and 'object_owner' in facts:
-        face = conjunction((face, compare_values('eq', facts['object_owner'], action.origin_player)))
     ordinary = conjunction(
         (
+            action.priority,
             compare_values('eq', action.origin, 'hand'),
             compare_values('eq', action.actor, action.origin_player),
         )
@@ -436,6 +443,13 @@ def assess(
         and choice.actor == action.actor
         and identity in (None, choice.identity)
     )
+    chosen_x = None
+    if compatible and choice and identity is not None and choice.additional_index is None and printed_x:
+        chosen_x = choice.chosen_x
+    proposed = regulations.announced_face(card, chosen_x)
+    face = action.matches_face(proposed)
+    if action.origin in ('hand', 'graveyard') and 'object_owner' in facts:
+        face = conjunction((face, compare_values('eq', facts['object_owner'], action.origin_player)))
     # A static permission may add a nonmana price on a different card.
     # Only the proposed components choose a route. Never charge every
     # available grant or use a free grant to authorize an unrelated cost.
@@ -462,6 +476,7 @@ def assess(
         decisions,
         ordinary=ordinary,
         origin_prices=prices,
+        chosen_x=chosen_x,
         timing=timing,
         mana_spent=spent,
         prior=prior,
@@ -470,9 +485,6 @@ def assess(
     route = conjunction((route, face))
     if not compatible:
         return Assessment(spell, False, route)
-    chosen_x = None
-    if choice and identity is not None and choice.additional_index is None and printed_x:
-        chosen_x = choice.chosen_x
     price = _price(graph, cast, increase, reduction, chosen_x, evidence.election)
     paid = _paid(
         graph, cast, action.actor, named_spell, price, units, extras, modifiers, components, grant_costs, evidence

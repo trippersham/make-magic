@@ -7,7 +7,7 @@ from pipeline.transforms.strategy.branch_coverage import _EFFECTS
 from pipeline.transforms.strategy.corpus_rules import _printed
 from pipeline.transforms.strategy.corpus_spells import _COLORS, _COUNTS
 from pipeline.transforms.strategy.keyword_rules import _NEIGHBORS
-from pipeline.transforms.strategy.token_rules import TokenSpec
+from pipeline.transforms.strategy.token_rules import TokenSpec, token_type_line
 from pipeline.transforms.strategy.tribes import creature_subtypes
 
 
@@ -20,7 +20,7 @@ def verify_identity(token: ac.TokenDefinition, citations: set[str]) -> None:
     subtypes = ' '.join(creature_subtypes({'type_line': token.type_line}))
     if (
         not subtypes
-        or token.type_line.removeprefix('Token ') != f'Creature — {subtypes}'
+        or token_type_line(token.type_line) != f'Creature — {subtypes}'
         or token.name is not None
         or token.power is None
         or token.toughness is None

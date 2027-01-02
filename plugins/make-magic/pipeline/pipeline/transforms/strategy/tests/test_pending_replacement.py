@@ -701,3 +701,21 @@ def test_forged_observed_sibling_is_rejected_even_when_its_source_and_amount_agr
         replace(left, observed=replace(left.observed, cause=listener.source_id)),
     ):
         assert graph.matches_outcome(listener, forged) is False
+
+
+def test_a_counter_batch_cannot_apply_one_modifier_twice_by_replaying_its_key():
+    """The quantity reducer is also used without a printed counter producer."""
+    from pipeline.transforms.strategy.replacement_rules import apply_pending
+
+    graph, edge = placement(modifier('Vizier of Remedies', VIZIER, BATCH, MINUS))
+    first, _, _, second = graph.modifiers
+    change = proposed(3)
+    for ordered in ((first, second), (second, first)):
+        result = apply_pending(None, change, ordered)
+        assert result.observed and result.observed.facts['amount'] == 1
+        assert result.applied == tuple(rule.key for rule in ordered)
+    repeated = (first, replace(first))
+    assert apply_pending(None, change, repeated).status == 'rejected'
+    assert graph.replace_pending(edge, change, (first, first)).status == 'rejected'
+    restored = apply_pending(None, change, [first])
+    assert restored.observed and restored.observed.facts['amount'] == 2

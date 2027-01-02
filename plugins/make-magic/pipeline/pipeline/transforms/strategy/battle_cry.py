@@ -231,6 +231,12 @@ def attacking_tokens(
                 _destination(member, defenders, controller),
             )
         )
+        if 'attacking_player' in member.facts:
+            checks.append(compare_values('eq', _identity(member.facts['attacking_player']), controller))
+        # The creator owns each new token. Choices may name that seat or its relative role.
+        for owner in (member.owner, member.facts.get('object_owner')):
+            if owner is not None and owner != token.actor:
+                checks.append(compare_values('eq', owner, controller, strict=True))
         seen.add(key)
         facts = dict(
             state,
@@ -257,7 +263,11 @@ def attacking_tokens(
             (attack_evidence(facts, declaration=False), event.check(port, holder=maker.object_id, producer=True))
         )
         entries.append(
-            replace(event, event='creature-enters-battlefield', facts=dict(facts, object_controller=token.actor))
+            replace(
+                event,
+                event='creature-enters-battlefield',
+                facts=dict(facts, object_owner=token.actor, object_controller=token.actor),
+            )
         )
     valid = conjunction(checks)
     return replace(proposal, valid=valid, entries=tuple(entries) if valid else ())

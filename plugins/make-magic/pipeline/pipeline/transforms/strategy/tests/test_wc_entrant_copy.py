@@ -698,3 +698,43 @@ def test_unknown_payment_cannot_hide_a_different_survivor(paid_copy):
         changed = replace(missing, facts=missing.facts | {'object': token})
         receipt = replace(result, created=changed)
         assert receipt.exile(survivor, beginning=1, producer=maker.key, occurrence='offer') is expected
+
+
+def test_anonymous_payment_supports_one_token_without_attributing_a_template(paid_copy):
+    graph, result, _ = paid_copy
+    use = result.created.use
+    unnamed = replace(use.payment, entrant=None)
+
+    def candidates(receipt):
+        for who in ('w', 'second'):
+            entry = replace(use.entry, facts={**use.entry.facts, 'object': who}, objects={who: use.entry.objects['w']})
+            yield evaluate(
+                graph,
+                use.maker,
+                entry,
+                source=use.source,
+                current=use.current,
+                occurrence=use.occurrence,
+                payment=receipt,
+                token=use.token,
+                template=replace(use.template, identity=who),
+            )
+
+    one, two = candidates(unnamed)
+    assert {one.supported_token, two.supported_token} == {'new'}
+    for proof in (one, two):
+        assert proof.possible is None
+        assert proof.created is proof.grant is proof.delayed is None
+    for bad in (
+        None,
+        replace(unnamed, paid=False),
+        replace(unnamed, paid=None),
+        replace(unnamed, occurrence='other'),
+        replace(unnamed, source='other'),
+        replace(unnamed, entrant='elsewhere'),
+        replace(unnamed, mana='{1}'),
+    ):
+        assert all(proof.supported_token is None for proof in candidates(bad))
+    named, other = candidates(use.payment)
+    assert named.created and named.supported_token == 'new'
+    assert other.possible is False and other.supported_token is None

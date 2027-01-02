@@ -262,7 +262,10 @@ def eligible(graph: CompiledGraph, edge: Ability, proposal: Observation, *, paye
 
     # For a selected permanent the selection establishes control and
     # origin. A printed self cost supplies these roles on its own.
-    expected: dict[str, object] = {'origin': 'battlefield', 'object_controller': port.actor, 'controller': port.actor}
+    actor = port.actor if port.actor != 'either' else facts.get('actor')
+    if actor in ('either', 'player'):
+        actor = None
+    expected: dict[str, object] = {'origin': 'battlefield', 'object_controller': actor, 'controller': actor}
     if port.event == 'became-tapped':
         expected['tapped'] = False
     return conjunction(

@@ -32,6 +32,34 @@ def test_direct_consumer_detects_right_event_for_wrong_participant(monkeypatch):
     assert errors[0].lost == case.linked.required
 
 
+@pytest.mark.parametrize(
+    'bad', [(0, 'in', 'draw-a-card'), (1, 'other', 'draw-a-card'), (1, 'out', ''), (1, 'pay', ' ')]
+)
+def test_invalid_archive_claim_cannot_enter_or_pass_retention(bad):
+    claims = frozenset({bad})
+    with pytest.raises(ValueError, match='Invalid claim'):
+        gate.Checks(required=claims)
+    with pytest.raises(ValueError, match='Invalid claim'):
+        gate.Checks(excluded=claims)
+    with pytest.raises(ValueError, match='Invalid claim'):
+        gate.Checks().compare(claims, 'basic')
+
+
+def test_unreviewed_additions_neither_contradict_nor_replace_required_evidence():
+    draw = (1, 'out', 'draw-a-card')
+    extra = (1, 'out', 'discard')
+    missing = (1, 'pay', 'm')
+    outside = (2, 'out', 'mana-produced')
+    checks = gate.Checks(required=frozenset({draw, missing}), excluded=frozenset({extra}))
+    assert checks.compare(checks.required | {outside}, 'basic') is None
+    assert checks.compare(frozenset({draw, extra, outside}), 'basic') == gate.Failure(
+        view='basic', lost=frozenset({missing}), contradictions=frozenset({extra})
+    )
+    assert checks.compare(frozenset(), 'basic') == gate.Failure(
+        view='basic', lost=checks.required, contradictions=frozenset()
+    )
+
+
 def test_higher_total_and_correct_sibling_cannot_hide_a_loss_or_new_contradiction():
     required = (1, 'out', 'mana-produced')
     prohibited = (1, 'out', 'counter-placed')

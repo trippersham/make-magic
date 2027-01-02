@@ -212,7 +212,8 @@ class Ability:
         """Resolve an explicit entry controller without asserting who controls the object later."""
         from pipeline.transforms.strategy.ability_events import ControlledReturnToPlay
 
-        if isinstance(self.printed_result, ControlledReturnToPlay) and actor and actor != 'either':
+        unearth = self.keyword_rule == 'unearth' and self.output is not None and self.output.is_battlefield_entry
+        if (unearth or isinstance(self.printed_result, ControlledReturnToPlay)) and actor and actor != 'either':
             return actor
         return None
 
@@ -386,7 +387,7 @@ class Observation:
         """Return True only when all predicates hold on the same subject."""
         if COMBAT_GROUPS.get(port.event, port.event) != self.event:
             return False
-        from pipeline.transforms.strategy.cel_predicates import compare_values
+        from pipeline.transforms.strategy.cel_predicates import compare_values, disjunction
         from pipeline.transforms.strategy.typed_guards import PredicateContext
 
         # A grouped listener can see a qualifying member, never an authored
@@ -490,8 +491,12 @@ class Observation:
             # A producer declares its own move. A listener needs independent
             # evidence for any destination the Event itself does not imply.
             facts['destination'] = destination if producer else implied
-        # Even a token with its own return ability cannot move out of exile (CR 111.8).
-        if self.event == 'card-moved-from-exile' and facts.get('token') is True:
+        # A token that left the battlefield cannot move again, including
+        # via an entry port rather than a move-from-exile port (CR 111.8).
+        if facts.get('token') is True and (
+            self.event == 'card-moved-from-exile'
+            or (port.is_battlefield_entry and (facts.get('origin') or port.origin) in ('exile', 'graveyard'))
+        ):
             return False
         obj = facts.get('object')
         if producer and port.subject == 'player' and self.event in ('search-library', 'library-shuffled'):
@@ -524,7 +529,7 @@ class Observation:
             from pipeline.transforms.strategy.library_evidence import LibraryEndpoint
 
             if isinstance(port, LibraryEndpoint):
-                results.append(port.position_matches(facts.get('library_rank')))
+                results.append(port.move_matches(self))
         if port.subject in ('self', 'other'):
             owner = facts.get('source') if producer else holder
             results.append(
@@ -546,6 +551,24 @@ class Observation:
         snapshot = self.resolution if port.snapshot == 'resolution' else self.objects
         subject = (snapshot or {}).get(obj, {}) if isinstance(obj, str) else {}
         results.append(compile_fragment(port.fragment)(subject))
+        # CR 702.9b. Only a proposed pair binds a blocker. A listener on the
+        # attacker alone or a completed block says nothing about declaration legality.
+        if (
+            self.event == 'creature-becomes-blocked'
+            and not self.completed
+            and port.snapshot == 'objects'
+            and any(g.slot == 'second' and g.snapshot == 'objects' for g in port.guards)
+        ):
+            second = _identity(facts.get('second'))
+            blocker = self.objects.get(second, {}) if second else {}
+            if subject.get('attacking') is True and blocker.get('blocking') is True:
+                if 'attacker' in facts:
+                    results.append(compare_values('eq', facts['attacker'], obj))
+                results.append(
+                    disjunction(
+                        (compile_fragment('-kw:flying')(subject), compile_fragment('kw:flying or kw:reach')(blocker))
+                    )
+                )
         # Typed source references name the holder of the checked ability.
         # The Event's immediate producing ability has a separate cause operand.
         incoming = self.trigger.context() if self.trigger else None

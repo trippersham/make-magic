@@ -6,7 +6,9 @@ import sys
 from dataclasses import replace
 from typing import Any
 
-from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+import pytest
+
+from pipeline.transforms.strategy.conditional_edges import CompiledGraph, Gap
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
@@ -20,6 +22,7 @@ from pipeline.transforms.strategy.tests.test_pending_replacement import BAN, BAT
 from pipeline.transforms.strategy.tests.test_wc_participant_contract import ACTION, STATIC, effect
 from pipeline.transforms.strategy.tests.test_wc_payment_ban import check, offer
 from pipeline.transforms.strategy.tests.test_wc_payment_contract import activate, sacrifice
+from tools.whole_card_price import check_activation_price, check_tap_price
 
 type Row = dict[str, Any]
 
@@ -46,15 +49,17 @@ def druid() -> CompiledGraph:
     )
 
 
-def check_activation_price() -> None:
+def check_price_views() -> None:
+    """A missing or substituted port must invalidate only the dependent action."""
     graph = druid()
     assert not graph.gaps
+    check_activation_price(graph, source=0, reduction=1, prohibition=2)
+    # Missing information about another ability is outside this payment claim.
+    partial = replace(graph, gaps=(Gap(1, 'token'),))
+    check_activation_price(partial, source=0, reduction=1, prohibition=2)
     tap, counter = graph.payment_components
     (untap,) = graph.select(Selector(0, 'untap'))
-    (mana,) = graph.select(Selector(0, 'mana-produced'))
-    assert mana.is_mana_ability and tap.payment_id == mana.payment_id != counter.payment_id
-    assert counter.payment_id and counter.payment_id == untap.payment_id
-    subtract, player, ban = graph.modifiers
+    subtract, _, ban = graph.modifiers
     facts = {'object': counter.object_id, 'actor': 'you', 'object_controller': 'you', 'origin': 'battlefield'}
     price = Observation('counter-placed', facts, {counter.object_id: graph.cards[0]}, producer_key=counter.key)
     move = Observation('untap', facts, price.objects)
@@ -62,6 +67,9 @@ def check_activation_price() -> None:
     # prohibited payment into a successful gratuitous untap.
     missing = replace(graph, payments=(tap,))
     for view in (missing, replace(missing, abilities=tuple(e for e in graph.abilities if e.key != counter.key))):
+        with pytest.raises(AssertionError, match='counter-placed'):
+            check_activation_price(view, source=0, reduction=1, prohibition=2)
+        check_tap_price(view, source=0, modifiers=[subtract, ban])
         incomplete = view.replace_pending(untap, move, [ban])
         assert incomplete.permitted is None and incomplete.status == 'unknown' and incomplete.observed is None
     # A sibling cannot impersonate the withdrawn component even with its
@@ -88,21 +96,23 @@ def check_activation_price() -> None:
         assert rejected.permitted is False and rejected.status == 'rejected' and rejected.observed is None
     # Keep the proposal and producer key fixed while changing only the price owner.
     wrong = replace(graph, payments=(tap, replace(counter, payment_id=tap.payment_id)))
+    with pytest.raises(AssertionError, match='Expected one counter-placed, found 0'):
+        check_activation_price(wrong, source=0, reduction=1, prohibition=2)
     refused = wrong.replace_pending(untap, move, [subtract], payments=[price])
     assert refused.permitted is False and refused.observed is None
     hidden = replace(price, facts={k: v for k, v in facts.items() if k != 'object'})
     unknown = graph.replace_pending(untap, move, [subtract], payments=[hidden])
     assert unknown.permitted is None and unknown.observed is None
-    for rules in ([subtract], [ban], [ban, subtract], [subtract, ban], [player, subtract], [subtract]):
-        paid = graph.replace_pending(counter, price, rules)
-        result = graph.replace_pending(untap, move, rules, payments=[price])
-        assert paid.observed is None
-        if ban in rules:
-            assert paid.permitted is False and paid.status == 'prohibited'
-            assert result.permitted is False and result.observed is None and result.status == 'prohibited'
-        else:
-            assert paid.permitted is True and paid.status == 'modified'
-            assert result.permitted is True and result.observed and result.observed.completed
+
+    # Change only the reduction, keeping its position and both prices intact.
+    changed = replace(subtract, replacement=ban.replacement)
+    substituted = replace(graph, abilities=tuple(changed if e is subtract else e for e in graph.abilities))
+    removed = replace(graph, abilities=tuple(e for e in graph.abilities if e is not subtract))
+    for view in (substituted, removed):
+        with pytest.raises(AssertionError, match='reduction'):
+            check_activation_price(view, source=0, reduction=1, prohibition=2)
+        check_tap_price(view, source=0, modifiers=view.modifiers)
+    check_activation_price(graph, source=0, reduction=1, prohibition=2)
 
 
 def spells() -> CompiledGraph:
@@ -135,8 +145,6 @@ def spells() -> CompiledGraph:
 def check_cast_validation() -> None:
     """Harrow has three results, one cast and one unchanged land price."""
     from unittest.mock import patch
-
-    import pytest
 
     from pipeline.transforms.strategy import contingent_payments
     from pipeline.transforms.strategy.casting_costs import casting_scope
@@ -362,7 +370,7 @@ def check_linked_price() -> None:
 def test_price_continuity() -> None:
     """Keep the default reader process intact while testing the opt-in contract."""
     if CANONICAL:
-        check_activation_price()
+        check_price_views()
         check_cast_validation()
         check_symbolic_target()
         check_cast_prices()

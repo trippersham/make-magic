@@ -13,16 +13,21 @@ from pipeline.transforms.strategy.ability_participants import (
     LibraryCount,
     LibraryOwner,
     LibraryParticipant,
+    NamedParticipant,
     Object,
     Ref,
 )
 from pipeline.transforms.strategy.ability_permissions import cites_look
 from pipeline.transforms.strategy.ability_resolution import PlayerLink
-from pipeline.transforms.strategy.ability_selection import is_targeting
+from pipeline.transforms.strategy.ability_selection import is_targeting, slot_bounds
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.card_rules import Endpoint
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.corpus_rules import _printed
-from pipeline.transforms.strategy.event_evidence import Ability
+from pipeline.transforms.strategy.event_evidence import Ability, Observation
+from pipeline.transforms.strategy.fragments import compile_fragment, object_fragment
+from pipeline.transforms.strategy.library_selection import evaluate_library
+from pipeline.transforms.strategy.participant_assignments import Member
 
 
 class LibraryEndpoint(Endpoint):
@@ -42,6 +47,109 @@ class LibraryEndpoint(Endpoint):
         elif rank > 1:
             return None
         return None if isinstance(self.selection.owner, LibraryOwner) else True
+
+    def move_matches(self, move: Observation) -> bool | None:
+        """Only a bound selection can identify the controller of a single top card."""
+        rank = move.facts.get('library_rank')
+        position = self.position_matches(rank)
+        owner = self.selection.owner
+        if position is not None or rank is None or not isinstance(owner, LibraryOwner) or self.selection.top != 1:
+            return position
+
+        proof = move.participants
+        if not proof:
+            return None
+        edge = proof.edge
+        if (
+            edge.output is not self
+            or move.producer_key not in (None, edge.key)
+            or move.action not in (None, edge.source_id)
+        ):
+            return False
+        name = edge.selection_id
+        action = edge.declaration
+        if not name or not isinstance(action, Selecting) or not edge.player_link or move.action is None:
+            return None
+        slots = {s.id: s for s in action.targets if s.mode in (None, edge.mode)}
+        if proof.pools.keys() - {name} or proof.assignments.keys() - slots.keys():
+            return None
+        target = slots.get(owner.origin)
+        # Other joint constraints require a full action replay, unavailable on a single port.
+        if (
+            len(slots) != 2
+            or not isinstance(target, NamedParticipant)
+            or not target.targeting
+            or slot_bounds(target) != (1, 1)
+            or target.distinct_from
+            or target.group_by
+            or not isinstance(target.eligible, Object)
+            or target.eligible.guards
+            or target.eligible.snapshot != 'objects'
+            or target.eligible.controller not in (None, 'either')
+            or target.eligible.token is not None
+        ):
+            return None
+        selected = proof.assignments.get(name)
+        sources = proof.assignments.get(owner.origin)
+        if selected is None or sources is None:
+            return None
+        if len(selected) != 1 or len(sources) != 1:
+            return False
+        row, source = selected[0], sources[0]
+        if not source.identity or not isinstance(source.identity, str):
+            return None
+
+        # Recheck the targeted object before the attempted move, regardless of exile success.
+        current = (move.resolution or {}).get(source.identity, {})
+        local = source.resolution or {}
+        if any(current[k] != local[k] for k in current.keys() & local.keys()):
+            return False
+        current = current | local
+        controller = current.get('controller', source.controller)
+        qualifies = compile_fragment(object_fragment(target.eligible.fragment))
+        legal = conjunction(
+            (
+                qualifies(move.objects.get(source.identity, {})),
+                qualifies(current) if current else None,
+                compare_values('eq', current.get('zone', source.zone), 'battlefield'),
+                compare_values('ne', source.identity, row.identity),
+            )
+        )
+        assignments = dict(proof.assignments)
+        assignments[owner.origin] = (replace(source, controller=controller),)
+        valid, _ = evaluate_library(
+            self.selection,
+            selected,
+            proof.pools.get(name),
+            actor=proof.actor,
+            assignments=assignments,
+            slots={target.id: target},
+            results={owner.origin: legal},
+            eligible=_library_card,
+            card=lambda m: move.objects.get(m.identity or '', {}),
+        )
+        actor = move.facts.get('actor')
+        return conjunction(
+            (
+                valid,
+                compare_values('eq', row.identity, move.facts.get('object')),
+                compare_values('eq', row.owner, actor),
+                compare_values('eq', move.facts.get('object_controller', actor), actor)
+                if self.is_battlefield_entry
+                else True,
+            )
+        )
+
+
+def _library_card(member: Member) -> bool | None:
+    """LibraryParticipant only admits nontoken objects in the library."""
+    return conjunction(
+        (
+            member.kind == 'object',
+            compare_values('eq', member.zone, 'library'),
+            compare_values('eq', member.token, False, strict=True),
+        )
+    )
 
 
 def qualify_ordered(edge: Ability, earlier: list[Ability]) -> Ability:

@@ -202,6 +202,9 @@ class CopyEvidence:
     grant: Ability | None = None
     delayed: Ability | None = None
     last_known: bool | None = None
+    # One paid trigger can support a proposed token before we know which
+    # entrant supplied its template. Only created is an executable receipt.
+    supported_token: str | None = field(default=None, kw_only=True)
     _graph: CompiledGraph | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def exile(
@@ -328,7 +331,6 @@ def evaluate(
                 compare_values('eq', payment.source, source.identity),
                 compare_values('eq', payment.occurrence, occurrence),
                 compare_values('eq', payment.actor, actor),
-                compare_values('eq', payment.entrant, entrant),
                 compare_values('eq', payment.mana, maker.cost.mana),
             )
         )
@@ -348,7 +350,7 @@ def evaluate(
         if template
         else None
     )
-    possible = conjunction(
+    supported = conjunction(
         (
             available,
             paid,
@@ -359,8 +361,11 @@ def evaluate(
             token not in entry.objects and token not in (entry.resolution or {}) if _identity(token) else None,
         )
     )
+    bound = compare_values('eq', payment.entrant, entrant) if payment else None
+    possible = conjunction((supported, bound))
     if possible is not True:
-        return CopyEvidence(triggered, available, possible, occurrence)
+        anonymous = supported is True and payment and payment.entrant is None and entrant
+        return CopyEvidence(triggered, available, possible, occurrence, supported_token=token if anonymous else None)
     assert token
     use = Resolution(maker, entry, source, current, occurrence, payment, template, token, last_known)
     created = CopyObservation(
@@ -406,7 +411,18 @@ def evaluate(
             grant = edge
         if edge.output.event == 'card-exiled' and edge.created_by == maker.key:
             delayed = edge
-    return CopyEvidence(triggered, available, possible, occurrence, created, grant, delayed, last_known, _graph=graph)
+    return CopyEvidence(
+        triggered,
+        available,
+        possible,
+        occurrence,
+        created,
+        grant,
+        delayed,
+        last_known,
+        supported_token=token,
+        _graph=graph,
+    )
 
 
 def bound_copy(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:

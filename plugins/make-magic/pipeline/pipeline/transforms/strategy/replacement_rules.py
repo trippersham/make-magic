@@ -1056,6 +1056,20 @@ def _improvise_tap(component: Ability) -> bool:
     )
 
 
+def _counter_domain(producer: Ability) -> str | None:
+    """Both unrestricted counters and targeted responses consume the same stack objects."""
+    result = producer.printed_result
+    if isinstance(result, ev.ResponseOnly) and result.response.operation == 'counter':
+        return result.response.kind
+    if isinstance(result, ev.CounterEither):
+        return 'either'
+    if isinstance(result, ev.CounterAbility):
+        return 'ability'
+    if isinstance(result, ev.CounterSpell):
+        return 'spell'
+    return None
+
+
 def _stack_evidence(producer: Ability, port: Endpoint, facts: dict) -> bool | None:
     """Retain the printed stack domain on every view of the same instruction."""
     from pipeline.transforms.strategy.combat_events import _identity
@@ -1064,14 +1078,13 @@ def _stack_evidence(producer: Ability, port: Endpoint, facts: dict) -> bool | No
 
     result = producer.printed_result
     kind = facts.get('kind')
-    if isinstance(result, ev.CounterResult):
+    if domain := _counter_domain(producer):
         if facts.get('counterable') is False:
             return False
-        if not isinstance(result, ev.CounterEither):
-            required = 'ability' if isinstance(result, ev.CounterAbility) else 'spell'
-            if kind not in (None, required):
+        if domain != 'either':
+            if kind not in (None, domain):
                 return False
-            facts['kind'] = kind = required
+            facts['kind'] = kind = domain
         if kind == 'ability' and (
             not stack_ability(facts) or facts.get('is_card') is True or facts.get('destination') is not None
         ):
@@ -1095,7 +1108,7 @@ def _stack_evidence(producer: Ability, port: Endpoint, facts: dict) -> bool | No
             return False
         if copy is True:
             facts['is_card'] = False
-        if isinstance(result, ev.CounterSpell) and port.event == 'card-enters-graveyard':
+        if domain and port.event == 'card-enters-graveyard':
             # The derived move is specifically the card branch of CR 701.6a.
             # Reject a copy here without denying the underlying counter.
             if facts.get('is_card') is False:
@@ -1258,17 +1271,44 @@ def bind_pending(
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
         None if producer.unresolved_actor else True,
     ]
-    if producer.tapped is not None and (port.event == 'token-created' or (CANONICAL and port.is_battlefield_entry)):
+    # CR 110.5b. Check the proposed creation before any replacement.
+    # Deriving a token through a keyword does not change its entry defaults.
+    ordinary = port.event == 'token-created' and isinstance(
+        result, (ev.TokenResult, ev.KeywordEffect, ev.InvestigateResult)
+    )
+    tapped = producer.tapped
+    if CANONICAL and ordinary and not producer.template:
+        from pipeline.transforms.strategy.battle_cry import entry_facts
+
+        if tapped is None:
+            tapped = False
+        if 'attacking' in facts:
+            checks.append(
+                compare_values('eq', facts['attacking'], entry_facts(producer).get('attacking', False), strict=True)
+            )
+    unearth = producer.keyword_rule == 'unearth' and port.origin == 'graveyard'
+    if unearth:
+        # CR 702.84a. Ownership constrains activation. Entry control belongs to the activator.
+        entry = port.is_battlefield_entry
+        if entry and tapped is None:
+            tapped = False
+        evidence = pending.participants
+        seat = evidence.actor if evidence and evidence.edge is producer else None
+        for field in ('object_controller',) if entry else ('object_owner', 'owner'):
+            if field in facts:
+                supplied = facts[field]
+                actor = facts.get('actor') if supplied in ('you', 'opponent') else seat
+                expected = producer.controller_on_entry(actor) if entry else actor
+                checks.append(compare_values('eq', supplied, expected))
+    if tapped is not None and (port.event == 'token-created' or ((CANONICAL or unearth) and port.is_battlefield_entry)):
         if facts.get('tapped') is None:
-            facts['tapped'] = producer.tapped
+            facts['tapped'] = tapped
         else:
-            checks.append(compare_values('eq', facts['tapped'], producer.tapped, strict=True))
+            checks.append(compare_values('eq', facts['tapped'], tapped, strict=True))
     # A shared selection supplies the original. The creator still controls the new token.
     # Entrant copies bind both participants through their own payment evidence.
-    if (
-        port.event == 'token-created'
-        and isinstance(result, ev.TokenResult)
-        and (producer.template or not isinstance(result.subject, participants.Ref))
+    if ordinary and (
+        producer.template or not isinstance(result, ev.TokenResult) or not isinstance(result.subject, participants.Ref)
     ):
         from pipeline.transforms.strategy.participant_assignments import (
             linked_token_target,
@@ -1279,7 +1319,8 @@ def bind_pending(
         if producer.template:
             checks.append(_copy_original(graph, producer, pending))
         if (
-            isinstance(result.subject, participants.LinkedToken)
+            isinstance(result, ev.TokenResult)
+            and isinstance(result.subject, participants.LinkedToken)
             and result.subject.controller.via == 'controller-before-move'
         ):
             checks.append(linked_token_target(graph, producer, pending))
@@ -1357,7 +1398,11 @@ def bind_pending(
         if type(count) is not int:
             return None, occurrence
         amount = count
-    if isinstance(result, ev.CountedResult) and ev.is_selected_value(result.quantity):
+    if (isinstance(result, ev.CountedResult) and ev.is_selected_value(result.quantity)) or (
+        isinstance(result, ev.TokenResult)
+        and ev.is_population(result.quantity)
+        and (occurrence.participants is not None or occurrence.trigger is not None)
+    ):
         if occurrence.participants is None:
             return None, occurrence
         valid, amount = occurrence.participants.amount(graph, producer, occurrence)
@@ -1388,6 +1433,10 @@ def bind_pending(
     from pipeline.transforms.strategy import ninjutsu
     from pipeline.transforms.strategy.action_values import bind_selection
 
+    if CANONICAL and occurrence.participants is not None:
+        from pipeline.transforms.strategy.participant_assignments import selected_target
+
+        checks.append(selected_target(graph, producer, occurrence))
     if producer.result_port('card-exiled'):
         from pipeline.transforms.strategy.participant_assignments import exile_target
 
@@ -1614,8 +1663,15 @@ def unresolved_result(producer: Ability | None, pending: Observation, modifiers:
     return None
 
 
+def distinct_modifiers(modifiers: Sequence[Ability]) -> bool:
+    """CR 614.5. A rule gets one opportunity per event, even after the amount changes."""
+    return len(modifiers) < 2 or len({m.key for m in modifiers}) == len(modifiers)
+
+
 def apply_pending(producer: Ability | None, pending: Observation, modifiers: Sequence[Ability]) -> ReplacementOutcome:
     """Evaluate a caller's proposed order on the current batch, without searching for one."""
+    if not distinct_modifiers(modifiers):
+        return ReplacementOutcome(producer, pending, None, False, (), 'rejected')
     permitted, blocked = _prohibition(modifiers, pending, producer)
     if permitted is None:
         possible = unresolved_result(producer, pending, modifiers)
@@ -1808,6 +1864,24 @@ def _matches_survivor(
         ):
             seen = replace(seen, facts=seen.facts | {'object_controller': actor})
     if seen.event == port.event and port.is_battlefield_entry and need.event in BATTLEFIELD_ENTRY_EVENTS:
+        # A face-down entrant has no printed triggers. Other observers still see its entry.
+        if (
+            seen.event in FACE_DOWN_ENTRIES
+            and listener.holder is None
+            and listener.granted_by is None
+            and seen.facts.get('object') == listener.object_id
+        ):
+            return False
+        # The discovery index specializes self entry to the printed face.
+        # A resolved occurrence uses the type restriction on its actual trigger.
+        if need.subject == 'self' and listener.route_index is not None:
+            from pipeline.transforms.strategy.ability_contract import Trigger, TriggeredAbility
+
+            action = listener.declaration
+            if isinstance(action, TriggeredAbility) and 0 <= listener.route_index < len(action.triggers):
+                route = action.triggers[listener.route_index]
+                if isinstance(route, Trigger) and route.match.event == 'permanent-enters-battlefield':
+                    need = need.model_copy(update={'event': route.match.event})
         seen, eligible = _entry_view(seen, need)
     elif seen.event != need.event:
         alias = placement_alias(source)

@@ -376,6 +376,11 @@ def _check(rule: ev.ActionRestriction, **values: int | bool | None) -> bool | No
     return compile_condition(rule.condition).evaluate(PredicateContext(values, {}))
 
 
+# CR 606.3, 702.84a and 702.184a apply to the activation across its payment and
+# result branches. Keyword expansions have no authored action declaration.
+_ACTIVATION_WINDOW = _shared_limit(_PrintedLimit('sorcery-timing', 'Activate only as a sorcery.'))
+
+
 def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> RestrictionCheck:
     """Bind participants before CEL compares operands. A known failure survives unknown siblings."""
     if not any(a is edge for a in graph.abilities):
@@ -384,9 +389,17 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
         raise ValueError('Evidence belongs to another ability')
     holder = compare_values('eq', facts.holder, edge.object_id)
     own_turn = _same_player(facts.controller, facts.turn_player)
-    checks = [holder] if edge.restrictions else []
+    rules = edge.restrictions
+    intrinsic = edge.kind == 'loyalty' or (edge.kind == 'activated' and edge.keyword_rule in ('station', 'unearth'))
+    if intrinsic and not any(rule.kind == 'sorcery-timing' for rule in rules):
+        # A charge-only query checks Station availability across bands. Any window
+        # evidence, including a known false operand, requires the complete CEL check.
+        window = (facts.controller, facts.turn_player, facts.priority, facts.main_phase, facts.empty_stack)
+        if edge.keyword_rule != 'station' or facts.charge_counters is None or any(v is not None for v in window):
+            rules = (*rules, _ACTIVATION_WINDOW)
+    checks = [holder] if rules or intrinsic else []
     trigger = None
-    for rule in edge.restrictions:
+    for rule in rules:
         if isinstance(rule, ev.DurationRestriction):
             if rule.until == 'end-of-turn':
                 checks.append(compare_values('eq', facts.cleanup_reached, False))

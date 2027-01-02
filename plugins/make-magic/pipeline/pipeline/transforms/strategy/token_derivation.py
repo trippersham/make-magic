@@ -19,7 +19,7 @@ from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Obs
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.mana_rules import ManaProduction
-from pipeline.transforms.strategy.token_card import TokenCard
+from pipeline.transforms.strategy.token_card import TokenCard, token_name
 from pipeline.transforms.strategy.token_rules import Definition, Life, Mana, TokenSpec, definitions
 
 
@@ -82,7 +82,7 @@ class Token:
     def subject(self) -> dict:
         """Only copiable characteristics may qualify filters on the new holder."""
         return {
-            'name': self.name or self.type_line,
+            'name': token_name(self.name, self.type_line) if self.card_id else self.name or self.type_line,
             'type_line': self.type_line,
             'power': self.power,
             'toughness': self.toughness,

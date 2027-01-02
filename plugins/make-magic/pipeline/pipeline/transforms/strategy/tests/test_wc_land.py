@@ -477,3 +477,17 @@ def test_triggered_reveal_and_continuous_display_do_not_share_a_port():
     (reveal,) = graph.select(Selector(1, 'card-revealed', trigger='creature-enters-battlefield'))
     assert reveal.output and reveal.output.origin == 'library' and reveal.evidence == text
     assert not graph.discover_regulations(source=reveal)
+
+
+def test_created_holder_and_catalog_agree_on_the_entire_default_name():
+    """A name search may address either the token definition or its creation route."""
+    from pipeline.transforms.strategy.fragments import compile_fragment
+
+    graph = deck(hazezon())
+    (holder,) = graph.tokens
+    (definition,) = graph.token_cards
+    assert holder.card_id == definition.card_id
+    for subject in (definition.subject(), holder.subject()):
+        assert compile_fragment('!"Sand Warrior Token"')(subject) is True
+        assert compile_fragment('!"Creature — Sand Warrior"')(subject) is False
+        assert compile_fragment('t:warrior t:sand')(subject) is True

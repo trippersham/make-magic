@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from tools.whole_card_grading import calibrate, compare, grade
+from tools.whole_card_grading import calibrate, check_probes, compare
 
 
 def bench():
@@ -36,14 +36,14 @@ def trial():
 
 def test_identical_compatibility_totals_do_not_hide_eligibility_inversion():
     candidate = trial()
-    original = grade(bench(), candidate)
-    assert original['complete'] == ['one', 'two']
+    original = check_probes(bench(), candidate)
+    assert original['intact'] == ['one', 'two']
     candidate['observations'][0]['status'] = 'incompatible'
     candidate['observations'][1]['status'] = 'compatible'
     candidate['observations'][2]['detail'] = 'independently verified alternate path'
-    result = grade(bench(), candidate)
-    assert result['complete'] == ['two']
-    assert (result['precision'], result['recall']) == (0.5, 0.5)
+    result = check_probes(bench(), candidate)
+    assert result['intact'] == ['two']
+    assert result['false_positives'] == ['n'] and result['missed'] == ['p']
     delta = compare(original, result)
     assert delta['lost'] == ['p'] and delta['broken_exclusions'] == ['n']
     assert delta['broken_cards'] == ['one'] and delta['changed_proofs'] == ['r']
@@ -55,26 +55,26 @@ def test_never_fill_a_missing_answer_and_never_grade_unsupported_as_absence():
     answers['delivered'] = ['one']
     answers['observations'].pop()
     answers['observations'][1]['status'] = 'unsupported'
-    result = grade(bench(), answers)
-    assert result['complete'] == []
-    assert result['recall'] == 1 and result['coverage'] == 0.5
+    result = check_probes(bench(), answers)
+    assert result['intact'] == []
+    assert result['passed'] == ['p'] and result['expected_positives'] == 2
     assert result['undelivered'] == ['two'] and result['blocked'] == ['n', 'r']
     assert result['passed_exclusions'] == []
     answers['observations'][0]['status'] = 'unknown'
-    result = grade(bench(), answers)
-    assert result['recall'] is None and result['precision'] is None and result['coverage'] == 0
+    result = check_probes(bench(), answers)
+    assert result['passed'] == [] and result['blocked'] == ['n', 'p', 'r']
 
 
-def test_unresolved_extras_block_whole_card_and_are_disclosed_outside_precision():
+def test_unresolved_extras_stay_distinct_from_verified_false_positives():
     candidate = trial()
     extra = {'source': 'one', 'id': 'unmapped', 'status': 'unjudged', 'proof': 'extra witness'}
     candidate['extras'] = [extra]
-    result = grade(bench(), candidate)
-    assert result['complete'] == ['two'] and result['unjudged'] == ['unmapped']
-    assert result['precision'] == 1
+    result = check_probes(bench(), candidate)
+    assert result['intact'] == ['two'] and result['unjudged'] == ['unmapped']
+    assert result['false_positives'] == []
     extra['status'] = 'fabricated'
-    result = grade(bench(), candidate)
-    assert result['precision'] == 2 / 3 and result['complete'] == ['two']
+    result = check_probes(bench(), candidate)
+    assert result['false_positives'] == ['unmapped'] and result['intact'] == ['two']
 
 
 @pytest.mark.parametrize(
@@ -116,15 +116,19 @@ def test_cannot_silently_mix_sources_or_layers(bad):
         case 'repeat':
             observed['delivered'].append('two')
     with pytest.raises(ValueError):
-        grade(truth, observed)
+        check_probes(truth, observed)
 
 
 def test_historical_counts_have_no_semantic_channel():
-    reports = {'operational': {'accepted': 0}, 'continuity': {'old_paths': 0}, 'semantic': grade(bench(), trial())}
+    reports = {
+        'operational': {'accepted': 0},
+        'continuity': {'old_paths': 0},
+        'semantic': check_probes(bench(), trial()),
+    }
     reports['continuity']['old_paths'] += 10000
-    assert grade(bench(), trial()) == reports['semantic']
+    assert check_probes(bench(), trial()) == reports['semantic']
     with pytest.raises(ValueError):
-        grade(bench(), {**trial(), **reports['continuity']})
+        check_probes(bench(), {**trial(), **reports['continuity']})
 
 
 @pytest.mark.parametrize(
@@ -179,7 +183,7 @@ def test_do_not_reuse_the_same_proof_for_two_claims():
     actual = trial()
     actual['observations'][1]['proof'] = 'a'
     with pytest.raises(ValueError, match='proof'):
-        grade(bench(), actual)
+        check_probes(bench(), actual)
 
 
 def test_signed_changes_separate_new_fabrication_and_blocked_comparison():
@@ -189,7 +193,7 @@ def test_signed_changes_separate_new_fabrication_and_blocked_comparison():
     changed['extras'] = [{'source': 'one', 'id': 'invented', 'status': 'fabricated', 'proof': 'bad'}]
     changed['delivered'].remove('two')
     changed['observations'].pop()
-    delta = compare(grade(bench(), baseline), grade(bench(), changed))
+    delta = compare(check_probes(bench(), baseline), check_probes(bench(), changed))
     assert delta['new_false_positives'] == ['invented']
     assert delta['lost'] == [] and delta['newly_blocked'] == ['r']
     assert delta['newly_undelivered'] == ['two']
@@ -198,25 +202,27 @@ def test_signed_changes_separate_new_fabrication_and_blocked_comparison():
 def test_incompatible_negative_does_not_pass_an_absence_question():
     spec = bench()
     spec['checks'][1]['expect'] = 'absent'
-    result = grade(spec, trial())
-    assert result['failed_exclusions'] == ['n'] and result['complete'] == ['two']
+    result = check_probes(spec, trial())
+    assert result['failed_exclusions'] == ['n'] and result['intact'] == ['two']
 
 
 def test_proof_must_come_from_the_reviewed_source_and_role():
     answers = trial()
     first, second = answers['observations'][:2]
     first['proof'], second['proof'] = second['proof'], first['proof']
-    result = grade(bench(), answers)
-    assert result['complete'] == ['two']
+    result = check_probes(bench(), answers)
+    assert result['intact'] == ['two']
     assert result['crossed'] == ['n', 'p'] and 'p' not in result['passed']
 
 
 def test_restored_exclusion_registered_even_when_source_already_broken():
     sample = trial()
-    sample['observations'][0]['status'] = 'missing'
-    normal = grade(bench(), sample)
+    # The positive control is intact despite an unrelated defect on this source.
+    sample['extras'] = [{'source': 'one', 'id': 'other', 'proof': 'other', 'status': 'fabricated'}]
+    normal = check_probes(bench(), sample)
+    assert 'one' not in normal['intact']
     sample['observations'][1]['status'] = 'compatible'
-    assert compare(grade(bench(), sample), normal)['restored_exclusions'] == ['n']
+    assert compare(check_probes(bench(), sample), normal)['restored_exclusions'] == ['n']
 
 
 def test_disk_replay_and_claims_moving_between_sources():
@@ -224,20 +230,20 @@ def test_disk_replay_and_claims_moving_between_sources():
 
     candidate = trial()
     candidate['extras'] = [{'source': 'one', 'id': 'x', 'proof': 'foreign', 'status': 'fabricated'}]
-    before = grade(bench(), candidate)
+    before = check_probes(bench(), candidate)
     disk = json.loads(json.dumps(before))
     assert compare(disk, before)['changed_proofs'] == []
     candidate['extras'][0]['source'] = 'two'
-    delta = compare(disk, grade(bench(), candidate))
+    delta = compare(disk, check_probes(bench(), candidate))
     assert delta['new_false_positives'] == ['x']
 
 
 @pytest.mark.parametrize(
     'fault',
     [
-        'complete',
+        'intact',
         'passed',
-        'coverage',
+        'passed_exclusions',
         'missing',
         'absent',
         'status',
@@ -263,14 +269,28 @@ def test_grading_control_requires_exact_inversion_and_surviving_siblings(monkeyp
     else:
 
         def broken(spec, trial):
-            result = grade(spec, trial)
+            result = check_probes(spec, trial)
             if fault == 'silence':
                 if not trial['observations']:
-                    result['complete'] = spec['subjects']
+                    result['intact'] = spec['subjects']
                 return result
-            result[fault] = ['one', 'two'] if fault == 'complete' else type(result[fault])()
+            result[fault] = ['one', 'two'] if fault == 'intact' else type(result[fault])()
             return result
 
-        monkeypatch.setattr(grading, 'grade', broken)
+        monkeypatch.setattr(grading, 'check_probes', broken)
     with pytest.raises(ValueError, match='calibration'):
         grading.verify_replays(spec, trials)
+
+
+@pytest.mark.parametrize('status', ['unknown', 'missing', 'incompatible', 'unsupported', 'invalid'])
+def test_a_source_with_no_evaluable_positive_cannot_supply_exclusion_evidence(status):
+    answers = trial()
+    answers['observations'][0]['status'] = status
+    report = check_probes(bench(), answers)
+    assert report['passed_exclusions'] == []
+    assert report['passed'] == ['r']
+    if status in ('missing', 'incompatible'):
+        assert report['missed'] == ['p']
+        assert report['blocked'] == ['n']
+    else:
+        assert report['blocked'] == ['n', 'p']

@@ -197,6 +197,8 @@ def test_held_questions_cannot_earn_credit_or_certify_a_card():
 def _pressure_judgment(work, invoke, monkeypatch):
     import json
 
+    from pipeline.transforms.strategy.tests.test_wc_judgment import record_execution
+
     slots = invoke('receipts', '--cohort', 'pressure')
     rubric = json.loads((work.parent / 'judgment-plan.json').read_bytes())
     pin = json.loads((work / 'scoring.json').read_bytes())['sha256']
@@ -216,12 +218,19 @@ def _pressure_judgment(work, invoke, monkeypatch):
                         'id': uid,
                         'source': key,
                         'proof': check['witness'],
-                        'status': 'unknown',
-                        'detail': 'No consumer evidence',
+                        'status': check['expect'],
+                        'detail': 'Exercise the declared selection and a separate incompatible object.',
                     }
                 )
                 evidence[uid] = {'layer': layer, 'location': f'probe/{uid}', 'receipt': receipts[key]}
+            findings = {}
+            for uid, duty in rubric[layer]['audit'].items():
+                key = duty['source']
+                if key in receipts:
+                    findings[uid] = {'status': 'supported', 'detail': 'Observed the signed role for ' + uid}
+                    evidence[uid] = {'layer': layer, 'location': f'claim/{uid}', 'receipt': receipts[key]}
             verdict[layer][arm] = {
+                'findings': findings,
                 'reviewer': 'reviewer',
                 'receipts': receipts,
                 'extras_checked': list(receipts),
@@ -234,6 +243,7 @@ def _pressure_judgment(work, invoke, monkeypatch):
                     'observations': observed,
                 },
             }
+    record_execution(work, verdict)
     monkeypatch.setenv('MAKE_MAGIC_JUDGMENTS_SHA256', store(work, 'judgments-pressure.json', verdict)['sha256'])
     report = invoke('judge', '--cohort', 'pressure')
     for layer in ('graph', 'extraction'):

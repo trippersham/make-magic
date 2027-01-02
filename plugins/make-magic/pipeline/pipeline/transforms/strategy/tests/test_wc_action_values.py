@@ -161,9 +161,9 @@ def test_whir_cannot_admit_an_entry_from_another_cast(library):
     assert library.bind_pending(entry, pending)[0] is True
     crossed = replace(pending, facts=dict(facts, cast_id='cast-b'))
     verdict = library.bind_pending(entry, crossed)[0]
-    assert (verdict, library.bind_pending(entry, pending)[0]) == (None, True)
+    assert (verdict, library.bind_pending(entry, pending)[0]) == (False, True)
     other = replace(pending, facts=dict(facts, object='2'), resolution={'2': pending.resolution['1']})
-    assert library.bind_pending(entry, other)[0] is None
+    assert library.bind_pending(entry, other)[0] is False
     assert library.bind_pending(entry, replace(pending, selection=None))[0] is None
     assert library.bind_pending(entry, replace(pending, resolution=None))[0] is None
     assert library.bind_pending(entry, pending)[0] is True

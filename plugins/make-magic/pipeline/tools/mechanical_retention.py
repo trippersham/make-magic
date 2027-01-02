@@ -20,7 +20,7 @@ from pipeline.transforms.strategy.ability_compiler import validate_citations
 from pipeline.transforms.strategy.ability_contract import Extraction
 from pipeline.transforms.strategy.ability_migration import migrate_outcomes, migrate_restrictions, migrate_values
 from pipeline.transforms.strategy.assets import load_assets
-from pipeline.transforms.strategy.benchmark_contract import Claims, dependency, project, score
+from pipeline.transforms.strategy.benchmark_contract import Claims, dependency, project
 from pipeline.transforms.strategy.card_extraction import card_input, fingerprint
 from pipeline.transforms.strategy.cel_program import HISTORICAL_INPUT
 from pipeline.transforms.strategy.graph_builder import direct_enabled
@@ -44,6 +44,13 @@ class Failure(Frozen):
     contradictions: Claims
 
 
+def _validate_claims(claims: Claims) -> None:
+    """Reject malformed archive keys even when they have no matching obligation."""
+    for line, direction, value in claims:
+        if type(line) is not int or line < 1 or direction not in ('in', 'pay', 'out') or not value.strip():
+            raise ValueError(f'Invalid claim {(line, direction, value)}')
+
+
 class Checks(Frozen):
     required: Claims = frozenset()
     excluded: Claims = frozenset()
@@ -52,13 +59,16 @@ class Checks(Frozen):
     def coherent(self):
         if self.required & self.excluded:
             raise ValueError('Conflicting verdicts')
-        score(self.required, self.excluded, reviewed=lambda _: True)
+        _validate_claims(self.required | self.excluded)
         return self
 
     def compare(self, observed: Claims, view: View) -> Failure | None:
-        checked = score(observed, self.required, reviewed=self.excluded.__contains__)
-        if checked.missed or checked.extra:
-            return Failure(view=view, lost=checked.missed, contradictions=checked.extra)
+        """Only an explicitly excluded claim can contradict the archive."""
+        _validate_claims(observed)
+        lost = self.required - observed
+        contradictions = self.excluded & observed
+        if lost or contradictions:
+            return Failure(view=view, lost=lost, contradictions=contradictions)
         return None
 
 
@@ -307,7 +317,7 @@ def _check(cases: Iterable[Case], *, fresh: bool) -> int:
 
 
 def verify(root: Path, *, previous: Path | None = None, pin: Path | None = None) -> int:
-    """Reject losses and new contradictions independently of any gain in total recall."""
+    """Report every loss and new contradiction even if other claims were recovered."""
     if pin is not None and _digest(root / 'cases.jsonl.gz') != pin.read_text().strip():
         raise ValueError('Unexpected installed history digest')
     history = load(root)

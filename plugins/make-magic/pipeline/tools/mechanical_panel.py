@@ -2,18 +2,14 @@
 
 import argparse
 import json
-from collections import Counter
-from collections.abc import Mapping
-from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
-from pipeline.transforms.strategy.benchmark_contract import Comparison
 from tools.verify_mechanics import read_sources
 
-# On the original 1,664-card frame, 256 cards estimated the paired Linked
-# change within three points in 92% of 5,000 draws. Full replay remains required.
+# Preserve the historical draw size and namespace for reproducible replay.
+# This sample supplies cases for investigation. It cannot certify a whole card.
 SIZE = 256
 NAMESPACE = 'make-magic/comparison/v1'
 
@@ -47,59 +43,6 @@ def freeze_panel(oracle_ids: list[str], *, round_number: int, destination: Path)
     with destination.open('x', encoding='utf-8') as stream:
         json.dump(panel, stream, indent=2)
         stream.write('\n')
-
-
-@dataclass(frozen=True)
-class PairedTotals:
-    """Pool by supported expectation. Mutual admission is a separate diagnostic."""
-
-    control: dict[str, int]
-    candidate: dict[str, int]
-    expected: int = 0
-    shared: int = 0
-    lost: int = 0
-    gained: int = 0
-    mutual_cards: int = 0
-    mutual_expected: int = 0
-    mutual_shared: int = 0
-    mutual_lost: int = 0
-    mutual_gained: int = 0
-
-
-def compare_panel(
-    oracle_ids: list[str],
-    control: Mapping[str, tuple[str, Comparison]],
-    candidate: Mapping[str, tuple[str, Comparison]],
-) -> PairedTotals:
-    """Reject drift in membership, labels and rejection accounting before scoring."""
-    ids = set(oracle_ids)
-    if not ids or len(ids) != len(oracle_ids) or ids != control.keys() or ids != candidate.keys():
-        raise ValueError('Comparison membership differs from the frozen panel')
-    states = Counter(), Counter()
-    counts: Counter[str] = Counter()
-    for oid in oracle_ids:
-        old, new = control[oid], candidate[oid]
-        for totals, (state, score) in zip(states, (old, new), strict=True):
-            if state not in ('admitted', 'native', 'partial', 'rejected'):
-                raise ValueError('Missing or unknown admission decision')
-            if state == 'rejected' and (score.matched or score.extra or score.unreviewed):
-                raise ValueError('A rejected answer cannot contribute claims')
-            totals[state] += 1
-        a, b = old[1], new[1]
-        expected = a.matched | a.missed
-        if expected != b.matched | b.missed:
-            raise ValueError('The two arms need the same expectations')
-        delta = {
-            'expected': len(expected),
-            'shared': len(a.matched & b.matched),
-            'lost': len(a.matched - b.matched),
-            'gained': len(b.matched - a.matched),
-        }
-        counts.update(delta)
-        if old[0] != 'rejected' and new[0] != 'rejected':
-            counts['mutual_cards'] += 1
-            counts.update({'mutual_' + k: v for k, v in delta.items()})
-    return PairedTotals(dict(states[0]), dict(states[1]), **counts)
 
 
 def main() -> None:

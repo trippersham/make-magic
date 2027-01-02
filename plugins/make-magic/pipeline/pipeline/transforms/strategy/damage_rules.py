@@ -341,7 +341,7 @@ def resolve_damage(
             raise ValueError('Each modifier must belong to this graph')
         pending = replace(pending, pending_damage=True)
         valid = qualify(pending)
-        if valid is False or pending.producer_key or len({m.key for m in modifiers}) != len(modifiers):
+        if valid is False or pending.producer_key or not rules.distinct_modifiers(modifiers):
             return rules.ReplacementOutcome(None, pending, None, False, (), 'rejected')
         if valid is None:
             return rules.ReplacementOutcome(None, pending, None, None, (), 'unknown')

@@ -96,8 +96,13 @@ def check_named_payer():
                 announcement=selected,
             )
             assessment = check(graph, 'G', origin='hand', receipt=receipt, extras=[loss])
-            assert assessment.route is True
+            # X on the life payment alone cannot establish the spell's proposed mana value.
+            assert assessment.route is (None if graph is alternative else True)
             assert assessment.paid is assessment.permitted is expected
+            if selected:
+                bound = check(graph, 'G', origin='hand', receipt=receipt, extras=[loss], announcement=selected)
+                assert bound.route is True
+                assert bound.paid is bound.permitted is (payer == 'a')
             assert graph.replace_pending(price, loss, []).permitted is (payer == 'a')
 
 

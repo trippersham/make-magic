@@ -270,6 +270,15 @@ def test_a_later_multiplier_changes_clues_but_cannot_change_the_targets_or_price
     )
     ok, creation = graph.bind_pending(clue, pending)
     assert ok is True and creation.facts['amount'] == 4 and creation.cast_payment == paid
+    assert proposal.selection and proposal.selection.evidence
+    selected = replace(pending, participants=proposal.selection.evidence)
+    assert graph.bind_pending(clue, selected)[0] is True
+    other = replace(use, identity='second', payment=replace(paid, cast_id='second'))
+    crossed = replace(
+        selected, announcement=other, cast_payment=other.payment, facts=dict(selected.facts, cast_id='second')
+    )
+    assert graph.bind_pending(clue, crossed)[0] is False
+    assert graph.bind_pending(clue, replace(selected, facts=dict(selected.facts, object_owner='opponent')))[0] is False
     assert graph.bind_pending(clue, replace(pending, cast_payment=replace(paid, mana_spent=3)))[0] is False
 
 

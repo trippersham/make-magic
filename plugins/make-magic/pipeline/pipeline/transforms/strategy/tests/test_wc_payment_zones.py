@@ -679,7 +679,7 @@ def test_improvise_deduplicates_the_bound_artifact_in_both_queries(first_assigne
     graph = deck((source, packet(keywords=[keyword])))
     (native,) = (edge for edge, port in graph.native if port.event == 'spell-cast')
     choice = action_values(graph, native, actor='a', identity='first', chosen_x=2)
-    action = cast(subject='0', origin='hand', mana_value=3, permanent_spell=False)
+    action = cast(subject='0', origin='hand', mana_value=5, permanent_spell=False)
     (tap,) = graph.payment_components
     (spell,) = graph.select(Selector(0, 'spell-cast'))
     objects = {name: {'type_line': 'Artifact'} for name in ('ring', 'prism')}

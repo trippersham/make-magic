@@ -13,31 +13,6 @@ from pipeline.transforms.strategy.tests.test_additional_costs import DANCE, danc
 from pipeline.transforms.strategy.tests.test_instructions import Author, action, card, end
 from pipeline.transforms.strategy.tests.test_response_contract import PROTECT, response
 
-
-def test_unreviewed_claims_cannot_excuse_a_miss_or_count_as_an_extra():
-    draw = (1, 'out', 'draw-a-card')
-    extra = (1, 'out', 'discard')
-    missing = (1, 'pay', 'm')
-    outside = (2, 'out', 'mana-produced')
-    got = frozenset((draw, extra, outside))
-    want = frozenset((draw, missing))
-
-    delta = grade.score(got, want, reviewed=lambda claim: claim[0] == 1)
-    assert delta.matched == {draw}
-    assert delta.extra == {extra}
-    assert delta.missed == {missing}
-    assert delta.unreviewed == {outside}
-    assert delta.precision_bounds == (1 / 3, 2 / 3)
-    rejected = grade.score(frozenset(), want, reviewed=lambda _: True)
-    assert rejected.missed == want and rejected.precision_bounds is None
-
-
-@pytest.mark.parametrize('bad', [(0, 'in', 'draw-a-card'), (1, 'other', 'draw-a-card'), (1, 'out', '')])
-def test_bad_claim_invalidates_the_comparison(bad):
-    with pytest.raises(ValueError):
-        grade.score(frozenset({bad}), frozenset(), reviewed=lambda _: True)
-
-
 ENTRY = 'permanent-enters-battlefield'
 ENTER = 'creature-enters-battlefield'
 LEAVE = 'permanent-leaves-battlefield'
@@ -211,7 +186,7 @@ def test_permissive_sibling_defeats_a_response_restriction(tmp_path):
 
 
 @pytest.mark.parametrize('references', [('gone',), (), ('chosen',)])
-def test_frozen_and_corrected_questions_on_identical_observations(tmp_path, references):
+def test_archive_preserves_targeting_even_when_return_dependency_changes(tmp_path, references):
     cards, records = hunter_fixture(tmp_path, references=references)
     snap = inspect_card(cards[0], records[cards[0]['oracle_id']], set(load_assets().events))
     views = grade.project(snap)
@@ -224,12 +199,8 @@ def test_frozen_and_corrected_questions_on_identical_observations(tmp_path, refe
             (2, 'out', f'{ENTRY}.a.d|{LEAVE}.y.s|-'),
         }
     )
-    for claims, key, target in ((views.basic, basic, TARGET), (views.linked, linked, f'{TARGET}.y.d|{ENTRY}.y.s|-')):
-        addition = (1, 'out', target)
-        frozen = grade.score(claims, key, reviewed=lambda _: True)
-        assert frozen.matched == key and frozen.extra == {addition} and not frozen.missed
-        corrected = grade.score(claims, key | {addition}, reviewed=lambda _: True)
-        assert corrected.matched == claims and not corrected.missed and not corrected.extra
+    assert views.basic == basic | {(1, 'out', TARGET)}
+    assert views.linked == linked | {(1, 'out', f'{TARGET}.y.d|{ENTRY}.y.s|-')}
     assert (grade.dependency(snap, Selector(0, ENTRY), Selector(0, EXILE)) == 'supported') == (references == ('gone',))
 
 

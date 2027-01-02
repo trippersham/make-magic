@@ -177,3 +177,18 @@ def test_only_the_exiled_card_reaches_the_matching_destination(tmp_path, destina
         ('Other', 'card-exiled', 'Stone', 6),
     }
     assert read(tmp_path, cards, author) == graph and author.calls == 3
+
+
+@pytest.mark.parametrize('event', ['permanent-enters-battlefield', 'creature-enters-battlefield'])
+@pytest.mark.parametrize('origin', ['graveyard', 'exile'])
+def test_token_cannot_reenter_by_an_entry_port(event, origin):
+    port = Endpoint(**end(event, 'deck', origin=origin))
+    facts = {'object': 'picked', 'actor': 'you', 'origin': origin}
+    objects = {'picked': {'type_line': 'Creature'}}
+
+    def permitted(token):
+        return Observation(event, facts | {'token': token}, objects).check(port, holder='0', producer=True)
+
+    assert permitted(False) is True
+    assert permitted(True) is False
+    assert permitted(False) is True

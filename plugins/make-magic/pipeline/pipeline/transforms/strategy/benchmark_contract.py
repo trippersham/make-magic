@@ -1,7 +1,7 @@
-"""Compare public graph evidence with independent expectations.
+"""Check graph witnesses and encode observations for archived retention cases.
 
-Keep the lossy historical projections separate from qualified graph checks.
-A perfect claim comparison cannot establish a required earlier result.
+The archive omits filters and identity. Verify dependencies and restrictions
+on the graph itself, where each supplier and alternative is still visible.
 """
 
 from __future__ import annotations
@@ -25,40 +25,11 @@ type Claims = frozenset[Claim]
 
 
 @dataclass(frozen=True)
-class Comparison:
-    """Keep every claim available for a paired recount under another reference."""
-
-    matched: Claims
-    extra: Claims
-    missed: Claims
-    unreviewed: Claims
-
-    @property
-    def precision_bounds(self) -> tuple[float, float] | None:
-        """Precision if every unreviewed addition is wrong or every one is right."""
-        hits = len(self.matched)
-        pending = len(self.unreviewed)
-        total = hits + pending + len(self.extra)
-        return (hits / total, (hits + pending) / total) if total else None
-
-
-def score(got: Claims, expected: Claims, *, reviewed: Callable[[Claim], bool]) -> Comparison:
-    """Compare one view for one frozen source. Only extras need a closed-scope decision."""
-    for line, direction, value in got | expected:
-        if type(line) is not int or line < 1 or direction not in ('in', 'pay', 'out') or not value.strip():
-            raise ValueError(f'Invalid claim {(line, direction, value)}')
-    additions = got - expected
-    extra = frozenset(c for c in additions if reviewed(c))
-    return Comparison(got & expected, extra, expected - got, additions - extra)
-
-
-@dataclass(frozen=True)
 class Projections:
-    """Independent keys compare the same source at two resolutions.
+    """Encode printed claims at the two resolutions stored in retention bundles.
 
-    basic and linked preserve the frozen scope. The additional sets contain
-    newly observable claims for separate review. Union corresponding sets
-    before scoring an expanded scope.
+    Keep observations outside the frozen scope separate for archive replay.
+    Retention checks both sets for contradictions.
     """
 
     basic: Claims
@@ -133,7 +104,7 @@ def project(snapshot: CompiledGraph, *, position: int = 0, mode_prices: frozense
 
     Supply known mode-priced headers for incomplete historical casting evidence.
     Native actions, granted uses and token holders remain inspectable in the graph.
-    The archive scores printed operations and counts payments as prices only.
+    The archive records printed operations and treats payments as prices only.
     """
     if not any(source.position == position for source in snapshot.sources):
         raise ValueError('Position outside the compiled fixture')
@@ -147,7 +118,7 @@ def project(snapshot: CompiledGraph, *, position: int = 0, mode_prices: frozense
     }
     # The archived single-card instrument only saw derived targeting and
     # attachment when the card itself listened for or required the event.
-    # Report newly visible evidence separately for a fair paired comparison.
+    # Keep other targeting and attachment evidence in the additional sets.
     requested = {a.trigger.event for a in snapshot.abilities if a.position == position and a.trigger}
     requested.update(r.endpoint.event for a in snapshot.abilities if a.position == position for r in a.requires)
     additional_basic: set[Claim] = set()
@@ -252,11 +223,7 @@ def dependency(snapshot: CompiledGraph, result: Selector, prior: Selector) -> Fi
 
 
 def matches(answer: Interaction, expected: Expectation) -> bool:
-    """Only award credit to a witnessed answer of the requested kind.
-
-    Missing and unresolved observations remain failed obligations. A malformed
-    receipt is an instrument error, so it cannot enter a score as a failure.
-    """
+    """Verify the receipt before accepting a witnessed outcome of the requested kind."""
     if expected not in ('supported', 'incompatible', 'absence'):
         raise ValueError('An expectation must name a verifiable outcome')
     answer.verify()

@@ -11,8 +11,10 @@ from pydantic import ValidationError
 
 from pipeline.transforms.strategy.ability_contract import Extraction
 from pipeline.transforms.strategy.direct_graph import compile_card
+from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
+from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
 from pipeline.transforms.strategy.structured_author import GenerationError, checked_document
 from pipeline.transforms.strategy.tests.test_ability_compiler import EMPTY, OBJ, card, packet, ref
 from pipeline.transforms.strategy.tests.test_ability_selection import PERMANENT, PLAYER
@@ -211,6 +213,13 @@ def check_graph() -> None:
     (study,) = graph.select(Selector(5, 'draw-a-card'))
     (change,) = [a for a in graph.abilities if a.position == 1 and a.response]
     (single,) = [a for a in graph.abilities if a.position == 8 and a.response]
+    # The redirection destination is on the battlefield, the original
+    # activation or trigger must still be on the stack.
+    for kind in ('activated', 'triggered'):
+        for zone, expected in (('stack', True), ('graveyard', False), (None, None)):
+            member = Member('selected', 'ability', 5, 'B', zone=zone, facts={'ability_kind': kind})
+            choice = graph.participants(redirect, {'selected': (member,)}, actor='A', stack_identity='acting')
+            assert choice.possible is expected
     assert redirect.output and redirect.output.subject == 'self'
     assert redirect.cost and redirect.cost.mana == '{U/P}'
     assert change.output is None and single.response and single.response.single_only
@@ -230,6 +239,87 @@ def check_graph() -> None:
     assert view.response(redirect, study, target='you', replacement=0).possible is False
 
 
+def check_pending_counters() -> None:
+    graph = deck(
+        (card('Rebuff the Wicked', 'Instant', PROTECT), packet(responding(COUNTER))),
+        (card('Shield', 'Instant', BOTH), packet(responding(MIXED))),
+    )
+    assert not graph.gaps
+    (spell,) = graph.select(Selector(0, 'spell-countered'))
+    (either,) = graph.select(Selector(1, 'spell-or-ability-countered'))
+
+    def permitted(edge, kind, **change):
+        facts = {'object': 'target', 'actor': 'opponent', 'origin': 'stack', 'kind': kind, 'stack_identity': 'source'}
+        proposed = Observation(edge.output.event, facts | change, {'target': graph.cards[1]}, action=edge.source_id)
+        return graph.replace_pending(edge, proposed, ()).permitted
+
+    assert permitted(spell, 'spell') is True
+    assert permitted(spell, 'ability', ability_kind='activated') is False
+    assert permitted(spell, 'spell', counterable=False) is False
+    assert permitted(either, 'ability', ability_kind='activated') is True
+    assert permitted(either, 'ability', ability_kind='triggered', counterable=False) is False
+    assert permitted(spell, 'spell', copy=True) is True
+    assert permitted(spell, 'spell') is True
+
+
+def check_target_continuity() -> None:
+    # A second occurrence of the same printing passes the same filters, but
+    # it cannot supply a result of this choice.
+    creature = named('body', targeting=True, eligible=dict(OBJ, zone='battlefield', fragment='t:creature'))
+    exile = effect(event='card-exiled', subject=ref('body'))
+    damage = effect(event='damage-dealt', source=ref('self'), recipient=ref('victim'), amount=1)
+    victim = named('victim', targeting=True, eligible=PLAYER)
+    graph = deck(
+        (card('Rebuff the Wicked', 'Instant', PROTECT), packet(responding(COUNTER))),
+        (card('Exile', 'Instant', 'Exile target creature.'), packet(spell([creature], exile))),
+        (card('Spark', 'Instant', 'Spark deals 1 damage to target player.'), packet(spell([victim], damage))),
+        (card('Bear', 'Creature'), packet()),
+    )
+    assert not graph.gaps
+    for pos, event, slot, chosen, facts in [
+        (
+            0,
+            'spell-countered',
+            'selected',
+            Member('B', 'spell', 1, 'B', zone='stack'),
+            {'kind': 'spell', 'origin': 'stack', 'stack_identity': 'acting'},
+        ),
+        (
+            1,
+            'card-exiled',
+            'body',
+            Member('B', 'object', 3, 'B', zone='battlefield', token=False),
+            {'origin': 'battlefield', 'token': False},
+        ),
+        (
+            2,
+            'damage-dealt',
+            'victim',
+            Member('B', 'player'),
+            {'dealer': '2', 'dealer_controller': 'you', 'victim_type': 'player', 'amount': 1, 'combat': False},
+        ),
+    ]:
+        (edge,) = graph.select(Selector(pos, event))
+        selection = {slot: (chosen,)}
+        assert graph.participants(edge, selection, actor='A', stack_identity='acting').possible
+        proof = ParticipantEvidence(edge, selection, {}, 'A')
+        objects: dict[str, dict] = {}
+        if chosen.position is not None:
+            objects = {'B': graph.cards[chosen.position], 'C': graph.cards[chosen.position]}
+        decisions = []
+        for identity in ('B', 'C', 'B'):
+            proposed = Observation(
+                event,
+                dict(facts, object=identity, actor='opponent'),
+                objects,
+                resolution=objects,
+                action=edge.source_id,
+                participants=proof,
+            )
+            decisions.append(graph.replace_pending(edge, proposed, ()).permitted)
+        assert decisions == [True, False, True], event
+
+
 def test_response_shapes() -> None:
     """Exercise the canonical author in a fresh interpreter on the default suite."""
     if CANONICAL:
@@ -238,6 +328,8 @@ def test_response_shapes() -> None:
         check_guidance()
         check_graph()
         check_mixed_targets()
+        check_pending_counters()
+        check_target_continuity()
     else:
         env = dict(os.environ, MAKE_MAGIC_AUTHOR_CONTRACT='canonical', MAKE_MAGIC_GRAPH_BUILDER='direct')
         env['PYTHONPATH'] = os.pathsep.join(sys.path)

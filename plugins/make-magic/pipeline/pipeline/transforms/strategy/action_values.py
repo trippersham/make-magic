@@ -239,8 +239,8 @@ class SearchWitness:
     search: Ability
     member: str
     actor: str
-    identity: str
-    evidence: AnnouncedValue | ActionValues
+    identity: str | None
+    evidence: AnnouncedValue | ActionValues | None
     snapshot: dict | None
     # The public fields describe a selection. Construction and dataclasses.replace
     # cannot supply the original proposal needed to verify it.
@@ -248,7 +248,7 @@ class SearchWitness:
 
     def _verified(self, graph: CompiledGraph) -> bool:
         """Replay the search on its own facts. A supplied verdict alone cannot authorize entry."""
-        if self._proposal is None:
+        if self._proposal is None or not any(self.search is a for a in graph.abilities):
             return False
         valid, found = graph.bind_pending(self.search, self._proposal)
         return (
@@ -268,6 +268,23 @@ def _reads_x(edge: Ability) -> bool:
             g.names.intersection(('action.effective_x', 'action.chosen_x', 'announcement.X'))
             for g in edge.output.guards
         )
+    )
+
+
+def _named_find(edge: Ability) -> bool:
+    """A single named find supplies the object of a later entry, with or without X."""
+    from pipeline.transforms.strategy.ability_events import SearchResult
+
+    result = edge.printed_result
+    return _reads_x(edge) or bool(
+        CANONICAL
+        and isinstance(result, SearchResult)
+        and result.result_id
+        and result.maximum == 1
+        and result.found
+        and result.found.destination == 'battlefield'
+        and edge.output
+        and edge.output.event == 'search-library'
     )
 
 
@@ -301,8 +318,21 @@ def _needs_target_x(graph: CompiledGraph, edge: Ability, action: ac.TriggeredAbi
 def bind_selection(
     graph: CompiledGraph, edge: Ability, occurrence: Observation, valid: bool | None
 ) -> tuple[bool | None, Observation]:
-    """Keep a named X search attached to this object and use. Independent operations need no receipt."""
+    """Keep one named find attached to its entry. A shuffle does not depend on finding a card."""
     evidence = occurrence.announcement
+    # A stack move can describe the payment of the affected spell, not the acting spell.
+    if (
+        CANONICAL
+        and edge.kind == 'spell'
+        and occurrence.cast_payment
+        and not evidence
+        and edge.output
+        and edge.output.origin != 'stack'
+    ):
+        from pipeline.transforms.strategy.bargain_rules import same_cast
+
+        if not same_cast(edge.object_id, occurrence, (), ()):
+            return False, replace(occurrence, selection=None)
     if isinstance(evidence, ActionValues):
         if not evidence.owns(graph, edge):
             return (False if valid is False else None), replace(occurrence, selection=None)
@@ -328,8 +358,8 @@ def bind_selection(
     snapshot = (occurrence.resolution or {}).get(member) if isinstance(member, str) else None
     key = evidence.identity_field if isinstance(evidence, ActionValues) else 'cast_id'
     identity = facts.get(key)
-    if _reads_x(edge):
-        if not evidence or not actor or not identity or not member:
+    if _named_find(edge):
+        if not actor or not member or (_reads_x(edge) and (not evidence or not identity)):
             return True, replace(occurrence, selection=None)
         witness = SearchWitness(edge, member, actor, identity, evidence, deepcopy(snapshot))
         # Keep the action and graph edges by identity. Isolate caller-editable
@@ -345,7 +375,7 @@ def bind_selection(
         return True, replace(occurrence, selection=witness)
     if edge.from_results:
         sources = graph.dependency_roles(edge).get('subject', ())
-        searches = [source for source in sources if source and _reads_x(source)]
+        searches = [source for source in sources if source and _named_find(source)]
         if searches:
             receipt = occurrence.selection
             if (
@@ -353,7 +383,26 @@ def bind_selection(
                 or not any(source is receipt.search for source in searches)
                 or receipt.search.action_id != edge.action_id
                 or receipt.search.source_id != edge.source_id
-                or receipt.evidence is not evidence
+                or not receipt._verified(graph)
+            ):
+                return None, occurrence
+            # A verified search excludes a different card or a different
+            # cast. Missing or unverifiable evidence still proves neither.
+            if (member and member != receipt.member) or (identity and identity != receipt.identity):
+                return False, occurrence
+            if edge.output and edge.output.is_battlefield_entry:
+                if facts.get('cast') is True or facts.get('played') is True:
+                    return False, occurrence
+                if edge.tapped is None and facts.get('tapped') is True:
+                    return False, occurrence
+                if (
+                    edge.output.actor in ('you', 'opponent')
+                    and facts.get('object_controller') in ('you', 'opponent')
+                    and facts['object_controller'] != edge.output.actor
+                ):
+                    return False, occurrence
+            if (
+                receipt.evidence is not evidence
                 or (
                     isinstance(evidence, ActionValues)
                     and evidence.identity_field == 'cast_id'
@@ -361,7 +410,6 @@ def bind_selection(
                 )
                 or (identity, actor, member) != (receipt.identity, receipt.actor, receipt.member)
                 or not _same_snapshot(snapshot, receipt.snapshot)
-                or not receipt._verified(graph)
             ):
                 return None, occurrence
     return True, occurrence

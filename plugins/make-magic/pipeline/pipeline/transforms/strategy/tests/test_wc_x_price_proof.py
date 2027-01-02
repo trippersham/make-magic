@@ -157,11 +157,11 @@ def verify_modified(graph):
     )
     assert query(graph, alternate, 5)[0] is True
     swapped = replace(change(pending, cast_id='two'), announcement=alternate, cast_payment=alternate.payment)
-    assert graph.replace_pending(put, swapped, ()).permitted is None
+    assert graph.replace_pending(put, swapped, ()).permitted is False
     assert graph.replace_pending(put, pending, ()).permitted is True
     assert query(graph, use, 5)[0] is True
     # End on an alternate proposal to exclude dependence on a restored original.
-    assert graph.replace_pending(put, swapped, ()).permitted is None
+    assert graph.replace_pending(put, swapped, ()).permitted is False
 
 
 def test_search_uses_modified_value_and_keeps_its_printed_price(monkeypatch):

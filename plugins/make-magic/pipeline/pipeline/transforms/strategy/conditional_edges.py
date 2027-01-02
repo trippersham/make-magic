@@ -60,7 +60,7 @@ from pipeline.transforms.strategy.targeting import (
 )
 from pipeline.transforms.strategy.token_card import TokenCard
 from pipeline.transforms.strategy.token_derivation import Death, Token, expand_tokens, token_mana_abilities
-from pipeline.transforms.strategy.token_rules import definitions
+from pipeline.transforms.strategy.token_rules import definitions, token_type_line
 from pipeline.transforms.strategy.trigger_links import TriggerWitnesses, matches_trigger
 from pipeline.transforms.strategy.trigger_links import result_key as _result_key
 
@@ -1059,6 +1059,21 @@ def _bind(
     return bound
 
 
+def _granted_mana_quantity(grant: Ability, record: CardRecord) -> int | None:
+    """Read the quantity of the verified local definition, independently of the token maker."""
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy.ability_compiler import simple_mana
+    from pipeline.transforms.strategy.ability_events import GrantResult
+
+    result = grant.printed_result
+    if isinstance(result, GrantResult) and result.granted_ability and isinstance(record.packet, ac.Extraction):
+        for action in record.packet.abilities:
+            if action.id == result.granted_ability and len(action.effects) == 1:
+                effect = simple_mana(action, action.effects[0])
+                return effect.quantity if effect else None
+    return None
+
+
 def _token_abilities(
     token: Token, definition: TokenCard, maker: Ability, card: dict, gaps: set[int]
 ) -> Iterator[Ability]:
@@ -1610,7 +1625,7 @@ class CompiledGraph:
                 return False, pending
             observed = pending.objects.get(obj, {})
             actual = observed.get('type_line')
-            if actual and actual.removeprefix('Token ') != producer.output.token_type.removeprefix('Token '):
+            if actual and token_type_line(actual) != token_type_line(producer.output.token_type):
                 return False, pending
             # Observational evidence can narrow a token definition but
             # cannot replace its known characteristics with another token's.
@@ -1718,7 +1733,7 @@ class CompiledGraph:
         if any(not any(m is member for member in self.modifiers) for m in modifiers):
             raise ValueError('Each modifier must belong to this graph')
         valid, occurrence = self._bind_pending(producer, pending, payment=payment)
-        if valid is False or len({m.key for m in modifiers}) != len(modifiers):
+        if valid is False or not replacement_rules.distinct_modifiers(modifiers):
             return replacement_rules.ReplacementOutcome(producer, occurrence, None, False, (), 'rejected')
         allowed, blocked = replacement_rules.payment_permission(self, producer, occurrence, modifiers, payments)
         if allowed is False:
@@ -2068,6 +2083,9 @@ def compile_graph(
 
     # Grants belong to an external ability, independent of the token's intrinsic instructions.
     for ref in token_mana_abilities(holders.values(), sources, grants_only=True):
+        if CANONICAL and ref.granted_by and ref.oracle_id:
+            grant = sources[ref.granted_by]
+            ref = replace(ref, quantity=_granted_mana_quantity(grant, records[ref.oracle_id]))
         assert ref.output and ref.cost
         ports = [ref.output, ref.output.model_copy(update={'event': 'ability-activated'})]
         if ref.cost.tap:

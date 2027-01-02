@@ -17,11 +17,20 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from pipeline.transforms.strategy.fragments import compile_fragment
-from pipeline.transforms.strategy.graph_builder import direct_enabled
+from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.payment_expressions import AdditionalPayment
 
 _DATA = Path(__file__).parent / 'data'
 RuleId = Annotated[str, Field(pattern=r'^[a-z][a-z0-9-]{0,60}$')]
+
+
+def token_type_line(line: str) -> str:
+    """Compare known tokens without their display marker, preserving types and subtypes."""
+    types, separator, subtypes = line.partition(' — ')
+    words = types.split()
+    if 'Token' in words:
+        words.remove('Token')
+    return ' '.join(words) + separator + subtypes
 
 
 class _Fact(BaseModel):
@@ -282,6 +291,10 @@ class Definition(_Fact):
             cost = self.mana.cost
             output = {'event': 'mana-produced', 'subject': 'self', 'actor': 'you', 'fragment': ''}
             effect = {'output': output, 'symbol': self.mana.symbol}
+            if CANONICAL:
+                # The compact catalog field represents one unit (CR 111.10a, c, h, w).
+                # Other amounts use instruction.effects and keep their own quantity.
+                effect['quantity'] = 1
             if self.mana.spell_filter or not exclude_defaults:
                 effect['spell_filter'] = self.mana.spell_filter
         else:

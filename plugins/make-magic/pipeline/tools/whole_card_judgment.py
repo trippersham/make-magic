@@ -4,6 +4,7 @@ The rubric and per-layer observations come from separately reviewed evidence.
 Never manufacture a proof (including an absence) from acceptance or wire shape.
 """
 
+from collections.abc import Sequence
 from graphlib import TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
@@ -14,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from tools.codex_receipt import ready
 from tools.mechanical_capture import Capture
 from tools.whole_card_dispatch import other_sessions, verified_plan
-from tools.whole_card_grading import Check, Label, Layer, Observations, Report, compare, grade
+from tools.whole_card_grading import Check, Label, Layer, Observations, Report, check_probes, compare
 from tools.whole_card_inventory import Panel, inventory, record, sealed
 from tools.whole_card_requests import Cohorts, Protocol, schedule
 
@@ -25,12 +26,101 @@ class _Record(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid')
 
 
+type Answer = bool | int | str | None
+type Contrast = Literal['pass', 'wrong', 'unknown', 'type', 'unstable', 'setup']
+
+
+def check_contrast(expected: Sequence[Answer], observed: Sequence[Answer]) -> Contrast:
+    """Check an eligible proposal, its contrast, optional missing evidence and a repeat.
+
+    A known contradiction survives missing evidence for another input. An
+    unknown answer cannot demonstrate an exclusion. Setup failures must be
+    withheld by the caller even when the corresponding expected answer is null.
+    """
+
+    def same(a: Answer, b: Answer) -> bool:
+        return type(a) is type(b) and a == b
+
+    if (
+        len(expected) not in (3, 4)
+        or expected[0] is None
+        or not same(expected[0], expected[-1])
+        or same(expected[0], expected[1])
+    ):
+        raise ValueError('A graph contrast needs different proposals and a repeat of the first')
+    if len(expected) != len(observed):
+        return 'setup'
+    if not same(observed[0], observed[-1]):
+        return 'unstable'
+    unknown = False
+    wrong = False
+    for want, got in zip(expected, observed, strict=True):
+        if same(want, got):
+            continue
+        if got is None:
+            unknown = True
+        elif want is not None and type(want) is not type(got):
+            return 'type'
+        else:
+            wrong = True
+    if wrong:
+        return 'wrong'
+    return 'unknown' if unknown else 'pass'
+
+
+def lost_answers(
+    expected: Sequence[Answer], original: Sequence[Answer], candidate: Sequence[Answer]
+) -> tuple[int, ...]:
+    """Return each lost decision, even when both runs fail the comparison.
+
+    The last response repeats the first for stability. Count it only once.
+    A malformed experiment cannot establish retention or improvement.
+    """
+    for observed in (original, candidate):
+        verdict = check_contrast(expected, observed)
+        if verdict in ('setup', 'type', 'unstable'):
+            raise ValueError(f'Incomparable graph observations ({verdict})')
+    return tuple(
+        index
+        for index, want in enumerate(expected[:-1])
+        if type(original[index]) is type(want)
+        and original[index] == want
+        and (type(candidate[index]) is not type(want) or candidate[index] != want)
+    )
+
+
+class Calibration(_Record):
+    """One independently registered measurement before, during and after a harmful change."""
+
+    expected: bool | int | Label
+    original: bool | int | Label | None
+    changed: bool | int | Label | None
+    restored: bool | int | Label | None
+
+    def matches(self, observed: object) -> bool:
+        # A measured quantity of one cannot stand in for an eligibility decision.
+        def same(value: object) -> bool:
+            return type(value) is type(self.expected) and value == self.expected
+
+        # An exception, missing outcome or changed result domain gives no
+        # counterexample to the expected decision.
+        return (
+            same(self.original)
+            and type(self.changed) is type(self.expected)
+            and not same(self.changed)
+            and same(self.restored)
+            and same(observed)
+        )
+
+
 class Probe(Check):
     """One question per polarity. Proving an exclusion requires its working positive."""
 
     questions: list[Label] = Field(min_length=1)
     test: Label
+    aspect: Label | None = None
     control: Label | None = None
+    calibration: Calibration | None = None
 
 
 class Obligation(_Record):
@@ -47,11 +137,29 @@ class Rubric(_Record):
     guidance: Label | None = None
     audit: dict[Label, Obligation] = Field(default_factory=dict)
 
+    def controls(self) -> dict[str, tuple[str, ...]]:
+        """Require a distinct positive and exclusion for every part of a claim.
+
+        For example, a Forest cannot test which player controlled a Desert.
+        Shared observations can inform review without certifying a claim on
+        their own. An unpaired positive leaves the entire claim uncovered.
+        """
+        pairs: dict[str, list[str]] = {}
+        covered = {c.control for c in self.checks if c.control is not None and len(c.questions) == 1}
+        unpaired = {q for c in self.checks if c.control is None and c.id not in covered for q in c.questions}
+        for check in self.checks:
+            if check.control is None or len(check.questions) != 1:
+                continue
+            question = check.questions[0]
+            if question not in unpaired:
+                pairs.setdefault(question, []).extend((check.control, check.id))
+        return {key: tuple(ids) for key, ids in pairs.items()}
+
     def verify(self, index: Report) -> None:
         by_id = {c.id: c for c in self.checks}
         if len(by_id) != len(self.checks) or len({(c.source, c.witness) for c in self.checks}) != len(by_id):
             raise ValueError('Repeated check or witness')
-        owners: set[tuple[str, bool]] = set()
+        owners: set[tuple[str, str | None, bool]] = set()
         for c in self.checks:
             positive = c.expect in ('compatible', 'conditional')
             if positive:
@@ -63,14 +171,15 @@ class Rubric(_Record):
                     not control
                     or control.expect not in ('compatible', 'conditional')
                     or control.source != c.source
+                    or control.aspect != c.aspect
                     or set(control.questions) != set(c.questions)
                 ):
                     raise ValueError('An exclusion needs its positive control')
             for q in c.questions:
-                if q not in index or index[q]['key'] != c.source or (q, positive) in owners:
+                if q not in index or index[q]['key'] != c.source or (q, c.aspect, positive) in owners:
                     raise ValueError('Missing, repeated or crossed question')
-                owners.add((q, positive))
-        links = {q for q, _ in owners}
+                owners.add((q, c.aspect, positive))
+        links = {q for q, _, _ in owners}
         for uid, duty in self.audit.items():
             if uid not in index or index[uid]['key'] != duty.source or uid in by_id:
                 raise ValueError('Unknown or crossed obligation')
@@ -107,6 +216,26 @@ class Evidence(_Record):
 class Finding(_Record):
     status: Literal['supported', 'contradicted', 'unresolved']
     detail: Label
+
+
+class Exercise(_Record):
+    """A consumer measurement bound to the delivered card and its exact assertion."""
+
+    source: Label
+    receipt: Digest
+    witness: Label
+    location: Label
+    observed: bool | int | str | None
+
+    def demonstrates(self, check: Probe, receipt: str, evidence: Evidence) -> bool:
+        if (self.source, self.receipt, self.witness, self.location) != (
+            check.source,
+            receipt,
+            check.witness,
+            evidence.location,
+        ):
+            raise ValueError('Graph replay changed source, receipt, witness or evidence location')
+        return check.calibration is not None and check.calibration.matches(self.observed)
 
 
 class Review(_Record):
@@ -161,24 +290,46 @@ class Review(_Record):
                 raise ValueError('Each observation must locate a result or explain an unresolved proof')
 
 
-def _audit(book: Rubric, review: Review, eligible: set[str]) -> Report:
+def _audit(book: Rubric, review: Review, eligible: set[str], proofs: Report, unverified: set[str]) -> Report:
+    """A graph claim requires its own witnessed positive and corresponding exclusion.
+
+    Reviewers can judge an authored declaration directly. A prose finding alone
+    cannot establish graph behavior. Preserve contradictions and unknowns even
+    if the claim lacks a probe. Record the missing controls separately.
+    """
     duties = {k: a for k, a in book.audit.items() if a.source in eligible}
     findings = {k: f for k, f in review.findings.items() if k in duties}
+    graph = review.observations.layer == 'graph'
+    controls = book.controls()
+    owners = {q: c.source for c in book.checks if c.source in eligible for q in c.questions}
+    owners.update({q: duty.source for q, duty in duties.items()})
+    uncovered = owners.keys() - controls.keys() if graph else set()
     supported: set[str] = set()
     dependent = []
+    untested = []
+    unverified_ids = []
     for key in TopologicalSorter({k: a.depends for k, a in duties.items()}).static_order():
         if key in findings and findings[key].status == 'supported':
-            if supported.issuperset(duties[key].depends):
-                supported.add(key)
-            else:
+            if key in uncovered:
+                untested.append(key)
+            elif graph and unverified.intersection(controls[key]):
+                unverified_ids.append(key)
+            elif not supported.issuperset(duties[key].depends) or (
+                graph and any(check not in proofs for check in controls[key])
+            ):
                 dependent.append(key)
+            else:
+                supported.add(key)
     return {
+        'without_controls': sorted(uncovered),
+        'untested': sorted(untested),
+        'unverified': sorted(unverified_ids),
         'supported': sorted(supported),
         'contradicted': sorted(k for k, f in findings.items() if f.status == 'contradicted'),
         'unresolved': sorted(k for k, f in findings.items() if f.status == 'unresolved'),
         'undelivered': sorted(duties.keys() - findings.keys()),
         'dependent': sorted(dependent),
-        'incomplete_sources': sorted({duties[k].source for k in duties.keys() - supported}),
+        'incomplete_sources': sorted({owners[k] for k in (duties.keys() - supported) | uncovered}),
     }
 
 
@@ -219,7 +370,7 @@ def _scorecard(book: Rubric, subjects: list[str], review: Review, result: Report
             outcome = 'missing' if statuses[key] == 'missing' else 'contradicted'
         cards[check.source][group][key] = outcome
 
-    for state in ('supported', 'contradicted', 'unresolved', 'dependent', 'undelivered'):
+    for state in ('supported', 'contradicted', 'unresolved', 'dependent', 'undelivered', 'untested', 'unverified'):
         outcome = {'supported': 'proved', 'dependent': 'blocked', 'undelivered': 'blocked'}.get(state, state)
         for key in result['audit'][state]:
             cards[book.audit[key].source]['audit'][key] = outcome
@@ -239,17 +390,16 @@ def _scorecard(book: Rubric, subjects: list[str], review: Review, result: Report
         'emitted': emitted,
     }
     for group in ('positives', 'exclusions', 'audit'):
-        totals = dict.fromkeys(('proved', 'contradicted', 'missing', 'unresolved', 'blocked'), 0)
+        totals: dict[str, int] = dict.fromkeys(('proved', 'contradicted', 'missing', 'unresolved', 'blocked'), 0)
+        if group == 'audit':
+            totals.update(untested=0, unverified=0)
         for card in cards.values():
             for outcome in card[group].values():
                 totals[outcome] += 1
         counts[group] = {'total': sum(totals.values()), **totals}
     return {
-        # The compatibility grade pins only the probes. Audit rules and control links matter here too.
+        # Changing the assertion or its control invalidates a paired comparison.
         'rubric': sha256(book.model_dump_json().encode()).hexdigest(),
-        'recall': result['coverage'],
-        'precision': result['precision'],
-        'precision_lower_bound': hits / emitted if emitted else None,
         'counts': counts,
         'cards': cards,
         'locations': {key: review.evidence[key].location for key in result['proofs']},
@@ -263,11 +413,12 @@ def score(
     receipts: dict[str, str],
     packet: Report,
     *,
+    exercises: dict[str, Exercise] | None = None,
     held: dict[str, list[str]] | None = None,
 ) -> Report:
     """Attach the reviewed scorecard after controls, audit and extras have determined completion.
 
-    Top-level ratios retain semantic-v1 definitions. The scorecard uses every frozen positive.
+    Keep the signed probes separate from the per-question audit. The two sets overlap.
     """
     review = Review.model_validate(packet)
     review.verify(book, layer, receipts)
@@ -297,21 +448,48 @@ def score(
     data['delivered'] = [s for s in actual.delivered if s in eligible]
     for name in ['observations', 'extras']:
         data[name] = [item for item in data[name] if item['source'] in eligible]
+    # A review can identify a defect without establishing a successful replay.
+    # Preserve adverse findings. Withhold positive credit for an unmeasured claim.
+    unverified: set[str] = set()
+    if layer == 'graph':
+        runs = exercises or {}
+        if not runs.keys() <= {o.id for o in actual.observations}:
+            raise ValueError('Unregistered graph replay')
+        witnessed = {
+            uid
+            for uid, run in runs.items()
+            if run.demonstrates(checks[uid], receipts[checks[uid].source], review.evidence[uid])
+        }
+        for row in data['observations']:
+            check = checks[row['id']]
+            if (
+                check.id not in witnessed
+                and row['status'] == check.expect
+                and row['proof'] == check.witness
+                and any(uid in book.audit for uid in check.questions)
+            ):
+                unverified.add(check.id)
+                row['status'] = 'unknown'
     # Never turn a broken positive into a passing exclusion. Keep a witnessed
     # false positive as an error even if its companion control failed.
-    healthy = {o.id for o in actual.observations if o.status == checks[o.id].expect and o.proof == checks[o.id].witness}
+    healthy = {
+        o.id
+        for o in actual.observations
+        if o.id not in unverified and o.status == checks[o.id].expect and o.proof == checks[o.id].witness
+    }
     withheld = []
     for item in data['observations']:
         check = checks[item['id']]
         if check.control and check.control not in healthy and item['status'] == check.expect:
             withheld.append(check.id)
             item['status'] = 'unknown'
-    result = grade(reference, data)
+    result = check_probes(reference, data)
     result['withheld_exclusions'] = sorted(withheld)
-    result['audit'] = _audit(book, review, eligible)
+    result['unverified_probes'] = sorted(unverified)
+    result['audit'] = _audit(book, review, eligible, result['proofs'], unverified)
     unchecked = set(data['delivered']) - set(review.extras_checked)
     result['unchecked_extras'] = sorted(unchecked)
-    result['complete'] = sorted(set(result['complete']) - unchecked - set(result['audit']['incomplete_sources']))
+    result['complete'] = sorted(set(result['intact']) - unchecked - set(result['audit']['incomplete_sources']))
     if holds:
         result['reference_holds'] = holds
         result['complete'] = sorted(set(result['complete']) - holds.keys())
@@ -340,8 +518,19 @@ def register(root: Path, work: Path, index: Report, *, pin: str, references: str
         or book.scorer != scorer_digest()
     ):
         raise ValueError('Study, references, requests or scorer changed')
+    release = sealed(root, {'path': 'references.json', 'sha256': references})
+    if release.get('format') != 'reviewed-references-v2':
+        raise ValueError('Registration requires an independent review of every source and linked face')
+    scope = sealed(root, release['scope'])
     for rubric in (book.extraction, book.graph):
         rubric.verify(index)
+        if rubric.audit.keys() != set(scope['audit']) or rubric.context.keys() != set(scope['context']):
+            raise ValueError('Registered obligations differ from the independent scope')
+    missing = book.graph.audit.keys() - book.graph.controls().keys()
+    if missing:
+        raise ValueError(f'Missing positive and exclusion controls for {len(missing)} graph obligations')
+    if any(not c.calibration or not c.calibration.matches(c.calibration.expected) for c in book.graph.checks):
+        raise ValueError('A graph control lacks a working reference, mutation or restoration')
     target = work / 'scoring.json'
     if not target.exists() and (not create or (work / 'started').exists() or (work / 'capture.db').exists()):
         raise ValueError('Missing pre-delivery registration')
@@ -372,9 +561,17 @@ def deliveries(root: Path, work: Path, panel: Panel, config: Protocol) -> dict[s
     return result
 
 
+class _Execution(_Record):
+    """A separate consumer artifact. Bind the file to the same registration and arm."""
+
+    registration: Digest
+    arms: dict[Label, dict[Label, Exercise]]
+
+
 class _Judgments(_Record):
     version: Literal['judgments-v2']
     registration: Digest
+    execution: Digest | None = None
     extraction: dict[Label, Review]
     graph: dict[Label, Review]
 
@@ -386,6 +583,7 @@ def judge_campaign(
     *,
     registration: str,
     judgments: Report,
+    work: Path | None = None,
     subjects: list[str] | None = None,
     held: dict[str, list[str]] | None = None,
 ) -> Report:
@@ -397,6 +595,15 @@ def judge_campaign(
         or packets.extraction.keys() != ledger.keys()
     ):
         raise ValueError('Registration or delivery arms differ')
+    traces: dict[str, dict[str, Exercise]] = {}
+    if packets.execution:
+        if work is None:
+            raise ValueError('Missing graph replay workspace')
+        raw = sealed(work, {'path': f'graph-{packets.execution}.json', 'sha256': packets.execution})
+        execution = _Execution.model_validate(raw)
+        if execution.registration != registration or execution.arms.keys() != ledger.keys():
+            raise ValueError('Graph replay registration or arms differ')
+        traces = execution.arms
     cohorts = {'all': list(panel.inputs), 'original': list(panel.certified), 'promoted': list(panel.held)}
     if subjects is not None:
         if (
@@ -420,9 +627,19 @@ def judge_campaign(
             if not keys:
                 continue
             arms = {
-                name: score(rubric, layer, keys, values, getattr(packets, layer)[name].model_dump(), held=held)
+                name: score(
+                    rubric,
+                    layer,
+                    keys,
+                    values,
+                    getattr(packets, layer)[name].model_dump(),
+                    held=held,
+                    exercises=traces.get(name) if layer == 'graph' else None,
+                )
                 for name, values in ledger.items()
             }
+            for report_arm in arms.values():
+                report_arm['registration'] = registration
             changes = {f'{a}/{b}': compare(arms[a], arms[b]) for a, b in comparisons}
             for a, b in comparisons:
                 delta = changes[f'{a}/{b}']
@@ -454,7 +671,14 @@ def recheck_pressure(
     book = Registration.model_validate(sealed(root, {'path': 'judgment-plan.json', 'sha256': report['rubric']}))
     verdict = sealed(work, {'path': 'judgments-pressure.json', 'sha256': report['judgments']})
     scores = judge_campaign(
-        panel, book, pressure, registration=report['rubric'], judgments=verdict, subjects=plan.pressure, held=plan.held
+        panel,
+        book,
+        pressure,
+        registration=report['rubric'],
+        judgments=verdict,
+        work=work,
+        subjects=plan.pressure,
+        held=plan.held,
     )
     if scores != report['scores']:
         raise ValueError('Pressure report differs from current evidence')
@@ -466,6 +690,14 @@ def require_dispositions(scores: Report, dispositions: Report) -> None:
     adverse = set()
     for layer, cohorts in scores.items():
         for arm, report in cohorts['all']['reports'].items():
+            if report.get('audit', {}).get('without_controls'):
+                raise ValueError(f'Untested graph obligations for {layer}/{arm}')
+            if layer == 'graph' and 'audit' in report:
+                audit = report['audit']
+                held = {uid for ids in report.get('reference_holds', {}).values() for uid in ids}
+                incomplete = set().union(*(audit[k] for k in ('unverified', 'unresolved', 'undelivered', 'dependent')))
+                if (incomplete - held) or not report['proofs']:
+                    raise ValueError(f'Incomplete graph replay for {arm}')
             if report['unchecked_extras'] or report['unjudged']:
                 raise ValueError(f'Incomplete review of extra emissions for {layer}/{arm}')
         for pair, delta in cohorts['all']['changes'].items():

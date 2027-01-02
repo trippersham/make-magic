@@ -96,3 +96,29 @@ def test_creature_target_uses_the_same_recheck_for_a_different_token_and_action(
     for kind, expected in [('Creature', True), ('Artifact', False), ('Artifact Creature', True)]:
         proposal = replace(pending, resolution={'victim': {'type_line': kind}})
         assert graph.bind_pending(maker, proposal)[0] is expected
+
+
+def test_creator_is_one_player_even_when_two_opponents_qualify():
+    graph = deck((removal(), exchange()), (card('Body', 'Creature'), packet()))
+    (maker,) = graph.select(Selector(0, 'token-created'))
+    (selection,) = graph.select(Selector(0, 'became-target'))
+    target = Member(
+        'victim',
+        'object',
+        1,
+        zone='battlefield',
+        controller='B',
+        owner='C',
+        token=False,
+        resolution={'type_line': 'Creature'},
+    )
+    pending = creation(maker, 'body', target, 'Creature — Spirit')
+    legal = replace(pending, facts={**pending.facts, 'object_controller': 'B', 'object_owner': 'B'})
+    assert graph.bind_pending(maker, legal)[0] is True
+    crossed = replace(legal, facts={**legal.facts, 'object_owner': 'C'})
+    assert graph.bind_pending(maker, crossed)[0] is False
+    owner_only = replace(pending, facts={**pending.facts, 'object_owner': 'C'})
+    assert graph.bind_pending(maker, owner_only)[0] is False
+    without = replace(graph, abilities=tuple(a for a in graph.abilities if a is not selection))
+    assert without.bind_pending(maker, legal)[0] is None
+    assert graph.bind_pending(maker, legal)[0] is True

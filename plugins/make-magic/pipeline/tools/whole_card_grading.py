@@ -1,4 +1,4 @@
-"""Grade one layer, cohort, and repeat at a time against independent, frozen checks."""
+"""Keep the witnesses and counterexamples from frozen probes, one layer and repeat at a time."""
 
 from hashlib import sha256
 from typing import Annotated, Any, Literal
@@ -53,15 +53,8 @@ class Observations(_Record):
     extras: list[Extra]
 
 
-def _ratio(numerator: int, denominator: int) -> float | None:
-    return numerator / denominator if denominator else None
-
-
-def grade(reference: Report, observations: Report) -> Report:
-    """Preserve semantic-v1 for replay. Its recall excludes blocked cases.
-
-    Use whole_card_judgment.score for reviewed exclusions, audit and all-positive recall.
-    """
+def check_probes(reference: Report, observations: Report) -> Report:
+    """Reconcile individual probe witnesses. A selected subset cannot measure whole-card accuracy."""
     spec = Expectations.model_validate(reference)
     trial = Observations.model_validate(observations)
     subjects, delivered = set(spec.subjects), set(trial.delivered)
@@ -97,6 +90,12 @@ def grade(reference: Report, observations: Report) -> Report:
     }
     # A missing operation can falsify a positive. It cannot witness a negative.
     blocked.update(k for k, row in actual.items() if k not in expected and row.status == 'missing')
+    # Only a witnessed positive can support an exclusion. The
+    # reviewed path also checks the exact control within multi-ability sources.
+    observed_sources = {checks[k].source for k in expected & passed}
+    unsupported = {k for k in passed - expected if checks[k].source not in observed_sources}
+    passed -= unsupported
+    blocked.update(unsupported)
     wrong = checks.keys() - passed - blocked
     failed_sources = {checks[k].source for k in checks.keys() - passed}
     unjudged = set()
@@ -111,7 +110,7 @@ def grade(reference: Report, observations: Report) -> Report:
 
     hits = passed & expected
     return {
-        'version': 'semantic-v1',
+        'version': 'probe-evidence-v1',
         'layer': spec.layer,
         'expectations': sha256(spec.model_dump_json().encode()).hexdigest(),
         'subjects': len(subjects),
@@ -126,20 +125,19 @@ def grade(reference: Report, observations: Report) -> Report:
         'failed_exclusions': sorted(wrong - expected),
         'passed_exclusions': sorted(passed - expected),
         'unjudged': sorted(unjudged),
-        'complete': sorted(delivered - failed_sources),
+        'intact': sorted(delivered - failed_sources),
         'proofs': {k: [actual[k].proof, actual[k].detail] for k in sorted(passed)},
-        'precision': _ratio(len(hits), len(hits) + len(false_positives)),
-        'recall': _ratio(len(hits), len(expected - blocked)),
-        'coverage': _ratio(len(hits), len(expected)),
         'observations': trial.model_dump(),
     }
 
 
 def compare(before: Report, after: Report) -> Report:
     if (
-        before['version'] != 'semantic-v1'
-        or after['version'] != 'semantic-v1'
+        before['version'] != 'probe-evidence-v1'
+        or after['version'] != 'probe-evidence-v1'
         or before['expectations'] != after['expectations']
+        or before.get('registration') != after.get('registration')
+        or ('scorecard' in before) != ('scorecard' in after)
     ):
         raise ValueError('comparison requires the same frozen questions and layer')
     previous, current = before['proofs'], after['proofs']
@@ -176,12 +174,12 @@ def compare(before: Report, after: Report) -> Report:
         ),
         'gained': sorted((set(after['passed']) - set(before['passed'])) & paired_ids),
         'broken_exclusions': sorted(set(before['passed_exclusions']) & set(after['failed_exclusions'])),
-        'broken_cards': sorted(set(before['complete']) - set(after['complete'])),
+        'broken_cards': sorted(set(before['intact']) - set(after['intact'])),
         'changed_proofs': sorted(k for k in previous.keys() & current.keys() if previous[k] != current[k]),
-        'denominators': {field: len(before[field]) for field in ('passed', 'passed_exclusions', 'complete', 'proofs')},
+        'denominators': {field: len(before[field]) for field in ('passed', 'passed_exclusions', 'intact', 'proofs')},
     }
-    # A legacy report cannot supply both sides of a reviewed comparison. Keep its original fields.
-    if 'scorecard' in before and 'scorecard' in after:
+    if 'scorecard' in before:
+        delta['broken_cards'] = sorted(set(before['complete']) - set(after['complete']))
         first, second = before['scorecard'], after['scorecard']
         if first['rubric'] != second['rubric']:
             raise ValueError('comparison requires the same reviewed rubric')
@@ -219,7 +217,7 @@ class Control(ExpectedControl):
 
 
 def calibrate(expected: Report, rows: list[Report]) -> Report:
-    """Require the intended failure and run the same semantic grader on all three observations."""
+    """Require the intended failure and run the same probe checker on all three observations."""
     controls = TypeAdapter(list[Control]).validate_python(rows)
     roster = TypeAdapter(dict[Label, ExpectedControl]).validate_python(expected)
     if not roster or len(controls) != len(roster) or {c.id for c in controls} != roster.keys():
@@ -248,7 +246,7 @@ def calibrate(expected: Report, rows: list[Report]) -> Report:
             }
             for c in controls
         ]
-        return grade(
+        return check_probes(
             spec,
             {
                 'version': 'observations-v1',
@@ -264,13 +262,13 @@ def calibrate(expected: Report, rows: list[Report]) -> Report:
     eligible = sorted(k for k, pin in roster.items() if pin.original)
     blocked = sorted(roster.keys() - set(eligible))
     if (
-        original.get('complete') != eligible
+        original.get('intact') != eligible
         or original.get('blocked') != blocked
         or damaged.get('missed') != eligible
         or damaged.get('blocked') != blocked
-        or damaged.get('complete') != []
+        or damaged.get('intact') != []
     ):
-        raise ValueError('semantic grader failed calibration')
+        raise ValueError('probe checker failed calibration')
     return {'detected': damaged['missed'], 'blocked': damaged['blocked']}
 
 
@@ -288,51 +286,46 @@ def verify_replays(probes: Report, replays: dict[str, Report]) -> dict[str, Repo
     exclusions = expected.keys() - targets
     if not set(probes['lost']) <= targets or not set(probes['invented']) <= exclusions:
         raise ValueError('invalid graph calibration questions')
-    silence = grade(probes['spec'], {**replays['original'], 'delivered': [], 'observations': []})
+    silence = check_probes(probes['spec'], {**replays['original'], 'delivered': [], 'observations': []})
     if (
-        silence['complete']
+        silence['intact']
         or silence['passed']
         or silence['passed_exclusions']
-        or silence['coverage'] != 0
         or silence['blocked'] != sorted(expected)
         or silence['undelivered'] != sorted(spec.subjects)
-        or silence['precision'] is not None
-        or silence['recall'] is not None
     ):
         raise ValueError('non-delivery failed graph calibration')
     scored = {}
     for name, trial in replays.items():
-        result = grade(probes['spec'], trial)
+        result = check_probes(probes['spec'], trial)
         lost = set(probes['lost']) if name == 'narrowed' else set()
         invented = set(probes['invented']) if name == 'broadened' else set()
         statuses = {key: c.expect for key, c in expected.items()}
         statuses.update(dict.fromkeys(lost, 'incompatible'))
         statuses.update(dict.fromkeys(invented, 'compatible'))
         impacted = {expected[k].source for k in lost | invented}
-        hits = len(targets - lost)
+        observed_sources = {expected[k].source for k in targets - lost}
+        blocked = {k for k in exclusions - invented if expected[k].source not in observed_sources}
         # Inspect the intact side too. A grader that drops siblings or certifies
         # every card can otherwise identify the changed ID and still pass.
         required = {
             'subjects': len(spec.subjects),
-            'version': 'semantic-v1',
+            'version': 'probe-evidence-v1',
             'layer': spec.layer,
             'observations': Observations.model_validate(trial).model_dump(),
             'expected_positives': len(targets),
             'expected_exclusions': len(exclusions),
-            'proofs': {key: [expected[key].witness, None] for key in expected.keys() - lost - invented},
-            'complete': sorted(set(spec.subjects) - impacted),
+            'proofs': {key: [expected[key].witness, None] for key in expected.keys() - lost - invented - blocked},
+            'intact': sorted(set(spec.subjects) - impacted),
             'passed': sorted(targets - lost),
             'missed': sorted(lost),
-            'passed_exclusions': sorted(exclusions - invented),
+            'passed_exclusions': sorted(exclusions - invented - blocked),
             'failed_exclusions': sorted(invented),
             'false_positives': sorted(invented),
-            'blocked': [],
+            'blocked': sorted(blocked),
             'undelivered': [],
             'unjudged': [],
             'crossed': [],
-            'coverage': hits / len(targets),
-            'recall': hits / len(targets),
-            'precision': hits / (hits + len(invented)) if hits + len(invented) else None,
         }
         if {row['id']: row['status'] for row in trial['observations']} != statuses or any(
             result.get(field) != value for field, value in required.items()

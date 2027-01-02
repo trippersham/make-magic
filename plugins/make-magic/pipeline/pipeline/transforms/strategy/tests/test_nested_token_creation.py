@@ -27,13 +27,13 @@ TREASURE = dict(
 )
 
 
-def saga(name='There and Back Again', reward=TREASURE):
+def saga(name='There and Back Again', reward=TREASURE, *, types='Legendary Creature'):
     chapter = f'III — Create Smaug, a legendary 6/6 red Dragon creature token with flying, haste, and "{DEATH}"'
     dies = dict(TRIGGER, triggers=[trigger('permanent-dies', subject='self')], effects=[reward])
     dragon = dict(
         SPIRIT,
         name='Smaug',
-        type_line='Legendary Creature — Dragon',
+        type_line=f'{types} — Dragon',
         power=6,
         toughness=6,
         colors=['R'],
@@ -201,3 +201,28 @@ def test_bound_token_cannot_supply_a_card_arrival(monkeypatch, event):
     assert check() == (True, False)
     assert check(token=False)[0] is False
     assert check(token=True) == (True, False)
+
+
+@pytest.mark.parametrize('declaration', ['Legendary Creature', 'Token Legendary Creature', 'Legendary Token Creature'])
+def test_bound_token_preserves_all_characteristics_across_display_labels(monkeypatch, declaration):
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
+
+    direct(monkeypatch)
+    result = deck(saga(types=declaration))
+    assert not result.gaps
+    (maker,) = [t.maker for t in result.tokens if t.name == 'Smaug']
+    (edge,) = [a for a in result.abilities if a.key == maker]
+
+    def accepts(types, token=True):
+        pending = Observation(
+            'token-created', {'actor': 'you', 'object': 'new', 'token': token}, {'new': {'type_line': types}}
+        )
+        return result.bind_pending(edge, pending)[0]
+
+    assert accepts('Legendary Creature — Dragon') is True
+    assert accepts('Legendary Token Creature — Dragon') is True
+    assert accepts('Creature — Dragon') is False
+    assert accepts('Legendary Creature — Food') is False
+    assert accepts('Legendary Creature — Dragon Token') is False
+    assert accepts('Legendary Creature — Dragon', token=False) is False

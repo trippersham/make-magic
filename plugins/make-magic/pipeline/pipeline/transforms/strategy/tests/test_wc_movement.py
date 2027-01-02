@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from pipeline.transforms.strategy.ability_events import PendingReplacement
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.graph_observation import Selector
+from pipeline.transforms.strategy.replacement_rules import apply_pending
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
     BASE,
     OBJ,
@@ -153,7 +154,6 @@ def test_entry_filter_and_type_projection_use_one_prospective_object():
     'changes,match,entry',
     [
         ({'cast': True, 'mana_spent': 0}, False, True),
-        ({'token': True}, False, True),
         ({'token': None, 'cast': True}, False, True),
         ({'line': 'Artifact'}, False, False),
         ({'zone': 'hand'}, False, True),
@@ -179,6 +179,20 @@ def test_only_prior_holder_and_same_prospective_creature_qualify(changes, match,
     assert graph.replace_pending(edge, arrival(PERMANENT), [change]).status == 'substituted'
 
 
+def test_token_entry_bypasses_priest_but_a_token_cannot_be_returned_from_a_graveyard():
+    graph, edge = movement(PERMANENT, priest())
+    (change,) = graph.modifiers
+    returning = arrival(PERMANENT, token=True)
+    assert graph.matches_replacement(change, edge, returning) is False
+    outcome = graph.replace_pending(edge, returning, [change])
+    assert outcome.status == 'rejected' and outcome.observed is None
+    # A freshly created token enters without a move from the graveyard.
+    fresh = arrival(PERMANENT, token=True, origin=None)
+    admitted = apply_pending(None, fresh, [change])
+    assert admitted.status == 'unchanged' and not admitted.applied
+    assert admitted.observed and admitted.observed.facts['object'] == 'C'
+
+
 def test_artifact_rule_uses_its_own_domain_and_guard_on_generic_entry():
     clause = 'If an artifact would enter under your control, exile it instead.'
     effect = displace(ARTIFACT, clause, 'event.actor == "you"')
@@ -190,8 +204,11 @@ def test_artifact_rule_uses_its_own_domain_and_guard_on_generic_entry():
         ('Artifact', 'opponent', 'unchanged'),
         ('Artifact Creature', 'you', 'substituted'),
     ]:
-        pending = arrival(PERMANENT, line, actor=actor, token=True, cast=True)
+        pending = arrival(PERMANENT, line, actor=actor)
         assert graph.replace_pending(edge, pending, graph.modifiers).status == status
+        # The same guard also applies to a token entering from a copied spell.
+        token = arrival(PERMANENT, line, actor=actor, origin='stack', token=True, cast=False)
+        assert apply_pending(None, token, graph.modifiers).status == status
 
 
 def test_paid_return_preserves_the_sacrifice_and_replaces_only_the_returning_object():

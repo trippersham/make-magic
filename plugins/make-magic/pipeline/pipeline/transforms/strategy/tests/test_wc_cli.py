@@ -87,15 +87,15 @@ def test_campaign_resume_binds_original_panel_and_rejects_changed_evidence(tmp_p
         }
         with pytest.raises(ValueError):
             verify_replays(study['probes'], bad_replays)
-    reports = {k: json.loads((work / f'{k}.json').read_bytes()) for k in ('semantic', 'operational', 'continuity')}
+    reports = {k: json.loads((work / f'{k}.json').read_bytes()) for k in ('probes', 'operational', 'continuity')}
     for label, report in reports.items():
         assert report['version'] == label + '-v1'
         assert report['purpose'] == 'calibration'
-    assert reports['semantic']['replays']['broadened']['false_positives'] == ['decoy']
+    assert reports['probes']['replays']['broadened']['false_positives'] == ['decoy']
     assert reports['operational']['controls']['first']['diagnostics'] == []
     assert reports['continuity']['restored'] == ['first']
     assert 'precision' not in reports['continuity']
-    assert 'diagnostics' not in reports['semantic']
+    assert 'diagnostics' not in reports['probes']
     with pytest.raises(SystemExit):
         main([*args, 'inventory', '--live'])
     trial['controls'][0]['detected'] = False
@@ -116,9 +116,9 @@ def test_calibration_exercises_actual_grader(monkeypatch):
     from tools import whole_card_grading as grading
 
     def accept_everything(*args):
-        return {'passed': ['a'], 'missed': [], 'complete': ['s']}
+        return {'passed': ['a'], 'missed': [], 'intact': ['s']}
 
-    monkeypatch.setattr(grading, 'grade', accept_everything)
+    monkeypatch.setattr(grading, 'check_probes', accept_everything)
     with pytest.raises(ValueError):
         grading.calibrate(
             {'a': {'original': True, 'diagnostics': []}},

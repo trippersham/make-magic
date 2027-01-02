@@ -302,3 +302,29 @@ def test_collection_requires_the_same_source_and_recipient(missing):
         source['oracle_text'] = source['oracle_text'].replace('each artifact', 'each other artifact')
     graph = deck((source, packet(action)))
     assert graph.gaps and not graph.abilities
+
+
+def test_proposed_token_count_uses_the_same_complete_selection_as_the_population():
+    graph, edge, population = setup_swarm()
+    trigger = population.trigger
+    assert trigger is not None
+    members = population.pool.members[:2]
+
+    def check(amount, *, pool=population.pool, selected=members, controller='a'):
+        proof = pa.ParticipantEvidence(edge, {'team': selected}, {'team': pool}, 'a')
+        attack = replace(trigger, facts={**trigger.facts, 'object_controller': controller})
+        proposed = Observation(
+            'token-created',
+            {'object': 'new', 'actor': 'you', 'token': True, 'amount': amount},
+            {'new': {'type_line': 'Creature — Spirit'}},
+            participants=proof,
+            trigger=attack,
+        )
+        return graph.replace_pending(edge, proposed, ()).permitted
+
+    assert check(2) is True
+    assert check(4) is False
+    assert check(1, selected=members[:1]) is False
+    assert check(2, pool=replace(population.pool, complete=False)) is None
+    assert check(2, controller='b') is False
+    assert check(2) is True

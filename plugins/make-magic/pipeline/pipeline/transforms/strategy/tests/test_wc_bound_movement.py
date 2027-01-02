@@ -399,3 +399,89 @@ def test_a_known_departure_zone_restricts_the_bound_card_even_if_the_slot_omits_
         member = Member('item', 'object', 1, zone=zone, owner='Ada', token=False)
         selected = graph.participants(exit_edge, {'pick': (member,)}, actor='Ada', uses={(0, 'subject'): ('item',)})
         assert selected.possible is ok
+
+
+def test_two_issued_reducers_are_distinct_even_when_their_text_is_identical():
+    """Exercise the canonical replacement declaration independently of the legacy fixture."""
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy.replacement_rules import apply_pending
+    from pipeline.transforms.strategy.tests.test_pending_replacement import proposed
+
+    claim = {'kind': 'pending', 'clause': VIZIER, 'match': BATCH, 'disposition': MINUS}
+    row = (
+        card('Vizier of Remedies', 'Creature — Human Cleric', VIZIER),
+        packet(dict(STATIC, effects=[effect(replace=claim)])),
+    )
+    graph = deck(row, row)
+    assert not graph.gaps
+    first, second = graph.modifiers
+    for applications, expected in [([first], 2), ([first, second], 1), ([second, first], 1), ([first], 2)]:
+        result = apply_pending(None, proposed(3), applications)
+        assert result.observed and result.observed.facts['amount'] == expected
+    assert apply_pending(None, proposed(3), [first, replace(first)]).status == 'rejected'
+
+
+@pytest.mark.parametrize('tapped', [None, True])
+def test_only_the_found_card_can_enter_even_without_an_x_cost(tapped):
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy.event_evidence import CastPaymentTotal, Observation
+
+    player = {'kind': 'player', 'player': 'you', 'guards': []}
+    found = dict(OBJ, fragment='t:forest', zone='library', destination='battlefield', token=False, controller='you')
+    search = effect(
+        event='search-library',
+        subject=player,
+        result_id='search',
+        found=found,
+        library_owner=player,
+        maximum=1,
+        optional=False,
+    )
+    enter = effect(event='land-enters-battlefield', subject=ref('search', 'found'), optional=False, tapped=tapped)
+    shuffle = effect(event='library-shuffled', subject=player, optional=False)
+    action = dict(STATIC, kind='spell', additional=None, participants=[], effects=[search, enter, shuffle])
+    name, text = ("Nature's Lore", 'a Forest card')
+    if tapped:
+        name, text = ('Into the North', 'a snow land card')
+        search['found'] = dict(found, fragment='t:snow t:land')
+    line = f'Search your library for {text}, put it onto the battlefield{" tapped" if tapped else ""}, then shuffle.'
+    graph = deck((card(name, 'Sorcery', line), packet(action)))
+    assert not graph.gaps
+    (find,) = graph.select(Selector(0, 'search-library'))
+    (put,) = graph.select(Selector(0, 'land-enters-battlefield'))
+    (mix,) = graph.select(Selector(0, 'library-shuffled'))
+    faces = {k: {'type_line': 'Basic Snow Land — Forest'} for k in ('A', 'B')}
+    facts = {
+        'actor': 'you',
+        'object': 'A',
+        'origin': 'library',
+        'object_owner': 'you',
+        'cast_id': 'one',
+        'token': False,
+    }
+    ok, witness = graph.bind_pending(find, Observation('search-library', facts, faces, faces))
+    assert ok is True and witness.selection
+    fields = dict(facts, object_controller='you', destination='battlefield', tapped=bool(tapped))
+    arrival = Observation('land-enters-battlefield', fields, faces, faces, selection=witness.selection)
+    assert graph.bind_pending(put, arrival)[0] is True
+    for change in (
+        {'object': 'B'},
+        {'cast_id': 'two'},
+        {'tapped': not tapped},
+        {'played': True},
+        {'object_controller': 'opponent'},
+    ):
+        assert graph.bind_pending(put, replace(arrival, facts={**fields, **change}))[0] is False
+    assert graph.bind_pending(put, replace(arrival, selection=None))[0] is None
+    assert graph.bind_pending(put, arrival)[0] is True
+    payment = CastPaymentTotal('one', '0', 'you', 2)
+    proposal = Observation(
+        'library-shuffled',
+        {'cast_id': 'one', 'caster': 'you', 'actor': 'you', 'object': 'you'},
+        {},
+        cast_payment=payment,
+    )
+    assert graph.bind_pending(mix, proposal)[0] is True
+    assert graph.bind_pending(mix, replace(proposal, cast_payment=replace(payment, cast_id='other')))[0] is False

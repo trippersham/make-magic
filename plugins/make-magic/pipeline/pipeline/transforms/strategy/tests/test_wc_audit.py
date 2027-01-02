@@ -11,7 +11,7 @@ from pipeline.transforms.strategy.structured_author import CodexAuthor, Delivery
 from pipeline.transforms.strategy.tests.test_extraction_repair import draw, wire
 from pipeline.transforms.strategy.tests.test_wc_capture import log
 from pipeline.transforms.strategy.tests.test_wc_cli import study_args
-from pipeline.transforms.strategy.tests.test_wc_judgment import register_study
+from pipeline.transforms.strategy.tests.test_wc_judgment import record_execution, register_study
 from pipeline.transforms.strategy.tests.test_wc_release import REPLY
 from tools import codex_receipt, whole_card_contract, whole_card_dispatch
 from tools.mechanical_capture import CaptureError
@@ -143,18 +143,27 @@ def test_judgment_binds_both_repeats_per_arm_and_refuses_reused_evidence(tmp_pat
     def review(layer, name):
         observations = [
             {
-                'id': f'fact-{key}.{line}',
+                'id': f'fact-{key}.{line}{suffix}',
                 'source': key,
-                'proof': f'{key}.{line}',
-                'status': 'missing' if name == 'candidate-2' and key == 'c' and line == 2 else 'compatible',
+                'proof': f'{key}.{line}' + ('/other' if suffix == '/other' else ''),
+                'status': 'incompatible'
+                if suffix == '/other'
+                else ('missing' if name == 'candidate-2' and key == 'c' and line == 2 else 'compatible'),
                 'detail': f'{key} synthetic probe for {line}',
             }
             for key in inputs
             for line in (1, 2)
+            for suffix in ('/yes', '/other')
         ]
+        claims = {f'fact-{key}.{line}': key for key in inputs for line in (1, 2)}
         return {
             'receipts': ledger[name],
+            'findings': {uid: {'status': 'supported', 'detail': 'Observed supplier for ' + uid} for uid in claims},
             'evidence': {
+                uid: {'receipt': ledger[name][key], 'layer': layer, 'location': 'audit/' + uid}
+                for uid, key in claims.items()
+            }
+            | {
                 o['id']: {'receipt': ledger[name][o['source']], 'layer': layer, 'location': 'probe/' + o['id']}
                 for o in observations
             },
@@ -176,6 +185,7 @@ def test_judgment_binds_both_repeats_per_arm_and_refuses_reused_evidence(tmp_pat
     }
 
     def submit():
+        record_execution(work, packets)
         verdict = store(work, 'judgments.json', packets)
         monkeypatch.setenv('MAKE_MAGIC_JUDGMENTS_SHA256', verdict['sha256'])
         return invoke('judge', *opts)
@@ -190,7 +200,7 @@ def test_judgment_binds_both_repeats_per_arm_and_refuses_reused_evidence(tmp_pat
         assert group['original']['reports']['candidate-2']['complete'] == ['a', 'b']
         assert group['promoted']['reports']['candidate-2']['complete'] == []
         changes = group['all']['changes']
-        assert changes['baseline-2/candidate-2']['lost'] == ['fact-c.2']
+        assert changes['baseline-2/candidate-2']['lost'] == ['fact-c.2/yes']
         assert changes['candidate-1/candidate-2']['broken_cards'] == ['c']
     assert next(sessions) == 14
     (work / 'scoring.json').unlink()

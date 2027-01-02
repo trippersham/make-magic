@@ -119,6 +119,7 @@ def test_custom_ability_round_trip_variation_and_populate():
     original, sibling, bigger, flyer, named = tokens[:5]
     assert original.card_id == sibling.card_id
     assert original.card_id != bigger.card_id
+    assert original.subject()['name'] == cards[original.card_id].subject()['name'] == 'Pest Token'
     assert named.subject()['name'] == 'Scout'
     assert compile_query('keyword:flying')(CardView.from_card(cards[flyer.card_id].subject()))
     assert compile_fragment('t:creature t:pest c:b c:g pow=1 tou=1')(original.subject())

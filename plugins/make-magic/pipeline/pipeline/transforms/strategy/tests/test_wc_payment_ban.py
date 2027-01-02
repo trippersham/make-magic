@@ -66,6 +66,7 @@ def check(
     subject='0',
     player='a',
     receipt=None,
+    announcement=None,
     **kwargs,
 ):
     face = graph._cards[int(subject)]
@@ -79,7 +80,7 @@ def check(
     rules = [r.bind(graph, action, source(r)) for r in graph.regulations_for(action)]
     total = receipt or CastPaymentTotal('first', subject, 'a', spent)
     facts = {'object': subject, 'actor': 'you', 'caster': 'a', 'cast_id': 'first', 'origin': origin}
-    pending = Observation('spell-cast', facts, {}, cast_payment=total)
+    pending = Observation('spell-cast', facts, {}, cast_payment=total, announcement=announcement)
     return casting_payments.assess(graph, action, rules, pending, units, timing=kwargs.pop('timing', True), **kwargs)
 
 

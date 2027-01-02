@@ -24,6 +24,12 @@ from pipeline.transforms.strategy.query import CardView, compile_query
 from pipeline.transforms.strategy.token_rules import TokenSpec
 
 
+def token_name(name: str | None, type_line: str) -> str:
+    """CR 111.4. Use the explicit name or the subtype words followed by 'Token'."""
+    subtypes = type_line.partition(' — ')[2]
+    return name or (f'{subtypes} Token' if subtypes else type_line)
+
+
 def compile_token(spec: TokenSpec) -> tuple[Instruction, ...]:
     """Admit only complete holder instructions, with source lines local to this token."""
     from pipeline.transforms.strategy.card_extraction import EXTRA_EVENTS
@@ -135,10 +141,8 @@ class TokenCard:
 
     def subject(self) -> dict:
         """Expose the same card fields to both local evaluators."""
-        # CR 111.4. Unnamed tokens take their subtype words followed by “Token”.
-        subtypes = self.type_line.partition(' — ')[2]
         return {
-            'name': self.name or (f'{subtypes} Token' if subtypes else self.type_line),
+            'name': token_name(self.name, self.type_line),
             'type_line': self.type_line,
             'colors': list(self.colors) if self.colors is not None else None,
             'power': self.power,

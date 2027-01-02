@@ -79,7 +79,8 @@ def payment(graph):
 
 def _check(graph, fee, paid, allowed, *, total: CastPaymentTotal | None = RESHAPE, named=True, chosen: int | None = 0):
     (shuffle,) = graph.select(Selector(0, 'library-shuffled'))
-    action = cast(subject='0', origin='hand', mana_value=2, permanent_spell=False)
+    value = 2 if chosen is None else 2 + chosen
+    action = cast(subject='0', origin='hand', mana_value=value, permanent_spell=False)
     use = action_values(graph, shuffle, actor='a', identity='first', chosen_x=chosen, payment=total)
     facts = {'object': '0', 'actor': 'you', 'origin': 'hand'}
     if named:
@@ -87,7 +88,9 @@ def _check(graph, fee, paid, allowed, *, total: CastPaymentTotal | None = RESHAP
     spell = Observation('spell-cast', facts, {}, cast_payment=total if named else None, announcement=use)
     move = Observation('library-shuffled', PLAYER, {}, cast_payment=total if named else None, announcement=use)
     price = assess(graph, action, [], spell, ['U', 'U'], timing=True, extras=[fee])
-    assert price.route is True and price.paid is paid and price.permitted is paid
+    # An explicit stack value needs the named spell's own announcement.
+    assert price.route is (True if named and chosen is not None else None)
+    assert price.paid is paid and price.permitted is paid
     outcome = graph.replace_pending(shuffle, move, [], payments=[fee])
     assert outcome.permitted is allowed
     assert bool(outcome.observed and outcome.observed.completed) is (allowed is True)
