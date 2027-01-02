@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.provision_schema import Rule
 
 type Proposal = Action | permissions.ProposedAction | companion_rules.SpecialAction
-type Operation = Literal['cast', 'activate', 'attack', 'block', 'assign-combat-damage']
+type Operation = Literal['cast', 'activate', 'attack', 'block', 'assign-combat-damage', 'untap']
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +108,8 @@ def _operation(rule: Rule) -> Operation | None:
         return rule.operation
     if isinstance(rule, permissions.BlockingProhibition):
         return 'block'
+    if isinstance(rule, permissions.UntapProhibition):
+        return 'untap'
     if isinstance(rule, permissions.AttackAlone):
         return 'attack'
     if isinstance(rule, permissions.CombatAssignmentProhibition):
@@ -121,6 +123,7 @@ def _operation(rule: Rule) -> Operation | None:
             permissions.CastProhibition,
             permissions.CastManaValueProhibition,
             prices.AlternativeManaPayment,
+            prices.ManaCostWaiver,
             prices.GrantedKeywordPrice,
             ExileCast,
             LinkedPaidExileOffer,
@@ -170,7 +173,7 @@ def _candidates(graph: CompiledGraph, action: Proposal | None) -> Iterator[Route
             origin = action.origin if isinstance(action, Cast) else action.source_zone
             if origin not in (None, 'exile'):
                 continue
-        if isinstance(item.rule, prices.GenericPriceReduction):
+        if isinstance(item.rule, (prices.GenericPriceReduction, prices.ManaCostWaiver)):
             if isinstance(action, Activate) and action.ability is not None and action.ability != item.edge.source_id:
                 continue
             if item.rule.self_cast and action and action.subject not in (None, item.edge.object_id):

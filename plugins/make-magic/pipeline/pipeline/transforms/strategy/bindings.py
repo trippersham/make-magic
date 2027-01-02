@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pipeline.transforms.strategy.cel_predicates import conjunction as conjunction
 from pipeline.transforms.strategy.cel_predicates import disjunction
 from pipeline.transforms.strategy.cel_program import FieldRef, Program, compile_condition
+from pipeline.transforms.strategy.counter_evidence import COUNTER_KEYS, HOLDER_ALIASES
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.typed_guards import OBJECT_FIELDS, PredicateContext, Slot, domains
 
 
@@ -162,20 +164,21 @@ class Guard(BaseModel):
         return conjunction(results)
 
 
-# Charge counters describe the holder even on a grouped Event. They do not
-# follow the individual payment members classified by OBJECT_FIELDS.
+# A named result can also resolve to self. Apply the same holder vocabulary
+# after resolving the reference as on a direct self requirement.
 HOLDER_STATE = frozenset(
     name
     for name, kind in domains().items()
-    # Movement origins qualify the moving participant, not the holder.
     if kind in ('bool', 'int', 'text')
     and name.startswith('event.')
     and name.removeprefix('event.') in OBJECT_FIELDS | {'charge_counters'}
 )
+if CANONICAL:
+    HOLDER_STATE = (HOLDER_STATE - HOLDER_ALIASES).union(COUNTER_KEYS)
 
 
 class HolderGuard(Guard):
-    """Read local state from the resolving holder, independently of the Event recipient."""
+    """Read the holder at the requested window, independently of the Event recipient."""
 
     def check(
         self,
@@ -191,7 +194,11 @@ class HolderGuard(Guard):
         # Do not splice an incomplete snapshot together with another view.
         # Only an Event on the holder itself can supply its state inline.
         inline = facts if facts.get('object') == holder else {}
-        state = resolution.get(holder, {}) if resolution is not None else inline
+        state = (
+            objects.get(holder, {})
+            if self.snapshot == 'objects'
+            else (resolution.get(holder, {}) if resolution is not None else inline)
+        )
         if not isinstance(state, Mapping):
             return None
         return super().check({**state, 'source': holder}, objects, resolution, context=context)

@@ -13,7 +13,7 @@ from pipeline.transforms.strategy import corpus_triggers
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
 from pipeline.transforms.strategy.bindings import Guard
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction, sorcery_timing
-from pipeline.transforms.strategy.combat_events import _identity
+from pipeline.transforms.strategy.combat_events import _identity, proposed_attack
 from pipeline.transforms.strategy.event_evidence import Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 
@@ -263,10 +263,9 @@ def _destination(attack: Observation, opponent: str | None, kind: str | None, id
 
 def _declaration(graph: CompiledGraph, maker: Ability, attack: Observation) -> bool | None:
     """Check the bearer and its grant at declaration, even for a single pending result."""
-    matches = graph.combat_triggers(maker, [attack])
     facts = attack.facts
     triggers: list[bool | None] = [
-        None if matches.unresolved else bool(matches.triggers),
+        proposed_attack(graph, maker, attack),
         _same(facts.get('source', maker.object_id), maker.object_id),
         compare_values('eq', facts.get('declared'), True),
         compare_values('eq', facts.get('attacking', True), True),

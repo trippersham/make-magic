@@ -244,7 +244,44 @@ def test_spell_exchange_survives_an_unsupported_sibling_but_cannot_borrow_an_act
     )
     assert result.permitted and len(result.consequences) == 2
     assert all(e.facts['cast_id'] == 'cast' for e in result.consequences)
+    for tag in ({'cast_id': 'other'}, {'activation_id': 'cast'}):
+        peer = replace(B, resolution={'life': 13, **tag})
+        wrong = provision_exchange.resolve_life(
+            bound, other, {'pair': (A, peer)}, actor='a', stack_identity='cast', modifiers=[]
+        )
+        assert wrong.permitted is False and not wrong.consequences
     with pytest.raises(ValueError, match='this graph'):
         hears(graph, result)
     with pytest.raises(ValueError, match='this graph'):
         exchange(graph, A, B, modifiers=[replace(graph.modifiers[0])])
+
+
+@pytest.mark.parametrize('alias', [{'line': 1}, {'operation': dict(RULE, clause=CLAUSE[:-1])}])
+def test_one_exchange_per_printed_instruction(alias):
+    action = conduit()
+    action['effects'].append(dict(action['effects'][0], **alias))
+    graph = deck((SOURCE, accept(action)))
+    assert graph.gaps and len(graph.provisions) == 1
+
+
+@pytest.mark.parametrize('event', [GAIN, LOSS, 'life-total-set'])
+def test_exchange_cannot_emit_an_independent_life_change(event):
+    action = conduit()
+    action['effects'].insert(0, effect(event=event, quantity=1, subject=ref('you')))
+    graph = deck((SOURCE, accept(action)))
+    assert not graph.select(Selector(0, event))
+    assert graph.gaps and len(graph.provisions) == 1
+
+
+@pytest.mark.parametrize(
+    'field, value', [('object', 'b'), ('activation_id', 'first'), ('stack_identity', 'first'), ('source', '0')]
+)
+def test_life_must_belong_to_this_player_and_action(graph, field, value):
+    peer = replace(B, resolution={'life': 13, field: value})
+    good = exchange(graph, A, peer)
+    assert good.permitted is True and hears(graph, good) == (True, True)
+    for wrong in (replace(peer, resolution={'life': 13, field: 'other'}), replace(peer, facts={field: 'other'})):
+        denied = exchange(graph, A, wrong)
+        assert denied.permitted is False and not denied.consequences
+        assert hears(graph, denied) == (False, False)
+        assert hears(graph, replace(good, selected={'pair': (A, wrong)})) == (False, False)

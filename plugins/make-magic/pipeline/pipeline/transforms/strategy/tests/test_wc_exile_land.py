@@ -275,3 +275,28 @@ def test_next_turn_does_not_authorize_an_allowance_or_a_waiver():
     land['regulate']['disposition'] = {'kind': 'additional-plays', 'count': 1}
     graph = deck((source, packet(raw)))
     assert graph.gaps and not graph.provisions
+
+
+@pytest.mark.parametrize('prefix', ['', '• '])
+def test_modal_land_grant_can_cite_the_complete_mode_with_or_without_its_bullet(prefix):
+    from pipeline.transforms.strategy.tests.test_wc_terms import modal
+
+    graph, (_, exile) = modal()
+    source = graph.cards[0]
+    assert exile.declaration is not None
+    action = exile.declaration.model_dump(mode='json', by_alias=True)
+    action['effects'][1]['result_id'] = 'group'
+    clause = 'Exile the top three cards of your library. You may play them this turn.'
+
+    def build(quote):
+        (cast, land) = grants(quote)
+        effects = [*action['effects'], dict(cast, mode='exile', line=3), dict(land, mode='exile', line=3)]
+        return deck((source, packet(dict(action, effects=effects))))
+
+    valid = build(prefix + clause)
+    assert not valid.gaps
+    (offer,) = [r for r in valid.discover_regulations() if isinstance(r, LandRegulation)]
+    assert offer.edge.mode == 'exile' and offer.edge.line == 3
+    for invalid in ['You may play them this turn.', 'Exile the top three cards of your library.', '• ' + clause[:-1]]:
+        incomplete = build(invalid)
+        assert incomplete.gaps and not any(isinstance(r, LandRegulation) for r in incomplete.discover_regulations())

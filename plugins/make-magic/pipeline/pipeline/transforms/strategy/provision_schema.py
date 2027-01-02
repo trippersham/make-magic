@@ -15,6 +15,7 @@ from pipeline.transforms.strategy import (
     provision_foundry,
     provision_land,
     provision_meld,
+    provision_move,
     provision_permissions,
     provision_prices,
     provision_regulation,
@@ -40,6 +41,7 @@ class Terms[Operation, Disposition](Closed):
 # which prices and linked receipts can exist on this declaration.
 type StaticPrice = (
     provision_prices.AlternativeManaPayment
+    | provision_prices.ManaCostWaiver
     | provision_prices.GrantedKeywordPrice
     | provision_prices.GenericPriceReduction[provision_prices.CastPriceCount]
 )
@@ -55,7 +57,11 @@ type SharedRegulation = (
     | Terms[Literal['assign-combat-damage'], provision_permissions.CombatAssignmentProhibition]
 )
 
-type StaticRegulation = SharedRegulation | Terms[Literal['cast'], StaticPrice]
+type StaticRegulation = (
+    SharedRegulation
+    | Terms[Literal['cast'], StaticPrice]
+    | Terms[Literal['untap'], provision_permissions.UntapProhibition]
+)
 type ActivatedRegulation = (
     SharedRegulation
     | Terms[Literal['cast'], provision_foundry.LinkedPaidExileOffer]
@@ -66,6 +72,7 @@ type Regulation = StaticRegulation | ActivatedRegulation
 type Operation = (
     provision_exchange.ExchangeControl
     | provision_exchange.ExchangeLife
+    | provision_move.CounterMove
     | provision_exile.Emblem
     | provision_meld.Meld
     | provision_windows.NextTurnSkip
@@ -84,6 +91,7 @@ if TYPE_CHECKING or CANONICAL:
         | provision_land.DisplayRule
         | provision_permissions.Rule
         | provision_permissions.CombatProhibition
+        | provision_permissions.UntapProhibition
         | provision_foundry.Rule
         | provision_exile.Rule
         | provision_prices.Rule
@@ -115,6 +123,8 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         return provision_land.validate(rule, ability, index, lines)
     if isinstance(rule, (provision_exchange.ExchangeControl, provision_exchange.ExchangeLife)):
         return provision_exchange.validate(rule, ability, index)
+    if isinstance(rule, provision_move.CounterMove):
+        return provision_move.validate(rule, ability, index)
     if isinstance(rule, provision_x.Rule):
         return provision_x.validate(rule, ability, index, lines)
     if isinstance(rule, (provision_regulation.CastRule, provision_regulation.ActivationRule)):
@@ -173,6 +183,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
             provision_permissions.ActivationManaAnyColor,
             provision_permissions.BlockingProhibition,
             provision_permissions.CombatProhibition,
+            provision_permissions.UntapProhibition,
             provision_permissions.AttackAlone,
             provision_permissions.CombatAssignmentProhibition,
         ),
@@ -182,6 +193,7 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
         rule,
         (
             provision_prices.AlternativeManaPayment,
+            provision_prices.ManaCostWaiver,
             provision_prices.GenericPriceReduction,
             provision_prices.GrantedKeywordPrice,
         ),

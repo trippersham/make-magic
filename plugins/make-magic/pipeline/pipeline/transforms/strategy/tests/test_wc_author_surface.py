@@ -205,7 +205,7 @@ def _check_movement(cli, action):
 
 def _check_author(backend):
     cli = Provider(backend, author.card_input(SOURCE))
-    assert (cli.request.extraction, cli.request.derivation) == ((43, 69) if CANONICAL else (34, 53))
+    assert (cli.request.extraction, cli.request.derivation) == ((44, 70) if CANONICAL else (34, 53))
     packet = dict(REPLY, abilities=[spell([], effect(EFFECT))]) if CANONICAL else REPLY
     action = packet['abilities'][0]
     wire = json.dumps(packet)

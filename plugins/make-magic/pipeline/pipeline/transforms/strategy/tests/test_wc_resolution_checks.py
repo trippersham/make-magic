@@ -52,7 +52,7 @@ def test_draw_step_checks_the_artifact_at_resolution_instead_of_the_player(mine)
         assert graph.bind_pending(edge, hit)[0] is expected
 
 
-def amulet(participant='self', *, after=False, condition='event.charge_counters >= 4'):
+def amulet(participant='self', *, after=False, quantity=None, condition='holder.counters["charge"] >= 4'):
     threshold = 'if there are four or more charge counters on it'
     offer = 'you may remove those counters and transform it.'
     text = (
@@ -64,7 +64,7 @@ def amulet(participant='self', *, after=False, condition='event.charge_counters 
     put = effect(event='counter-placed', quantity=1, optional=False, **counter)
     remove = effect(
         event='counter-removed',
-        quantity=None,
+        quantity=quantity,
         result_id='remove',
         optional=True,
         conditions=[threshold, offer],
@@ -98,10 +98,10 @@ def test_the_optional_instruction_uses_one_threshold_on_the_same_artifact():
     for edge in (remove, turn):
         assert edge.output
         for n, want in [(3, False), (4, True), (6, True), (None, None), (True, None)]:
-            current = {holder: {'charge_counters': n}, 'other': {'charge_counters': 6}}
+            current = {holder: {'counters': {'charge': n}}, 'other': {'counters': {'charge': 6}}}
             pending = Observation(edge.output.event, facts, {}, current)
             assert graph.bind_pending(edge, pending)[0] is want
-        current = {holder: {'charge_counters': 4}}
+        current = {holder: {'counters': {'charge': 4}}}
         for change in ({'object': 'other'}, {'source': 'other'}, {'choice': 'decline'}):
             pending = Observation(edge.output.event, facts | change, {}, current)
             assert graph.bind_pending(edge, pending)[0] is False
@@ -122,7 +122,7 @@ def test_the_optional_instruction_uses_one_threshold_on_the_same_artifact():
     'change',
     [
         {'participant': 'absent'},
-        {'condition': 'event.charge_counters >= 4 || event.paid'},
+        {'condition': 'holder.counters["charge"] >= 4 || event.paid'},
         {'condition': 'event.object == event.source'},
         {'condition': 'event.attached_to == event.attack_target'},
     ],
@@ -149,7 +149,7 @@ def test_landmark_counter_checks_use_only_the_same_holders_object_facts():
 
     source = card(MAP[1], MAP[2], MAP[5])
     cost = dict(BASE, mana='{1}', events=[TAP])
-    condition = 'event.counter_kind == "landmark" && event.counter_count >= 3'
+    condition = 'holder.counters["landmark"] >= 3'
     threshold = 'if there are three or more landmark counters on it'
     turn = effect(
         event='permanent-transformed', subject=ref('self'), conditions=[threshold], requires=[check(condition)]
@@ -157,7 +157,7 @@ def test_landmark_counter_checks_use_only_the_same_holders_object_facts():
     use = dict(ACTION, kind='activated', participants=[], cost=cost, effects=[turn])
     graph = deck((source, packet(use, unsupported=[{'line': 1, 'reason': 'Isolate the transformation condition.'}])))
     (edge,) = graph.select(Selector(0, 'permanent-transformed'))
-    for kind, count, expected in [('landmark', 3, True), ('charge', 3, False), ('landmark', 2, False), (None, 4, None)]:
-        current = {edge.object_id: {'counter_kind': kind, 'counter_count': count}}
+    for kind, count, expected in [('landmark', 3, True), ('charge', 3, None), ('landmark', 2, False), (None, 4, None)]:
+        current = {edge.object_id: {'counters': {kind: count}}}
         facts = {'object': edge.object_id, 'actor': 'you'}
         assert graph.bind_pending(edge, Observation('permanent-transformed', facts, {}, current))[0] is expected

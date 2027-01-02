@@ -800,6 +800,14 @@ def target_alternatives(slot: p.Declaration, supplies: list[Supply]) -> list[Sup
     return [replace(first, fields=fields)]
 
 
+def _holder_power(value: ev.Power, scope: Scope) -> None:
+    """Keep the linked property on the result. An independent object needs its own assignment."""
+    ref = value.origin
+    if ref.origin != 'self' or ref.via or ref.role not in (None, 'subject'):
+        raise ValueError('Quantity requires a linked power assignment')
+    scope.single(ref, {'object'})
+
+
 def lower(
     value: ev.Effect,
     scope: Scope,
@@ -812,6 +820,7 @@ def lower(
     player_link: PlayerLink | None = None,
     exile_route: bool = False,
     entry_targets: frozenset[str] = frozenset(),
+    declined: bool = False,
 ) -> tuple[Effect, tuple[str, ...]]:
     """Only alternatives of the primary role can enter the shared OR receipt list."""
     if isinstance(value, (ev.CreatureCopy, ev.SpellCopy)):
@@ -839,6 +848,12 @@ def lower(
         return _response(value, scope, extra), ()
     event = value.event
     guards = [g.as_guard() for g in value.guards]
+    if declined:
+        # The verified optional price already binds this result to its decline.
+        # Preserve the condition even when the author omits the redundant guard.
+        unpaid = Guard(slot='action', condition='!event.paid')
+        if unpaid not in guards:
+            guards.append(unpaid)
     guards.extend(extra.pop('_holder_guards', ()))
     fields: dict[str, Any]
     origins: tuple[str, ...] = ()
@@ -1175,6 +1190,10 @@ def lower(
             if incoming:
                 if event != 'counter-placed':
                     raise ValueError('Only a placement can use a trigger quantity')
+            elif ev.is_power(value.quantity):
+                if event != 'counter-placed' or isinstance(value, ev.EntryCounters):
+                    raise ValueError('A resolution power needs a counter placement on resolution')
+                _holder_power(value.quantity, scope)
             elif event in ('counter-placed', 'counter-modified'):
                 extra['quantity'] = value.quantity
         if isinstance(value, ev.ManaResult):
@@ -1206,12 +1225,7 @@ def lower(
                 if isinstance(value.quantity, int) and event != 'scry':
                     extra['quantity'] = value.quantity
             elif ev.is_power(value.quantity):
-                # The result retains its symbolic quantity on the declaration.
-                # Selecting a different permanent needs its own witness.
-                ref = value.quantity.origin
-                if ref.origin != 'self' or ref.via or ref.role not in (None, 'subject'):
-                    raise ValueError('Quantity requires a linked power assignment')
-                scope.single(ref, {'object'})
+                _holder_power(value.quantity, scope)
             elif event not in ('discard', 'scry') and not ev.is_population(value.quantity):
                 extra['quantity'] = value.quantity
         if isinstance(value, (ev.PlayResult, ev.RevealResult)):

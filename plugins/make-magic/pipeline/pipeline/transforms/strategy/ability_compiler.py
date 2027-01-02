@@ -742,6 +742,10 @@ def _modes(ability: ac.Ability, lines: list[str]) -> dict[str, ac.Mode]:
     if not choices:
         return {}
     modes = {m.id: m for m in choices.options}
+    if isinstance(choices, ac.ConditionalChoices) and (
+        choices.repeatable or choices.change.count.maximum > len(modes) or any(m.cost for m in modes.values())
+    ):
+        raise ValueError('Conditional bounds require distinct unpriced modes within the available choices')
     if ability.line <= len(lines) and _inline_alternatives(ability, modes, lines[ability.line - 1]):
         return modes
     if (
@@ -1330,6 +1334,40 @@ class Routes(ABC):
             base.update(kind='delayed', source_clause=None)
         return creator, linked_upkeep
 
+    def _cast_bounds(self, action: ac.SpellAbility, modes: dict[str, ac.Mode]) -> None:
+        """A count cannot borrow a price from another face or a condition from a sibling."""
+        from pipeline.transforms.strategy.cel_program import compile_scoped
+
+        reads_cost = any(
+            bound.origin == 'payment' and bound.property == 'action'
+            for slot in action.targets
+            for bound in count_references(slot)
+        )
+        for item in (action.choices, *action.targets):
+            if not isinstance(item, (ac.ConditionalChoices, p.ConditionalTarget)):
+                continue
+            line = (
+                modes[item.mode].line if isinstance(item, p.ConditionalTarget) and item.mode in modes else action.line
+            )
+            if not item.change.clause.strip() or item.change.clause not in _printed(self.lines[line - 1]):
+                raise ValueError('Cite the change of bounds on the owning spell or mode')
+            reads_cost |= 'kicker_count' in compile_scoped(item.change.condition, p.CastOperands).names
+        if reads_cost:
+            face = self.lines[action.line - 1].rpartition(' | ')[0]
+            costs = [
+                k
+                for k in self.doc.keywords
+                if k.keyword.name in ('kicker', 'multikicker')
+                and k.line <= len(self.lines)
+                and self.lines[k.line - 1].rpartition(' | ')[0] == face
+            ]
+            if (
+                len(costs) != 1
+                or any(paid.id == 'action' for paid in action.payments)
+                or (action.additional and action.additional.id == 'action')
+            ):
+                raise ValueError('Use one kicker keyword on this face as the action election supplier')
+
     def _selection_bounds(
         self,
         slot: p.Declaration,
@@ -1375,17 +1413,15 @@ class Routes(ABC):
                     raise ValueError('Unavailable participant payment count supplier')
         return minimum, maximum
 
-    def route(
+    def _additional_price(
         self,
         index: int,
         a: ac.Ability,
-        route: int,
-        entry: ac.Trigger | ac.Step | None,
-        paid: dict[str, Any] | None,
+        base: dict,
+        bindings: PaymentBindings | None,
         values: list[tuple[int, ev.Effect]],
-    ) -> dict[str, list[Supply]]:
-        modes = _modes(a, self.lines)
-        base, bindings = self.base(a, entry, modes)
+    ) -> tuple[list[tuple[int, ev.Effect]], PaymentBindings | None]:
+        """Verify a shared price before admitting its results. A bad optional price leaves unrelated results intact."""
         if isinstance(a, ac.SpellAbility) and a.additional and (CANONICAL or a.additional.optional):
             try:
                 cast = CastingCost(kind=base['casting'], line=a.additional.line, cost=base['cost'])
@@ -1418,6 +1454,22 @@ class Routes(ABC):
                 for key in ('cost', 'casting', 'sacrifice_token', 'sacrifice_guards', 'declared_price'):
                     base.pop(key, None)
                 base['line'] = a.line
+        return values, bindings
+
+    def route(
+        self,
+        index: int,
+        a: ac.Ability,
+        route: int,
+        entry: ac.Trigger | ac.Step | None,
+        paid: dict[str, Any] | None,
+        values: list[tuple[int, ev.Effect]],
+    ) -> dict[str, list[Supply]]:
+        modes = _modes(a, self.lines)
+        if CANONICAL and isinstance(a, ac.SpellAbility):
+            self._cast_bounds(a, modes)
+        base, bindings = self.base(a, entry, modes)
+        values, bindings = self._additional_price(index, a, base, bindings, values)
         on_payment = declined_payment(a, self.lines[a.line - 1]) if a.payments and not paid else None
         if on_payment:
             base.update(_instruction_cost(_cost(a.payments[0])))
@@ -1469,9 +1521,9 @@ class Routes(ABC):
             )
         except ValueError as error:
             raise _TriggerGap(_reason(error)) from error
-        # The cast/copy predicate establishes type compatibility only. Do not
-        # export an identity to dependent uses or discard unrelated results.
-        predicate_only = isinstance(entry, ac.Trigger) and entry.role in ('copy', 'original')
+        # Neither a collection nor a cast/copy predicate supplies a single
+        # object to a dependent result. Independent results remain available.
+        predicate_only = isinstance(entry, ac.Trigger) and entry.role in ('copy', 'original', 'collection')
         scope = route_scope(visible, a.kind, None if predicate_only else base['trigger'])
         entry_targets: frozenset[str] = frozenset()
         # Project the owner only for the shuffle. Keep the original scope
@@ -1596,6 +1648,7 @@ class Routes(ABC):
         offer_guards: dict[str, list[HolderGuard]] = {}
         folded: int | None = None
         copy_links: dict[int, Endpoint] = {}
+        has_operations = CANONICAL and any(isinstance(e, ev.OperationResult) for e in a.effects)
         for ordinal, value, assignment in _assignments(scope, values):
             if ordinal == folded:
                 continue
@@ -1643,6 +1696,10 @@ class Routes(ABC):
                         )
                 extras = {**citation(n, value.mode), **requirements(value)}
                 source = a.source_clause if n == a.line and a.source_clause else self.lines[n - 1]
+                if has_operations:
+                    from pipeline.transforms.strategy.provision_exchange import validate_joint_result
+
+                    validate_joint_result(a, ordinal, source)
                 choice = choice_source(a, value, source, offers)
                 if link := linked_exile.binding_of(value):
                     # Starting this mandatory price suffices even when its Event changes.
@@ -1678,6 +1735,14 @@ class Routes(ABC):
                     value, a, extras, assignment, after, self.lines[n - 1], offer_guards.get(choice or '')
                 )
                 holder_guards = extras.get('_holder_guards', [])
+                if isinstance(entry, ac.InterveningStep):
+                    if not isinstance(value, ev.Outcome) or not hasattr(value, 'event'):
+                        raise ValueError('A scheduled holder condition needs an executable Event result')
+                    checks_at_both_windows = [
+                        HolderGuard(slot='source', snapshot=window, condition=entry.intervening_if)
+                        for window in ('objects', 'resolution')
+                    ]
+                    extras['_holder_guards'] = [*holder_guards, *checks_at_both_windows]
                 if checks and not base['trigger']:
                     raise ValueError('No trigger for local restriction')
                 if isinstance(entry, ac.Step) and isinstance(value, ev.ManaResult) and value.symbol:
@@ -1758,6 +1823,7 @@ class Routes(ABC):
                         player_link=player_link,
                         exile_route=exile_route,
                         entry_targets=entry_targets,
+                        declined=CANONICAL and bool(on_payment),
                     )
                     effect = sacrifice_control(a, effect, value.result_id, departure=bool(base.get('_aura_departure')))
                 output = effect.output

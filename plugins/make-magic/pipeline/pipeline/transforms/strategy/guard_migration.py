@@ -9,6 +9,7 @@ from pydantic import BeforeValidator
 
 from pipeline.transforms.strategy.bindings import Guard as CompiledGuard
 from pipeline.transforms.strategy.cel_program import HISTORICAL_INPUT, compile_condition
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.typed_guards import domains
 
 _DOMAINS = domains(replay=True)
@@ -177,7 +178,7 @@ def upgrade_guard(wire: dict, *, replay: bool = False) -> dict:
 _MINIMUM_FIELDS = {
     'players-lost': 'event.players_lost',
     'unspent-mana': 'event.unspent_mana',
-    'charge-counters': 'event.charge_counters',
+    'charge-counters': 'holder.counters["charge"]' if CANONICAL else 'event.charge_counters',
 }
 
 

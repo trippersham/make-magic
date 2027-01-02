@@ -100,8 +100,10 @@ def validate(rule: LandRule | DisplayRule, ability: Ability, index: int, lines: 
     result = ability.effects[index]
     line = result.line or ability.line
     source = ability.source_clause or _printed(lines[line - 1])
+    # A mode's bullet separates choices and is optional in a complete citation.
+    complete = (source, source.removeprefix('• ')) if result.mode is not None else (source,)
     if (
-        rule.clause != source
+        rule.clause not in complete
         or rule.clause not in lines[line - 1]
         or (isinstance(ability, StaticAbility) and (line != ability.line or ability.modifies))
     ):

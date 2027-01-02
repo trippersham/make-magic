@@ -297,6 +297,9 @@ def qualified_trigger(
         if entry.role == 'source':
             return _damage_source(port.for_trigger_holder(dealer=True), attached=attached)
         _copy_predicate(port, ability)
+    elif entry.role == 'collection':
+        if not isinstance(ability, ac.TriggeredAbility) or ability.created_by:
+            raise ValueError('A collection requires an independent triggered ability')
     elif entry.role in ('blocker', 'placer'):
         # Neither the blocked attacker nor the counter holder identifies this participant.
         raise ValueError(f'No independent {entry.role} witness for {port.event}')

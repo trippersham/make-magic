@@ -16,6 +16,11 @@ The application declares the available fields, supplies their values and
 owns shared calculations. This revises the earlier decision to have the
 application author every CEL program.
 
+[0035](0035-canonical-cel-bindings.md) extends this decision to bounded
+queries over supplied collections. The scalar profile below describes
+the existing implementation. Keep the extended operations out of live
+guidance until their bindings and consumers pass the acceptance checks.
+
 Suppose an ability chooses one Dwarf and attaches any number of Equipment
 to it. Two Dwarves can each pass the same type filter. Attaching the first
 Equipment to one and the second to the other still violates the choice.
@@ -48,21 +53,23 @@ pool. A conclusion that depends on exhausting that pool needs completeness.
 
 ## Authoring a condition
 
-Consider an artifact search capped by the X announced for this cast.
+Consider an artifact search capped by the effective X of this cast at
+resolution.
 
 ```json
 {
+  "fragment": "t:artifact",
   "slot": "object",
   "snapshot": "resolution",
-  "fragment": "t:artifact",
-  "condition": "candidate.resolution.mana_value <= announcement.X"
+  "condition": "candidate.resolution.mana_value <= action.effective_x"
 }
 ```
 
 The fragment and condition must both pass. A null condition leaves only
-the filter. A missing resolution snapshot or an announcement from another
-cast leaves this comparison unknown. An announced zero is evidence. The
-ability's other results, including damage dealt, cannot supply X.
+the filter. A missing resolution snapshot or a missing value for this
+cast leaves this comparison unknown. Reject a value from another cast.
+Zero is evidence. Use `action.chosen_x` when the original choice controls
+the price. Neither the amount paid nor the damage dealt supplies X.
 
 Use a [Participant guard](../../pipeline/pipeline/transforms/strategy/ability_participants.py)
 for selection and an [action restriction](../../pipeline/pipeline/transforms/strategy/ability_events.py)
@@ -100,7 +107,7 @@ Other results of that activation do not inherit the identifier. The
 current schema admits the field on other Events, so a missing binding
 there still yields unknown. See the [activation controls](../../pipeline/pipeline/transforms/strategy/tests/test_ability_keywords.py).
 
-The [compiler](../../pipeline/pipeline/transforms/strategy/cel_program.py)
+The [scalar compiler](../../pipeline/pipeline/transforms/strategy/cel_program.py)
 accepts bounded Boolean expressions with scalar comparisons, list membership
 and conditional expressions. It checks even unreachable arms. It rejects
 undeclared names, cross-domain identities, arbitrary functions, dynamic
@@ -136,9 +143,9 @@ serializations. The live author accepts only the current schema.
 Use the same [typed reference](0032-structured-ability-evidence.md#one-quantity-has-one-supplier)
 wherever an operation needs a value. The consuming Event or selection
 defines its domain. The graph resolves each reference, establishes
-completeness and preserves the occurrence. Pass only the supplied values
-to a program owned by the application. An unchanged value travels directly
-with its evidence.
+completeness and preserves the occurrence. An unchanged value travels
+directly with its evidence. The application supplies the following shared
+calculations. The same evidence requirements apply to authored CEL.
 
 | Operation | CEL program | Graph prerequisite |
 |---|---|---|

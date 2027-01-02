@@ -73,11 +73,11 @@ from pipeline.transforms.strategy.structured_author import GenerationError, deco
 #: Bump when text-to-features extraction logic or prompt changes.
 #: This is the only layer that can trigger a haiku re-run (and then only for
 #: candidate cards whose text could carry a newly-added concept).
-EXTRACTION_VERSION: int = 43 if graph_builder.CANONICAL else 34
+EXTRACTION_VERSION: int = 44 if graph_builder.CANONICAL else 34
 
 #: Bump when features-to-events/edges derivation logic changes (pure
 #: deterministic re-walk on catalog/adapter change -- no haiku).
-DERIVATION_VERSION: int = 69 if graph_builder.CANONICAL else 53
+DERIVATION_VERSION: int = 70 if graph_builder.CANONICAL else 53
 
 _CARD_DIRECTORY = f'cards-v{EXTRACTION_VERSION}' if graph_builder.CANONICAL else 'cards'
 

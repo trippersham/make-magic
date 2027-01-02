@@ -700,8 +700,20 @@ For casting, bind the chosen modes and elected costs before determining
 required targets. Verify payment on that same cast. Choosing a cost
 does not prove payment, and the total mana spent cannot identify the
 choice. See [CR 601.2b–c and 601.2h](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt).
-These are acceptance cases. General conditional target and mode bounds
-and the optional self-waiver still need consumer support.
+In the canonical contract, a conditional target or mode has one
+`change` alongside its ordinary bounds. Bind the elected kicker count
+and commander control to the [proposed cast](../../pipeline/pipeline/transforms/strategy/action_values.py).
+Reuse that announcement at selection, payment and resolution. When both
+bounds admit the same choice, missing evidence for the change alone
+cannot exclude the choice. A separate self-waiver uses a `regulate`
+edge. It changes the base price and preserves applicable additional costs.
+
+A continuous prohibition on normal untapping also uses `regulate`.
+Check the proposed action's cause. A restriction on turn-based untapping
+does not prohibit an independent instruction to untap. A scheduled
+trigger's intervening condition uses one CEL expression with distinct
+holder evidence at trigger time and resolution. Neither check advances
+a turn.
 
 ### Jointly required consequences
 
@@ -723,9 +735,12 @@ Reuse the [exchange mechanism](../../pipeline/pipeline/transforms/strategy/provi
 for joint eligibility. Keep the resulting changes specific to each rule.
 An exchange of life totals can produce unequal gains and losses after
 replacement. See [CR 122.5 and 701.12](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt).
-The [operation union](../../pipeline/pipeline/transforms/strategy/provision_schema.py)
-still needs a counter move. No extra graph node or general rollback
-mechanism is required.
+The [single-counter operation](../../pipeline/pipeline/transforms/strategy/provision_move.py)
+shares an eligibility decision with the exchange implementation. Preserve
+the common use and both receipts when the pair qualifies. A declaration
+cannot duplicate the operation by restating the same source citation or
+introduce an independent half without separate support. This rule does
+not supply variable amounts or a general rollback mechanism.
 
 ### Choices during resolution
 

@@ -17,7 +17,10 @@ from pipeline.transforms.strategy.ability_costs import ActivationCost
 from pipeline.transforms.strategy.ability_costs import Cost as Cost
 from pipeline.transforms.strategy.ability_events import Color, Effect, Endpoint, Evidence
 from pipeline.transforms.strategy.ability_participants import (
+    BoundChange,
     Closed,
+    ConditionalTarget,
+    CountRange,
     Declaration,
     FalseFlag,
     Guards,
@@ -33,6 +36,7 @@ from pipeline.transforms.strategy.ability_participants import (
     author_example,
 )
 from pipeline.transforms.strategy.casting_costs import _SYMBOL
+from pipeline.transforms.strategy.cel_program import Condition
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.joint_selection import JointParticipant, validate_pairs
@@ -179,6 +183,60 @@ class SubjectTrigger(Closed):
     )
 
 
+if TYPE_CHECKING or CANONICAL:
+
+    class CollectionTrigger(Closed):
+        """Observe the matching objects together in one supplied Event occurrence."""
+
+        match: ev.EventMatch[Literal['card-enters-graveyard', 'creature-attacks']] = Field(
+            description='Apply the subject, fragment and guards to each member before grouping.'
+        )
+        role: Literal['collection'] = Field(
+            description=(
+                'Use collection for "one or more" qualifying cards arriving together or creatures attacking '
+                'in one declaration across defenders. Use null for each individual object. '
+                'Use player-is-attacked for a trigger on each attacked player. '
+                'For "into your graveyard" use actor either with event.object_owner == "you" unless the text '
+                'also restricts who acted. The owner can differ from the actor or former controller.'
+            )
+        )
+        same_as: None = Field(
+            description='Use null. A collection cannot bind a single earlier object or supply one member as trigger.'
+        )
+
+    _Subject = SubjectTrigger | CollectionTrigger
+    _collection_examples = [
+        author_example(
+            CollectionTrigger,
+            {
+                'match': {
+                    'event': 'card-enters-graveyard',
+                    'actor': 'either',
+                    'fragment': 't:land',
+                    'origin': None,
+                    'token': False,
+                    'snapshot': 'objects',
+                    'guards': [
+                        {
+                            'slot': 'object',
+                            'fragment': '',
+                            'snapshot': 'objects',
+                            'condition': 'event.object_owner == "you"',
+                        }
+                    ],
+                    'ordinal': None,
+                    'subject': 'any',
+                },
+                'role': 'collection',
+                'same_as': None,
+            },
+        )
+    ]
+else:
+    _Subject = SubjectTrigger
+    _collection_examples = []
+
+
 class _NamedTrigger[Match: Endpoint, Name: Role](Closed):
     """Observe a particular participant of a compound Event."""
 
@@ -196,7 +254,7 @@ class _NamedTrigger[Match: Endpoint, Name: Role](Closed):
 
 class Trigger(
     RootModel[
-        SubjectTrigger
+        _Subject
         | _NamedTrigger[
             ev.DamageMatch | ev.FlexibleMatch[Literal['combat-damage-dealt']], Literal['source', 'recipient']
         ]
@@ -282,6 +340,7 @@ class Trigger(
                         'same_as': None,
                     },
                 ),
+                *_collection_examples,
             ]
         },
     )
@@ -291,7 +350,7 @@ class Trigger(
         return self.root.match
 
     @property
-    def role(self) -> Role | None:
+    def role(self) -> Role | Literal['collection'] | None:
         return self.root.role
 
     @property
@@ -304,6 +363,34 @@ class Step(Closed):
 
     step: Literal['beginning-of-combat', 'end-step', 'draw-step', 'precombat-main', 'postcombat-main', 'cleanup']
     player: Side
+
+
+class InterveningStep(Step):
+    """A single holder condition must hold when the step begins and again on resolution."""
+
+    intervening_if: Condition = Field(
+        description=(
+            'Test holder state in CEL at the start of this step and again on resolution. '
+            'Use requires on the result for a resolution-only check.'
+        ),
+        examples=['event.tapped', '!event.tapped'],
+    )
+
+    @model_validator(mode='after')
+    def holder_only(self) -> Self:
+        from pipeline.transforms.strategy.bindings import HOLDER_STATE, Guard
+
+        names = Guard(condition=self.intervening_if).names
+        if not names or not names <= HOLDER_STATE:
+            raise ValueError(
+                'intervening_if must read only the holder. Available fields: ' + ', '.join(sorted(HOLDER_STATE))
+            )
+        return self
+
+
+_Scheduled = Step | InterveningStep
+if not (TYPE_CHECKING or CANONICAL):
+    _Scheduled = Step
 
 
 class Payment(Closed):
@@ -345,13 +432,21 @@ class Choices(Closed):
 
     if CANONICAL:
         __doc__ = """Keep selections and effects local to their mode. Declare the base mode bounds.
-        Cite any conditional increase in conditions and report the unsupported
-        change of bounds. A citation alone cannot authorize another mode."""
+        For conditional spell modes use change on this declaration. Keep both
+        single modes legal when a condition allows choosing both."""
 
     options: list[Mode] = Field(min_length=1, description='Printed modes of this ability in source order.')
     minimum: int = Field(ge=0, description='Fewest modes the player must choose.')
     maximum: Line = Field(description='Most modes the player may choose.')
     repeatable: bool = Field(description='Whether the same mode can be chosen more than once.')
+
+
+class ConditionalChoices(Choices):
+    """Keep the same printed options. Change only how many may be chosen."""
+
+    change: BoundChange[CountRange] = Field(
+        description='Give the full conditional range of distinct unpriced modes at casting.'
+    )
 
 
 class Citation(Evidence):
@@ -513,6 +608,10 @@ class _AbilityKind[K](Closed):
 class SpellAbility(Selecting[bool | None], _AbilityKind[Literal['spell']]):
     """Group the instructions of a resolving spell with any additional casting payment."""
 
+    if CANONICAL and not TYPE_CHECKING:
+        choices: Choices | ConditionalChoices | None = Shared.model_fields['choices']
+        targets: list[JointParticipant | ConditionalTarget | Declaration] = Selecting.model_fields['targets']
+
     additional: Payment | None
     effects: Results
 
@@ -536,7 +635,7 @@ class ActivatedAbility(Selecting[bool], _AbilityKind[Literal['activated']]):
 class TriggeredAbility(Selecting[bool | None], _AbilityKind[Literal['triggered']]):
     """One triggered ability can start in several ways. All alternatives share the same results and payments."""
 
-    triggers: list[Trigger | Step] = Field(
+    triggers: list[Trigger | _Scheduled] = Field(
         min_length=1,
         description='List every alternative Event or step. Use same_as to bind the specific result observed.',
         examples=[

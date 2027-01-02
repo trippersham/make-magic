@@ -462,7 +462,7 @@ def eligible(
     subject = proposal.objects.get(edge.object_id, {}) if proposal.event == port.event else {}
     if 'zone' in subject:
         checks.append(compare_values('eq', subject['zone'], 'battlefield', strict=True))
-    if port.event == 'counter-removed' and 'counter_count' in facts:
+    if port.event == 'counter-removed' and ('counter_count' in facts or 'counters' in subject):
         from pipeline.transforms.strategy.named_counters import can_spend
 
         checks.append(can_spend(proposal, amount=edge.quantity))

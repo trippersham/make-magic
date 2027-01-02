@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args
 from cel_expr_python import cel
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError
 
+from pipeline.transforms.strategy.counter_evidence import COUNTER_KEYS, balance
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
@@ -379,22 +380,18 @@ _FIELDS = _declarations()
 CHOICES = {'zone': get_args(Zone.__value__), 'targeting kind': get_args(TargetingKind.__value__)}
 
 
+def _live(name: str) -> bool:
+    return not name.startswith(('history.', 'announcement.')) and not (CANONICAL and name == 'event.charge_counters')
+
+
 def types(*, replay: bool = False) -> dict[str, cel.Type]:
     """Every CEL variable is a complete dotted leaf. No map accepts undeclared keys."""
-    return {
-        name: leaf.kind
-        for name, leaf in _FIELDS.items()
-        if replay or not name.startswith(('history.', 'announcement.'))
-    }
+    return {name: leaf.kind for name, leaf in _FIELDS.items() if replay or _live(name)}
 
 
 def domains(*, replay: bool = False) -> dict[str, str]:
     """Return the semantic domain of each declared input for condition admission."""
-    return {
-        name: leaf.domain
-        for name, leaf in _FIELDS.items()
-        if replay or not name.startswith(('history.', 'announcement.'))
-    }
+    return {name: leaf.domain for name, leaf in _FIELDS.items() if replay or _live(name)}
 
 
 def domain(name: str) -> str | None:
@@ -420,6 +417,10 @@ def guidance() -> str:
     ]
     if CANONICAL:
         lines.append('event.keyword identifies the activated rule on ability-activated. Its results do not inherit it.')
+        lines.append(
+            'Event counter fields concern the recipient. Use event.amount for a placement or debit. '
+            'Check the resolving holder in a result requirement.'
+        )
     grouped: dict[str, list[str]] = {}
     for name, label in domains().items():
         if name not in SELECTION_FIELDS:
@@ -600,6 +601,11 @@ def supply(names: frozenset[str], context: PredicateContext) -> dict[str, str | 
     """Validate requested leaves independently. A malformed fact cannot erase its verified siblings."""
     result: dict[str, str | bool | int | float | bytes] = {}
     for name in names:
+        if name in COUNTER_KEYS:
+            n = balance(context.resolution, context.facts.get('source'), COUNTER_KEYS[name], facts=context.facts)
+            if n is not None:
+                result[name] = n
+            continue
         leaf = _FIELDS.get(name)
         if leaf is None:
             continue

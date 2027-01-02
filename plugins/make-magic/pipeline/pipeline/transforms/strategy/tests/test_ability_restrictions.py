@@ -83,8 +83,11 @@ def test_intervening_condition_cannot_read_another_supplier():
         return deck((source, archived_packet(dict(ability, requires=[rule]))))
 
     printed = 'event.players_lost >= 3'
+    if CANONICAL:
+        with pytest.raises(ValidationError, match='charge_counters'):
+            build('event.charge_counters >= 3')
     for condition in (
-        'event.charge_counters >= 3',
+        'holder.counters["charge"] >= 3' if CANONICAL else 'event.charge_counters >= 3',
         'event.unspent_mana > 3',
         printed + ' || event.cast',
         f'({printed} && event.cast) || ({printed} && !event.cast)',

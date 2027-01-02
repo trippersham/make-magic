@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Accepted direction. Collection support and migration are pending. |
+| Status | Accepted. Canonical extraction 44 and graph derivation 70 support the cases below. |
 | Extends | [0032 Structured evidence](0032-structured-ability-evidence.md), [0033 Bound predicates](0033-card-filters-and-bound-predicates.md) |
 | Preserves | [0029 Shared mechanics](0029-shared-mechanics.md), [0034 Mechanical possibility](0034-mechanical-possibility.md) |
 
@@ -71,6 +71,15 @@ validate a misspelling. Validate literal keys against their declared
 domain and references against their supplier. Keep unknown kinds
 distinct from known zero balances.
 
+In version 44, a resolving self check reads `holder.counters["charge"]`.
+A debit of all charge counters references the same holder and kind.
+The [balance reader](../../pipeline/pipeline/transforms/strategy/counter_evidence.py)
+requires consistent evidence for that occurrence. The
+[offline adapter](../../pipeline/pipeline/transforms/strategy/ability_migration.py)
+can rebind the old charge field on a verified charge band or resolving
+self check. It cannot turn a threshold into a debit. A chosen kind and a
+sum across all kinds still need their own suppliers.
+
 ## Bounds and meaning
 
 The graph supplies collection membership, identity, groups, provenance
@@ -87,7 +96,9 @@ single type belongs to all three. Skemfar Shadowsage can count at most
 two of these three together.
 
 These CEL examples use complete lists of creature types. They illustrate
-the difference in scope. They are outside the current scalar author profile.
+the difference in scope. The bounded CEL evaluator supports both forms
+on supplied lists. The live author still needs slots for these two pools
+before it can use them on a payment.
 
 | Meaning | CEL over the supplied type lists |
 |---|---|
@@ -108,6 +119,15 @@ leave that check unknown. Absence, exact counts, universal claims and
 extrema require enough evidence to settle the particular question.
 Never substitute the deck list for a graveyard or infer a sequence of turns.
 
+The [collection binding](../../pipeline/pipeline/transforms/strategy/collection_evidence.py)
+on a pending damage multiplier supplies a typed card list for its
+controller's graveyard at that occurrence. Counting catalog types present
+in the list gives each type one vote even when several cards share it.
+The [CEL profile](../../pipeline/pipeline/transforms/strategy/cel_collections.py)
+limits the size of each input and the work of nested expressions. It
+rejects over-budget proposals before evaluation. Other uses need their
+own typed suppliers and consumer checks.
+
 ## What a trigger observes
 
 Use the subject of the trigger match to distinguish an individual
@@ -126,9 +146,13 @@ listener cares about the defender.
 One known qualifying member establishes a possible connection. Do not
 pick cards to mill, infer simultaneous arrivals from deck slots or count
 expected triggers. The [combat implementation](../../pipeline/pipeline/transforms/strategy/combat_events.py)
-already retains members for some listeners. A general collection match
-is still open. The selection's `group_by` partitions choices by owner or
-controller and cannot establish simultaneity.
+groups `card-enters-graveyard` and `creature-attacks` observations by
+supplied occurrence for `role: collection`. Keep the original receipts.
+Validate a supplied producer, action and cause before applying the
+listener's filters. For a card entering your graveyard the owner determines
+the destination. The former controller can be another player.
+The selection's `group_by` partitions choices by owner or controller
+and cannot establish simultaneity.
 
 ## Enforcement and release checks
 

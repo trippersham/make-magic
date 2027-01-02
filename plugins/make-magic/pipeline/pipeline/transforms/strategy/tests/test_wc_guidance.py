@@ -30,6 +30,7 @@ def test_guard_operands_match_live_admission_even_in_unreachable_arms():
         except ValidationError:
             assert (
                 name == 'announcement.X'
+                or (CANONICAL and name == 'event.charge_counters')
                 or name.startswith('history.')
                 or name in {'event.selected_object', 'event.selected_controller'}
             )
@@ -48,7 +49,7 @@ def test_action_windows_only_teach_the_operands_the_graph_supplies():
         'sorcery-timing': {'event.priority', 'event.own_main_phase', 'event.empty_stack'},
         'players-lost': {'event.players_lost'},
         'unspent-mana': {'event.unspent_mana'},
-        'charge-counters': {'event.charge_counters'},
+        'charge-counters': {'holder.counters["charge"]' if CANONICAL else 'event.charge_counters'},
         **(
             {
                 'own-turn': {'event.own_turn'},
@@ -153,3 +154,45 @@ def test_printed_keyword_and_resolution_terms_are_taught_from_provider_types():
     description = ac.PrintedKeyword.model_fields['clause'].description
     assert description and description in prompt
     assert 'For every other standalone shared rule' not in prompt
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical bound evidence')
+def test_bound_occurrences_and_intrinsic_choices_are_taught_at_their_owning_fields():
+    from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy import ability_participants as participant
+    from pipeline.transforms.strategy import provision_move, provision_permissions, provision_prices
+
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    for model in (provision_move.CounterMove, provision_prices.ManaCostWaiver, provision_permissions.UntapProhibition):
+        for sample in model.model_json_schema()['examples']:
+            assert model.model_validate(sample).model_dump_json(by_alias=True) in prompt
+    for model, field in (
+        (ac.CollectionTrigger, 'role'),
+        (ac.InterveningStep, 'intervening_if'),
+        (ev.ConditionalMultiply, 'condition'),
+        (ev.PlacementResult, 'quantity'),
+        (participant.BoundChange, 'condition'),
+    ):
+        info = model.model_fields[field]
+        assert info.description and info.description in prompt
+        for sample in info.examples or ():
+            assert json.dumps(sample, separators=(',', ':')) in prompt
+    assert 'frequency' not in Extraction.model_json_schema()['$defs']['CollectionTrigger']['properties']
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical collection role')
+def test_arrival_guidance_distinguishes_the_owner_from_the_actor():
+    from pipeline.transforms.strategy.ability_contract import CollectionTrigger, Trigger
+
+    prompt = author.ability_prompt(author.card_input(SOURCE))
+    role = CollectionTrigger.model_fields['role'].description
+    assert role and role in prompt
+    (arrival,) = [
+        row['match']
+        for row in Trigger.model_json_schema()['examples']
+        if row['match']['event'] == 'card-enters-graveyard'
+    ]
+    (guard,) = arrival['guards']
+    assert arrival['actor'] == 'either' and guard['condition'] == 'event.object_owner == "you"'
+    assert guard['condition'] in role and 'either' in role

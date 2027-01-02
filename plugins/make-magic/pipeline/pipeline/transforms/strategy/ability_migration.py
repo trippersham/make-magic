@@ -259,6 +259,49 @@ def _upgrade_action_values(node: dict, *, announced: bool) -> None:
         node['condition'] = migrate_condition(condition, property='effective_x')
 
 
+def migrate_counter_reads(payload: dict) -> dict:
+    """Rebind a verified charge band or resolving self check for offline replay.
+
+    Other Event counts have no inherent bearer. Leave those declarations to
+    fail validation or receive independent review. Never infer a payment.
+    """
+    from pipeline.transforms.strategy.cel_program import compile_condition
+
+    def visit(node: object) -> None:
+        if isinstance(node, list):
+            for item in node:
+                visit(item)
+        if not isinstance(node, dict):
+            return
+        participant = node.get('participant')
+        guard = node.get('guard')
+        if node.get('kind') == 'charge-counters':
+            test = node
+        elif (
+            isinstance(participant, dict)
+            and participant.get('from') == 'self'
+            and participant.get('role') in (None, 'subject')
+            and participant.get('via') is None
+            and isinstance(guard, dict)
+            and guard.get('slot') == 'object'
+            and guard.get('snapshot') == 'resolution'
+        ):
+            test = guard
+        else:
+            for item in node.values():
+                visit(item)
+            return
+        source = test.get('condition')
+        if isinstance(source, str) and 'charge_counters' in source:
+            program = compile_condition(source, replay=True)
+            if 'event.charge_counters' in program.names:
+                test['condition'] = program.rebind(source, {'event.charge_counters': 'holder.counters["charge"]'})
+
+    result = deepcopy(payload)
+    visit(result)
+    return result
+
+
 def migrate_guards(payload: dict, *, pre_v25: bool = False) -> dict:
     """Upgrade guards and restrictions on verified v28 declarations, including tokens and payments.
 
@@ -789,7 +832,7 @@ def migrate_evidence(payload: dict, *, lines: list[str] | None = None) -> tuple[
 
     if not CANONICAL:
         raise ValueError('Evidence migration requires a fresh canonical process')
-    copy = migrate_replacements(payload, lines or [])
+    copy = migrate_counter_reads(migrate_replacements(payload, lines or []))
     supplied: dict[str, bool | None] = {}
     groups = [
         ('', copy['abilities']),

@@ -8,7 +8,7 @@ establish it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from pathlib import Path
@@ -28,6 +28,8 @@ from google.protobuf import (
 from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, ValidationInfo
 
 from pipeline.transforms.strategy import typed_guards as fields
+from pipeline.transforms.strategy.counter_evidence import COUNTER_KEYS
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 # Bound both the input to native parsing and the resulting work per card.
 # This scalar profile has no loops, dynamic lookups, reflection or callbacks.
@@ -67,7 +69,10 @@ def _unpack(expression: cel.Expression, message: str) -> Any:
 
 @cache
 def _environment(replay: bool = False) -> cel.Env:
-    return cel.NewEnv(variables=fields.types(replay=replay))
+    variables = fields.types(replay=replay)
+    if CANONICAL:
+        variables['holder.counters'] = cel.Type.Map(cel.Type.STRING, cel.Type.INT)
+    return cel.NewEnv(variables=variables)
 
 
 def _bounded(root: Any) -> None:
@@ -84,6 +89,17 @@ def _bounded(root: Any) -> None:
                 pass
             case 'select_expr' if not node.select_expr.test_only:
                 pending.append(node.select_expr.operand)
+            case 'call_expr' if CANONICAL and node.call_expr.function == '_[_]':
+                target, key = node.call_expr.args
+                field = target.select_expr
+                if (
+                    field.operand.ident_expr.name != 'holder'
+                    or field.field != 'counters'
+                    or field.test_only
+                    or key.const_expr.string_value not in COUNTER_KEYS.values()
+                ):
+                    raise ValueError('Use a literal holder counter key from ' + ', '.join(COUNTER_KEYS))
+                pending.extend(node.call_expr.args)
             case 'call_expr' if node.call_expr.function in _CALLS and not node.call_expr.HasField('target'):
                 pending.extend(node.call_expr.args)
             case 'list_expr':
@@ -188,6 +204,9 @@ def _validate(node: Any, names: set[str], bindings: _Bindings) -> str:
     kind = node.WhichOneof('expr_kind')
     if kind == 'ident_expr':
         name = node.ident_expr.name
+        if CANONICAL and name in COUNTER_KEYS:
+            names.add(name)
+            return 'int'
         if name not in bindings.domains:
             raise ValueError(f'Unknown CEL field {name}')
         names.add(name)
@@ -445,19 +464,55 @@ def membership_pair(program: Program) -> tuple[str, str]:
     return snapshot, field
 
 
-def _compile(source: str, bindings: _Bindings) -> Program:
+def _counter_reads(checked: Any, env: cel.Env) -> cel.Expression:
+    """Bind each checked literal lookup as one scalar before evaluating CEL.
+
+    The native map would raise a missing-key error and transport only int64.
+    Ordinary scalar bindings preserve unknowns, exact ordering and proofs.
+    """
+    pending = [checked.expr]
+    while pending:
+        node = pending.pop()
+        if node.call_expr.function != '_[_]':
+            pending.extend(node.call_expr.args)
+            pending.extend(node.list_expr.elements)
+            continue
+        target, key = node.call_expr.args
+        name = f'{target.ident_expr.name}["{key.const_expr.string_value}"]'
+        if name not in COUNTER_KEYS:
+            raise ValueError('Expected a declared holder counter kind')
+        for child in (target, key):
+            checked.reference_map.pop(child.id, None)
+            checked.type_map.pop(child.id, None)
+        node.ident_expr.name = name
+        checked.reference_map[node.id].Clear()
+        checked.reference_map[node.id].name = name
+    packet = any_pb2.Any()
+    packet.Pack(checked)
+    return env.deserialize(packet.SerializeToString())
+
+
+def checked_expression(source: str, env: cel.Env, validate_parse: Callable[[Any], object]) -> cel.Expression:
+    """Share the native parser and Boolean result check across closed CEL profiles."""
     if not source.strip() or len(source.encode()) > _MAX_BYTES or '\x00' in source:
         raise ValueError('Use one nonempty CEL condition of at most 2048 bytes')
-    env = bindings.env
     try:
         parsed = env.compile(source, disable_check=True)
-        _bounded(_unpack(parsed, 'ParsedExpr').expr)
+        validate_parse(_unpack(parsed, 'ParsedExpr').expr)
         expression = env.compile(source)
     except RuntimeError as exc:
         raise ValueError(f'Invalid CEL condition: {exc}') from exc
     if expression.return_type() != cel.Type.BOOL:
         raise ValueError('A CEL condition must return bool')
-    root = _unpack(expression, 'CheckedExpr').expr
+    return expression
+
+
+def _compile(source: str, bindings: _Bindings) -> Program:
+    expression = checked_expression(source, bindings.env, _bounded)
+    checked = _unpack(expression, 'CheckedExpr')
+    if CANONICAL and any(ref.name == 'holder.counters' for ref in checked.reference_map.values()):
+        expression = _counter_reads(checked, bindings.env)
+    root = checked.expr
     names: set[str] = set()
     _validate(root, names, bindings)
     if not names:

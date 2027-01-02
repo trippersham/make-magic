@@ -7,7 +7,7 @@ dealer. Preserve the attempted hit on the receipt for identity and provenance.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -16,6 +16,7 @@ from pipeline.transforms.strategy import cel_predicates as cel
 from pipeline.transforms.strategy import replacement_rules as rules
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
 from pipeline.transforms.strategy.combat_events import _combat_threshold, _identity, listener_present
+from pipeline.transforms.strategy.counter_evidence import balance
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 
@@ -376,6 +377,8 @@ def counter_balance(hit: Observation, kind: str) -> int | None:
     if not isinstance(recipient, str) or recipient not in hit.objects:
         return None
     card = hit.objects[recipient]
+    if isinstance(card.get('counters'), Mapping):
+        return balance(hit.objects, recipient, kind, facts=hit.facts)
     counts: set[int] = set()
     for evidence in (hit.facts, card):
         if evidence.get('counter_kind') != kind:

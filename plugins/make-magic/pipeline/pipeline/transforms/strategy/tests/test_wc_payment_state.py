@@ -162,7 +162,6 @@ def test_each_event_field_has_a_reviewed_group_scope():
         'mana_spent',
         'players_lost',
         'unspent_mana',
-        'charge_counters',
         'poison_counters',
         'rad_counters',
         'target_count',

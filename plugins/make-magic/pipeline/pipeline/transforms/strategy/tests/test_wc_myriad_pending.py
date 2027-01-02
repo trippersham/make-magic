@@ -138,9 +138,16 @@ def test_attack_citations_must_identify_the_bearer_when_supplied():
     sources = {a.object_id: a for a, port in graph.supplies if port.event == 'creature-attacks'}
     first, second = sources['1'], sources['2']
     a = replace(attack(), cause=first.source_id, producer_key=first.key)
+    # A proposal cites the right bearer without asserting a completed occurrence.
+    assert not graph.combat_triggers(edge, [a]).triggers
+    assert graph.combat_triggers(edge, [replace(a, completed=True)]).triggers
     own = creation(graph, edge, a)
     check(graph, edge, own, True)
-    for other in (replace(a, cause=second.source_id), replace(a, producer_key=second.key)):
+    for other in (
+        replace(a, cause=second.source_id),
+        replace(a, producer_key=second.key),
+        replace(a, action=second.source_id),
+    ):
         assert proposal(graph, Choice('Cy', 'T'), declaration=other).possible is False
         check(graph, edge, replace(own, trigger=other), False)
     check(graph, edge, own, True)

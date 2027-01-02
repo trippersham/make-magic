@@ -8,15 +8,22 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 
-from pydantic import PositiveInt
+from pydantic import ConfigDict, Field, PositiveInt, model_validator
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.casting_costs import mana_symbols
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjoint, population_size
+from pipeline.transforms.strategy.cel_predicates import (
+    compare_values,
+    conjunction,
+    disjoint,
+    population_size,
+)
+from pipeline.transforms.strategy.cel_program import compile_scoped, evaluate_scoped
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
+from pipeline.transforms.strategy.provision_regulation import Timing, names
 from pipeline.transforms.strategy.result_references import ResultName
 
 if TYPE_CHECKING:
@@ -30,6 +37,44 @@ class AlternativeManaPayment(p.Closed):
     clause: p.Text
     payment: ResultName
     when: Literal['not-your-turn']
+
+
+class WaiverEligibility(Timing):
+    """The caster's battlefield at the time of the alternative cost election."""
+
+    controls_commander: bool
+
+
+class ManaCostWaiver(p.Closed):
+    """A separate static ability lets the caster omit only this spell's mana cost.
+
+    Use regulate.operation cast. Keep the spell's effects and additional costs
+    on the spell ability. The election is optional. Leave payment and optional null.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'kind': 'mana-cost-waiver',
+                    'clause': 'If you control a commander, you may cast this spell without paying its mana cost.',
+                    'eligibility': 'controls_commander',
+                }
+            ]
+        }
+    )
+    self_cast: ClassVar[bool] = True
+    kind: Literal['mana-cost-waiver']
+    clause: p.Text = Field(description='Cite the complete printed option, including its condition.')
+    eligibility: p.Text = Field(
+        description=f'Boolean CEL over {names(WaiverEligibility)}. '
+        'Use controls_commander for any commander the caster controls as they cast this spell, regardless of owner.'
+    )
+
+    @model_validator(mode='after')
+    def checked(self) -> Self:
+        compile_scoped(self.eligibility, WaiverEligibility)
+        return self
 
 
 class ControlledPriceCount(p.Closed):
@@ -116,7 +161,10 @@ class GrantedKeywordPrice(p.Closed):
     basis: Literal['spell-mana-cost']
 
 
-type Rule = AlternativeManaPayment | GenericPriceReduction | GrantedKeywordPrice
+if TYPE_CHECKING or CANONICAL:
+    type Rule = AlternativeManaPayment | ManaCostWaiver | GenericPriceReduction | GrantedKeywordPrice
+else:
+    type Rule = AlternativeManaPayment | GenericPriceReduction | GrantedKeywordPrice
 
 
 def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
@@ -132,7 +180,11 @@ def validate(rule: Rule, ability: Ability, index: int, lines: tuple[str, ...]) -
 
     if not 0 <= index < len(ability.effects):
         raise ValueError('Price result must belong to its owning ability')
-    if isinstance(rule, AlternativeManaPayment):
+    if isinstance(rule, ManaCostWaiver):
+        effect = ability.effects[index]
+        if not isinstance(ability, ac.StaticAbility) or effect.payment or effect.optional is not None:
+            raise ValueError('A self waiver is a static casting option without a separate payment or election')
+    elif isinstance(rule, AlternativeManaPayment):
         if not isinstance(ability, ac.StaticAbility):
             raise RuleViolation(
                 'An alternative price is a static casting option',
@@ -312,6 +364,42 @@ class PriceQuote:
     bound: BoundProvision
 
 
+def _waiver_eligible(
+    rule: ManaCostWaiver,
+    bound: BoundProvision,
+    action: PriceAction,
+    graph: CompiledGraph | None,
+    battlefield: CandidatePool | None,
+) -> bool | None:
+    """Bind control at casting. Conflicting witnesses invalidate even a negated test."""
+    from pipeline.transforms.strategy.combat_events import _identity
+
+    if graph is None:
+        return None
+    if not bound.belongs_to(graph):
+        raise ValueError('Price must belong to the supplied graph')
+    from pipeline.transforms.strategy.action_values import controls_commander
+
+    if (
+        action.card is not None
+        and 'mana_cost' in action.card
+        and action.card['mana_cost'] != graph._cards[bound.position].get('mana_cost')
+    ):
+        return False
+    try:
+        control = controls_commander(graph, action.actor, bound.edge.object_id, battlefield)
+    except ValueError:
+        # A contradictory roster cannot authorize an alternative price, even under negation.
+        return False
+    facts = {
+        'actor': _identity(action.actor),
+        'controller': _identity(action.controller),
+        'turn_player': _identity(action.turn_player),
+        'controls_commander': control,
+    }
+    return evaluate_scoped(rule.eligibility, WaiverEligibility, {k: v for k, v in facts.items() if v is not None})
+
+
 def _price_count(
     graph: CompiledGraph | None,
     bound: BoundProvision,
@@ -360,8 +448,10 @@ def quote(
     Outcome requirements stay unknown and remain attached through bound.
     For a starting price, supply other elected prices only, never unselected
     offers. Each identity names one proposed cast (CR 118.9a, 702.152b).
-    For cast-time objects, supply the owning graph and a complete pool with
-    current characteristics in Member.resolution. A scalar cannot prove membership.
+    For discounts, supply the owning graph and a complete pool with current
+    characteristics in Member.resolution. For a waiver, supply the battlefield
+    at casting. The graph supplies commander designation by Member.position.
+    A known commander controlled by the caster suffices in a partial pool.
     """
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy import ability_events as ev
@@ -373,7 +463,7 @@ def quote(
     if not bound.authentic():
         raise ValueError('The price proof must retain its cited source and owning result')
     effect = bound.declaration.effects[bound.result_index]
-    if not isinstance(bound.rule, (AlternativeManaPayment, GenericPriceReduction, GrantedKeywordPrice)):
+    if not isinstance(bound.rule, (AlternativeManaPayment, ManaCostWaiver, GenericPriceReduction, GrantedKeywordPrice)):
         raise ValueError('Expected a price provision')
     rule = cast(Rule, bound.rule)
     validate(rule, bound.declaration, bound.result_index, ())
@@ -395,18 +485,26 @@ def quote(
     identity = True if action.identity and action.identity.strip() else None
     possible: bool | None
     cost: Cost | None = None
-    if isinstance(rule, AlternativeManaPayment):
+    if isinstance(rule, (AlternativeManaPayment, ManaCostWaiver)):
+        if isinstance(rule, ManaCostWaiver):
+            eligible = _waiver_eligible(rule, bound, action, graph, pool)
+            if action.card is not None:
+                eligible = conjunction(
+                    (eligible, compare_values('eq', action.card.get('oracle_id'), bound.edge.oracle_id))
+                )
+            cost = ac.Cost.mana_price('{0}')
+        else:
+            eligible = alternative_eligible(rule, payer=action.actor, turn_player=action.turn_player)
+            cost = next(payment.cost for payment in owning.payments if payment.id == rule.payment)
         possible = conjunction(
             (
                 action.route == 'alternative',
                 identity,
                 proof,
-                alternative_eligible(rule, payer=action.actor, turn_player=action.turn_player),
+                eligible,
                 _player_equal(action.actor, action.controller),
             )
         )
-        payment = next(payment for payment in owning.payments if payment.id == rule.payment)
-        cost = payment.cost
     elif isinstance(rule, GenericPriceReduction):
         possible = conjunction(
             (
@@ -494,7 +592,7 @@ def quote(
                 cost = ac.Cost.mana_price(mana)
             else:
                 possible = conjunction((possible, None))
-    if other_elections and isinstance(rule, (AlternativeManaPayment, GrantedKeywordPrice)):
+    if other_elections and isinstance(rule, (AlternativeManaPayment, ManaCostWaiver, GrantedKeywordPrice)):
         # A reduction can coexist with a chosen starting price. Two elected
         # alternatives cannot, even when both offers have identical costs.
         competing = (other.identity for other in other_elections if other.route != 'activation')

@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, Self, cast
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, covers, disjunction, number
@@ -109,6 +109,36 @@ class CombatProhibition(p.Closed):
         return 'attack' if self.kind == 'attack-prohibition' else 'block'
 
 
+class UntapProhibition(p.Closed):
+    """Use regulate.operation untap for normal turn-based untapping. An instruction or cost can still untap it."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            'examples': [
+                {
+                    'kind': 'prohibit',
+                    'clause': "This artifact doesn't untap during your untap step.",
+                    'timing': 'controller == turn_player',
+                }
+            ]
+        }
+    )
+
+    kind: Literal['prohibit']
+    clause: p.Text = Field(description='Cite the continuous restriction on this permanent.')
+    timing: p.Text = Field(
+        description='Boolean CEL on controller, actor and turn_player during the untap step.',
+        examples=['controller == turn_player'],
+    )
+
+    @model_validator(mode='after')
+    def checked(self) -> Self:
+        from pipeline.transforms.strategy.provision_regulation import Timing
+
+        p.compile_scoped(self.timing, Timing)
+        return self
+
+
 class AttackAlone(p.Closed):
     """This permanent can only be declared as an attacker alone. Entry attacking remains legal."""
 
@@ -141,7 +171,9 @@ type Rule = (
 )
 
 
-def validate(rule: Rule | CombatProhibition, ability: Ability, index: int, lines: tuple[str, ...]) -> None:
+def validate(
+    rule: Rule | CombatProhibition | UntapProhibition, ability: Ability, index: int, lines: tuple[str, ...]
+) -> None:
     """Check owning form and references; the shared validator checks citations."""
     if not 0 <= index < len(ability.effects):
         raise ValueError('Permission must belong to an effect')
@@ -231,7 +263,9 @@ def validate(rule: Rule | CombatProhibition, ability: Ability, index: int, lines
 class ProposedAction:
     """One proposed action with concrete occurrence identities, never a game move."""
 
-    kind: Literal['cast', 'activate', 'block', 'attack', 'play-land', 'enter-attacking', 'assign-combat-damage']
+    kind: Literal[
+        'cast', 'activate', 'block', 'attack', 'play-land', 'enter-attacking', 'assign-combat-damage', 'untap'
+    ]
     actor: str | None
     subject: str | None
     source_types: tuple[PermanentType, ...] | None = None
@@ -243,6 +277,8 @@ class ProposedAction:
     mana_value: int | float | None = None
     # On a proposed block the subject is the blocker. Keep the other end of the pair separate.
     attacker: str | None = None
+    # A turn-based untap is distinct from an effect or cost, even during the same step.
+    cause: Literal['turn-based', 'instruction', 'cost'] | None = None
 
 
 @dataclass(frozen=True)
@@ -314,7 +350,7 @@ def evaluate(
         raise ValueError('Permission facts have the wrong source position')
     if not bound.authentic():
         raise ValueError('Permission does not match its owning effect')
-    rule = cast(Rule | CombatProhibition, bound.rule)
+    rule = cast(Rule | CombatProhibition | UntapProhibition, bound.rule)
     if not isinstance(
         rule,
         (
@@ -325,6 +361,7 @@ def evaluate(
             ActivationManaAnyColor,
             BlockingProhibition,
             CombatProhibition,
+            UntapProhibition,
             AttackAlone,
             CombatAssignmentProhibition,
         ),
@@ -400,6 +437,22 @@ def evaluate(
         else:
             checks.extend([_equal(subject, _identity(facts.attached_to)), compare_values('ne', subject, facts.source)])
             dependencies.append('enchanted-creature')
+        effect_kind = 'prohibition'
+    elif isinstance(rule, UntapProhibition):
+        from pipeline.transforms.strategy.provision_regulation import Timing
+
+        window = {'actor': action.actor, 'controller': facts.controller, 'turn_player': facts.turn_player}
+        checks.extend(
+            [
+                action.kind == 'untap',
+                _equal(action.cause, 'turn-based'),
+                _equal(facts.source, bound.edge.object_id),
+                _equal(action.subject, facts.source),
+                _equal(action.actor, facts.turn_player),
+                p.evaluate_scoped(rule.timing, Timing, {k: v for k, v in window.items() if v and v != 'either'}),
+            ]
+        )
+        dependencies.extend(['same-source-occurrence', 'turn-based-untap'])
         effect_kind = 'prohibition'
     elif isinstance(rule, AttackAlone):
         count = action.declared_attackers

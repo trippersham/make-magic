@@ -295,6 +295,9 @@ def slot_bounds(slot: p.Declaration) -> tuple[int | None, int | None]:
     """Return known bounds without guessing a value for a reference or unrestricted choice."""
     if not isinstance(slot, p.NamedSlot):
         return slot.minimum, slot.maximum
+    if isinstance(slot, p.ConditionalTarget):
+        # No fixed cardinality until the cast supplies the condition.
+        return 0, None
     count = slot.count
     if isinstance(count, p.LibraryCount):
         # Empty libraries are possible. Each-player bounds apply per owner,
@@ -322,7 +325,12 @@ def count_references(slot: p.Declaration) -> tuple[p.NamedValue, ...]:
         if isinstance(count, p.ManaValueBudget)
         else None
     )
-    return () if value is None or isinstance(value, int) else (value,)
+    refs = () if value is None or isinstance(value, int) else (value,)
+    if isinstance(slot, p.ConditionalTarget) and isinstance(slot.change.count, p.BoundedCount):
+        extra = slot.change.count.amount
+        if not isinstance(extra, int):
+            return (*refs, extra)
+    return refs
 
 
 def target_needs_resolved_x(slot: p.Declaration, *, triggered: bool) -> bool:
@@ -491,6 +499,11 @@ def selection_slots(
     return supplies
 
 
+def selected_slots(action: ac.Selecting, mode: str | None, modes: tuple[str, ...]) -> list[p.Declaration]:
+    """All chosen modes contribute targets. Resolution-only choices stay local to their result."""
+    return [s for s in action.targets if s.mode in (None, mode) or (s.mode in modes and is_targeting(s))]
+
+
 def single_target(slots: Sequence[p.Declaration]) -> bool | None:
     """A range alone cannot establish exactly one selected participant."""
     slots = [s for s in slots if is_targeting(s) and slot_bounds(s)[1] != 0]
@@ -541,7 +554,8 @@ def independent_mode(ability: ac.Ability, lines: list[str]) -> bool:
         return False
     choices = ability.choices
     return bool(
-        not (ability.additional or ability.payments or ability.source_clause or choices.repeatable)
+        not isinstance(choices, ac.ConditionalChoices)
+        and not (ability.additional or ability.payments or ability.source_clause or choices.repeatable)
         and choices.minimum == choices.maximum == 1
         and len(choices.options) == 2
         and all(not m.cost for m in choices.options)

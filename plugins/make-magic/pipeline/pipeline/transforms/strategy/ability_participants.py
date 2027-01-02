@@ -17,7 +17,9 @@ from pipeline.transforms.strategy.cel_program import (
     compile_scoped,
     evaluate_scoped,
     guard_guidance,
+    scoped_operands,
 )
+from pipeline.transforms.strategy.counter_evidence import COUNTER_KEYS
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.result_references import ResultName
@@ -180,9 +182,18 @@ class Guard(Closed):
 
     @model_validator(mode='after')
     def supplied_roles(self) -> Self:
-        if self.condition and SELECTION_FIELDS.intersection(compile_condition(self.condition, replay=True).names):
-            raise ValueError('Use a named Participant reference to supply a selected object or its controller')
+        if self.condition:
+            names = compile_condition(self.condition, replay=True).names
+            if SELECTION_FIELDS.intersection(names):
+                raise ValueError('Use a named Participant reference to supply a selected object or its controller')
+            if self.reads_holder_counters and not isinstance(self, ResultGuard):
+                raise ValueError('Use a self participant requirement at resolution for holder counters')
         return self
+
+    @property
+    def reads_holder_counters(self) -> bool:
+        """Resolve the operand before folding a participant test into a recipient filter."""
+        return bool(self.condition and compile_condition(self.condition, replay=True).names & COUNTER_KEYS.keys())
 
     def as_guard(self) -> bindings.Guard:
         return bindings.Guard(
@@ -191,6 +202,20 @@ class Guard(Closed):
             snapshot=self.snapshot,
             condition=self.condition,
         )
+
+
+if TYPE_CHECKING or CANONICAL:
+
+    class ResultGuard(Guard):
+        """A result requirement can check the resolving holder before the requested result."""
+
+        condition: Condition | None = Field(
+            description='Use a Boolean Guard expression. For counters on self at resolution, '
+            'index holder.counters by a supported printed kind.',
+            examples=['holder.counters["charge"] >= 4'],
+        )
+else:
+    ResultGuard = Guard
 
 
 Guards = Annotated[list[Guard], Field(max_length=8)]
@@ -375,9 +400,9 @@ class BoundedCount(Closed):
     """Keep the printed bound separate from the actual number chosen."""
 
     if CANONICAL:
-        __doc__ = """For additional selections use a payment id from this ability or action for
-        an independently supplied spell payment count. A keyword name cannot supply
-        that count. Use plus for a printed offset. Never invent a payment."""
+        __doc__ = """Use payment.action for the number of kicker elections on this cast.
+        Cite the printed keyword separately. Use plus for a printed offset.
+        Other payments use their own id. Never infer elections from mana spent."""
 
     kind: Literal['exact', 'up-to'] = Field(description='Use up-to when zero through the bound are legal.')
     amount: CountOperand = Field(
@@ -527,6 +552,50 @@ class NamedParticipant(Closed):
     @property
     def options(self) -> list[Eligible]:
         return self.eligible.options if isinstance(self.eligible, EligibleAlternatives) else [self.eligible]
+
+
+class CastOperands(Closed):
+    """Announcement evidence, before targets or payment (CR 601.2b)."""
+
+    kicker_count: int = Field(ge=0)
+    controls_commander: bool
+
+
+class BoundChange[Bound](Closed):
+    """Replace only the count when this printed condition holds on the proposed spell."""
+
+    clause: Text = Field(description='Quote the condition on the spell or its modal header.')
+    condition: Text = Field(
+        description='Boolean CEL at announcement over '
+        + scoped_operands(CastOperands)
+        + '. Count elections before payment. Check control, independent of ownership.',
+        examples=['kicker_count > 0', 'controls_commander'],
+    )
+    count: Bound = Field(description='Full replacement bounds. Keep the ordinary bounds on the same declaration.')
+
+    def applies(self, kicker_count: int | None, controls_commander: bool | None) -> bool | None:
+        values = {'kicker_count': kicker_count, 'controls_commander': controls_commander}
+        return evaluate_scoped(self.condition, CastOperands, {k: v for k, v in values.items() if v is not None})
+
+    @model_validator(mode='after')
+    def checked(self) -> Self:
+        if not compile_scoped(self.condition, CastOperands).names:
+            raise ValueError('A change of bounds must reference a cast operand')
+        return self
+
+
+class ConditionalTarget(NamedParticipant):
+    """Declare one target group even when the cast permits a different number."""
+
+    change: BoundChange[BoundedCount | CountRange | UnboundedCount] = Field(
+        description='For a change in the number of targets keep one selection. Use any to include zero.'
+    )
+
+    @model_validator(mode='after')
+    def target(self) -> Self:
+        if not self.targeting or self.change.count.kind == 'each':
+            raise ValueError('A conditional target count needs a targeted choice')
+        return self
 
 
 class LibraryCard(Closed):

@@ -184,7 +184,14 @@ def _whole_card_example(condition: str) -> str:
 
 def _action_examples() -> str:
     """Render checked examples from the very same models that accept the provider answer."""
-    from pipeline.transforms.strategy import provision_copies, provision_exchange, provision_x
+    from pipeline.transforms.strategy import (
+        provision_copies,
+        provision_exchange,
+        provision_move,
+        provision_permissions,
+        provision_prices,
+        provision_x,
+    )
     from pipeline.transforms.strategy import provision_regulation as rules
 
     guidance: list[str] = []
@@ -196,7 +203,16 @@ def _action_examples() -> str:
         ability_contract.CompanionKeyword,
         provision_x.Rule,
         provision_exchange.ExchangeControl,
-        *((provision_exchange.ExchangeLife,) if CANONICAL else ()),
+        *(
+            (
+                provision_exchange.ExchangeLife,
+                provision_move.CounterMove,
+                provision_prices.ManaCostWaiver,
+                provision_permissions.UntapProhibition,
+            )
+            if CANONICAL
+            else ()
+        ),
         provision_copies.CopyTargets,
         provision_copies.ReturnOriginal,
     ):
@@ -306,7 +322,7 @@ def _operation_guidance() -> dict[str, str]:
         return f'{field.description} {examples}'
 
     from pipeline.transforms.strategy import ability_costs, provision_prices, provision_regulation
-    from pipeline.transforms.strategy.ability_participants import BoundedCount
+    from pipeline.transforms.strategy.ability_participants import BoundChange, BoundedCount
     from pipeline.transforms.strategy.provision_land import ExiledLand, LandRule
 
     land = LandRule.model_config.get('json_schema_extra')
@@ -330,6 +346,13 @@ def _operation_guidance() -> dict[str, str]:
             f'{ability_events.RegulateResult.model_fields["regulate"].description} '
             'A printed permission produces no occurrence or reverse requirement. '
             'Use eligibility and timing for a proposed use. Duration governs the grant.'
+            '\n- Keep intrinsic spell choices on the action. Use one participants[].change for a conditional target '
+            'count or choices.change for modes. Keep the ordinary bounds. '
+            f'{describe(BoundChange, "condition")}'
+            f'\n- Trigger role. {ability_contract.CollectionTrigger.model_fields["role"].description}'
+            f'\n- Scheduled trigger intervening_if. {describe(ability_contract.InterveningStep, "intervening_if")}'
+            f'\n- Pending damage multiplier condition. {describe(ability_events.ConditionalMultiply, "condition")}'
+            f'\n- Counters. {describe(ability_events.PlacementResult, "quantity")}'
             f'\n- {inspect.getdoc(provision_prices.GenericPriceReduction)}'
             f'\n- {provision_regulation.ActivationLimit.model_fields["reset"].description}'
             f'\n- {inspect.getdoc(ability_events.TappedWhen)} '

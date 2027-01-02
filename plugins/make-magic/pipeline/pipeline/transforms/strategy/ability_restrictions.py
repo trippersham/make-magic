@@ -84,6 +84,8 @@ class _PrintedLimit:
 
     @property
     def field(self) -> str:
+        if CANONICAL and self.kind == 'charge-counters':
+            return 'holder.counters["charge"]'
         return 'event.' + self.kind.replace('-', '_')
 
     @property
@@ -612,17 +614,17 @@ def _station_base(graph: CompiledGraph, edge: Ability) -> CharacteristicsBase | 
 
 def _result_duration(edge: Ability, facts: RestrictionFacts) -> tuple[bool | None, ...]:
     """Bind a duration only to its result, never to a sibling or payment."""
-    from pipeline.transforms.strategy.provision_prices import GenericPriceReduction, GrantedKeywordPrice
+    from pipeline.transforms.strategy.provision_prices import GenericPriceReduction, GrantedKeywordPrice, ManaCostWaiver
 
     result = edge.printed_result
     if (
         isinstance(edge.declaration, ac.StaticAbility)
         and isinstance(result, ev.RuleResult)
-        and isinstance(result.rule, (GrantedKeywordPrice, GenericPriceReduction))
+        and isinstance(result.rule, (GrantedKeywordPrice, GenericPriceReduction, ManaCostWaiver))
     ):
         # CR 113.6, 601.2f. Qualify the standing issuer at price determination.
         # This check neither pays the quoted price nor revisits a locked cost.
-        zone = 'stack' if isinstance(result.rule, GenericPriceReduction) and result.rule.self_cast else 'battlefield'
+        zone = 'stack' if not isinstance(result.rule, GrantedKeywordPrice) and result.rule.self_cast else 'battlefield'
         return (compare_values('eq', facts.zone_at_resolution, zone),)
     if (
         isinstance(result, ev.RegulateResult)
@@ -938,6 +940,11 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
                 raise ValueError('Expected individual unspent mana units')
             total = None if facts.unspent is None else len(facts.unspent)
             checks.append(_check(rule, unspent_mana=total))
+        elif CANONICAL:
+            # Station supplies one count in its own action window, independently of result snapshots.
+            current = {edge.object_id: {'counters': {'charge': _count(facts.charge_counters)}}}
+            context = PredicateContext({'source': edge.object_id}, {}, current)
+            checks.append(compile_condition(rule.condition).evaluate(context))
         else:
             checks.append(_check(rule, charge_counters=_count(facts.charge_counters)))
     if trigger_checks:

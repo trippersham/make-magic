@@ -6,7 +6,7 @@ own evidence. In particular, a prior observation never declares a quantity.
 
 from typing import TYPE_CHECKING, Literal, Self, TypeGuard
 
-from pydantic import ConfigDict, Field, NegativeInt, PositiveInt, field_validator, model_validator
+from pydantic import ConfigDict, Field, NegativeInt, PositiveInt, ValidationInfo, field_validator, model_validator
 
 from pipeline.transforms.strategy import card_rules, copy_values, provision_schema
 from pipeline.transforms.strategy.ability_participants import (
@@ -32,6 +32,7 @@ from pipeline.transforms.strategy.ability_participants import (
     Player,
     PlayerRef,
     Ref,
+    ResultGuard,
     Role,
     Side,
     Snapshot,
@@ -41,7 +42,14 @@ from pipeline.transforms.strategy.ability_participants import (
     Zone,
     author_example,
 )
-from pipeline.transforms.strategy.cel_program import Condition, compile_scoped, evaluate_scoped
+from pipeline.transforms.strategy.cel_program import (
+    HISTORICAL_INPUT,
+    Condition,
+    compile_condition,
+    compile_scoped,
+    evaluate_scoped,
+)
+from pipeline.transforms.strategy.counter_evidence import COUNTER_KEYS, HOLDER_ALIASES, CounterKind
 from pipeline.transforms.strategy.fragments import object_fragment
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.mana_rules import IDENTITY, Symbol
@@ -439,7 +447,11 @@ class ActionRestriction(Closed):
                     'clause': 'as long as you have four or more unspent mana',
                     'condition': 'event.unspent_mana >= 4',
                 },
-                {'kind': 'charge-counters', 'clause': '5+', 'condition': 'event.charge_counters >= 5'},
+                {
+                    'kind': 'charge-counters',
+                    'clause': '5+',
+                    'condition': 'holder.counters["charge"] >= 5' if CANONICAL else 'event.charge_counters >= 5',
+                },
                 *(
                     [
                         {
@@ -563,8 +575,16 @@ class Test(Closed):
         at resolution. Keep shared choices distinct from success prerequisites."""
 
     participant: Ref = Field(description='Name the participant whose qualification controls this result.')
-    guard: Guard = Field(
-        description='Bind each operand to its own source and snapshot. Missing evidence leaves the comparison unknown.',
+    guard: ResultGuard = Field(
+        description=(
+            'Bind each operand to its own source and snapshot. Missing evidence leaves the comparison unknown.'
+            + (
+                ' For counters on self, use slot object at resolution after preceding instructions. '
+                'Example holder.counters["charge"] >= 4. Allowed reads include ' + ', '.join(COUNTER_KEYS)
+                if CANONICAL
+                else ''
+            )
+        ),
         examples=[
             author_example(
                 Guard,
@@ -577,6 +597,29 @@ class Test(Closed):
             )
         ],
     )
+
+    @model_validator(mode='after')
+    def holder_window(self, info: ValidationInfo) -> Self:
+        """Only a result check on the resolving holder has this balance window."""
+        if CANONICAL and self.guard.condition:
+            names = compile_condition(self.guard.condition, replay=info.context is HISTORICAL_INPUT).names
+            if self.guard.reads_holder_counters and (
+                not isinstance(self.participant.origin, str)
+                or self.participant.origin in ('trigger', 'activation', 'you')
+                or self.participant.via is not None
+                or self.participant.role not in (None, 'subject')
+                or self.guard.snapshot != 'resolution'
+                or self.guard.slot != 'object'
+            ):
+                raise ValueError('Use holder counters only on self with slot object at resolution')
+            if (
+                info.context is not HISTORICAL_INPUT
+                and self.participant.origin == 'self'
+                and not self.participant.via
+                and names & HOLDER_ALIASES
+            ):
+                raise ValueError('Use holder.counters with a declared literal kind for the balance on self')
+        return self
 
 
 def legacy_dependency_fields() -> dict:
@@ -1182,13 +1225,40 @@ class ManaResult(Outcome, _Event[Literal['mana-produced']]):
         return self.symbol
 
 
+class CounterBalance(ValueRef[Literal['holder'], Literal['counters']]):
+    """Read all counters of one kind on the resolving holder at this instruction."""
+
+    kind: CounterKind = Field(description='Use the same printed kind as the removal and its holder check.')
+
+
 class PlacementResult(Outcome, _Event[Placement]):
     """Keep the recipient and the player placing counters distinct."""
 
     subject: Object | Player | Ref = Field(description='Object or player whose counters change.')
     counter_kind: Text | None = Field(description='Printed kind of counter.')
-    quantity: Line | Incoming | None = Field(description='Number of counters or the supplying trigger amount.')
+    if TYPE_CHECKING or CANONICAL:
+        quantity: Line | Incoming | CounterBalance | Power | None = Field(
+            description='Use a number for a fixed amount, trigger for a supplied placement, or the holder balance '
+            'to remove all of one kind from self. Read the balance after preceding instructions at resolution. '
+            'For placement equal to the power of the ability holder, read power from self at resolution.',
+            examples=[
+                {'from': 'holder', 'property': 'counters', 'kind': 'charge'},
+                {'from': {'from': 'self', 'role': None, 'via': None}, 'property': 'power'},
+            ],
+        )
+    else:
+        quantity: Line | Incoming | None = Field(description='Number of counters or the supplying trigger amount.')
     placer: Player | PlayerRef | None = Field(description='Player placing counters, or null for the default actor.')
+
+    @model_validator(mode='after')
+    def same_balance(self) -> Self:
+        if isinstance(self.quantity, CounterBalance) and (
+            self.event != 'counter-removed'
+            or self.counter_kind != self.quantity.kind
+            or not entrant_reference(self.subject, 'self')
+        ):
+            raise ValueError('A holder balance requires counter-removed on self with the same counter_kind')
+        return self
 
 
 class IncomingEntry(Closed):
@@ -1233,6 +1303,8 @@ class EntryCounters(PlacementResult):
     """
 
     event: Literal['counter-placed']  # pyright: ignore[reportIncompatibleVariableOverride]
+    if CANONICAL:
+        quantity: Line | Incoming | None = Field(description='Number placed on entry or the supplying trigger amount.')  # pyright: ignore[reportIncompatibleVariableOverride]
     subject: DirectRef = Field(description='Reference the matched entrant.')  # pyright: ignore[reportIncompatibleVariableOverride]
     replace: IncomingEntry
 
@@ -1645,6 +1717,24 @@ class MultiplyQuantity(Closed):
     factor: int = Field(ge=2, description='Printed whole-number multiplier.', examples=[2])
 
 
+if TYPE_CHECKING or CANONICAL:
+    from pipeline.transforms.strategy import collection_evidence
+
+    class ConditionalMultiply(MultiplyQuantity):
+        """Scale pending damage only when the supplied collection satisfies the printed bound."""
+
+        condition: Text = Field(description=collection_evidence.GUIDANCE, examples=[collection_evidence.EXAMPLE])
+
+        @field_validator('condition')
+        @classmethod
+        def checked(cls, source: str) -> str:
+            return collection_evidence.check_condition(source)
+
+    _Multiplier = MultiplyQuantity | ConditionalMultiply
+else:
+    _Multiplier = MultiplyQuantity
+
+
 class Prohibit(Closed):
     """The matching operation cannot begin, even as payment."""
 
@@ -1782,7 +1872,7 @@ class PendingReplacement(Closed):
     kind: Literal['pending'] = Field(description='Modify one eligible occurrence supplied by another operation.')
     match: Endpoint = Field(description='Pending Event and affected participant, including any counter kind guard.')
     clause: Text = Field(description='Exact printed text covering the restriction and disposition.')
-    disposition: AdjustQuantity | MultiplyQuantity | Prohibit | Prevent | PreventNext | Substitute | AsWither = Field(
+    disposition: AdjustQuantity | _Multiplier | Prohibit | Prevent | PreventNext | Substitute | AsWither = Field(
         description='Apply the printed change once. A legal quantity change to zero still allows payment.',
         examples=[
             {'kind': 'adjust', 'delta': -1},
@@ -1815,6 +1905,8 @@ class PendingReplacement(Closed):
         event, change = self.match.event, self.disposition
         damage = event in ('damage-dealt', 'combat-damage-dealt')
         counted = ('counter-placed', 'token-created', 'lifegain', 'life-loss-drain', 'draw-a-card', 'mill')
+        if CANONICAL and isinstance(change, ConditionalMultiply) and (not damage or self.match.snapshot != 'objects'):
+            raise ValueError('A graveyard condition requires pending damage with the objects snapshot')
         if isinstance(change, (AdjustQuantity, MultiplyQuantity)) and not damage and event not in counted:
             raise ValueError('A quantity change requires a counted Event')
         if isinstance(change, AsWither) and not damage:
@@ -1910,8 +2002,9 @@ class OperationResult(RuleResult):
     """Apply one shared rule to its own inputs, preserving the granting Ability."""
 
     operation: provision_schema.Operation = Field(
-        description='Exchange a pair as a unit, meld two exiled cards, create an emblem with its own quoted '
-        'ability, or skip the next turn of the activator. Keep any required movements as separate Events.'
+        description='Exchange a pair or move one counter as a unit. Do not repeat either part as an Event. '
+        'For meld, keep the required exiles as separate Events. Also use for an emblem with its own quoted '
+        'ability or to skip the next turn of the activator.'
     )
 
     @property

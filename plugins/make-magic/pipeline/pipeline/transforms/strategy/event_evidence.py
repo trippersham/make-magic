@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_resolution import PlayerLink
     from pipeline.transforms.strategy.ability_restrictions import ChapterCrossing, OnceOwnTurn
     from pipeline.transforms.strategy.action_values import ActionValues, SearchWitness
+    from pipeline.transforms.strategy.collection_evidence import Graveyard
     from pipeline.transforms.strategy.participant_assignments import ParticipantEvidence, Population
     from pipeline.transforms.strategy.payment_selection import PaymentRoles
     from pipeline.transforms.strategy.typed_guards import AnnouncedValue
@@ -389,6 +390,7 @@ class Observation:
     funded_by: tuple[AbilityKey, str] | None = None
     # The entrant's own rule can read a different collection from the effect putting it into play.
     population: Population | None = None
+    graveyard: Graveyard | None = None
 
     def guard_facts(self) -> dict:
         """Use the payment's participant frame only for predicate evaluation."""

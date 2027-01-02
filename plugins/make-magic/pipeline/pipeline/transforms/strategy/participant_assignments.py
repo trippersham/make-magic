@@ -97,6 +97,14 @@ class ParticipantEvidence:
     # supplies neither that occurrence nor its resolution attackers.
     _attack: tuple[tuple, CandidatePool] | None = field(init=False, default=None, repr=False, compare=False)
 
+    def matches_announcement(self, announcement: object) -> bool:
+        """Intrinsic selections bind one announcement through allocation and resolution."""
+        from pipeline.transforms.strategy.action_values import ActionValues
+
+        if self._action is announcement:
+            return True
+        return not any(isinstance(use, ActionValues) and use.intrinsic_choices for use in (self._action, announcement))
+
     def chooser(self, pending: Observation) -> bool | None:
         """A self entry or attack supplies its controller before any later control change."""
         incoming, trigger = pending.trigger, self.edge.trigger
@@ -645,6 +653,9 @@ def selected_target(graph: CompiledGraph, edge: Ability, pending: Observation) -
     action, result = edge.declaration, edge.printed_result
     if not isinstance(evidence, ParticipantEvidence) or not isinstance(action, ac.Selecting):
         return True
+    # Check the receipt before replaying names that may belong to another mode.
+    if isinstance(action, ac.SpellAbility) and not evidence.matches_announcement(pending.announcement):
+        return False if pending.announcement is not None else None
     if edge.unresolved_actor and isinstance(result, (ev.TokenResult, ev.CountedResult)):
         group = player_group(action, result)
         if group and group.guards:
@@ -1650,8 +1661,19 @@ def evaluate_participants(
     action = edge.declaration
     if not isinstance(action, ac.Selecting):
         return AssignmentResult(None, {}, ('No participant declaration on this ability',))
-    slots = {s.id: named_participant(s) for s in action.targets if s.mode in (None, edge.mode)}
-    if len(slots) != sum(s.mode in (None, edge.mode) for s in action.targets):
+    from pipeline.transforms.strategy.ability_selection import selected_slots
+    from pipeline.transforms.strategy.action_values import ActionValues
+
+    announcement = context.announcement if context else None
+    proposal = (
+        announcement
+        if CANONICAL and isinstance(action, ac.SpellAbility) and isinstance(announcement, ActionValues)
+        else None
+    )
+    modes = proposal.modes if proposal and proposal.intrinsic_choices and proposal.owns(graph, edge) else ()
+    selected_declarations = selected_slots(action, edge.mode, modes)
+    slots = {s.id: named_participant(s) for s in selected_declarations}
+    if len(slots) != len(selected_declarations):
         raise ValueError('Duplicate participant declaration')
     if (set(assignments) | set(pools or {})) - slots.keys():
         raise ValueError('Unknown or out-of-scope participant declaration')
@@ -1668,9 +1690,34 @@ def evaluate_participants(
     scalars.pop(('action', 'chosen_x'), None)
     scalars.pop(('action', 'effective_x'), None)
     use = None
+    cast_valid: bool | None = True
+    if CANONICAL and isinstance(action, ac.SpellAbility):
+        scalars.pop(('payment', 'action'), None)
+        if proposal and proposal.intrinsic_choices and context:
+            facts = context.facts
+            cast_valid = _all(
+                (
+                    proposal.owns(graph, edge),
+                    context.action == edge.source_id,
+                    compare_values('eq', facts.get('cast_id'), proposal.identity),
+                    actor in (None, proposal.actor),
+                    facts.get('caster') in (None, proposal.actor),
+                    context.event is not None or facts.get('actor') in (None, proposal.actor),
+                    context.event != 'spell-cast'
+                    or (
+                        facts.get('actor') in (None, 'you', proposal.actor)
+                        and facts.get('object', edge.object_id) == edge.object_id
+                        and facts.get('source', edge.object_id) == edge.object_id
+                    ),
+                    stack_identity in (None, proposal.identity),
+                    proposal.modes_allowed,
+                )
+            )
+            if cast_valid is True and proposal.kicker_count is not None:
+                scalars['payment', 'action'] = proposal.kicker_count
+        elif isinstance(action.choices, ac.ConditionalChoices):
+            cast_valid = None
     if context and context.announcement is not None:
-        from pipeline.transforms.strategy.action_values import ActionValues
-
         evidence = context.announcement
         scalars.pop(('announcement', 'X'), None)
         if context.action != edge.source_id or (
@@ -1780,7 +1827,11 @@ def evaluate_participants(
     group = None
     if prior is None and all(index == edge.result_index for index, _ in uses or {}):
         group = _independent_stack_group(edge, slots)
-    role_tests: list[bool | None] = [_compatible_sides(context, actor), _chapter_actor(edge, context, actor)]
+    role_tests: list[bool | None] = [
+        cast_valid,
+        _compatible_sides(context, actor),
+        _chapter_actor(edge, context, actor),
+    ]
     if affiliations is not None:
         role_tests.extend(
             (
@@ -1887,7 +1938,18 @@ def evaluate_participants(
             if name in entry_groups and use and use.effective_x is not None:
                 # Targets lock when the trigger goes on the stack, after the cast's X modifiers.
                 bounds = {('action', key): use.effective_x for key in ('chosen_x', 'effective_x')}
-            tests.append(_group_count(decl, selected, pool, bounds, graph, context, assignments))
+            valid_count = _group_count(decl, selected, pool, bounds, graph, context, assignments)
+            if isinstance(decl, p.ConditionalTarget):
+                changed = decl.model_copy(update={'count': decl.change.count})
+                alternative = _group_count(changed, selected, pool, bounds, graph, context, assignments)
+                # An election matters only when the two bounds give different answers.
+                if alternative is not valid_count:
+                    applies = decl.change.applies(
+                        proposal.kicker_count if proposal and cast_valid is True else None,
+                        proposal.controls_commander if proposal and cast_valid is True else None,
+                    )
+                    valid_count = None if applies is None else alternative if applies else valid_count
+            tests.append(valid_count)
         role = 'recipient' if isinstance(printed, (ev.DamageResult, ev.AttachmentResult)) else 'subject'
         reference = getattr(printed, role, None)
         if edge.template and isinstance(reference, p.Ref) and reference.origin == name:

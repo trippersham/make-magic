@@ -1074,6 +1074,17 @@ def match_modifier(
     zone = _counter_zone(port, bound) if port.event == 'counter-placed' else True
     verdict = conjunction((amount, zone, entry, _card_witness(bound), bound.check(pending, holder=modifier.object_id)))
     if (
+        CANONICAL
+        and damage
+        and verdict is not False
+        and isinstance(change := _disposition(modifier), ev.ConditionalMultiply)
+    ):
+        from pipeline.transforms.strategy.collection_evidence import graveyard_condition
+
+        # Membership and ownership use the original frame, before translating the dealer guard.
+        owner = modifier_controller(modifier, observation)
+        verdict = conjunction((verdict, graveyard_condition(change.condition, modifier, observation, owner)))
+    if (
         damage
         and verdict is not False
         and isinstance(change := _disposition(modifier), ev.Prevent)
@@ -2299,9 +2310,32 @@ def bind_pending(
         pending, cause=producer.source_id, action=producer.source_id, producer_key=producer.key, facts=facts
     )
     amount = port.amount if port.amount is not None else producer.quantity
+    if (
+        CANONICAL
+        and isinstance(result, ev.PlacementResult)
+        and result.event == port.event
+        and ev.is_power(result.quantity)
+    ):
+        # The recipient, a printed stat or a proposed count cannot supply the holder's power.
+        if producer.targets and occurrence.participants is None:
+            checks.append(None)
+        holder_state = (occurrence.resolution or {}).get(source_id) if source_id else None
+        power = holder_state.get('power') if isinstance(holder_state, dict) else None
+        if type(power) is not int:
+            checks.append(None)
+        else:
+            checks.append(compare_values('gt', power, 0))
+            amount = power
     if CANONICAL and isinstance(result, ev.PlacementResult) and result.event == port.event == 'counter-removed':
         # A threshold permits the instruction but cannot supply its removal quantity.
-        if isinstance(result.quantity, int):
+        if isinstance(result.quantity, ev.CounterBalance):
+            from pipeline.transforms.strategy.counter_evidence import balance
+
+            amount = balance(pending.resolution, source_id, result.quantity.kind, facts=facts)
+            # Missing stock cannot be supplied by the proposal. Preserve a
+            # decisive exclusion such as a declined offer or a mismatched kind.
+            checks.append(compare_values('gt', amount, 0, strict=True))
+        elif isinstance(result.quantity, int):
             amount = result.quantity
         elif any(facts.get(key) is not None for key in ('amount', 'quantity')):
             checks.append(None)
@@ -2422,7 +2456,11 @@ def bind_pending(
             return False, pending
         if amount is not None:
             checks.append(compare_values('eq', supplied, amount, strict=True))
-        elif producer.trigger_amount or factor is not None:
+        elif (
+            producer.trigger_amount
+            or factor is not None
+            or (isinstance(result, ev.PlacementResult) and isinstance(result.quantity, ev.CounterBalance))
+        ):
             checks.append(None)
         else:
             amount = supplied

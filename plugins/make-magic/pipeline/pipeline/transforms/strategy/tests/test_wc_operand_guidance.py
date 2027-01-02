@@ -35,7 +35,11 @@ def check_guard() -> None:
         try:
             Guard(fragment='', slot='object', snapshot='objects', condition=f'false && {name} == {name}')
         except ValidationError:
-            assert name.startswith(('history.', 'announcement.')) or name in typed_guards.SELECTION_FIELDS
+            assert (
+                name.startswith(('history.', 'announcement.'))
+                or name == 'event.charge_counters'
+                or name in typed_guards.SELECTION_FIELDS
+            )
             assert name not in spec['description']
         else:
             admitted[name] = domain

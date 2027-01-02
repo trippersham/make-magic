@@ -40,6 +40,7 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.participant_assignments import named_participant
 from pipeline.transforms.strategy.provision_copies import CopyTargets
 from pipeline.transforms.strategy.provision_exchange import ExchangeControl, ExchangeLife
+from pipeline.transforms.strategy.provision_move import CounterMove
 from pipeline.transforms.strategy.result_references import ReferenceLabels
 from pipeline.transforms.strategy.token_derivation import template_condition
 
@@ -132,6 +133,11 @@ def participant_uses(value: object) -> Iterable[tuple[str, str]]:
                 yield ('retarget', value.retarget)
         elif isinstance(value, ExchangeLife):
             yield ('players', value.players)
+        elif isinstance(value, CounterMove):
+            if value.donor != 'self':
+                yield ('donor', value.donor)
+            if value.recipient != 'self':
+                yield ('recipient', value.recipient)
         elif isinstance(value, CopyTargets) and isinstance(value.targets, list):
             for name in value.targets:
                 yield ('targets', name)

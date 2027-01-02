@@ -1,4 +1,4 @@
-"""Bind attackers, blockers and damage to supplied combat occurrences.
+"""Bind individual or grouped listeners to supplied combat and graveyard occurrences.
 
 The host supplies a shared occurrence identity, independent of the printed
 ability, action, ordinal and amount. No static card or phase implies one.
@@ -8,7 +8,7 @@ CR 508.3b, 510.2, 510.4, 603.2c and 700.1.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.cel_predicates import adjust, compare_values, conjunction
@@ -17,17 +17,41 @@ from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import Endpoint
-    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
-    from pipeline.transforms.strategy.event_evidence import Ability, Observation
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph, Port
+    from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
     from pipeline.transforms.strategy.participant_assignments import Member
 
 COMBAT_GROUPS = {'player-is-attacked': 'creature-attacks', 'player-takes-combat-damage': 'combat-damage-dealt'}
 ATTACK_EVENTS = {'creature-attacks', 'creature-unblocked'}
 COMBAT_PROJECTIONS = {member: group for group, member in COMBAT_GROUPS.items()}
+_COMBAT_LISTENERS = {*COMBAT_GROUPS, *COMBAT_PROJECTIONS, 'creature-unblocked'}
+
+
+def _collection(edge: Ability) -> bool:
+    """Read only the admitted trigger route. Sibling alternatives may observe individuals."""
+    from pipeline.transforms.strategy.ability_contract import Trigger, TriggeredAbility
+
+    action, index = edge.declaration, edge.route_index
+    if not isinstance(action, TriggeredAbility) or index is None or not 0 <= index < len(action.triggers):
+        return False
+    entry = action.triggers[index]
+    return isinstance(entry, Trigger) and entry.role == 'collection'
+
+
+def _partition(port: Endpoint, member: Observation, collection: bool) -> tuple[str | None, str | None]:
+    """Keep the defender only for listeners that distinguish destinations."""
+    if collection:
+        return None, None
+    facts = member.facts
+    if member.event == 'card-enters-graveyard':
+        return None, facts['object']
+    attack = member.event in ATTACK_EVENTS
+    target = facts['attack_target' if attack else 'object']
+    return target, None if port.event in COMBAT_GROUPS else facts['object' if attack else 'dealer']
 
 
 @dataclass(frozen=True)
-class CombatTrigger:
+class TriggerMatch:
     """One trigger on the selected branch. Members retain the unprojected cause, roles and snapshots."""
 
     edge: Ability
@@ -40,26 +64,33 @@ class CombatTrigger:
         """Two results on the same printed trigger share one occurrence."""
         port = self.edge.trigger
         assert port
-        first = self.members[0]
-        source = (
-            None if port.event in COMBAT_GROUPS else first.facts['object' if first.event in ATTACK_EVENTS else 'dealer']
+        return (
+            self.edge.source_id,
+            port.event,
+            self.occurrence,
+            *_partition(port, self.members[0], _collection(self.edge)),
         )
-        target = first.facts['attack_target' if first.event in ATTACK_EVENTS else 'object']
-        return self.edge.source_id, port.event, self.occurrence, target, source
 
     def context(self) -> PredicateContext:
         """A single qualifying member proves the shared defender for a resolution selection."""
+        if _collection(self.edge):
+            raise ValueError('A collection cannot supply a single triggering object or defender')
         if self.edge.trigger and self.edge.trigger.event == 'player-takes-combat-damage':
             raise ValueError('A player damage group cannot supply a single triggering hit')
         return PredicateContext({}, {}, action=self.edge.source_id, trigger=self.members[0].context())
 
 
 @dataclass(frozen=True)
-class CombatMatches:
+class TriggerMatches:
     """Only proven triggers count. Missing evidence can leave additional members unresolved."""
 
-    triggers: tuple[CombatTrigger, ...]
+    triggers: tuple[TriggerMatch, ...]
     unresolved: tuple[Observation, ...]
+
+
+# Keep the combat API for existing callers.
+CombatTrigger = TriggerMatch
+CombatMatches = TriggerMatches
 
 
 def _identity(value: object) -> str | None:
@@ -150,8 +181,8 @@ def member_evidence(port: Endpoint, member: Observation) -> tuple[bool | None, d
     return conjunction(tests), facts
 
 
-def listener_present(edge: Ability, occurrence: Observation) -> bool | None:
-    """Check an explicit source snapshot at the hit, independently of the dealer."""
+def listener_present(edge: Ability, occurrence: Observation, *, graph: CompiledGraph | None = None) -> bool | None:
+    """Check the listening source independently of the observed member."""
     from pipeline.transforms.strategy.ability_contract import TriggeredAbility
     from pipeline.transforms.strategy.ability_events import SourcePresence
 
@@ -161,20 +192,27 @@ def listener_present(edge: Ability, occurrence: Observation) -> bool | None:
     conditions = [rule for rule in edge.restrictions if isinstance(rule, SourcePresence)]
     if conditions:
         return conjunction(rule.matches(source['zone']) for rule in conditions)
-    # CR 113.6. An ordinary permanent's own damage trigger functions on the
+    # A zone-only snapshot still identifies the printed listener. Never
+    # borrow its type for a token holder or override an effective type.
+    body = source
+    if graph is not None and 'type_line' not in source and edge.object_id == str(edge.position):
+        body = graph._cards[edge.position]
+    # CR 113.6. An ordinary permanent's triggered ability functions on the
     # battlefield. A delayed trigger is independent of the creating source.
     if (
         isinstance(edge.declaration, TriggeredAbility)
         and edge.declaration.created_by is None
         and not (edge.command_source or edge.granted_by)
-        and compile_fragment(PERMANENT)(source) is True
+        and compile_fragment(PERMANENT)(body) is True
     ):
         return compare_values('eq', source['zone'], 'battlefield')
     return True
 
 
-def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> CombatMatches:
-    """Count concrete members or group those members by occurrence and player.
+def combat_triggers(
+    edge: Ability, observations: Sequence[Observation], *, graph: CompiledGraph | None = None
+) -> CombatMatches:
+    """Match individuals, one declaration, or one group per affected player.
 
     Each Observation supplies a nonempty string occurrence in its facts.
     Attacks bind object, object_controller, attack_target and attack_target_kind.
@@ -186,41 +224,141 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
     the victim's side as actor. Amount is independent of trigger cardinality.
     """
     port = edge.trigger
-    if not port or port.event not in {*COMBAT_GROUPS, *COMBAT_PROJECTIONS, 'creature-unblocked'}:
+    if not port or port.event not in _COMBAT_LISTENERS:
         raise ValueError('Expected an attack or combat damage listener')
+    return occurrence_triggers(edge, observations, graph=graph)
+
+
+def _supplier_matches(edge: Ability, member: Observation, supply: Port | None) -> bool | None:
+    """Check a member against its own supplier before binding listener guards."""
+    from pipeline.transforms.strategy.replacement_rules import compatible, enabled
+    from pipeline.transforms.strategy.trigger_links import matches_trigger
+
+    if not supply:
+        return False
+    producer, output = supply
+    if (
+        member.action not in (None, producer.source_id)
+        or member.facts.get('source', producer.object_id) != producer.object_id
+        or not compatible(producer, edge)
+        or not matches_trigger(producer, edge, output, edge.trigger_from)
+    ):
+        return False
+    # A native attack supplies its own object through the graph port. An
+    # unlabelled observation can omit source, but cannot change the attacker.
+    bound = replace(member, action=producer.source_id, facts=member.facts | {'source': producer.object_id})
+    return conjunction(
+        (
+            member.cause == producer.source_id if member.cause is not None else None,
+            bound.check(output, holder=producer.object_id, producer=True),
+            enabled(producer, bound),
+        )
+    )
+
+
+def _arrival(member: Observation) -> bool | None:
+    """An arrival belongs to its owner's graveyard, even under another controller."""
+    from pipeline.transforms.strategy.replacement_rules import _card_witness
+
+    facts = member.facts
+    if facts.get('is_card') is False:
+        return False
+    owner = facts.get('object_owner', facts.get('owner'))
+    checks = [_card_witness(member)]
+    for key in ('owner', 'destination_player'):
+        if key in facts:
+            checks.append(compare_values('eq', owner, facts[key]))
+    return conjunction(checks)
+
+
+def occurrence_triggers(
+    edge: Ability, observations: Sequence[Observation], *, graph: CompiledGraph | None = None
+) -> TriggerMatches:
+    """Filter each supplied member on the compiled port, then group only proven witnesses."""
+    return _match_members(edge, observations, graph=graph, proposed=False)
+
+
+def proposed_attack(graph: CompiledGraph, edge: Ability, attack: Observation) -> bool | None:
+    """Check a declaration without issuing a trigger or claiming the attack already happened."""
+    if not any(edge is a for a in graph.abilities):
+        raise ValueError('Combat listener must belong to this graph')
+    if not edge.trigger or edge.trigger.event != 'creature-attacks' or attack.event != 'creature-attacks':
+        return False
+    matches = _match_members(edge, (attack,), graph=graph, proposed=True)
+    return None if matches.unresolved else bool(matches.triggers)
+
+
+def _match_members(
+    edge: Ability, observations: Sequence[Observation], *, graph: CompiledGraph | None, proposed: bool
+) -> TriggerMatches:
+    port = edge.trigger
+    if not port or port.event not in _COMBAT_LISTENERS | {'card-enters-graveyard'}:
+        raise ValueError('Expected a combat or graveyard arrival listener')
+    event = COMBAT_GROUPS.get(port.event, port.event)
+    arrival = event == 'card-enters-graveyard'
+    damage = event == 'combat-damage-dealt'
+    collection = _collection(edge)
+    keyed_event = arrival or event == 'creature-attacks'
+    suppliers: dict[AbilityKey, Port] = {}
+    if keyed_event and graph is not None and any(member.producer_key is not None for member in observations):
+        suppliers = {
+            producer.key: (producer, output)
+            for producer, output in graph.supplies
+            if output.event == event and graph._available(producer)
+        }
     groups: dict[tuple[str, str | None, str | None], list[Observation]] = {}
     seen: dict[tuple[str, str, str | None], Observation] = {}
     controllers: dict[tuple[str, str], str] = {}
     unresolved = []
     for member in observations:
-        if member.event != COMBAT_GROUPS.get(port.event, port.event):
+        if member.event != event:
             continue
-        if member.action is not None and member.action != edge.source_id:
+        if (arrival or damage) and member.pending_damage:
             continue
-        attack = member.event in ATTACK_EVENTS
-        if not attack and (member.pending_damage or (member.producer_key and not member.completed)):
+        if (damage or keyed_event) and member.producer_key is not None and not member.completed and not proposed:
             continue
+        bound = member
+        receipt: bool | None = True
+        if keyed_event and member.producer_key is not None:
+            receipt = _supplier_matches(edge, member, suppliers.get(member.producer_key))
+            if receipt is False:
+                continue
+            # Preserve the original receipt in the group. Only the predicate
+            # view uses the listener's action, as in matches_outcome.
+            bound = replace(member, action=edge.source_id)
+        elif member.action is not None and member.action != edge.source_id:
+            continue
+        elif arrival and edge.trigger_from:
+            receipt = None
         facts = member.facts
         occurrence = _identity(facts.get('occurrence'))
-        source = _identity(facts.get('object' if attack else 'dealer'))
-        target = _identity(facts.get('attack_target' if attack else 'object'))
-        if occurrence and source and (attack or target):
-            controller = facts.get('object_controller' if attack else 'dealer_controller')
-            if controller and controller != 'either':
+        source = _identity(facts.get('dealer' if damage else 'object'))
+        target = _identity(facts.get('object')) if damage else None
+        if occurrence and source and (not damage or target):
+            controller = facts.get('dealer_controller' if damage else 'object_controller')
+            if not arrival and controller and controller != 'either':
                 prior = controllers.setdefault((occurrence, source), controller)
                 if compare_values('ne', prior, controller) is True:
                     raise ValueError('Contradictory controllers for one combat source')
-            key = occurrence, source, None if attack else target
+            key = occurrence, source, target
             if key in seen:
                 if seen[key] != member:
-                    raise ValueError('Contradictory combat evidence for one member')
+                    raise ValueError('Contradictory evidence for one member')
                 continue
             seen[key] = member
-        eligible = member.check(port, holder=edge.object_id)
-        if not attack:
+        eligible = conjunction((receipt, bound.check(port, holder=edge.object_id)))
+        if keyed_event and not (arrival and port.subject == 'self'):
+            # A card can observe its own arrival from another zone.
+            eligible = conjunction((eligible, listener_present(edge, member, graph=graph)))
+        if arrival:
+            eligible = conjunction((eligible, True if occurrence and source else None, _arrival(member)))
+        elif damage:
             from pipeline.transforms.strategy.damage_rules import hit_evidence
 
             eligible = conjunction((eligible, hit_evidence(member), listener_present(edge, member)))
+        elif collection and facts.get('object_controller') in ('you', 'opponent'):
+            # A concrete seat can differ from its side. Two supplied sides must agree.
+            eligible = conjunction((eligible, compare_values('eq', facts['object_controller'], facts.get('actor'))))
         if port.event in COMBAT_PROJECTIONS:
             # Ordinary single-Event checks also support partial observations.
             # Counting one such trigger needs the member's concrete identity.
@@ -229,13 +367,13 @@ def combat_triggers(edge: Ability, observations: Sequence[Observation]) -> Comba
             unresolved.append(member)
         elif eligible:
             assert occurrence and source
-            groups.setdefault((occurrence, target, None if port.event in COMBAT_GROUPS else source), []).append(member)
+            groups.setdefault((occurrence, *_partition(port, member, collection)), []).append(member)
     triggers = []
     for (occurrence, target, _), members in groups.items():
         kind = 'attack_target_kind' if members[0].event in ATTACK_EVENTS else 'victim_type'
         player = target if members[0].facts.get(kind) == 'player' else None
-        triggers.append(CombatTrigger(edge, occurrence, player, tuple(members)))
-    return CombatMatches(tuple(triggers), tuple(unresolved))
+        triggers.append(TriggerMatch(edge, occurrence, player, tuple(members)))
+    return TriggerMatches(tuple(triggers), tuple(unresolved))
 
 
 @dataclass(frozen=True)

@@ -51,7 +51,7 @@ from pipeline.transforms.strategy.fragments import compile_fragment, has_positiv
 from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
 from pipeline.transforms.strategy.named_counters import PLAYER_COUNTERS, declared_counter_kind, placement_alias
-from pipeline.transforms.strategy.provision_exchange import LifeExchangeOutcome
+from pipeline.transforms.strategy.provision_exchange import JointOutcome
 from pipeline.transforms.strategy.rule_departures import Departure, DepartureEvidence, departure
 from pipeline.transforms.strategy.selected_face import bind_transform_value, present_face
 from pipeline.transforms.strategy.targeting import (
@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.ability_restrictions import RestrictionCheck, RestrictionFacts
     from pipeline.transforms.strategy.casting_payments import Assessment
-    from pipeline.transforms.strategy.combat_events import CombatMatches, EntryEvidence
+    from pipeline.transforms.strategy.combat_events import CombatMatches, EntryEvidence, TriggerMatches
     from pipeline.transforms.strategy.copy_holders import EntryChoice
     from pipeline.transforms.strategy.counted_choices import CountProposal
     from pipeline.transforms.strategy.damage_rules import NextPrevention
@@ -1521,13 +1521,25 @@ class CompiledGraph:
 
         return bind(self, source, proposal, selected, level=level, designated=designated, restrictions=restrictions)
 
+    def occurrence_triggers(self, edge: Ability, observations: Sequence[Observation]) -> TriggerMatches:
+        """Match supplied graveyard arrivals or combat members on one admitted listener.
+
+        Supply a shared occurrence ID and distinct object IDs in the observation facts.
+        A partial group can prove a match. It cannot prove an exact population.
+        """
+        from pipeline.transforms.strategy.combat_events import occurrence_triggers
+
+        if not any(edge is a for a in self.abilities):
+            raise ValueError('Listener must belong to this graph')
+        return occurrence_triggers(edge, observations, graph=self)
+
     def combat_triggers(self, edge: Ability, observations: Sequence[Observation]) -> CombatMatches:
         """Resolve an admitted listener against declarations, unblocked attackers or simultaneous hits."""
         from pipeline.transforms.strategy.combat_events import combat_triggers
 
         if not any(edge is a for a in self.abilities):
             raise ValueError('Combat listener must belong to this graph')
-        return combat_triggers(edge, observations)
+        return combat_triggers(edge, observations, graph=self)
 
     def requires(self, result: Ability) -> tuple[RequiredEvent | Ability | None, ...]:
         """Present Event prerequisites and exact result dependencies as requires edges.
@@ -2059,7 +2071,7 @@ class CompiledGraph:
         return departure(self, evidence)
 
     def matches_outcome(
-        self, listener: Ability, outcome: replacement_rules.ReplacementOutcome | LifeExchangeOutcome | Departure
+        self, listener: Ability, outcome: replacement_rules.ReplacementOutcome | JointOutcome | Departure
     ) -> bool | None:
         """Check a listener against the surviving occurrence on this particular route."""
         if not any(listener is a for a in self.abilities) or (
@@ -2068,7 +2080,7 @@ class CompiledGraph:
             raise ValueError('Listener and producer must belong to this graph')
         if not self._available(listener) or (outcome.producer and not self._available(outcome.producer)):
             return None
-        if isinstance(outcome, (LifeExchangeOutcome, Departure)):
+        if isinstance(outcome, (JointOutcome, Departure)):
             return outcome.matches(self, listener)
         return replacement_rules.matches_outcome(self, listener, outcome)
 

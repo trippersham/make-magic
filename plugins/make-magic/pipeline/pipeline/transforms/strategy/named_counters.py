@@ -1,5 +1,6 @@
 """Bind placement kinds and expose player resources on the same direct Ability."""
 
+from pipeline.transforms.strategy import counter_evidence
 from pipeline.transforms.strategy.ability_events import PlacementResult, PlayerResult
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
@@ -137,10 +138,16 @@ def can_spend(removal: Observation, *, amount: int | None = None) -> bool | None
     if removal.event != 'counter-removed':
         return False
     facts = removal.facts
-    if not facts.get('counter_kind'):
+    kind = facts.get('counter_kind')
+    if not isinstance(kind, str) or not kind.strip():
         return None
     needed = amount if amount is not None else facts.get('amount')
-    balance = facts.get('counter_count')
+    holder = facts.get('object')
+    state = removal.objects.get(holder, {}) if isinstance(holder, str) else {}
+    if 'counters' in state:
+        balance = counter_evidence.balance(removal.objects, holder, kind, facts=facts)
+    else:
+        balance = facts.get('counter_count')
     if type(balance) is not int or type(needed) is not int:
         return None
     return conjunction((compare_values('gt', needed, 0), compare_values('gte', balance, needed)))

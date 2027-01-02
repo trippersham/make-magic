@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.card_rules import Endpoint
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.participant_assignments import CandidatePool
     from pipeline.transforms.strategy.provision_x import Resolution
 
 
@@ -52,6 +53,68 @@ def _cast(graph: CompiledGraph, edge: Ability) -> Ability:
     return cast
 
 
+def controls_commander(
+    graph: CompiledGraph, actor: str | None, subject: str, battlefield: CandidatePool | None
+) -> bool | None:
+    """One known commander suffices. Absence needs complete evidence at announcement."""
+    from pipeline.transforms.strategy.ability_restrictions import _same_seat
+    from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
+    from pipeline.transforms.strategy.combat_events import _identity
+
+    if battlefield is None:
+        return None
+    matches: list[bool | None] = []
+    seen = {}
+    for member in battlefield.members:
+        identity = _identity(member.identity)
+        if identity and seen.setdefault(identity, member) != member:
+            raise ValueError('Conflicting battlefield evidence for one occurrence')
+        position = member.position
+        role = None
+        if position is not None:
+            if type(position) is not int or not 0 <= position < len(graph._cards):
+                raise ValueError('Commander position outside this graph')
+            role = graph._cards[position].get('role')
+        matches.append(
+            conjunction(
+                (
+                    member.kind == 'object',
+                    compare_values('eq', member.token, False, strict=True),
+                    compare_values('eq', role, 'commander'),
+                    position is None or str(position) != subject,
+                    compare_values('ne', identity, subject),
+                    compare_values('eq', member.zone, 'battlefield'),
+                    _same_seat(member.controller, actor),
+                    member.facts.get('commander', True) is True,
+                )
+            )
+        )
+    if battlefield.complete is not True:
+        matches.append(None)
+    return disjunction(matches)
+
+
+def has_spell_declaration(graph: CompiledGraph, holder: str) -> bool:
+    """A permanent can have a keyword price but no resolving spell instruction."""
+    return any(
+        edge.object_id == holder and not edge.granted_by and isinstance(edge.declaration, ac.SpellAbility)
+        for edge in graph.abilities
+    )
+
+
+def kicker_prices(graph: CompiledGraph, holder: str) -> tuple[Ability, ...]:
+    """Only the selected spell's own admitted keyword can supply the additional price."""
+    return tuple(
+        edge
+        for edge in graph.abilities
+        if edge.object_id == holder
+        and not edge.granted_by
+        and edge.keyword_rule in ('kicker', 'multikicker')
+        and edge.output
+        and edge.output.event == 'spell-cast'
+    )
+
+
 def _identity_field(edge: Ability) -> str:
     """A fixed-price search and one with X use the same action identity."""
     return 'activation_id' if isinstance(edge.declaration, ac.ActivatedAbility) else 'cast_id'
@@ -72,6 +135,10 @@ class ActionValues:
     modes: tuple[str, ...] = ()
     pay_optional: bool | None = None
     choice: str | None = None
+    kicker_count: int | None = None
+    battlefield: CandidatePool | None = field(default=None, repr=False)
+    controls_commander: bool | None = field(init=False, default=None)
+    modes_allowed: bool | None = field(init=False, default=True)
     price: SelectedCost = field(init=False)
     effective_x: int | None = field(init=False)
     modifiers: tuple[BoundProvision, ...] = field(init=False)
@@ -87,6 +154,18 @@ class ActionValues:
         modifiers = ()
         edge, graph = self.edge, self.graph
         index = self.additional_index
+        if self.kicker_count is not None or self.battlefield is not None:
+            # _cast authenticates the native edge. Never bypass a spell's declared choices.
+            native_kicker = (
+                self.kicker_count is not None
+                and edge.declaration is None
+                and not has_spell_declaration(graph, edge.object_id)
+            )
+            if not CANONICAL or not (native_kicker or isinstance(edge.declaration, ac.SpellAbility)):
+                raise ValueError('Cast choices need an admitted spell declaration')
+            object.__setattr__(
+                self, 'controls_commander', controls_commander(graph, self.actor, edge.object_id, self.battlefield)
+            )
         if isinstance(edge.declaration, ac.ActivatedAbility):
             if (
                 not any(edge is other for other in graph.abilities)
@@ -129,12 +208,26 @@ class ActionValues:
                     terms = port.casting
             if CANONICAL and self.pay_optional is not None and type(self.pay_optional) is not bool:
                 raise ValueError('Expected a Boolean election for an optional payment')
+            options = edge.declaration.choices if CANONICAL and isinstance(edge.declaration, ac.SpellAbility) else None
+            intrinsic = (
+                options
+                and (self.modes or isinstance(options, ac.ConditionalChoices))
+                and not any(m.cost for m in options.options)
+            )
+            if intrinsic and options:
+                self._select_modes(options)
             if terms is not None:
-                price = terms.select(mana, self.modes, pay_optional=self.pay_optional, choice=self.choice)
+                price = terms.select(
+                    mana, () if intrinsic else self.modes, pay_optional=self.pay_optional, choice=self.choice
+                )
             else:
-                if self.modes or self.pay_optional is not None or self.choice is not None:
+                if (self.modes and not intrinsic) or self.pay_optional is not None or self.choice is not None:
                     raise ValueError('No matching additional price on this cast')
                 price = SelectedCost(base_mana=mana, modes=(), additional=())
+            if intrinsic:
+                price = price.model_copy(update={'modes': self.modes})
+            if self.kicker_count is not None:
+                price = self._with_kicker(price)
             if index is not None:
                 if (
                     type(index) is not int
@@ -146,7 +239,13 @@ class ActionValues:
             elif not _has_x(mana) or price.base_mana != mana:
                 # Selection above authenticates the alternative or optional
                 # payment. A fixed price has no X to choose or later modify.
-                fixed = CANONICAL and (self.choice is not None or self.pay_optional is not None)
+                fixed = CANONICAL and (
+                    self.choice is not None
+                    or self.pay_optional is not None
+                    or intrinsic
+                    or self.kicker_count is not None
+                    or self.battlefield is not None
+                )
                 if not fixed or self.chosen_x is not None or self.resolved:
                     raise ValueError('No printed X on this selected price')
             elif self.resolved:
@@ -158,6 +257,68 @@ class ActionValues:
         object.__setattr__(self, 'price', price)
         object.__setattr__(self, 'effective_x', None if self.resolved is None else value)
         object.__setattr__(self, 'modifiers', modifiers)
+
+    def _with_kicker(self, price: SelectedCost) -> SelectedCost:
+        """Lock the elected mana component. Never expand a large generic count into a list."""
+        from pipeline.transforms.strategy.cel_predicates import scale
+        from pipeline.transforms.strategy.token_rules import Cost
+
+        count = self.kicker_count
+        prices = kicker_prices(self.graph, self.edge.object_id)
+        if len(prices) != 1 or type(count) is not int or count < 0:
+            raise ValueError('Expected a nonnegative election for a unique kicker price')
+        (issuer,) = prices
+        if issuer.keyword_rule == 'kicker' and count > 1:
+            raise ValueError('Only multikicker permits repeated elections')
+        if not count:
+            return price
+        cost = issuer.cost
+        if not cost or not cost.mana or cost.model_dump(exclude_defaults=True, exclude={'mana'}):
+            raise ValueError('Expected a mana-only kicker cost')
+        symbols = mana_symbols(cost.mana)
+        if count > 1:
+            if not all(symbol.isdecimal() for symbol in symbols):
+                raise ValueError('Repeated payment requires a generic mana price')
+            cost = Cost(mana='{' + str(scale(count, sum(map(int, symbols)))) + '}')
+        return price.model_copy(update={'additional': (*price.additional, cost)})
+
+    def _select_modes(self, choices: ac.Choices) -> None:
+        """Check the announced set once. A missing predicate matters only when the bounds disagree."""
+        if not isinstance(self.modes, tuple) or len(set(self.modes)) != len(self.modes):
+            raise ValueError('Select distinct modes')
+        available = {
+            e.mode
+            for e in self.graph.abilities
+            if e.mode is not None
+            and e.declaration is self.edge.declaration
+            and e.action_id == self.edge.action_id
+            and e.route_index == self.edge.route_index
+        }
+        if not set(self.modes) <= available or (self.edge.mode and self.edge.mode not in self.modes):
+            raise ValueError('Select admitted modes including the chosen edge')
+        size = len(self.modes)
+        allowed: bool | None = choices.minimum <= size <= choices.maximum
+        if isinstance(choices, ac.ConditionalChoices):
+            bounds = choices.change.count
+            changed = bounds.minimum <= size <= bounds.maximum
+            if changed != allowed:
+                applies = choices.change.applies(self.kicker_count, self.controls_commander)
+                allowed = None if applies is None else changed if applies else allowed
+        object.__setattr__(self, 'modes_allowed', allowed)
+
+    @property
+    def intrinsic_choices(self) -> bool:
+        """Only intrinsic spell elections can combine the target scopes of unpriced modes."""
+        action = self.edge.declaration
+        return (
+            CANONICAL
+            and isinstance(action, ac.SpellAbility)
+            and (
+                self.kicker_count is not None
+                or self.battlefield is not None
+                or bool(self.modes and action.choices and not any(m.cost for m in action.choices.options))
+            )
+        )
 
     @property
     def source(self) -> SourceAbilityId:
@@ -205,7 +366,7 @@ class ActionValues:
                 and edge.declaration is owner.declaration
                 and edge.source_id == self.source
                 and edge.route_index == owner.route_index
-                and edge.mode in (None, owner.mode)
+                and (edge.mode in (None, owner.mode) or (self.intrinsic_choices and edge.mode in self.modes))
                 and any(edge is candidate for candidate in graph.abilities)
             )
         )
@@ -234,10 +395,24 @@ def action_values(
     modes: tuple[str, ...] = (),
     pay_optional: bool | None = None,
     choice: str | None = None,
+    kicker_count: int | None = None,
+    battlefield: CandidatePool | None = None,
 ) -> ActionValues:
     """Bind a graph use without inferring affordability or a successful resolution."""
     return ActionValues(
-        graph, edge, identity, actor, chosen_x, payment, resolved, additional_index, modes, pay_optional, choice
+        graph,
+        edge,
+        identity,
+        actor,
+        chosen_x,
+        payment,
+        resolved,
+        additional_index,
+        modes,
+        pay_optional,
+        choice,
+        kicker_count,
+        battlefield,
     )
 
 
@@ -526,6 +701,8 @@ def bind_selection(
     if isinstance(evidence, ActionValues):
         if not evidence.owns(graph, edge):
             return (False if valid is False else None), replace(occurrence, selection=None)
+        if evidence.intrinsic_choices and evidence.modes_allowed is not True:
+            return (False if valid is False else evidence.modes_allowed), replace(occurrence, selection=None)
         if CANONICAL and evidence.identity_field == 'cast_id':
             from pipeline.transforms.strategy.bargain_rules import same_cast
 

@@ -51,7 +51,13 @@ def _local_checks(effect: ev.Effect, targets: set[str], selections: set[str]) ->
         # origin and relationship, and let normal resolution verify the supply.
         if CANONICAL and recipient.role in (None, 'subject'):
             references.append(recipient.model_copy(update={'role': 'subject' if recipient.role is None else None}))
-    local = [test for test in effect.check if test.participant in references and test.guard.slot == 'object']
+    # A selected target cannot supply the resolving holder's counters.
+    # Leave those references for the compiler to prove against self.
+    local = [
+        test
+        for test in effect.check
+        if test.participant in references and test.guard.slot == 'object' and not test.guard.reads_holder_counters
+    ]
     if not local:
         return effect
     return effect.without_checks(local).model_copy(update={'guards': [*effect.guards, *(test.guard for test in local)]})
