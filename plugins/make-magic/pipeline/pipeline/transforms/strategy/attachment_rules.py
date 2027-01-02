@@ -21,6 +21,7 @@ class AttachmentRules:
         missing_enchant: Iterable[str] = (),
         holders: Mapping[AbilityKey, str] | None = None,
         shrouded_tokens: Iterable[AbilityKey] = (),
+        effective: Mapping[str, dict] | None = None,
     ):
         self._holders = holders or {}
         self._selectors: dict[tuple[ActionId, str | None, str], list[Endpoint]] = defaultdict(list)
@@ -34,6 +35,12 @@ class AttachmentRules:
         # Each copy has its own maker key, even when it shares a definition.
         self._shroud = {f'token:{key}' for key in shrouded_tokens}
         self._hexproof: dict[str, bool] = {}
+        # Resolved grants are supplied on the particular recipient. An
+        # ability offering a keyword cannot protect every eligible creature.
+        for identity, face in (effective or {}).items():
+            protection = compile_fragment('kw:hexproof')(face)
+            if protection is not False:
+                self._hexproof[identity] = protection is True
         self._moves: list[Ability] = []
         for ability in abilities:
             if ability.property_name == 'shroud':

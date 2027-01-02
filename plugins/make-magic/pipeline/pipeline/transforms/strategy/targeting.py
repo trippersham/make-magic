@@ -7,10 +7,11 @@ from dataclasses import dataclass
 
 from pipeline.transforms.strategy.attachment_roles import binding
 from pipeline.transforms.strategy.attachment_rules import AttachmentRules
-from pipeline.transforms.strategy.bindings import conjunction
+from pipeline.transforms.strategy.bindings import Guard, conjunction
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.corpus_properties import enchant_guard
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.typed_guards import TargetingKind
 
 
@@ -61,6 +62,12 @@ def selections(source: Ability) -> Iterator[Endpoint]:
         # CR 115.1b. Enchant limits the recipient of a cast Aura. Apply all clauses together.
         guard = enchant_guard(source)
         if guard is None:
+            if not CANONICAL:
+                return
+            player = Guard(
+                condition='event.kind == "player" && event.targeting_kind == "spell" && event.targeting_cast'
+            )
+            yield AuraTarget(event='became-target', subject='player', fragment='', actor='you', guards=[player])
             return
         if guard.requirements.get('origin') == 'graveyard':
             # A card has no battlefield controller. Keep its type and token checks on the cast.

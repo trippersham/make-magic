@@ -320,9 +320,12 @@ def _found_card(edge: Ability, occurrence: Observation) -> bool | None:
         return True
     facts = occurrence.facts
     checks: list[bool | None] = []
-    if result.maximum is not None and 'quantity' in facts:
-        checks.append(compare_values('lte', facts['quantity'], result.maximum, strict=True))
-        checks.append(compare_values('gt', facts['quantity'], 0, strict=True))
+    # Pending events normalize both count spellings to amount. A named
+    # member cannot belong to an empty or oversized selection.
+    if result.maximum is not None and ('amount' in facts or 'quantity' in facts):
+        count = facts.get('amount', facts.get('quantity'))
+        checks.append(compare_values('lte', count, result.maximum, strict=True))
+        checks.append(compare_values('gt', count, 0, strict=True))
     # Lowering admits only searches of the searcher's own library. Compare
     # side with side and a named seat only with a bound searcher's seat.
     evidence = occurrence.participants

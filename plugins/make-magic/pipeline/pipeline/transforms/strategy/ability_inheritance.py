@@ -6,7 +6,7 @@ to the recipient only through this proof, never as new intrinsic abilities.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import ability_contract as ac
@@ -24,8 +24,11 @@ from pipeline.transforms.strategy.source_citations import citation_body
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from pipeline.transforms.strategy.conditional_edges import ConditionalGraph, Path
+    from pipeline.transforms.strategy.ability_restrictions import RestrictionFacts
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph, ConditionalGraph, Path
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
+    from pipeline.transforms.strategy.participant_assignments import Member
+    from pipeline.transforms.strategy.replacement_rules import ReplacementOutcome
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +44,146 @@ class InheritedActivation:
     def donor(self) -> Ability:
         """One representative result names the common source and cost."""
         return self.results[0]
+
+    def for_recipient(
+        self,
+        graph: CompiledGraph,
+        *,
+        current: Observation,
+        exile: ReplacementOutcome,
+        donor: Member,
+        source: RestrictionFacts,
+    ) -> tuple[CompiledGraph, Ability, Ability] | None:
+        """Bind a single self effect and its self price for a pending query.
+
+        The placement path identifies a possible recipient. A current grant,
+        its live issuer and the same linked card must independently qualify.
+        The returned view admits only this loan in addition to the original
+        edges. It establishes neither payment nor an activation.
+        """
+        from pipeline.transforms.strategy.participant_assignments import _eligible
+
+        position = self.recipient.position
+        rule = inherited_grant(self.grant)
+        if not CANONICAL or position is None or not rule or len(self.results) != 1:
+            return None
+        result = self.donor
+        action = result.declaration
+        if (
+            not isinstance(action, ac.ActivatedAbility)
+            or action.targets
+            or len(action.effects) != 1
+            or action.conditions
+            or action.requires
+            or result.restrictions
+            or result.requires
+            or result.conditions
+            or result.keyword_rule
+            or result.after
+            or not result.payment_id
+            or result.payment_id != result.action_id
+            or not result.output
+            or result.output.event not in ('mana-produced', 'untap')
+            or not result.cost
+            or result.cost.mana
+        ):
+            return None
+        parts = tuple(p for p in graph.payment_components if p.payment_id == result.payment_id)
+        if len(parts) != 1 or not graph.complete_payment(result.payment_id, parts):
+            return None
+        (price,) = parts
+        if (
+            not price.output
+            or price.output.event not in ('became-tapped', 'counter-placed')
+            or any(
+                port.subject != 'self' or port.actor != 'you' or port.origin not in (None, 'battlefield') or port.token
+                for port in (result.output, price.output)
+            )
+            or any(
+                not any(edge is a for a in graph.abilities) or not graph._available(edge)
+                for edge in (self.grant, self.exile, self.recipient.source, result, price)
+            )
+            or self not in graph.traverse().inherited_activations
+        ):
+            return None
+
+        if (
+            not self._linked_card(graph, exile, donor)
+            or donor.identity != result.object_id
+            or donor.position != result.position
+            or _eligible(graph, self.grant, rule.eligible, donor, {}, current.facts.get('actor'), None) is not True
+            or current.facts.get('object') != str(position)
+            or current.facts.get('actor') != result.output.actor
+            or current.facts.get('object_controller') != current.facts.get('actor')
+            or current.facts.get('source_controller') != current.facts.get('actor')
+            or source.controller not in (None, current.facts.get('source_controller'))
+            or current.facts.get('token') is not False
+            or graph.bind_pending(self.grant, current)[0] is not True
+            or graph.check_restrictions(self.grant, source).possible is not True
+        ):
+            return None
+
+        # Local instruction numbers can coincide across donors and issuers.
+        # Scope the two ports together, retaining the original declaration.
+        deposit = exile.proposed.facts.get('activation_id')
+        scope = (position, result.line, f'grant@{self.grant.key}-{result.key}-{deposit!r}')
+        identity = (scope, result.payment_id[1])
+        if any(a.action_id == identity for a in graph.abilities):
+            return None
+
+        def bind(edge: Ability) -> Ability:
+            assert edge.output
+            return replace(
+                edge,
+                output=edge.output.model_copy(update={'origin': 'battlefield', 'token': False}),
+                position=position,
+                branch=f'{scope[2]}-{edge.branch}',
+                granted_by=self.grant.key,
+                action_id=identity,
+                payment_id=identity,
+            )
+
+        output, component = bind(result), bind(price)
+        view = replace(
+            graph,
+            abilities=(*graph.abilities, output, component),
+            payments=(*graph.payments, component),
+            _admitted_payments=(*graph._admitted_payments, component),
+        )
+        return view, output, component
+
+    def _linked_card(self, graph: CompiledGraph, exile: ReplacementOutcome, donor: Member) -> bool:
+        """Check the particular exile receipt, including any applied modifiers."""
+        from pipeline.transforms.strategy.payment_receipts import same_evidence
+
+        seen = exile.observed
+        if (
+            exile.producer is not self.exile
+            or exile.permitted is not True
+            or not seen
+            or not seen.completed
+            or seen.facts.get('destination') != 'exile'
+            or seen.facts.get('face_up') is not True
+            or seen.facts.get('object') != donor.identity
+            or seen.participants is not exile.proposed.participants
+        ):
+            return False
+        # A participant identity names an occurrence. Its selected card supplies
+        # the declaration, even when another occurrence uses that same label.
+        proof = seen.participants
+        move = self.exile.printed_result
+        if not proof or proof.edge is not self.exile or not isinstance(move, ev.ObjectResult):
+            return False
+        if not isinstance(move.subject, p.Ref) or not isinstance(move.subject.origin, str):
+            return False
+        selected = [m for m in proof.assignments.get(move.subject.origin, ()) if m.identity == donor.identity]
+        if len(selected) != 1 or selected[0].position != donor.position:
+            return False
+        modifiers = {edge.key: edge for edge in graph.modifiers} if exile.applied else {}
+        if any(key not in modifiers for key in exile.applied):
+            return False
+        replay = graph.replace_pending(self.exile, exile.proposed, [modifiers[key] for key in exile.applied])
+        return replay == exile and same_evidence(replay.observed, seen)
 
 
 def inherited_grant(edge: Ability) -> ev.InheritedGrant | None:

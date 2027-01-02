@@ -393,3 +393,54 @@ def can_pair(graph: ConditionalGraph, cards: list[dict], first: int, second: int
         )
         for source, other in ((first, second), (second, first))
     )
+
+
+def commander_pair(graph: ConditionalGraph, cards: list[dict], first: int, second: int) -> bool | None:
+    """CR 903.5. Check a proposed pair on a complete one-row-per-card Commander roster.
+
+    Positions, including repeated basics, identify copies. Only the two designated
+    commanders can contribute colors. Singleton and format bans are separate checks.
+    """
+    from pipeline.contracts.targets import target_for_format
+    from pipeline.transforms.strategy.cel_predicates import compare_values, covers, population_size
+
+    pair = (str(first), str(second))
+    roster = tuple(str(i) for i in range(len(cards)))
+    if not set(pair).issubset(roster):
+        return None
+    roles = [row.get('role') for row in cards]
+    designated = [str(i) for i, role in enumerate(roles) if role == 'commander']
+    colors: list[list[str]] = []
+    for row in cards:
+        identity = row.get('color_identity')
+        if not isinstance(identity, list) or any(c not in ('W', 'U', 'B', 'R', 'G') for c in identity):
+            break
+        colors.append(identity)
+    return conjunction(
+        (
+            can_pair(graph, cards, first, second),
+            compare_values('eq', population_size(roster), target_for_format('Commander')),
+            covers(pair, designated),
+            covers(designated, pair) if all(role in ('main', 'commander') for role in roles) else None,
+            covers((*colors[first], *colors[second]), (c for row in colors for c in row))
+            if len(colors) == len(cards)
+            else None,
+        )
+    )
+
+
+def landwalk_prohibits(ability: Ability, blocker: dict, defender: str | None, lands: Iterable[dict]) -> bool | None:
+    """CR 702.14. Test a proposed blocker against the supplied land pool.
+
+    The qualifying land and its controller must be the same witness.
+    An absent controller cannot establish that the defender controls it.
+    """
+    from pipeline.transforms.strategy.cel_predicates import compare_values, disjunction
+
+    if ability.property_name != 'landwalk':
+        raise ValueError('Expected a landwalk property')
+    matches = compile_fragment(property_fragment(ability))
+    active = disjunction(
+        conjunction((matches(land), compare_values('eq', land.get('object_controller'), defender))) for land in lands
+    )
+    return conjunction((compile_fragment('t:creature')(blocker), active))

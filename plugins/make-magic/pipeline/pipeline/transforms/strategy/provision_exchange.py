@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import ConfigDict, Field
 
 from pipeline.transforms.strategy import ability_participants as p
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
 from pipeline.transforms.strategy.combat_events import _identity
 
 if TYPE_CHECKING:
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
+    from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.participant_assignments import Member
     from pipeline.transforms.strategy.typed_guards import PredicateContext
 
@@ -102,6 +103,65 @@ class Exchange:
     controllers: tuple[tuple[str, str], tuple[str, str]] | None
     chooser: str | None
     choice_allowed: bool | None
+    surviving_target: bool | None = None
+    _subjects: tuple[Member, Member] | None = None
+
+    def matches_control(self, identity: str, *, controller: str | None, owner: str | None) -> bool | None:
+        """Check a claimed result of this exchange, with ownership retained from selection."""
+        if self.exchanged is not True:
+            return self.exchanged
+        if not self.controllers or not self._subjects or not _identity(identity):
+            return None
+        for (subject, recipient), original in zip(self.controllers, self._subjects, strict=True):
+            if identity == subject:
+                return conjunction(
+                    (
+                        compare_values('eq', recipient, _identity(controller)),
+                        compare_values('eq', _identity(original.owner), _identity(owner)),
+                    )
+                )
+        return False
+
+    def matches_cast_entry(self, graph: CompiledGraph, entry: Observation) -> bool | None:
+        """Check the proposed ordinary entry of an exchanged permanent spell (CR 608.3).
+
+        The cast occurrence identifies the spell. The native entry identifies
+        the resulting permanent. No resolution or entry is presumed.
+        """
+        if not self.bound.belongs_to(graph):
+            return False
+        if not self._subjects:
+            return self.exchanged
+        spells = [m for m in self._subjects if m.kind == 'spell']
+        if len(spells) != 1:
+            return False
+        spell = spells[0]
+        if spell.position is None or not spell.identity:
+            return None
+        port = next(
+            (
+                edge
+                for edge, endpoint in graph.native
+                if edge.position == spell.position and endpoint.event == entry.event and endpoint.is_battlefield_entry
+            ),
+            None,
+        )
+        if port is None:
+            return False
+        facts = entry.facts
+        face = entry.objects.get(port.object_id, {})
+        return conjunction(
+            (
+                compare_values('eq', facts.get('origin'), 'stack'),
+                compare_values('eq', facts.get('cast'), True, strict=True),
+                compare_values('eq', facts.get('cast_id'), spell.identity),
+                compare_values('eq', facts.get('object'), port.object_id),
+                compare_values('eq', face.get('oracle_id'), graph.cards[spell.position].get('oracle_id')),
+                self.matches_control(
+                    spell.identity, controller=facts.get('object_controller'), owner=facts.get('object_owner')
+                ),
+            )
+        )
 
 
 def _same(before: tuple[Member, ...], after: tuple[Member, ...]) -> bool | None:
@@ -112,7 +172,12 @@ def _same(before: tuple[Member, ...], after: tuple[Member, ...]) -> bool | None:
         return False
     a, b = before[0], after[0]
     return conjunction(
-        (compare_values('eq', _identity(a.identity), _identity(b.identity)), a.kind == b.kind, a.position == b.position)
+        (
+            compare_values('eq', _identity(a.identity), _identity(b.identity)),
+            a.kind == b.kind,
+            a.position == b.position,
+            compare_values('eq', a.owner, b.owner) if a.owner and b.owner else True,
+        )
     )
 
 
@@ -205,7 +270,10 @@ def resolve(
                 allowed = _choice(graph, choice, selected[name][0], chooser, source, peer)
         elif choice and legal is not False:
             allowed = None
-    return Exchange(bound, eligible, exchanged, controllers, chooser, allowed)
+    # CR 608.2b checks for a surviving target. The exchange itself needs both.
+    surviving = conjunction((eligible, same, disjunction(now.participants[name] for name in names)))
+    subjects = (selected[rule.left][0], selected[rule.right][0]) if controllers else None
+    return Exchange(bound, eligible, exchanged, controllers, chooser, allowed, surviving, subjects)
 
 
 def _choice(

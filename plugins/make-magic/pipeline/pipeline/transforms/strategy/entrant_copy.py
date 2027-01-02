@@ -19,6 +19,7 @@ from pipeline.transforms.strategy.source_citations import cites_only
 from pipeline.transforms.strategy.typed_guards import _citation
 
 if TYPE_CHECKING:
+    from pipeline.transforms.strategy.casting_payments import Unit
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
 
 
@@ -151,6 +152,9 @@ class Payment:
     mana: str | None
     source: str | None
     paid: bool | None = True
+    # None only asserts an election. A proposed allocation must cover this
+    # trigger's actual fee. Empty is zero, a missing unit is unknown.
+    units: tuple[Unit, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -257,7 +261,12 @@ def _holder(maker: Ability, source: Member | None) -> bool | None:
 
 def _copiable(template: Member | None) -> dict:
     """CR 707.2. Copy the supplied characteristics, never status, counters or control."""
-    if not template or not template.resolution:
+    return copiable_values(template.resolution) if template else {}
+
+
+def copiable_values(face: dict | None) -> dict:
+    """Project the same fields for a proposed child and its original."""
+    if not face:
         return {}
     fields = (
         'name',
@@ -274,7 +283,7 @@ def _copiable(template: Member | None) -> dict:
         'keywords',
         'abilities',
     )
-    return {k: deepcopy(template.resolution[k]) for k in fields if k in template.resolution}
+    return {k: deepcopy(face[k]) for k in fields if k in face}
 
 
 def evaluate(
@@ -337,6 +346,10 @@ def evaluate(
         if payment
         else None
     )
+    if payment and payment.units is not None:
+        from pipeline.transforms.strategy.casting_payments import allocate_ability_mana
+
+        paid = conjunction((paid, allocate_ability_mana(graph, maker.cost.mana, payment.units, actor=actor)))
     values = _copiable(template)
     original = (
         conjunction(
@@ -579,3 +592,48 @@ def tap_activation(
     paid = conjunction(checks)
     possible = conjunction((paid, legal))
     return TapActivation(paid, possible, target.identity if possible else None, edge.quantity if possible else None)
+
+
+def last_self(maker: Ability, pending: CopyObservation) -> tuple[bool | None, dict]:
+    """CR 608.2h. Verify the departed self against the triggering holder.
+
+    The caller supplies only copiable values on the last battlefield member.
+    An empty current snapshot alone does not identify a departed original.
+    """
+    use = pending.use
+    source, template = use.source, use.template
+    if use.maker is not maker or pending.trigger is not use.entry or not maker.trigger:
+        return False, {}
+    if template is None or not template.resolution:
+        return None, {}
+    checks = [
+        source.kind == template.kind == 'object',
+        compare_values('eq', source.identity, maker.object_id),
+        compare_values('eq', template.identity, source.identity),
+        compare_values('eq', source.position, maker.position, strict=True),
+        compare_values('eq', template.position, source.position, strict=True),
+        compare_values('eq', template.zone, 'battlefield'),
+        compare_values('eq', source.zone, 'battlefield'),
+        compare_values('eq', use.token, pending.facts.get('object')),
+        compare_values('ne', use.token, source.identity),
+        compare_values('eq', use.last_known, True, strict=True),
+        use.current is None,
+        maker.object_id not in pending.resolution if pending.resolution is not None else None,
+        use.entry.check(maker.trigger, holder=maker.object_id),
+    ]
+    if maker.object_id in pending.objects:
+        checks.append(template.resolution == pending.objects[maker.object_id])
+    if maker.object_id in use.entry.objects:
+        checks.append(source.resolution == use.entry.objects[maker.object_id])
+    values = _copiable(template)
+    checks.append(True if values.get('type_line') else None)
+    child = copiable_values(pending.objects.get(use.token)) if use.token else {}
+    if not child:
+        checks.append(None)
+    for key, value in child.items():
+        if value is None or values.get(key) is None:
+            checks.append(None)
+        elif key not in ('type_line', 'cmc', 'power', 'toughness', 'colors'):
+            # The common token checks normalize types, numbers and colors.
+            checks.append(value == values[key])
+    return conjunction(checks), values

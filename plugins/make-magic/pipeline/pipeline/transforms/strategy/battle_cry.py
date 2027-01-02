@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy.ability_events import StatDelta, TokenResult
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
-from pipeline.transforms.strategy.combat_events import _identity, attack_evidence, combat_triggers
+from pipeline.transforms.strategy.combat_events import _identity, attack_declaration, attack_evidence, combat_triggers
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 from pipeline.transforms.strategy.typed_guards import PredicateContext
@@ -17,7 +17,6 @@ from pipeline.transforms.strategy.typed_guards import PredicateContext
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.card_rules import Endpoint
     from pipeline.transforms.strategy.cel_program import Program
-    from pipeline.transforms.strategy.combat_events import CombatMatches
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.participant_assignments import Member
 
@@ -78,7 +77,7 @@ class _BoostChange(Observation):
         return conjunction(
             (
                 valid,
-                None if trigger is None else _declaration(trigger, combat_triggers(self.edge, [trigger])),
+                None if trigger is None else attack_declaration(trigger, combat_triggers(self.edge, [trigger])),
                 *(compare_values('eq', attack.get(role), value) for role, value in self.declaration),
                 compare_values('eq', _identity(attack.get('occurrence')), self.combat),
                 compare_values('eq', _identity(self.facts.get('occurrence')), self.combat),
@@ -141,20 +140,7 @@ def _declared(graph: CompiledGraph, edge: Ability, attack: Observation) -> bool 
     """An attacking state alone cannot supply a declaration for either trigger."""
     if not edge.trigger or edge.trigger.event != 'creature-attacks' or edge.trigger.subject != 'self':
         raise ValueError('Expected a self attack trigger')
-    return _declaration(attack, graph.combat_triggers(edge, [attack]))
-
-
-def _declaration(attack: Observation, matches: CombatMatches) -> bool | None:
-    """Use the same declaration evidence at resolution and during pending checks."""
-    kind = attack.facts.get('attack_target_kind')
-    return conjunction(
-        (
-            None if matches.unresolved else bool(matches.triggers),
-            None if kind is None else kind in ('player', 'planeswalker', 'battle'),
-            compare_values('eq', attack.facts.get('declared'), True),
-            compare_values('eq', attack.facts.get('attacking', True), True),
-        )
-    )
+    return attack_declaration(attack, graph.combat_triggers(edge, [attack]))
 
 
 def _destination(choice: Member, defenders: Sequence[Defender] | None, actor: str | None) -> bool | None:

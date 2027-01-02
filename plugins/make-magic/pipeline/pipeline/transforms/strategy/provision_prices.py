@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.casting_costs import mana_symbols
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjoint
 from pipeline.transforms.strategy.compiler_diagnostics import RuleViolation
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.result_references import ResultName
@@ -227,11 +227,19 @@ class PriceQuote:
     bound: BoundProvision
 
 
-def quote(bound: BoundProvision, action: PriceAction, *, count: PriceCountSnapshot | None = None) -> PriceQuote:
+def quote(
+    bound: BoundProvision,
+    action: PriceAction,
+    *,
+    count: PriceCountSnapshot | None = None,
+    other_elections: tuple[PriceAction, ...] = (),
+) -> PriceQuote:
     """Evaluate one source-bound price without paying or simulating an action.
 
     A false answer excludes only this provision's route. Unproved ordinary
     Outcome requirements stay unknown and remain attached through bound.
+    For a starting price, supply other elected prices only, never unselected
+    offers. Each identity names one proposed cast (CR 118.9a, 702.152b).
     """
     from pipeline.transforms.strategy import ability_contract as ac
     from pipeline.transforms.strategy import ability_events as ev
@@ -345,6 +353,11 @@ def quote(bound: BoundProvision, action: PriceAction, *, count: PriceCountSnapsh
                 cost = ac.Cost(mana=mana, events=(), loyalty=None, crew_power=None, additional=None)
             else:
                 possible = conjunction((possible, None))
+    if other_elections and isinstance(rule, (AlternativeManaPayment, GrantedKeywordPrice)):
+        # A reduction can coexist with a chosen starting price. Two elected
+        # alternatives cannot, even when both offers have identical costs.
+        competing = (other.identity for other in other_elections if other.route != 'activation')
+        possible = conjunction((possible, disjoint((action.identity,), competing)))
     return PriceQuote(possible, cost, mandatory, bound)
 
 

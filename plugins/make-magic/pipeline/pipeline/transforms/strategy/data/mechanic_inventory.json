@@ -236,7 +236,7 @@
     {"rule": "702.140", "name": "Mutate", "disposition": "unsupported", "limit": "No merging of a resolving creature spell with a target permanent."},
     {"rule": "702.141", "name": "Encore", "disposition": "unsupported", "limit": "No graveyard payment generates copies assigned to different opponents."},
     {"rule": "702.142", "name": "Boast", "disposition": "unsupported", "limit": "No activation limit checks whether the holder attacked this turn."},
-    {"rule": "702.143", "name": "Foretell", "disposition": "partial", "limit": "Foretell. Only cited standalone forms expand. Grants need their own recipient.", "via": ["card-exiled", "spell-cast"]},
+    {"rule": "702.143", "name": "Foretell", "disposition": "partial", "limit": "Only cited standalone forms expand. The canonical graph links disclosure to face-down exile. It does not determine when a game or participation ends. Grants need their own recipient.", "via": ["card-exiled", "spell-cast", "card-revealed"]},
     {"rule": "702.144", "name": "Demonstrate", "disposition": "unsupported", "limit": "No copy choice grants a second copy to a chosen opponent."},
     {"rule": "702.145", "name": "Daybound and Nightbound", "disposition": "partial", "limit": "Daybound and Nightbound. Only cited standalone forms expand. Grants need their own recipient.", "via": ["property:daybound", "permanent-transformed", "property:nightbound"]},
     {"rule": "702.146", "name": "Disturb", "disposition": "partial", "limit": "Disturb. Only cited standalone forms expand. Grants need their own recipient.", "via": ["spell-cast"]},

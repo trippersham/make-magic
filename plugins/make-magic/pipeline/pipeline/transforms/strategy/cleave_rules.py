@@ -360,6 +360,24 @@ class Cleave:
         ]
         if action.origin == 'hand':
             tests.append(compare_values('eq', _identity(action.origin_player), action.actor))
+        # CR 702.47. A splice reveal contributes its own price to the
+        # selected base. It is independent of any costs printed on the host.
+        from pipeline.transforms.strategy import splice_rules
+
+        local_costs = price.additional
+        offers = {r.edge.key for r in splice_rules.bound(graph, action)} if extras else set()
+        splices = tuple(p for p in extras if p.producer_key in offers)
+        if splices:
+            added, _, guests = splice_rules._additions(
+                graph, action, identity, payment[1] if payment else None, splices, price
+            )
+            tests.append(added.paid)
+            for guest in guests:
+                effects = splice_rules._instructions(graph, guest)
+                if guest in graph.incomplete or not effects or any(e.targets for e in effects):
+                    tests.append(None)
+            price = added.price
+            extras = tuple(p for p in extras if p.producer_key not in offers)
         spent = None
         if payment is None:
             tests.append(None)
@@ -373,7 +391,7 @@ class Cleave:
             regulations.resolve(graph, action, decisions, ordinary=ordinary, timing=timing, bans=bans, mana_spent=spent)
         )
         # A mana receipt cannot establish that a separate cost was paid.
-        if price.additional or extras:
+        if local_costs or extras:
             components = {e.key for e in graph.payment_components if e.payment_id == self.search.payment_id}
             if components - {p.producer_key for p in extras}:
                 tests.append(None)

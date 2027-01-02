@@ -20,6 +20,7 @@ from pipeline.transforms.strategy.fragments import compile_fragment
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability
+    from pipeline.transforms.strategy.provision_copies import CopyValues
     from pipeline.transforms.strategy.token_derivation import Token
 
 
@@ -103,6 +104,7 @@ class _Resolution:
     choices: tuple[Choice, ...]
     entries: tuple[Observation, ...]
     cleanup: Ability
+    copied: CopyValues | None
 
 
 def _same(actual: object, expected: object) -> bool | None:
@@ -197,7 +199,13 @@ def bound_exile(graph: CompiledGraph, edge: Ability, pending: Observation) -> bo
     declaration = use.entries[0].trigger
     assert declaration
     replay = evidence(
-        graph, use.maker, declaration, chooser=proof.controller, opponents=use.opponents, choices=use.choices
+        graph,
+        use.maker,
+        declaration,
+        chooser=proof.controller,
+        opponents=use.opponents,
+        choices=use.choices,
+        copied=use.copied,
     )
     entry = pending.trigger
     token = _identity(entry.facts.get('object'))
@@ -357,11 +365,14 @@ def evidence(
     chooser: str | None,
     opponents: frozenset[str] | None,
     choices: Sequence[Choice],
+    copied: CopyValues | None = None,
 ) -> Evidence:
     """Test an election against the controller's supplied opponents, without inferring any board state.
 
     Supply attachment and attached_to at declaration for an equipped bearer. The attack
-    retains the combat occurrence. Only destination planeswalkers use the resolution snapshot.
+    retains the combat occurrence. For a bearer already copying another
+    permanent, supply its accepted choice and the current or last battlefield
+    identity. Temporary animation and the Equipment grant do not transfer.
     """
     if not (maker.keyword_rule == 'myriad' and maker.output and maker.output.event == 'token-created'):
         raise ValueError('Expected a Myriad token maker')
@@ -379,6 +390,20 @@ def evidence(
         None if opponents is None else controller not in opponents,
         token is not None,
     ]
+    subject = token.subject() if token else {}
+    attacking: bool | None = True
+    if copied is not None:
+        from pipeline.transforms.strategy.provision_copies import copied_face
+
+        allowed, subject = copied_face(graph, copied, maker.object_id)
+        current = (attack.resolution or {}).get(maker.object_id, {})
+        bearer = (
+            attack.objects.get(maker.object_id, {}) if current.get('zone') not in (None, 'battlefield') else current
+        )
+        tests.extend((allowed, compare_values('eq', bearer.get('name'), subject.get('name'))))
+        attacking = compile_fragment('t:creature')(subject)
+        if attacking is None:
+            tests.append(None)
     selected: set[str] = set()
     identities = {str(i) for i in range(len(graph.sources))} | attack.objects.keys() | (attack.resolution or {}).keys()
     for choice in choices:
@@ -402,7 +427,7 @@ def evidence(
     assert token is not None
     entries = tuple(
         Observation(
-            'creature-enters-battlefield',
+            'creature-enters-battlefield' if attacking else 'permanent-enters-battlefield',
             {
                 'source': maker.object_id,
                 'object': choice.token,
@@ -410,15 +435,21 @@ def evidence(
                 'actor': 'you',
                 'token': True,
                 'tapped': maker.tapped,
-                'attacking': True,
+                'attacking': attacking,
                 'declared': False,
                 'occurrence': facts['occurrence'],
-                'attack_target': choice.planeswalker or choice.opponent,
-                'attack_target_kind': 'planeswalker' if choice.planeswalker else 'player',
-                'attack_target_actor': 'opponent',
-                'defending_player': choice.opponent,
+                **(
+                    {
+                        'attack_target': choice.planeswalker or choice.opponent,
+                        'attack_target_kind': 'planeswalker' if choice.planeswalker else 'player',
+                        'attack_target_actor': 'opponent',
+                        'defending_player': choice.opponent,
+                    }
+                    if attacking
+                    else {}
+                ),
             },
-            {choice.token: token.subject()},
+            {choice.token: deepcopy(subject)},
             cause=maker.source_id,
             trigger=attack,
             producer_key=maker.key,
@@ -435,7 +466,7 @@ def evidence(
         and a.source_id == maker.source_id
     ]
     cleanup = delayed[0] if len(delayed) == 1 else None
-    use = _Resolution(maker, opponents, tuple(choices), deepcopy(entries), cleanup) if cleanup else None
+    use = _Resolution(maker, opponents, tuple(choices), deepcopy(entries), cleanup, copied) if cleanup else None
     return Evidence(True, True, controller, defender, entries, cleanup, use)
 
 

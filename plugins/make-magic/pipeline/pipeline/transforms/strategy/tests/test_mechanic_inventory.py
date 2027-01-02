@@ -286,6 +286,8 @@ def test_only_exercised_routes_claim_support(inventory):
     expected['Exchange'] = 'partial', ('provision.exchange-control',)
     from pipeline.transforms.strategy.corpus_rules import routes
 
+    # test_wc_eligibility verifies the canonical Foretell disclosure independently,
+    # including missing face status and withdrawal of its exile source.
     # Family fixtures exercise the new routes through the public reader. Tie each
     # declaration to the cited heading independently of the inventory file.
     facts = json.loads((DATA / 'mechanic_grounding.json').read_bytes())['rules']

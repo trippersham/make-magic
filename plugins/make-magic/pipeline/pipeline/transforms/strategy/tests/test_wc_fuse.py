@@ -4,8 +4,10 @@ from dataclasses import replace
 
 import pytest
 
+from pipeline.transforms.strategy.ability_contract import Extraction
 from pipeline.transforms.strategy.event_evidence import CastPaymentTotal
 from pipeline.transforms.strategy.fuse_rules import split_spell
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.keyword_rules import KeywordUse
 from pipeline.transforms.strategy.participant_assignments import Member
@@ -15,6 +17,7 @@ from pipeline.transforms.strategy.tests.test_ability_compiler import (
     OBJ,
     RESULT,
     SPELL,
+    archived_packet,
     card,
     packet,
     ref,
@@ -60,7 +63,7 @@ def source(
             keywords.append(dict(BASE, line=line + 1, keyword=KeywordUse(name='fuse', clause='Fuse').model_dump()))
     split = card('Left // Right', 'Instant // Instant', layout='split', card_faces=faces, selected_face=choice)
     # Source order, not response order, determines resolution.
-    return split, packet(*reversed(spells), keywords=keywords[::-1])
+    return split, archived_packet(*reversed(spells), keywords=keywords[::-1])
 
 
 def build(choice=BOTH, **kwargs):
@@ -294,11 +297,13 @@ def test_an_actual_exile_grant_never_overrides_the_fusion_condition():
 
 def test_printed_indestructible_does_not_make_a_target_illegal():
     prop = dict(BASE, keyword=KeywordUse(name='indestructible', clause='Indestructible').model_dump())
-    protected = card('Relic', 'Artifact', 'Indestructible'), packet(keywords=[prop])
+    protected = card('Relic', 'Artifact', 'Indestructible'), archived_packet(keywords=[prop])
     graph = deck(source(), protected, (card('Aura', 'Enchantment'), packet()))
     assert not graph.gaps
     spell = split_spell(graph, 0)
     assert hits(check(spell)) == [(3, 'aura')]
+    removed = replace(LEFT, resolution={'type_line': 'Artifact', 'keywords': []})
+    assert hits(check(spell, current={'relic': removed, 'aura': RIGHT})) == [(1, 'relic'), (3, 'aura')]
     ordinary = replace(LEFT, facts={'indestructible': False})
     assert hits(check(spell, current={'relic': ordinary, 'aura': RIGHT})) == [(1, 'relic'), (3, 'aura')]
 
@@ -393,7 +398,6 @@ def test_a_lost_edge_cannot_turn_two_targets_into_one(fused, line, event):
 
 
 def with_additional_mana():
-    from pipeline.transforms.strategy.ability_contract import Extraction
     from pipeline.transforms.strategy.ability_costs import Cost
 
     split, doc = source('Left')
@@ -407,7 +411,7 @@ def with_additional_mana():
         'id': 'green',
         'line': 1,
         'optional': False,
-        'sacrifice_guards': [],
+        **({} if CANONICAL else {'sacrifice_guards': []}),
         'cost': Cost(mana='{G}', events=(), loyalty=None, crew_power=None, additional=None),
     }
     return split, Extraction.model_validate(wire)
@@ -491,3 +495,49 @@ def test_each_split_choice_needs_a_known_caster_and_their_own_hand():
         assert result.permitted is expected
     relative = action(actor='you', origin_player='you')
     assert check(split_spell(build(), 0), proposal=relative, payment=replace(PAID, caster='you')).permitted is None
+
+
+def test_destruction_checks_current_keywords_on_each_target(fused):
+    """A newly protected target remains legal, and protection can move between targets."""
+    relic = replace(LEFT, resolution={'type_line': 'Artifact', 'keywords': ['Indestructible']})
+    aura = replace(RIGHT, resolution={'type_line': 'Enchantment', 'keywords': ['indestructible']})
+    outcome = check(fused, current={'relic': relic, 'aura': RIGHT})
+    assert outcome.permitted is outcome.resolves is True
+    assert hits(outcome) == [(3, 'aura')]
+    assert hits(check(fused, current={'relic': LEFT, 'aura': aura})) == [(1, 'relic')]
+    assert hits(check(fused, current={'relic': relic, 'aura': aura})) == []
+    removed = replace(relic, facts={'indestructible': False})
+    assert hits(check(fused, current={'relic': removed, 'aura': aura})) == [(1, 'relic')]
+    assert hits(check(fused, current={'relic': relic, 'aura': RIGHT})) == [(3, 'aura')]
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical destruction proposals')
+def test_separately_proposed_lethal_destruction_requires_the_same_damaged_permanent():
+    from pipeline.transforms.strategy.damage_rules import permits_destruction
+    from pipeline.transforms.strategy.event_evidence import Observation
+
+    graph = build()
+    target = Member('relic', 'object', 1, zone='battlefield', resolution=graph.cards[1])
+    facts = {
+        'dealer': '3',
+        'dealer_controller': 'opponent',
+        'object': 'relic',
+        'victim_type': 'creature',
+        'actor': 'you',
+        'object_controller': 'you',
+        'origin': 'battlefield',
+        'combat': True,
+        'amount': 1,
+    }
+    packet = Observation(
+        'combat-damage-dealt', facts, {'relic': graph.cards[1], '3': dict(graph.cards[3], type_line='Creature')}
+    )
+    hit = graph.external_damage(packet, ()).observed
+    assert hit is not None
+    assert hit.completed
+    assert permits_destruction(graph, target, lethal_damage=hit)
+    assert not permits_destruction(graph, replace(target, identity='new'), lethal_damage=hit)
+    assert not permits_destruction(graph, replace(target, facts={'indestructible': True}), lethal_damage=hit)
+    assert not permits_destruction(graph, target, lethal_damage=packet)
+    assert not permits_destruction(graph, target, lethal_damage=replace(hit, event='damage-prevented'))
+    assert permits_destruction(graph, target, lethal_damage=hit)

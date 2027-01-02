@@ -355,20 +355,9 @@ class SplitSpell:
                 # CR 701.8a, 702.12b and 400.7. Legal targets can resist
                 # destruction. Only a successful move consumes this incarnation.
                 if edge.output and edge.output.event == 'permanent-destroyed':
-                    printed = any(
-                        prop.position == now.position and not prop.holder and prop.property_name == 'indestructible'
-                        for prop in self.graph.abilities
-                    )
-                    # CR 122.1b. Only the current target's keyword counter
-                    # supplies the ability. An explicit effective status wins.
-                    count = now.facts.get('counter_count')
-                    shield = (
-                        now.facts.get('counter_kind') == 'indestructible'
-                        and now.facts.get('has_counter') is True
-                        and type(count) is int
-                        and count > 0
-                    )
-                    if now.facts.get('indestructible', printed or shield) is not False:
+                    from pipeline.transforms.strategy.damage_rules import permits_destruction
+
+                    if permits_destruction(self.graph, now) is not True:
                         continue
                     gone.add(target)
                 results.append((edge, now))

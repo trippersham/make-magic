@@ -449,3 +449,45 @@ def test_change_cannot_discard_or_reassign_its_bound_recipient_and_combat():
         outcome = graph.replace_pending(cry, pending, [])
         assert outcome.permitted is expected
         assert (outcome.observed is not None) is (expected is True)
+
+
+def test_chooser_of_same_attack_triggers_is_bound_at_declaration():
+    from pipeline.transforms.strategy.combat_events import attack_order
+
+    graph = deck(formation())
+    cry, maker = edges(graph)
+    facts = {
+        'object': '0',
+        'actor': 'you',
+        'object_controller': 'A',
+        'occurrence': 'combat',
+        'declared': True,
+        'attacking': True,
+        'attack_target': 'B',
+        'attack_target_actor': 'opponent',
+        'attack_target_kind': 'player',
+    }
+    origin = dict(graph.cards[0], controller='A', zone='battlefield')
+    hit = Observation(ATTACK, facts, {'0': origin}, {'0': dict(origin, controller='C')})
+    for proposal, expected in (
+        (hit, True),
+        (replace(hit, objects={'0': dict(origin, controller='B')}), False),
+        (replace(hit, objects={'0': dict(origin, zone='hand')}), False),
+        (replace(hit, objects={'0': dict(origin, type_line='Land')}), False),
+        (replace(hit, facts=dict(facts, declared=False)), False),
+        (replace(hit, facts=dict(facts, attack_target_kind='land')), False),
+        (hit, True),
+    ):
+        for order in ((cry, maker), (maker, cry)):
+            assert attack_order(graph, [(event, proposal) for event in order], chooser='A') is expected
+    for player, expected in (('A', True), ('B', False), ('C', False), (None, None), ('A', True)):
+        assert attack_order(graph, [(cry, hit), (maker, hit)], chooser=player) is expected
+    assert attack_order(graph, [(cry, hit), (cry, hit)], chooser='A') is False
+    assert (
+        attack_order(
+            graph,
+            [(cry, replace(hit, action=cry.source_id)), (maker, replace(hit, action=maker.source_id, resolution=None))],
+            chooser='A',
+        )
+        is True
+    )

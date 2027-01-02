@@ -128,3 +128,19 @@ def test_lesson_bonus_checks_the_spell_type() -> None:
 def test_unsupported_alternatives_still_reject_the_whole_fragment(term: str) -> None:
     with pytest.raises(ValueError):
         compile_fragment(f't:land or {term}')
+
+
+@pytest.mark.parametrize('name', ['First strike', 'Double strike', 'Split second'])
+def test_keyword_fragments_share_the_printed_property_spelling(name: str) -> None:
+    """A multiword CR heading and its graph property identify the same keyword."""
+    property_name = name.lower().replace(' ', '-')
+    positive = compile_fragment(f'kw:{property_name}')
+    negative = compile_fragment(f'-keyword:{property_name}')
+    for spelling in (name, property_name):
+        assert positive({'keywords': [spelling]}) is True
+        assert negative({'keywords': [spelling]}) is False
+    assert positive({'keywords': ['Flying']}) is False
+    assert negative({'keywords': []}) is True
+    assert negative({}) is None
+    with pytest.raises(ValueError):
+        compile_fragment(f'-kw:{property_name}x')

@@ -34,7 +34,7 @@ TERMS: dict[str, tuple[str, ...]] = {
     'Escape': ('spell-cast', 'card-exiled', 'counter-placed', 'permanent-sacrificed', 'ability-granted'),
     'Evoke': ('spell-cast', 'card-exiled', 'permanent-enters-battlefield', 'permanent-sacrificed'),
     'Flashback': ('spell-cast', 'card-exiled', 'permanent-sacrificed', 'life-loss-drain'),
-    'Foretell': ('card-exiled', 'spell-cast'),
+    'Foretell': ('card-exiled', 'spell-cast', 'card-revealed'),
     'Gift': ('draw-a-card', 'ability-granted'),
     'Improvise': ('became-tapped', 'spell-cast', 'ability-granted'),
     'Jump-start': ('discard', 'spell-cast', 'card-exiled'),
@@ -257,13 +257,24 @@ def _exile(term: str, suffix: str, line: int) -> list[dict]:
             'this plotted card without paying its mana cost.'
         )
         setup_cost, cast_cost = price, None
-    return [
+    actions = [
         _action(line, setup, {'output': None}, cost={**setup_cost, 'exile_self_from_hand': True}),
         _cast(line, later, cast_cost, origin='exile'),
     ]
+    if CANONICAL and term == 'Foretell':
+        # CR 702.143. This is a conditional disclosure, separate from
+        # casting and from putting the card into exile face down.
+        actions.append(
+            _action(
+                line,
+                'If still face down in exile when its owner leaves or the game ends, reveal this card.',
+                _effect('card-revealed', origin='exile', guards=[{'condition': '!event.face_up'}]),
+            )
+        )
+    return actions
 
 
-def _permanent(term: str, price: dict, line: int) -> list[dict]:
+def _permanent(term: str, price: dict, line: int, *, granted: bool = False) -> list[dict]:
     """CR 702.74, 109, 152 and 185. The delayed action does not pay the cast price."""
     paid = f'If its {term.lower()} cost was paid'
     if term == 'Warp':
@@ -308,7 +319,16 @@ def _permanent(term: str, price: dict, line: int) -> list[dict]:
     return [
         cast,
         haste,
-        _action(line, f'{end}, sacrifice it.', _effect('permanent-sacrificed', origin='battlefield'), kind='delayed'),
+        _action(
+            line,
+            f'{end}, sacrifice it.',
+            _effect(
+                'permanent-sacrificed',
+                origin='battlefield',
+                guards=[{'condition': 'event.object_controller == event.actor'}] if granted else [],
+            ),
+            kind='delayed',
+        ),
         _trigger(
             line,
             _port('permanent-dies', origin='battlefield'),

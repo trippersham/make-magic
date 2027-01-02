@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -20,6 +20,9 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.mana_rules import ManaProduction
 from pipeline.transforms.strategy.token_card import TokenCard, token_name
 from pipeline.transforms.strategy.token_rules import Definition, Life, Mana, TokenSpec, definitions
+
+if TYPE_CHECKING:
+    from pipeline.transforms.strategy.conditional_edges import CompiledGraph
 
 
 class Death(BaseModel):
@@ -640,3 +643,63 @@ def _derive(
     if CANONICAL and copies and len(selections) > 1:
         select(copies)
     return abilities, tokens
+
+
+def copy_listeners(graph: CompiledGraph, holder: AbilityKey, creation: Observation | None = None) -> CompiledGraph:
+    """Project intrinsic triggers on one verified self-copy for listener queries.
+
+    An individual token can hear another event without recursively adding its
+    children to the catalog. Keep the printed maker and its outputs unchanged.
+    """
+    from pipeline.transforms.strategy.entrant_copy import CopyObservation, copiable_values
+    from pipeline.transforms.strategy.replacement_rules import copied_source
+
+    maker = graph._makers.get(holder)
+    if (
+        not maker
+        or not any(edge is maker for edge in graph.abilities)
+        or not graph._available(maker)
+        or copied_source(maker) != maker.position
+        or not any(t.maker == holder and t.original == maker.position for t in graph.tokens)
+        or not creation
+        or not creation.completed
+        or creation.producer_key != holder
+        or not maker.trigger
+        or not creation.trigger
+        or creation.trigger.check(maker.trigger, holder=maker.object_id) is not True
+        or graph.bind_pending(maker, replace(creation, completed=False))[0] is not True
+    ):
+        return graph
+    # A maker indexes the printed catalog. Its last known face can differ.
+    printed = copiable_values(graph.card_at_rest(maker.position))
+    if not isinstance(creation, CopyObservation):
+        current = creation.resolution if creation.resolution is not None else creation.objects
+        if maker.object_id in current and copiable_values(current[maker.object_id]) != printed:
+            return graph
+    child = creation.objects.get(creation.facts['object'])
+    if not printed.get('oracle_text') or copiable_values(child) != printed:
+        return graph
+    extra = []
+    keys = {a.key for a in graph.abilities}
+    for ref in graph.abilities:
+        if (
+            ref.position != maker.position
+            or ref.holder
+            or ref.granted_by
+            or ref.key in graph._withheld
+            or not ref.trigger
+            or ref.kind != 'triggered'
+            or ref.cost
+            or ref.payment_id
+            or ref.trigger_from
+        ):
+            continue
+        bound = replace(ref, holder=holder, action_id=(holder, ref.action_id[1]) if ref.action_id else None)
+        if ref.replacement:
+            key, index = ref.replacement.group
+            bound = replace(
+                bound, replacement=replace(ref.replacement, group=((*key[:2], f'{key[2]}@{holder}'), index))
+            )
+        if bound.key not in keys:
+            extra.append(bound)
+    return replace(graph, abilities=(*graph.abilities, *extra))

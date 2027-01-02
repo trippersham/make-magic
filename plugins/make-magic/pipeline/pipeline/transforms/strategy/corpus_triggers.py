@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from pipeline.transforms.strategy.casting_costs import mana_symbols
 from pipeline.transforms.strategy.corpus_actions import derive
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_events import StatChangeResult
@@ -37,7 +38,7 @@ EVENTS: dict[str, str] = {
     'creature-becomes-blocked': 'object',
     'creature-evolved': 'object',
     'creature-exploited': 'object',
-    'became-target': 'object',
+    'became-target': 'either' if CANONICAL else 'object',
     _BOOST: 'object',
     'spell-or-ability-countered': 'object',
     'ability-countered': 'object',

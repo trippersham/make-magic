@@ -360,6 +360,9 @@ class Observation:
     selection: SearchWitness | None = None
     participants: ParticipantEvidence | None = None
     payment_roles: PaymentRoles | None = None
+    # Only a completed production with all its submitted event payments may
+    # be allocated. A legal output in isolation can still be observed.
+    funded_by: tuple[AbilityKey, str] | None = None
 
     def guard_facts(self) -> dict:
         """Use the payment's participant frame only for predicate evaluation."""
@@ -425,8 +428,39 @@ class Observation:
             return self.objects
         return {**self.objects, obj: current}
 
+    def flying_restriction(self) -> bool | None:
+        """CR 702.9b. Check only flying on a proposed pair, before the block happens."""
+        if self.event != 'creature-becomes-blocked' or self.completed:
+            return None
+        first, second = (_identity(self.facts.get(name)) for name in ('object', 'second'))
+        if not first or not second or first == second or self.facts.get('attacker', first) != first:
+            return None
+        attacker, blocker = self.objects.get(first, {}), self.objects.get(second, {})
+        if attacker.get('attacking') is not True or blocker.get('blocking') is not True:
+            return None
+        from pipeline.transforms.strategy.combat_events import flying_prohibition
+
+        return flying_prohibition(attacker, blocker)
+
     def check(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
         """Return True only when all predicates hold on the same subject."""
+        if self.event == 'creature-attacks' and not producer and port.event == 'became-tapped':
+            # CR 508.1f. Only the declaration can cause this tap. Project
+            # the transition on the attacker, keeping the same occurrence.
+            from pipeline.transforms.strategy.cel_predicates import compare_values
+
+            attacker = _identity(self.facts.get('object'))
+            face = self.objects.get(attacker, {}) if attacker else {}
+            tap = replace(self, event=port.event, facts=dict(self.facts, tapped=True), trigger=self)
+            return conjunction(
+                (
+                    attack_evidence(self.facts, declaration=True),
+                    compare_values('eq', self.facts.get('declared'), True, strict=True),
+                    compare_values('eq', face.get('tapped'), False, strict=True),
+                    compile_fragment('t:creature -kw:vigilance')(face),
+                    tap.check(port, holder=holder),
+                )
+            )
         entry = None
         # A specialized entry is also a permanent entering. The reverse
         # projection needs the entrant's effective characteristics.
@@ -497,11 +531,27 @@ class Observation:
             # CR 115.1b. Multiple enchant clauses restrict the same target.
             if isinstance(port, AuraCast):
                 results.append(compare_values('eq', supplied['target_count'], 1, strict=True))
-        if self.event == 'became-target' and port.origin and supplied.get('kind') == 'player':
-            # A player cannot occupy a zone, even when the zone field is absent.
+        if self.event == 'became-target' and (
+            (port.origin and supplied.get('kind') == 'player')
+            or (port.subject == 'player' and supplied.get('origin') is not None)
+        ):
+            # A player cannot occupy a zone, whether the zone comes from the selector or the proposal.
             return False
         if port.event == 'creature-attacks':
             results.append(attack_evidence(supplied, declaration=True))
+            # CR 302.6. Only a proposed declaration needs readiness evidence.
+            # Haste belongs to the effective attacker at this declaration.
+            if producer and not self.completed and 'entered_this_turn' in supplied:
+                attacker = _identity(supplied.get('object'))
+                before = self.objects.get(attacker, {}) if attacker else {}
+                results.append(
+                    disjunction(
+                        (
+                            compare_values('eq', supplied['entered_this_turn'], False, strict=True),
+                            compile_fragment('kw:haste')(before),
+                        )
+                    )
+                )
             # CR 508.1f and 702.20. A proposed tap at declaration belongs
             # to this attacker. Listening to a completed attack needs no tap.
             if producer and not self.completed and 'tapped' in supplied and self.resolution is not None:
@@ -711,11 +761,7 @@ class Observation:
             if subject.get('attacking') is True and blocker.get('blocking') is True:
                 if 'attacker' in facts:
                     results.append(compare_values('eq', facts['attacker'], obj))
-                results.append(
-                    disjunction(
-                        (compile_fragment('-kw:flying')(subject), compile_fragment('kw:flying or kw:reach')(blocker))
-                    )
-                )
+                results.append(compare_values('eq', self.flying_restriction(), False))
         # Typed source references name the holder of the checked ability.
         # The Event's immediate producing ability has a separate cause operand.
         incoming = self.trigger.context() if self.trigger else None

@@ -173,8 +173,72 @@ def check_definition() -> None:
         assert not graph.select(Selector(0, 'mana-produced'))
 
 
-def check_inheritance() -> None:
-    """The inherited definition must belong to the same holder as the exile."""
+def check_reflexive_chooser(graph, move) -> None:
+    """The activation receipt controls targeting after the permanent changes hands."""
+    from dataclasses import replace
+
+    from pipeline.transforms.strategy.event_evidence import Observation
+    from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
+
+    (place,) = graph.select(Selector(0, 'counter-placed', trigger='card-exiled'))
+    (target,) = graph.select(Selector(0, 'became-target', trigger='card-exiled'))
+    cards = {str(i): card for i, card in enumerate(graph.cards)}
+    (tap,) = graph.select(Selector(0, 'became-tapped'))
+    (slot,) = move.declaration.targets
+
+    def activate(actor, occurrence):
+        chosen = Member('1', 'object', 1, owner='Ben', zone='graveyard', token=False)
+        selected = ParticipantEvidence(move, {slot.id: (chosen,)}, {}, actor)
+        cost = Observation(
+            'became-tapped',
+            {'actor': 'you', 'object': '0', 'origin': 'battlefield', 'tapped': False, 'activation_id': occurrence},
+            cards,
+            producer_key=tap.key,
+        )
+        proposal = Observation(
+            move.output.event,
+            {
+                'object': '1',
+                'object_owner': 'Ben',
+                'actor': 'Ben',
+                'origin': 'graveyard',
+                'destination': 'exile',
+                'activation_id': occurrence,
+                'token': False,
+            },
+            cards,
+            cards,
+            participants=selected,
+        )
+        outcome = graph.replace_pending(move, proposal, (), payments=[cost])
+        assert graph.matches_outcome(place, outcome) is True
+        assert outcome.observed
+        assert outcome.observed.facts.get('source_controller') == actor
+        assert 'source_controller' not in proposal.facts
+        return outcome.observed
+
+    def choose(edge, actor, witness):
+        body = Member('2', 'object', 2, actor, actor, 'battlefield', False)
+        context = Observation(edge.output.event, {'source_controller': 'Ben'}, cards, trigger=witness).context()
+        return graph.participants(edge, {target.selection_id: (body,)}, actor=actor, context=context).possible
+
+    receipt = activate('Ada', 'first')
+    second = activate('Ben', 'second')
+    for edge in (target, place):
+        assert choose(edge, 'Ada', receipt) is True
+        assert choose(edge, 'Ben', receipt) is False
+        assert choose(edge, 'Ada', replace(receipt, producer_key=target.key)) is False
+        assert choose(edge, 'Ada', replace(receipt, completed=False)) is None
+        assert choose(edge, 'Ada', replace(receipt, facts={'source': '0'})) is None
+        assert choose(edge, 'Ada', replace(receipt, facts=receipt.facts | {'source': '2'})) is False
+        assert choose(edge, 'Ada', replace(receipt, action=target.source_id)) is False
+        assert choose(edge, 'Ben', second) is True
+        assert choose(edge, 'Ada', second) is False
+        assert choose(edge, 'Ada', receipt) is True
+
+
+def inheritance_parts():
+    """A continuous linked grant, its exile activation and its separate counter trigger."""
     source = card('Relic', 'Artifact', f'{RECIPIENTS} have all activated abilities of {DONORS}.\n{EXILE} {CLAUSE}')
     counter = guard('event.has_counter && event.counter_kind == "+1/+1"')
     holder = dict(OBJ, zone='battlefield', controller='you', fragment='t:creature', guards=[counter])
@@ -197,6 +261,12 @@ def check_inheritance() -> None:
         participants=[recipient],
         effects=[placement],
     )
+    return source, holder, exile, entry, response
+
+
+def check_inheritance() -> None:
+    """The inherited definition must belong to the same holder as the exile."""
+    source, holder, exile, entry, response = inheritance_parts()
     donor = (
         card('Scribe', 'Creature', '{T}: Draw a card.'),
         packet(dict(ACTIVATE, participants=[], effects=[effect(DRAW)])),
@@ -219,6 +289,13 @@ def check_inheritance() -> None:
         assert route.recipient.participant == ('printed', 2)
         assert isinstance(issuer.printed_result, GrantResult) and issuer.printed_result.inherit
         assert issuer.printed_result.inherit.model_dump(mode='json') == INHERIT
+
+    # A card owned by another player can supply this activation's trigger.
+    linked = dict(response, triggers=[dict(entry, match=dict(entry['match'], actor='either'))])
+    linked_grant = grant({'inherit': INHERIT}, subject=holder)
+    other = deck((source, packet(dict(STATIC, effects=[linked_grant]), exile, linked)), donor, ally)
+    (move_edge,) = other.select(Selector(0, 'card-exiled'))
+    check_reflexive_chooser(other, move_edge)
 
     # Agatha's Soul Cauldron grants to every qualifying creature, without targeting.
     recipients = named('recipients', eligible=holder, count={'kind': 'each'})

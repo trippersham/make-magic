@@ -585,3 +585,22 @@ def test_a_foreign_tender_cannot_substitute_for_declining_the_offer():
     paid = use(graph, window, member, price)
     assert paid.cast is price.receipt
     assert hand_evidence(graph, window, member, paid) == (False, 'incompatible', [])
+
+
+def test_announcing_an_ordinary_spell_reveals_the_private_face_before_payment():
+    graph = build()
+    window, card, price = route(graph)
+    for election, cost, expected in (
+        (True, price, True),
+        (False, None, False),
+        (None, None, None),
+        (True, None, True),
+        (True, price, True),
+    ):
+        answer = use(graph, window, card, cost, elected=election)
+        assert answer.reveals_face is expected
+        if cost is None:
+            assert answer.cast is None
+    assert use(graph, window, replace(card, exiled=None), price).reveals_face is not True
+    assert use(graph, window, replace(card, viewer='wrong'), price).reveals_face is False
+    assert use(graph, replace(window, active=False), card, price).reveals_face is False

@@ -15,7 +15,7 @@ from pipeline.transforms.strategy import ability_events as ev
 from pipeline.transforms.strategy import cel_predicates as cel
 from pipeline.transforms.strategy import replacement_rules as rules
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction, disjunction
-from pipeline.transforms.strategy.combat_events import _identity, listener_present
+from pipeline.transforms.strategy.combat_events import _combat_threshold, _identity, listener_present
 from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
 from pipeline.transforms.strategy.fragments import compile_fragment
 
@@ -216,6 +216,50 @@ def hit_evidence(hit: Observation, *, literal: bool = False) -> bool | None:
     return conjunction(checks)
 
 
+def permits_destruction(
+    graph: CompiledGraph, target: Member, *, lethal_damage: Observation | None = None
+) -> bool | None:
+    """CR 702.12. Check indestructibility for an independently proposed destruction.
+
+    The caller may supply a hit already designated lethal. Check its recipient
+    without deriving lethality, a zone change or a death from the damage.
+    """
+    checks: list[bool | None] = []
+    if lethal_damage is not None:
+        hit = lethal_damage
+        if target.kind != 'object' or not hit.completed or hit.event not in ('damage-dealt', 'combat-damage-dealt'):
+            return False
+        checks.extend(
+            (
+                hit_evidence(hit),
+                compare_values('eq', hit.facts.get('victim_type'), 'creature'),
+                compare_values('eq', hit.facts.get('object'), target.identity),
+                compare_values('eq', target.zone, 'battlefield'),
+                compare_values('gt', hit.facts.get('amount'), 0, strict=True),
+            )
+        )
+    # The current object's effective status takes precedence over printed abilities.
+    if 'indestructible' in target.facts:
+        checks.append(compare_values('eq', target.facts['indestructible'], False, strict=True))
+    else:
+        keywords = target.resolution or {}
+        if 'keywords' in keywords:
+            protected = compile_fragment('kw:indestructible')(keywords)
+            checks.append(None if protected is None else not protected)
+        elif target.position is None or not (0 <= target.position < len(graph.cards)):
+            checks.append(None)
+        else:
+            checks.append(
+                not any(
+                    prop.position == target.position and not prop.holder and prop.property_name == 'indestructible'
+                    for prop in graph.abilities
+                )
+            )
+        if target.facts.get('counter_kind') == 'indestructible' and target.facts.get('has_counter') is True:
+            checks.append(compare_values('eq', target.facts.get('counter_count'), 0, strict=True))
+    return conjunction(checks)
+
+
 def qualify(pending: Observation) -> bool | None:
     """Require actual participants, without using the causing action as the dealer."""
     if pending.completed or pending.event not in ('damage-dealt', 'combat-damage-dealt'):
@@ -226,6 +270,17 @@ def qualify(pending: Observation) -> bool | None:
         hit_evidence(pending),
         True if facts.get('amount') is not None and facts.get('combat') is not None else None,
     ]
+    # CR 510.1. A proposed combat packet from a specified role requires
+    # the dealer still to be in that role at this damage step.
+    if facts.get('combat') is True and 'combat_role' in facts:
+        role = facts['combat_role']
+        field = 'attacking' if role == 'attacker' else 'blocking' if role == 'blocker' else None
+        if field is None:
+            return False
+        # A declared role already supplies participation. A simultaneous
+        # contrary fact excludes it, and an explicit unknown stays unknown.
+        if field in facts:
+            checks.append(compare_values('eq', facts[field], True, strict=True))
     # CR 120.3f. Unknown control never authorizes an owner fallback.
     uncontrolled = facts.get('dealer_uncontrolled') is True
     if uncontrolled:
@@ -325,6 +380,17 @@ def _surviving(
     creature = card is not None and compile_fragment('t:creature')(card)
     if creature:
         facts = dict(facts, marked=0 if conversion else amount)
+        # CR 120.4. Only the surviving portion can supply excess. A hybrid
+        # permanent needs its other lethal thresholds as well.
+        if (
+            card is not None
+            and facts.get('combat') is True
+            and 'excess_damage' not in facts
+            and compile_fragment('-t:planeswalker -t:battle')(card) is True
+        ):
+            threshold = _combat_threshold(hit.objects.get(facts['dealer'], {}), card)
+            if threshold is not None:
+                facts['excess_damage'] = cel.adjust(amount, -threshold)
     dealt = replace(hit, facts=facts, completed=True, pending_damage=False)
     outputs = []
     if creature and conversion:

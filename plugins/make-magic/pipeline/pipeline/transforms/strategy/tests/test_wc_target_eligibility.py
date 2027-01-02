@@ -172,3 +172,30 @@ def test_only_the_token_with_shroud_is_protected():
         assert graph.participants(edge, {'body': (target,)}, actor='you').possible is expected
     maker = Member('maker', 'object', 0, 'you', zone='battlefield', token=False)
     assert graph.participants(edge, {'body': (maker,)}, actor='you').possible is True
+
+
+@pytest.mark.skipif(not CANONICAL, reason='Canonical Aura cast selection')
+def test_player_aura_selects_one_player_without_a_permanent_target():
+    graph = deck(
+        property_card('Curse', 'Enchant player', 'Enchantment — Aura'),
+        property_card('Bond', 'Enchant creature', 'Enchantment — Aura'),
+    )
+    (player,) = [port for edge, port in graph.secondary if edge.position == 0]
+    assert player.event == 'became-target' and player.subject == 'player' and player.origin is None
+    (creature,) = [p for e, p in graph.secondary if e.position == 1 and p.event == player.event]
+    facts = {'actor': 'you', 'object': 'defender', 'kind': 'player', 'targeting_kind': 'spell', 'targeting_cast': True}
+    target = Observation(player.event, facts, {})
+    assert target.check(creature, holder='1', producer=True) is False
+    for fields, expected in [
+        ({'target_count': 1}, True),
+        ({'target_count': 2}, False),
+        ({'kind': 'object'}, False),
+        ({'kind': None}, None),
+        ({'targeting_kind': 'ability'}, False),
+        ({'targeting_cast': False}, False),
+        ({'targeting_cast': None}, None),
+        ({'origin': 'battlefield'}, False),
+        ({'target_count': 1}, True),
+    ]:
+        offered = replace(target, facts=facts | fields)
+        assert offered.check(player, holder='0', producer=True) is expected

@@ -97,3 +97,54 @@ def test_origin_check_alone_supplies_no_found_member():
     assert graph.bind_pending(entry, change(pending, cast_id='one'))[0] is None
     assert graph.bind_pending(entry, replace(pending, producer_key=entry.key))[0] is None
     assert graph.bind_pending(entry, bound)[0] is None
+
+
+@pytest.mark.parametrize('activated', [False, True])
+@pytest.mark.parametrize('field', ['amount', 'quantity'])
+def test_named_find_checks_the_count_before_issuing_a_receipt(activated, field):
+    graph = library(activated)
+    search = edge(graph, 'search-library')
+    pool = {i: {'name': 'Forest', 'type_line': 'Basic Land — Forest'} for i in 'abc'}
+    facts = {'actor': 'you', 'object': 'a', 'token': False, 'object_owner': 'you', 'origin': 'library'}
+    pending = Observation('search-library', facts, pool, pool)
+    for count, expected in ((2, True), (3, False), (0, False), (None, None), (1, True)):
+        valid, bound = graph.bind_pending(search, change(pending, **{field: count}))
+        assert valid is expected
+        assert (bound.selection is not None) is (valid is True)
+    # An individual receipt without a group count can still identify one member.
+    assert graph.bind_pending(search, pending)[0] is True
+    assert graph.bind_pending(search, change(pending, amount=1, quantity=2))[0] is False
+
+
+@pytest.mark.parametrize('activated', [False, True])
+def test_direct_entry_preserves_the_found_role_on_one_action(activated):
+    graph = library(activated)
+    search = edge(graph, 'search-library')
+    entry = edge(graph, 'land-enters-battlefield')
+
+    def placement(found, placed):
+        assert entry.result_index is not None and search.result_index is not None
+        uses = {(entry.result_index, 'subject'): tuple(placed)}
+        if found is not None:
+            uses[search.result_index, 'found'] = tuple(found)
+        return graph.participants(entry, {}, actor='you', uses=uses).possible
+
+    assert placement(None, 'a') is None
+    assert placement('', 'a') is False
+    assert placement('', '') is True
+    assert placement(None, '') is None
+    assert placement('a', 'a') is True
+    assert placement('ab', 'ba') is True
+    assert placement('ab', 'a') is False
+    assert placement('ab', 'ac') is False
+    assert placement('ab', 'abc') is False
+    assert placement('abc', 'abc') is False
+    assert placement('aa', 'aa') is False
+    assert placement('ab', 'aa') is False
+    assert placement(('a', None), 'ab') is None
+    assert placement('ab', 'ab') is True
+
+    # Role compatibility cannot supply a receipt for an individual move.
+    assert entry.output
+    pending = Observation(entry.output.event, {'object': 'a', 'actor': 'you', 'origin': 'library'}, {})
+    assert graph.bind_pending(entry, pending)[0] is None

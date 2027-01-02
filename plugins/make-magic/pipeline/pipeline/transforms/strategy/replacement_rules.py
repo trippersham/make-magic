@@ -31,7 +31,9 @@ from pipeline.transforms.strategy.source_citations import citation_body, cites_o
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy import ability_contract as ac
+    from pipeline.transforms.strategy.casting_payments import Assessment
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.delayed_draws import Upkeep
     from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation
     from pipeline.transforms.strategy.payment_selection import PaymentRoles
 
@@ -1036,8 +1038,32 @@ class ManaPacket:
     operation: Literal['unspent-mana-loss', 'spend', 'produce', 'retained']
 
 
-def retain_mana(modifier: Ability, packet: ManaPacket) -> ManaPacket | None:
-    """Only unspent loss recolors these same units; spending cannot match."""
+def retain_mana(modifier: Ability, packet: ManaPacket, *, during_combat: bool | None = None) -> ManaPacket | None:
+    """Check unspent loss. For firebending, supply the producing key and its own combat window."""
+    if modifier.keyword_rule == 'firebending':
+        from pipeline.transforms.strategy.keyword_rules import _numbered_rules
+
+        # CR 702.189a protects only the remaining units of the attack packet.
+        # Its duration belongs to the verified production, independent of a recoloring rule.
+        effect = _numbered_rules()['firebending']['effect']
+        if (
+            during_combat is True
+            and packet.operation == 'unspent-mana-loss'
+            and packet.id == str(modifier.key)
+            and modifier.trigger
+            and modifier.trigger.event == 'creature-attacks'
+            and modifier.output
+            and modifier.output.event == 'mana-produced'
+            and modifier.output.actor == packet.actor
+            and modifier.conditions == tuple(effect['conditions'])
+            and modifier.production
+            and modifier.production.symbol == effect['symbol']
+            and modifier.quantity
+            and 0 < len(packet.units) <= modifier.quantity
+            and all(unit == modifier.production.symbol for unit in packet.units)
+        ):
+            return replace(packet, operation='retained')
+        return None
     evidence = modifier.replacement
     if not evidence or evidence.role != 'modifier' or not isinstance(evidence.declaration.replace, ManaRetention):
         return None
@@ -1105,6 +1131,34 @@ class ReplacementOutcome:
     prevented: int | None = None
     consequences: tuple[Observation, ...] = ()
     unresolved_result: str | None = None
+
+    def excludes_resolution(self, stack_identity: str | None) -> bool | None:
+        """CR 701.6a. Does this response rule out this particular stack object's result?
+
+        A failed counter does not establish that its target resolved. Payments
+        already made and separately triggered abilities retain their own evidence.
+        """
+        from pipeline.transforms.strategy.combat_events import _identity
+
+        edge, seen = self.producer, self.observed
+        if edge is None or _counter_domain(edge) is None or not _identity(stack_identity):
+            return None
+        if seen is None:
+            return False if self.permitted is False else None
+        if (
+            not seen.completed
+            or self.permitted is not True
+            or seen.event not in ('ability-countered', 'spell-countered', 'spell-or-ability-countered')
+            or seen.event != self.proposed.event
+            or self.proposed.completed
+            or seen.producer_key != edge.key
+            or self.proposed.producer_key != edge.key
+            or seen.cause != edge.source_id
+            or self.proposed.cause != edge.source_id
+            or seen.facts.get('object') != self.proposed.facts.get('object')
+        ):
+            return None
+        return compare_values('eq', _identity(seen.facts.get('object')), stack_identity)
 
 
 def _improvise_tap(component: Ability) -> bool:
@@ -1445,6 +1499,7 @@ def bind_pending(
     *,
     payment: PaymentRoles | None = None,
     payments: Sequence[Observation] = (),
+    upkeep: Upkeep | None = None,
 ) -> tuple[bool | None, Observation]:
     """Bind the printed amount, subject and cause once. A proposal cannot overwrite evidence."""
     from pipeline.transforms.strategy import aftermath_rules
@@ -1543,8 +1598,66 @@ def bind_pending(
         valid,
         stack,
         True if isinstance(obj, str) and obj.strip() and obj != 'player' else None,
-        None if producer.unresolved_actor else True,
     ]
+    if producer.granted_by and producer.kind == 'activated' and port.subject == 'self':
+        from pipeline.transforms.strategy.ability_inheritance import inherited_grant
+
+        grant = next((a for a in graph.abilities if a.key == producer.granted_by), None)
+        if grant and inherited_grant(grant):
+            # A loan's self price and output belong to the same controlled permanent.
+            for field in ('source_controller', 'object_controller', 'controller'):
+                if field in facts:
+                    checks.append(compare_values('eq', facts[field], port.actor))
+    if isinstance(result, ev.CreatureCopy) and port.subject == 'self':
+        from pipeline.transforms.strategy.provision_copies import entry_proposal
+
+        checks.append(entry_proposal(graph, producer, pending))
+    if CANONICAL and producer.optional_choice and not producer.mode and 'choice' in facts:
+        # A resolution election belongs to this proposed result. It cannot
+        # remove the earlier target requirement or override a mandatory sibling.
+        from pipeline.transforms.strategy.combat_events import _identity
+
+        choice = facts['choice']
+        use = _identity(facts.get('stack_identity'))
+        if use and choice in ('accept', 'decline'):
+            checks.append(compare_values('eq', choice, 'accept'))
+            if producer.trigger and producer.trigger.event == 'spell-cast' and pending.trigger:
+                checks.append(compare_values('ne', use, pending.trigger.facts.get('cast_id')))
+        else:
+            checks.append(None)
+    if upkeep is not None:
+        # CR 603.7d. The creator controls the trigger in the caster's frame.
+        # Its linked player is independently determined at resolution.
+        creators = graph.dependency_roles(producer).get('created-by', ())
+        if creators == (None,):
+            return None, pending
+        if len(creators) != 1 or creators[0] is not upkeep.creator:
+            return False, pending
+        draw = next((r for r in graph.delayed_draws(upkeep) if r.ability is producer), None)
+        if draw is None:
+            return False, pending
+        checks.append(draw.matches(obj) if isinstance(obj, str) else None)
+        checks.append(compare_values('eq', facts.get('source_controller'), 'you'))
+        for witness in (pending, pending.trigger):
+            if witness is None:
+                continue
+            if 'cast_id' in witness.facts:
+                checks.append(compare_values('eq', witness.facts['cast_id'], upkeep.stack_identity))
+            if 'caster' in witness.facts:
+                checks.append(_same_seat(witness.facts['caster'], 'you'))
+        if pending.trigger and producer.trigger:
+            checks.append(pending.trigger.action in (None, producer.source_id))
+            checks.append(pending.trigger.check(producer.trigger, holder=producer.object_id))
+        count = facts.get('amount', facts.get('quantity'))
+        if count is not None and type(count) is not int:
+            return False, pending
+        checks.append(graph.propose_counts((producer, True, count)).possible)
+    elif producer.next_upkeep_from:
+        checks.append(None)
+    elif producer.unresolved_actor:
+        from pipeline.transforms.strategy.participant_assignments import attacking_recipient
+
+        checks.append(attacking_recipient(graph, producer, pending) if CANONICAL else None)
     if (
         CANONICAL
         and producer.trigger
@@ -1844,6 +1957,10 @@ def bind_pending(
                 else None
             )
         checks.append(_same_player(controller, actor))
+    if CANONICAL and port.event == 'proliferate':
+        from pipeline.transforms.strategy.named_counters import proliferation
+
+        checks.append(proliferation(pending)[0])
     if port.event == 'mana-produced' and producer.production and 'mana_symbol' in facts:
         checks.append(producer.production.accepts(facts['mana_symbol'], pending.trigger))
     if port.event == 'counter-placed' and producer.keyword_rule == 'fabricate':
@@ -1865,6 +1982,16 @@ def bind_pending(
                 checks.append(compare_values('eq', facts['counter_kind'], producer.counter_kind))
             facts['counter_kind'] = producer.counter_kind
 
+    if (
+        CANONICAL
+        and producer.kind == 'activated'
+        and pending.participants
+        and pending.participants.edge is producer
+        and not producer.payment_component
+    ):
+        # Keep the activator on the receipt. The moved card's owner (actor
+        # on a zone change) need not control a reflexive trigger it creates.
+        facts.setdefault('source_controller', pending.participants.actor)
     occurrence = replace(
         pending, cause=producer.source_id, action=producer.source_id, producer_key=producer.key, facts=facts
     )
@@ -1890,7 +2017,10 @@ def bind_pending(
             and isinstance(subject, participants.Ref)
             and subject.origin == 'trigger'
         )
-        if arrival or producer.keyword_rule == 'prowess':
+        # A destination match cannot discharge restrictions on the actual
+        # unblocked trigger that supplied this player (CR 509.3g).
+        unblocked = CANONICAL and trigger.event == 'creature-unblocked' and isinstance(result, ev.LifeTotalResult)
+        if arrival or producer.keyword_rule == 'prowess' or unblocked:
             checks.append(pending.trigger.check(trigger, holder=producer.object_id) if pending.trigger else None)
     if CANONICAL and producer.keyword_rule == 'station' and port.event == 'counter-placed':
         # Payment permission independently validates the tap and reconciles
@@ -1975,7 +2105,9 @@ def bind_pending(
         checks.append(selected_target(graph, producer, occurrence))
         port = fixed_group_port(producer, occurrence, port)
     checks.extend((occurrence.check(port, holder=producer.object_id, producer=True), enabled(producer, occurrence)))
-    if producer.from_results and port.event in ('permanent-attached', 'permanent-sacrificed'):
+    if (producer.from_results and port.event in ('permanent-attached', 'permanent-sacrificed')) or (
+        CANONICAL and port.event == 'permanent-sacrificed' and 'source_controller' in facts
+    ):
         from pipeline.transforms.strategy.provision_auras import pending_use
 
         checks.append(pending_use(graph, producer, occurrence))
@@ -2138,7 +2270,17 @@ def payment_permission(
     if materials is None:
         return False, ()
     roles = payment_selection.payment_roles(materials, payer, casting=bool(casting)) if CANONICAL else None
-    possible = True
+    possible: bool | None = True
+    if CANONICAL and effect.kind == 'activated' and occurrence.event == 'mana-produced' and occurrence.cast_payment:
+        # A named cast is requesting the produced unit. A permission-only
+        # query may omit prices, but cannot establish this allocation.
+        activation = occurrence.facts.get('activation_id')
+        possible = conjunction(
+            (
+                True if all(supplied.values()) else None,
+                *(compare_values('eq', proposal.facts.get('activation_id'), activation) for proposal in proposals),
+            )
+        )
     for key, component in components.items():
         port = component.output
         assert port
@@ -2234,6 +2376,174 @@ def unresolved_result(producer: Ability | None, pending: Observation, modifiers:
 def distinct_modifiers(modifiers: Sequence[Ability]) -> bool:
     """CR 614.5. A rule gets one opportunity per event, even after the amount changes."""
     return len(modifiers) < 2 or len({m.key for m in modifiers}) == len(modifiers)
+
+
+def exile_receipt(
+    graph: CompiledGraph, producer: Ability, pending: Observation, exiles: Sequence[ReplacementOutcome]
+) -> bool | None:
+    """Bind a linked return to the completed move of this member on the original assignment."""
+    sources = graph.dependency_roles(producer).get('subject', ())
+    if len(sources) != 1 or not producer.output or producer.output.origin != 'exile':
+        return False
+    source = sources[0]
+    proof = pending.participants
+    identity = pending.facts.get('object')
+    if not source or not graph._available(source) or not proof or not identity:
+        return None
+    if proof.edge is not source or not source.result_port('card-exiled'):
+        return False
+    matching = [r for r in exiles if r.proposed.facts.get('object') == identity]
+    if not matching:
+        return None
+    if len(matching) != 1:
+        return False
+    move = matching[0]
+    if move.producer is not source or move.proposed.participants is not proof:
+        return False
+    if move.permitted is not True:
+        return move.permitted
+    seen = move.observed
+    if not seen or not seen.completed or seen.event != 'card-exiled' or seen.producer_key != source.key:
+        return False
+    if seen.participants is not proof or seen.announcement is not move.proposed.announcement:
+        return False
+    if proof._action and seen.announcement is not proof._action:
+        return False
+    if pending.announcement is not None and pending.announcement is not seen.announcement:
+        return False
+    # A successful sibling can share the entire assignment. Recheck this
+    # member against its original resolution image and the applied rules.
+    from pipeline.transforms.strategy.payment_receipts import same_evidence
+
+    modifiers = {edge.key: edge for edge in graph.modifiers} if move.applied else {}
+    if any(key not in modifiers for key in move.applied):
+        return False
+    # The original X announcement belongs to its issuing graph. A projection
+    # can omit an unrelated result without invalidating that announcement.
+    issuer = proof._action.graph if proof._action else graph
+    if not any(edge is source for edge in issuer.abilities):
+        return False
+    replay = issuer.replace_pending(source, move.proposed, [modifiers[key] for key in move.applied])
+    if replay.permitted is not True:
+        return replay.permitted
+    if replay != move or not same_evidence(replay.observed, seen):
+        return False
+    return conjunction(
+        (
+            *(
+                compare_values('eq', pending.facts[k], seen.facts.get(k))
+                for k in ('cast_id', 'caster')
+                if k in pending.facts
+            ),
+            compare_values('eq', seen.facts.get('object'), identity),
+            compare_values('eq', seen.facts.get('destination', 'exile'), 'exile'),
+            compare_values('eq', seen.facts.get('token'), False, strict=True),
+            compare_values('eq', seen.facts.get('object_owner'), pending.facts.get('object_owner')),
+        )
+    )
+
+
+def cast_departure(
+    graph: CompiledGraph, producer: Ability, pending: Observation, modifiers: Sequence[Ability], cast: Assessment
+) -> ReplacementOutcome:
+    """A cast replacement changes the destination of the same pending stack move."""
+    from pipeline.transforms.strategy.casting_payments import stack_exit
+
+    facts = pending.facts
+    receipt = pending.cast_payment
+    if not receipt:
+        return ReplacementOutcome(producer, pending, None, None, (), 'unknown')
+    valid, edge = stack_exit(graph, cast, identity=facts.get('object'), spell=receipt.spell, caster=facts.get('caster'))
+    zone = RESULT_ZONE.get(pending.event)
+    valid = conjunction(
+        (
+            valid,
+            receipt == cast.spell.cast_payment,
+            zone in ('graveyard', 'hand', 'exile'),
+            compare_values('eq', facts.get('destination', zone), zone),
+            compare_values('eq', facts.get('cast_id'), receipt.cast_id),
+            compare_values('eq', facts.get('origin'), 'stack'),
+            compare_values('eq', facts.get('kind'), 'spell'),
+            compare_values('eq', facts.get('is_card'), True, strict=True),
+            compare_values('eq', facts.get('copy'), False, strict=True),
+        )
+    )
+    if valid is not True:
+        return ReplacementOutcome(producer, pending, None, valid, (), 'rejected' if valid is False else 'unknown')
+    if edge is None or zone == 'exile':
+        return apply_pending(producer, pending, modifiers)
+    # A prohibition on the original proposal still wins before replacement.
+    allowed, blocked = _prohibition(modifiers, pending, producer)
+    if allowed is not True:
+        return ReplacementOutcome(
+            producer, pending, None, allowed, blocked, 'prohibited' if allowed is False else 'unknown'
+        )
+    moved = dict(facts, destination='exile')
+    moved.pop('destination_player', None)
+    result = apply_pending(producer, replace(pending, event='card-exiled', facts=moved), modifiers)
+    if result.permitted is not True:
+        return replace(result, proposed=pending)
+    return replace(result, proposed=pending, applied=(edge.key, *result.applied), status='substituted')
+
+
+def _life_change(
+    producer: Ability, pending: Observation, total: Observation, modifiers: Sequence[Ability]
+) -> ReplacementOutcome:
+    """CR 119.5, 119.9. Use only the affected player's life at resolution."""
+    player = total.facts['object']
+    before = (total.resolution or {}).get(player, {}).get('life')
+    after = total.facts.get('amount')
+    unchanged = ReplacementOutcome(producer, pending, total, True, (), 'unchanged')
+    if type(before) is not int or type(after) is not int or before == after:
+        return unchanged
+    gain = before < after
+    change = replace(
+        total,
+        event='lifegain' if gain else 'life-loss-drain',
+        facts={
+            'source': producer.object_id,
+            'object': player,
+            'actor': total.facts.get('actor'),
+            'amount': cel.adjust(after, -before) if gain else cel.adjust(before, -after),
+        },
+        trigger=total,
+        completed=False,
+    )
+    applied = apply_pending(None, change, modifiers)
+    if not applied.observed or applied.observed.facts['amount'] != change.facts['amount']:
+        # A prohibited increase cannot establish the new total. A changed
+        # magnitude needs its own final total before it can witness a set.
+        return ReplacementOutcome(
+            producer,
+            pending,
+            None,
+            applied.permitted,
+            applied.applied,
+            'prohibited' if applied.status == 'prohibited' else 'unknown',
+        )
+    return replace(unchanged, consequences=(applied.observed,), applied=applied.applied)
+
+
+def _departure_reveal(move: Observation) -> tuple[Observation, ...]:
+    """CR 708.9. The owner discloses the departing face-down permanent during the move."""
+    facts = move.facts
+    destination = RESULT_ZONE.get(move.event)
+    obj = facts.get('object')
+    if (
+        facts.get('origin') != 'battlefield'
+        or not isinstance(obj, str)
+        or not obj
+        or destination in (None, 'battlefield')
+        or facts.get('destination', destination) != destination
+    ):
+        return ()
+    # Event.face_up describes arrival. Only this object's pre-move face
+    # establishes a disclosure, even if it was manifested earlier.
+    subject = (move.resolution or {}).get(obj, move.objects.get(obj, {}))
+    if subject.get('face_up') is not False:
+        return ()
+    evidence = {'object': obj, 'actor': facts.get('object_owner'), 'origin': 'battlefield'}
+    return (replace(move, event='card-revealed', facts=evidence),)
 
 
 def apply_pending(producer: Ability | None, pending: Observation, modifiers: Sequence[Ability]) -> ReplacementOutcome:
@@ -2336,6 +2646,18 @@ def apply_pending(producer: Ability | None, pending: Observation, modifiers: Seq
             return ReplacementOutcome(producer, pending, None, True, applied, 'unknown')
         applied = (*applied, modifier.key)
     observed = None if current.facts.get('amount') == 0 else replace(current, facts=dict(current.facts), completed=True)
+    if CANONICAL and producer and observed and observed.event == 'life-total-set' and not applied:
+        return _life_change(producer, pending, observed, modifiers)
+    consequences = _departure_reveal(observed) if CANONICAL and observed else ()
+    if CANONICAL and observed and observed.event == 'proliferate':
+        from pipeline.transforms.strategy.named_counters import proliferation
+
+        # A prohibition can stop a placement without stopping proliferation.
+        consequences = tuple(
+            result.observed
+            for placement in proliferation(observed)[1]
+            if (result := apply_pending(None, placement, modifiers)).observed is not None
+        )
     return ReplacementOutcome(
         producer,
         pending,
@@ -2343,6 +2665,7 @@ def apply_pending(producer: Ability | None, pending: Observation, modifiers: Seq
         True,
         applied,
         'substituted' if pending.event != current.event else 'modified' if applied else 'unchanged',
+        consequences=consequences,
     )
 
 
@@ -2426,6 +2749,30 @@ def matches_outcome(graph: CompiledGraph, listener: Ability, outcome: Replacemen
         return False
     if (port.subject == 'player') != (need.subject == 'player'):
         return False
+    if CANONICAL and port.event == 'life-total-set' and need.event in ('lifegain', 'life-loss-drain'):
+        proposal = outcome.proposed
+        before = (proposal.resolution or {}).get(proposal.facts['object'], {}).get('life')
+        if seen is None:
+            if outcome.status != 'unknown':
+                return False
+            # Even an uncertain trigger cannot produce a gain or loss when
+            # the proposed player's total already equals the printed amount.
+            direction = 'gt' if need.event == 'lifegain' else 'lt'
+            possible = compare_values(direction, source.quantity, before, strict=True)
+            return False if possible is False else None
+        if type(before) is not int:
+            return None
+        # A copied consequence cannot change its recipient, cause or amount.
+        rules = {edge.key: edge for edge in graph.modifiers}
+        if any(key not in rules for key in outcome.applied):
+            return False
+        proven = apply_pending(source, outcome.proposed, [rules[key] for key in outcome.applied])
+        if proven != outcome:
+            return False
+        return cel.disjunction(
+            replace(child, action=listener.source_id).check(need, holder=listener.object_id)
+            for child in proven.consequences
+        )
     if seen is None:
         if outcome.status != 'unknown':
             return False

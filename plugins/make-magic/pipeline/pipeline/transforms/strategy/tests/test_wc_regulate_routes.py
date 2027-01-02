@@ -21,7 +21,9 @@ def direct(monkeypatch):
 
 def issuer(name, clause, *rules, type_line='Enchantment'):
     effects = [dict(RESULT, provision=dict(rule, kind='regulate', clause=clause)) for rule in rules]
-    return card(name, type_line, clause), packet(dict(ACTION, kind='static', modifies=None, effects=effects))
+    from pipeline.transforms.strategy.tests.test_ability_compiler import archived_packet
+
+    return card(name, type_line, clause), archived_packet(dict(ACTION, kind='static', modifies=None, effects=effects))
 
 
 def grant(name, *, scope: str | None = 'grant', clause=GRANT, timing: str | None = 'actor == turn_player'):

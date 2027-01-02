@@ -350,6 +350,9 @@ class RestrictionFacts:
     # Optional endpoints of one placement on this holder. No history is reconstructed.
     lore_before: int | None = None
     lore_after: int | None = None
+    # CR 605.3a. An ordinary priority window excludes requests for mana
+    # during casting, activation or resolution. No history is implied.
+    outside_payment: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,8 +480,7 @@ def evaluate(graph: CompiledGraph, edge: Ability, facts: RestrictionFacts) -> Re
         edge.kind == 'activated'
         and edge.payment_id
         and not intrinsic
-        and edge.is_mana_ability is False
-        and any(v is not None for v in timing)
+        and (facts.outside_payment or (edge.is_mana_ability is False and any(v is not None for v in timing)))
     ):
         checks.extend((holder, _same_player(facts.controller, facts.priority)))
     if edge.keyword_rule == 'foretell' and edge.payment_component and edge.output and edge.output.origin == 'hand':

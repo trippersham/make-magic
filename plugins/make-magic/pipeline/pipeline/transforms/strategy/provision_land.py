@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
+    from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.participant_assignments import Member
     from pipeline.transforms.strategy.provision_permissions import PermissionFacts, ProposedAction
 
@@ -154,3 +155,55 @@ def evaluate(
         if top:
             tests.append(_ranks((card,), ordered=True))
     return conjunction(tests)
+
+
+def available_play(played: int | None, additional: int | None) -> bool | None:
+    """CR 305.2. Use the player's supplied total and active additional allowance.
+
+    Neither figure can be inferred from the number of uses of one origin grant.
+    """
+    if type(played) is not int or type(additional) is not int or min(played, additional) < 0:
+        return None
+    return compare_values('lt', played, 1 + additional, strict=True)
+
+
+def authorized_entry(
+    graph: CompiledGraph,
+    bound: BoundProvision,
+    action: ProposedAction,
+    card: Member,
+    facts: PermissionFacts,
+    entry: Observation,
+) -> bool | None:
+    """Join a qualified origin to its own native land move without relaxing other entries."""
+    if not isinstance(bound.rule, LandRule) or not isinstance(bound.rule.disposition, LandOrigin):
+        return False
+    eligible = evaluate(graph, bound, action, card, facts)
+    if card.position is None or card.zone is None or not card.identity:
+        return conjunction((eligible, None))
+    ports = [
+        (source, port)
+        for source, port in graph.native
+        if source.position == card.position and port.event == 'land-enters-battlefield' and port.origin == 'hand'
+    ]
+    if len(ports) != 1:
+        return conjunction((eligible, None))
+    source, native = ports[0]
+    face = entry.objects.get(card.identity)
+    checks = [
+        eligible,
+        _same(source.object_id, card.identity),
+        _same(entry.facts.get('object'), card.identity),
+        _same(entry.facts.get('source'), source.object_id),
+        _same(entry.facts.get('actor'), action.actor),
+        _same(entry.facts.get('origin'), card.zone),
+        compare_values('eq', entry.facts.get('played'), True, strict=True),
+        compare_values('eq', entry.facts.get('cast', False), False, strict=True),
+        compare_values('eq', entry.facts.get('token'), False, strict=True),
+        compile_fragment(bound.rule.fragment)(face or {}),
+        entry.check(native.model_copy(update={'origin': card.zone}), holder=source.object_id, producer=True),
+    ]
+    for field, expected in [('object_owner', card.owner), ('object_controller', action.actor)]:
+        if field in entry.facts:
+            checks.append(_same(entry.facts[field], expected))
+    return conjunction(checks)

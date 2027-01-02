@@ -120,6 +120,7 @@ def delayed_draws(graph: CompiledGraph, upkeep: Upkeep) -> tuple[DelayedDraw, ..
     if not edges:
         return ()
     tests = [
+        True if graph._available(creator) else None,
         compare_values('eq', upkeep.resolved, True),
         compare_values('eq', upkeep.turn_offset, 1, strict=True),
         compare_values('eq', upkeep.number, 1, strict=True),

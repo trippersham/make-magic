@@ -169,6 +169,27 @@ def bind_activation(
         ):
             return False, None, None
 
+    # CR 606.6. A proposed loyalty payment needs current counters on
+    # this permanent. Actor-only port checks and resolved effects do not.
+    if owner.kind == 'loyalty' and (not owner.cost or owner.cost.loyalty is None):
+        return None, seat, choice
+    if owner.kind == 'loyalty' and owner.cost and owner.cost.loyalty is not None and owner.cost.loyalty < 0:
+        from pipeline.transforms.strategy.bindings import Guard
+
+        stock = Guard(condition=f'event.counter_kind == "loyalty" && event.counter_count >= {-owner.cost.loyalty}')
+        affordable = conjunction(
+            conjunction(
+                (
+                    compare_values('eq', item.facts.get('object'), owner.object_id),
+                    stock.check(item.facts, item.objects),
+                )
+            )
+            for _, item in uses
+            if item.event == 'ability-activated'
+        )
+        if affordable is not True:
+            return affordable, seat, choice
+
     declaration = owner.declaration
     modes = declaration.choices if isinstance(declaration, ActivatedAbility) else None
     if not modes or modes.minimum != 1 or modes.maximum != 1 or modes.repeatable:
@@ -419,13 +440,19 @@ def eligible(
     checks = [
         compare_values('eq', facts[key], value, strict=True)
         for key, value in expected.items()
-        if facts.get(key) is not None
+        # Absent fields use the holder's implied role. An explicitly
+        # unknown controller cannot establish the right to pay.
+        if key in facts and (key != 'origin' or facts[key] is not None)
     ]
     # Only the cost proposal supplies a snapshot of the paying permanent.
     # A mana result can carry pre-tap facts alongside a later object state.
     subject = proposal.objects.get(edge.object_id, {}) if proposal.event == port.event else {}
     if 'zone' in subject:
         checks.append(compare_values('eq', subject['zone'], 'battlefield', strict=True))
+    if port.event == 'counter-removed' and 'counter_count' in facts:
+        from pipeline.transforms.strategy.named_counters import can_spend
+
+        checks.append(can_spend(proposal, amount=edge.quantity))
     if port.event == 'became-tapped':
         # CR 117.1b. Only a proposed nonmana activation needs priority
         # here. A mana ability may be used inside another payment.

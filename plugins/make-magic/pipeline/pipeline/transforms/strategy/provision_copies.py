@@ -7,7 +7,7 @@ copiable exceptions, current name relationships and optional target changes.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 from pydantic import ConfigDict, Field
@@ -20,8 +20,10 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_contract import Ability
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
+    from pipeline.transforms.strategy.casting_payments import Assessment
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
+    from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.participant_assignments import Member
     from pipeline.transforms.strategy.typed_guards import PredicateContext
 
@@ -283,6 +285,8 @@ class CopyValues:
     bound: BoundProvision
     copied: Edge
     accepted: bool
+    # Keep the selected occurrence separate from its printed deck position.
+    _selection: tuple[str | None, str | None, int | None] | None = field(default=None, repr=False)
 
 
 def _bound[T: Rule](bound: BoundProvision, graph: CompiledGraph, wanted: type[T]) -> T:
@@ -398,6 +402,7 @@ def copy_values(
         raise ValueError('Entry copy route belongs to another source')
     identity = entrant.identity
     original_id = original.identity if original else None
+    selected = (identity, original_id, original.position) if original else None
     if not isinstance(rule.copied.origin, str):
         raise ValueError('Copy requires one named result')
     result = _result(bound.declaration, rule.copied.origin, bound.result_index)
@@ -427,7 +432,104 @@ def copy_values(
         if grant and isinstance(grant.printed_result, ev.GrantResult) and accept and possible is not False
         else None
     )
-    return CopyValues(possible, identity, original_id, ability, bound, copied, accept)
+    return CopyValues(possible, identity, original_id, ability, bound, copied, accept, selected)
+
+
+def entry_proposal(graph: CompiledGraph, edge: Edge, pending: Observation) -> bool | None:
+    """Check the face claimed by a copy result independently of the election.
+
+    The original names a concrete graph object here. A modified selection
+    snapshot cannot replace its printed values. Counters and status are
+    claims on the copy operation alone, independent of other entry effects.
+    """
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.entrant_copy import copiable_values
+    from pipeline.transforms.strategy.fragments import compile_fragment
+    from pipeline.transforms.strategy.participant_assignments import _side
+
+    result = edge.printed_result
+    if not isinstance(result, ev.CreatureCopy) or not edge.declaration:
+        return True
+    if not any(
+        isinstance(bound.rule, EntryCopyValues)
+        and _same_route(bound.edge, edge)
+        and result.result_id == bound.rule.copied.origin
+        for bound in graph.provisions
+    ):
+        return True
+    identity = pending.facts.get('original')
+    if identity == edge.object_id:
+        return False
+    if not isinstance(identity, str) or identity not in pending.objects:
+        return None
+    position = next((i for i in range(len(graph.sources)) if str(i) == identity), None)
+    if position is None:
+        return None
+    proposed = (pending.resolution or {}).get(edge.object_id)
+    values = copiable_values(proposed)
+    printed = copiable_values(graph.card_at_rest(position))
+    checks: list[bool | None] = [True if values else None]
+    original = pending.objects[identity]
+    selector = entry_original(edge.declaration, result.original)
+    checks.append(compile_fragment(selector.fragment)(original))
+    if 'zone' in original:
+        checks.append(compare_values('eq', original['zone'], selector.zone))
+    if 'controller' in original and not isinstance(selector.controller, p.Ref):
+        checks.append(_side(selector.controller, original['controller'], pending.facts.get('actor')))
+    if pending.trigger and edge.trigger:
+        checks.append(pending.trigger.check(edge.trigger, holder=edge.object_id))
+    for key, actual in values.items():
+        expected = printed.get(key)
+        if expected is None or actual is None:
+            checks.append(None)
+        elif key in ('power', 'toughness'):
+            checks.append(str(actual) == str(expected))
+        else:
+            checks.append(actual == expected)
+    for row in (pending.facts, proposed or {}):
+        for key, default in (('tapped', False), ('counters', 0)):
+            if key in row:
+                checks.append(compare_values('eq', row[key], default, strict=True))
+    return conjunction(checks)
+
+
+def copied_face(graph: CompiledGraph, copied: CopyValues, holder: str) -> tuple[bool | None, dict]:
+    """Bind an accepted exception to a subsequent copy of that exact holder."""
+    from pipeline.transforms.strategy import ability_events as ev
+    from pipeline.transforms.strategy.entrant_copy import copiable_values
+
+    bound = copied.bound
+    if not (
+        copied.accepted
+        and copied.identity == holder
+        and isinstance(bound.rule, EntryCopyValues)
+        and bound.belongs_to(graph)
+        and any(edge is copied.copied for edge in graph.abilities)
+        and _same_route(bound.edge, copied.copied)
+        and copied.copied.printed_result
+        and copied.copied.printed_result.result_id == bound.rule.copied.origin
+    ):
+        return False, {}
+    if copied.possible is not True:
+        return copied.possible, {}
+    grant = _copy_grant(graph.abilities, bound)
+    if not grant or not isinstance(grant.printed_result, ev.GrantResult) or not copied._selection:
+        return None, {}
+    if not all(graph._available(edge) for edge in (bound.edge, copied.copied, grant)):
+        return None, {}
+    entrant, original, position = copied._selection
+    if (
+        entrant != holder
+        or copied.original_identity != original
+        or grant.after != (copied.copied.branch,)
+        or grant.printed_result.granted_ability != copied.ability
+    ):
+        return False, {}
+    if position is None or not original:
+        return None, {}
+    face = copiable_values(graph.card_at_rest(position))
+    face['abilities'] = [*face.get('abilities', ()), copied.ability]
+    return True, face
 
 
 def namesake(
@@ -759,6 +861,7 @@ def selected_copy(
     division: Division | None = None,
     new_division: Division | None = None,
     original_is_card: bool | None = None,
+    original_cast: Assessment | None = None,
     original_context: PredicateContext | None = None,
     context: PredicateContext | None = None,
 ) -> SelectedCopy:
@@ -846,6 +949,20 @@ def selected_copy(
         if member is not None
     ):
         card = False
+    if move and card is True and original_cast is not None:
+        from pipeline.transforms.strategy.casting_payments import stack_exit
+
+        # CR 702.34a changes only the original's destination. The copy and
+        # its target choices are independent of the elected cast price.
+        facts = original_context.facts if original_context else {}
+        valid, exile = stack_exit(
+            graph, original_cast, identity=original.identity, spell=spell.object_id, caster=facts.get('caster')
+        )
+        if valid is not True or facts.get('cast_id') != original.identity or facts.get('object') != spell.object_id:
+            card = None
+        elif exile:
+            returned = owner = None
+            card = False
     if possible is not True:
         return SelectedCopy(possible, copied, spell, None, possible, None, None, returned, owner, card)
 

@@ -398,3 +398,61 @@ def test_new_peer_uses_current_characteristics_without_rewriting_an_old_choice(r
             assert (
                 ready(replace(same, resolution={'type_line': 'Creature'}), actor='B', peer=current, old=other) is False
             )
+
+
+def test_resolution_keeps_the_original_pair_even_when_one_becomes_illegal():
+    graph = stack_graph()
+    gone = replace(STACK, zone='graveyard')
+    missing = replace(B, zone=None)
+    for peer, expected in ((B, True), (replace(B, zone='graveyard'), False), (missing, None)):
+        result = run(graph, STACK, current=choose(gone, peer))
+        assert result.eligible is True
+        assert result.surviving_target is expected
+        assert result.exchanged is False
+    assert run(graph, STACK, current=choose(gone, replace(B, identity='other'))).surviving_target is False
+    assert run(graph, STACK, can={}).surviving_target is True
+
+
+def test_exchange_carries_control_without_transferring_ownership():
+    for g, first in ((stack_graph(), STACK), (pair(), A)):
+        result = run(g, first)
+        assert result.matches_control('first', controller='C', owner='D') is True
+        assert result.matches_control('first', controller='B', owner='D') is False
+        assert result.matches_control('first', controller='C', owner='C') is False
+        assert result.matches_control('second', controller='B', owner='E') is True
+        assert result.matches_control('other', controller='C', owner='D') is False
+        assert result.matches_control('first', controller='C', owner=None) is None
+        assert result.matches_control('first', controller='C', owner='D') is True
+        assert run(g, first, can={}).matches_control('first', controller='C', owner='D') is None
+        assert run(g, first, can={('first', 'C'): False}).matches_control('first', controller='C', owner='D') is False
+
+
+def test_ordinary_entry_requires_the_exchanged_spell_on_this_cast():
+    from pipeline.transforms.strategy.event_evidence import Observation
+
+    g = deck(sudden(), (card('Knowledge Pool', 'Artifact'), packet()), (card('Body', 'Creature'), packet()))
+    result = run(g, STACK)
+    f = {
+        'object': '1',
+        'object_controller': 'C',
+        'object_owner': 'D',
+        'origin': 'stack',
+        'actor': 'you',
+        'cast_id': 'first',
+        'cast': True,
+    }
+    entry = Observation('artifact-enters', f, {'1': g.cards[1]})
+    assert result.matches_cast_entry(g, entry) is True
+    for changes, expected in (
+        ({'object': '2'}, False),
+        ({'object_owner': 'C'}, False),
+        ({'object_controller': 'B'}, False),
+        ({'cast_id': 'another'}, False),
+        ({'cast_id': None}, None),
+        ({'origin': 'graveyard'}, False),
+        ({'cast': False}, False),
+    ):
+        assert result.matches_cast_entry(g, replace(entry, facts=f | changes)) is expected
+    assert result.matches_cast_entry(g, replace(entry, objects={'1': g.cards[2]})) is False
+    assert result.matches_cast_entry(g, replace(entry, objects={})) is None
+    assert result.matches_cast_entry(g, entry) is True

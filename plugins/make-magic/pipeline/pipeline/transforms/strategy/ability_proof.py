@@ -242,7 +242,9 @@ def payment_events(
             event='permanent-returned',
             subject='self' if bindings.returned == 'self' else 'deck',
             actor='you',
-            fragment=cost.return_permanent,
+            # CR 700.7. In a verified self reference the printed noun identifies
+            # the holder. Only a selection tests its current characteristics.
+            fragment='' if CANONICAL and bindings.returned == 'self' else cost.return_permanent,
             origin='battlefield',
             guards=[other] if keyword_rule or bindings.returned == 'other' else [],
         )

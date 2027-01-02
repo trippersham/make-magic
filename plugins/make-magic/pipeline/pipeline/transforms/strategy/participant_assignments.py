@@ -8,6 +8,7 @@ or turns the size of a deck search into an exhaustive set of game objects.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from types import MappingProxyType
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.action_values import ActionValues
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability, Observation
+    from pipeline.transforms.strategy.regulations import Source
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,10 @@ class ParticipantEvidence:
     actor: str
     # Only an accepted assignment can bind an occurrence. Replacing the group loses that binding.
     _action: ActionValues | None = field(init=False, default=None, repr=False, compare=False)
+
+    # The group belongs to one combat trigger. A reconstructed player list
+    # supplies neither that occurrence nor its resolution attackers.
+    _attack: tuple[tuple, CandidatePool] | None = field(init=False, default=None, repr=False, compare=False)
 
     def chooser(self, pending: Observation) -> bool | None:
         """A self entry or attack supplies its controller before any later control change."""
@@ -170,11 +176,15 @@ class AssignmentResult:
                 yield player
 
 
-def _side(wanted: p.Side | None, actual: str | None, actor: str | None) -> bool | None:
+def _side(
+    wanted: p.Side | None, actual: str | None, actor: str | None, affiliations: Source | None = None
+) -> bool | None:
     if wanted in (None, 'either'):
         return True
     if not actual or not actor or actual == 'either' or actor == 'either':
         return None
+    if wanted == 'opponent' and affiliations is not None:
+        return affiliations.opponent(actual) if _identity(actual) else None
     return compare_values('eq' if wanted == 'you' else 'ne', actual, actor)
 
 
@@ -195,6 +205,36 @@ def _chapter_actor(
         (
             witness.check(edge.trigger, holder=edge.object_id),
             _side('you', _identity(witness.facts.get('object_controller')), _identity(actor)),
+        )
+    )
+
+
+def _reflexive_actor(
+    graph: CompiledGraph, edge: Ability, context: PredicateContext | None, actor: str | None
+) -> bool | None:
+    """Use the controller of the creating activation, even when the moved card belongs to someone else."""
+    if not (
+        context
+        and (incoming := context.trigger)
+        and edge.trigger_from
+        and isinstance(edge.declaration, ac.TriggeredAbility)
+        and edge.declaration.created_by
+    ):
+        return True
+    creators = graph.dependency_roles(edge)['trigger']
+    if not creators or any(c is None for c in creators):
+        return None
+    if not all(c and c.kind == 'activated' for c in creators):
+        return True
+    if incoming.completed_key is None:
+        return None
+    creator = next((c for c in creators if c and c.key == incoming.completed_key), None)
+    if not creator or any(ref not in (None, creator.source_id) for ref in (incoming.action, incoming.cause)):
+        return False
+    return _all(
+        (
+            compare_values('eq', incoming.facts.get('source'), creator.object_id),
+            _side('you', _identity(incoming.facts.get('source_controller')), actor),
         )
     )
 
@@ -249,6 +289,7 @@ def _eligible(
     actor: str | None,
     context: PredicateContext | None,
     *,
+    affiliations: Source | None = None,
     target_rules: AttachmentRules | None = None,
     retargeting: bool = False,
     at_resolution: bool = False,
@@ -259,7 +300,7 @@ def _eligible(
     if not member.identity or (member.kind in ('ability', 'spell') and _identity(member.identity) is None):
         return None
     if isinstance(option, (p.Player, p.PlayerSelection)):
-        return _side(option.player, member.identity, actor)
+        return _side(option.player, member.identity, actor, affiliations)
     facts = {**(context.facts if context else {}), **member.facts, 'object': member.identity}
     # A candidate cannot choose the action occurrence that checks it.
     for key in ('cast_id', 'activation_id', 'actor'):
@@ -348,7 +389,7 @@ def _eligible(
         else:
             tests.append(None)
     else:
-        tests.append(_side(controller, member.controller, actor))
+        tests.append(_side(controller, member.controller, actor, affiliations))
     fragment = object_fragment(option.fragment) if member.kind == 'object' else option.fragment
     snapshot = resolution if getattr(option, 'snapshot', 'objects') == 'resolution' else objects
     tests.append(compile_fragment(fragment)(snapshot.get(member.identity, {})))
@@ -526,6 +567,46 @@ def fixed_group_port(edge: Ability, pending: Observation, port: Endpoint) -> End
     return port
 
 
+def attacking_recipient(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
+    """Check the same combat and resolution assignment for a guarded player reward."""
+    from pipeline.transforms.strategy.ability_resolution import player_group
+
+    evidence = pending.participants
+    result = edge.printed_result
+    if not evidence or not isinstance(edge.declaration, ac.Selecting) or not result or edge.result_index is None:
+        return None
+    group = player_group(edge.declaration, result)
+    if not group or not group.guards:
+        return None
+    if evidence.edge is not edge:
+        return False
+    token = isinstance(result, ev.TokenResult)
+    role = 'controller' if token else 'subject'
+    seat = _identity(pending.facts.get('object_controller' if token else 'object'))
+    if not seat:
+        return None
+    checks: list[bool | None] = []
+    if 'source_controller' in pending.facts:
+        checks.append(compare_values('eq', _identity(pending.facts['source_controller']), evidence.actor))
+    attackers = None
+    if evidence._attack and pending.trigger:
+        key, attackers = evidence._attack
+        matches = graph.combat_triggers(edge, [pending.trigger])
+        checks.append(None if matches.unresolved else any(t.key == key for t in matches.triggers))
+    else:
+        checks.append(None)
+    proposal = graph.participants(
+        edge,
+        evidence.assignments,
+        pools=evidence.pools,
+        actor=evidence.actor,
+        context=pending.context(),
+        attackers=attackers,
+        uses={(edge.result_index, role): (seat,)},
+    )
+    return _all((*checks, proposal.possible))
+
+
 def selected_target(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
     """Bind the proposed result to the chosen occurrences. Only targets need a legality recheck."""
     from pipeline.transforms.strategy.ability_resolution import player_group
@@ -535,6 +616,11 @@ def selected_target(graph: CompiledGraph, edge: Ability, pending: Observation) -
     action, result = edge.declaration, edge.printed_result
     if not isinstance(evidence, ParticipantEvidence) or not isinstance(action, ac.Selecting):
         return True
+    if edge.unresolved_actor and isinstance(result, (ev.TokenResult, ev.CountedResult)):
+        group = player_group(action, result)
+        if group and group.guards:
+            # Both roles are checked by attacking_recipient during pending binding.
+            return True
     # A local replacement of a counter's graveyard move uses the very
     # spell chosen for the counter. Check feasibility, without manufacturing
     # a completed counter or applying the replacement a second time.
@@ -1294,6 +1380,53 @@ def _attachment_uses(
     return tests
 
 
+def _found_subject(
+    graph: CompiledGraph,
+    edge: Ability,
+    uses: Mapping[tuple[int, str], tuple[str, ...]],
+) -> bool | None:
+    """Compare the named search group with its direct entry, independently of eligibility.
+
+    The compiler exports the search's found role. A single receipt cannot
+    establish the group. Only an explicit empty list establishes zero members.
+    """
+    entry = edge.printed_result
+    sources = graph.dependency_roles(edge).get('subject', ())
+    if (
+        not isinstance(entry, ev.EntryResult)
+        or not isinstance(entry.subject, p.Ref)
+        or entry.subject.role != 'found'
+        or entry.subject.via
+        or edge.result_index is None
+        or len(sources) != 1
+    ):
+        return None
+    search = sources[0]
+    if (
+        not search
+        or search.declaration is not edge.declaration
+        or search.action_id != edge.action_id
+        or search.route_index != edge.route_index
+        or search.result_index is None
+        or not isinstance(result := search.printed_result, ev.SearchResult)
+        or result.result_id != entry.subject.origin
+        or not result.found
+        or result.maximum is None
+    ):
+        return None
+    found = uses.get((search.result_index, 'found'))
+    placed = uses.get((edge.result_index, 'subject'))
+    if found is None or placed is None:
+        return None
+    checks = [compare_values('lte', len(found), result.maximum, strict=True)]
+    selected = tuple(map(_identity, found))
+    entrants = tuple(map(_identity, placed))
+    for group in (selected, entrants):
+        known = [item for item in group if item is not None]
+        checks.append(len(known) == len(set(known)))
+    return _all((*checks, covers(selected, entrants), covers(entrants, selected)))
+
+
 def _library_alias(
     graph: CompiledGraph, edge: Ability, ordinal: int, result: str, slots: Mapping[str, p.NamedSlot]
 ) -> str | None:
@@ -1333,10 +1466,14 @@ def stack_target(stack_identity: str | None, member: Member) -> bool | None:
     if member.kind == 'ability' and not stack_ability(member.facts):
         return False
     distinct = compare_values('ne', _identity(stack_identity), _identity(member.identity))
-    # CR 602.2 and 117.1. The ability goes on the stack before payment
-    # finishes. Check an explicit payment state on this activation only.
-    # A copy did not go through activation, and a response owns its own costs.
+    # CR 601.2h-i, 602.2 and 117.1. A response requires the original
+    # action to have finished paying. A copy need not have been cast or
+    # activated. The response has its own independent costs.
     facts = member.facts
+    if CANONICAL and member.kind == 'spell' and facts.get('copy') is not True and 'paid' in facts:
+        paid = compare_values('eq', facts['paid'], True, strict=True)
+        same = compare_values('eq', facts.get('cast_id'), member.identity)
+        return _all((distinct, paid, same))
     if (
         CANONICAL
         and member.kind == 'ability'
@@ -1418,6 +1555,7 @@ def evaluate_participants(
     scalars: Mapping[tuple[str, str], int] | None = None,
     uses: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
     actor: str | None = None,
+    affiliations: Source | None = None,
     context: PredicateContext | None = None,
     stack_identity: str | None = None,
     prior: PriorTargets | None = None,
@@ -1427,6 +1565,9 @@ def evaluate_participants(
     Scalar keys are (announcement|result, supplier). Uses are (zero-based result
     index, role) -> occurrence identities. A supplied use must preserve the named
     binding; it may select members of a declared group but cannot replace them.
+    For a direct placement, supply both the search's found identities and the
+    entry's subject identities. This checks identity and count only. Bind each
+    proposed member separately for library eligibility and a receipt.
     Attackers are proposed occurrences at resolution. One attacker must
     supply both the selected controller and the triggering player destination.
     Missing assignments remain unknown. Unknown or out-of-scope names are errors.
@@ -1491,6 +1632,7 @@ def evaluate_participants(
                 assignments,
                 actor,
                 context,
+                affiliations=affiliations,
                 target_rules=rules if slot.targeting else None,
                 retargeting=prior is not None,
                 stack_identity=stack_identity,
@@ -1543,6 +1685,14 @@ def evaluate_participants(
     if prior is None and all(index == edge.result_index for index, _ in uses or {}):
         group = _independent_stack_group(edge, slots)
     role_tests: list[bool | None] = [_compatible_sides(context, actor), _chapter_actor(edge, context, actor)]
+    if affiliations is not None:
+        role_tests.extend(
+            (
+                compare_values('eq', affiliations.holder, edge.object_id),
+                compare_values('eq', affiliations.controller, actor),
+            )
+        )
+    role_tests.append(_reflexive_actor(graph, edge, context, actor))
     for name, decl in slots.items():
         if group is not None and name != group:
             continue
@@ -1583,7 +1733,7 @@ def evaluate_participants(
             valid, player = trigger_player(edge, context, damage=exclude_victim)
             tests.append(valid)
             if exclude_victim and edge.trigger:
-                tests.append(_side(edge.trigger.actor, player, actor))
+                tests.append(_side(edge.trigger.actor, player, actor, affiliations))
         retained = set()
         if prior is not None and approved is not None:
             # CR 115.7d-f. Only replacements are selected again. Keep the
@@ -1714,6 +1864,18 @@ def evaluate_participants(
         result = action.effects[ordinal]
         if result.mode not in (None, edge.mode):
             raise ValueError('Participant use crosses modes')
+        if CANONICAL and role == 'found' and isinstance(result, ev.SearchResult) and result.found:
+            # The supplier has no Ref. Check it together with the consuming subject.
+            if not (
+                edge.result_index is not None
+                and (edge.result_index, 'subject') in pair_uses
+                and isinstance(printed, ev.EntryResult)
+                and isinstance(printed.subject, p.Ref)
+                and printed.subject.origin == result.result_id
+                and printed.subject.role == 'found'
+            ):
+                role_tests.append(None)
+            continue
         ref = _participant_ref(result, role)
         if not isinstance(ref, p.Ref):
             raise ValueError('The result role has no participant reference')
@@ -1721,6 +1883,15 @@ def evaluate_participants(
             role_tests.append(None)
             continue
         name = ref.origin
+        if (
+            CANONICAL
+            and ordinal == edge.result_index
+            and role == 'subject'
+            and ref.role == 'found'
+            and isinstance(result, ev.EntryResult)
+        ):
+            role_tests.append(_found_subject(graph, edge, pair_uses))
+            continue
         if (
             name == 'trigger'
             and ref.role == 'destination'
@@ -1826,7 +1997,17 @@ def evaluate_participants(
     if draw_order is not None and isinstance(printed, ev.CountedResult) and isinstance(printed.quantity, int):
         quantity = printed.quantity
     receipt = None
-    if use is not None and not uses and prior is None:
+    if CANONICAL and edge.unresolved_actor and attackers and actor and context and context.trigger and prior is None:
+        from pipeline.transforms.strategy.ability_resolution import player_group
+
+        players = player_group(action, printed) if printed else None
+        if players and players.guards and context.trigger.event and (witness := trigger_witness(edge, context)):
+            matches = graph.combat_triggers(edge, [witness])
+            if matches.triggers:
+                selected_groups = MappingProxyType({name: tuple(group) for name, group in assignments.items()})
+                receipt = ParticipantEvidence(edge, selected_groups, MappingProxyType(dict(pools)), actor)
+                object.__setattr__(receipt, '_attack', (matches.triggers[0].key, deepcopy(attackers)))
+    elif use is not None and not uses and prior is None:
         # Keep the original group when the caller reuses its assignment mapping.
         selected_groups = MappingProxyType({name: tuple(group) for name, group in assignments.items()})
         receipt = ParticipantEvidence(edge, selected_groups, MappingProxyType(dict(pools)), use.actor)

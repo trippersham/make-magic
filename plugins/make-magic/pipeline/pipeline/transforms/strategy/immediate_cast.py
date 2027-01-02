@@ -143,6 +143,9 @@ class Result:
     member: Commander | linked_exile.LinkedProposal | immediate_exile.ExiledProposal | None = None
 
     no_cast: bool | None = None
+    # CR 406.3a. Only a proposed ordinary cast of a privately exiled
+    # card can expose it this way. This precedes paying the spell's costs.
+    reveals_face: bool | None = None
 
     @property
     def mana_cost_waived(self) -> bool:
@@ -296,6 +299,9 @@ def evaluate(
         price.receipt if price and possible is True else None,
         member=member,
         no_cast=no_cast,
+        reveals_face=(
+            conjunction((available, elected)) if isinstance(binding, terms.ExiledCard) and binding.face_down else None
+        ),
     )
 
 

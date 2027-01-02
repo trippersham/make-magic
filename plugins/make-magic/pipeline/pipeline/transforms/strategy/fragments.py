@@ -41,7 +41,8 @@ _LAND_TYPES = {'cave', 'desert', 'forest', 'island', 'mountain', 'plains', 'swam
 _SPELL_TYPES = {'arcane', 'lesson'}
 _SOURCES = json.loads((Path(__file__).parent / 'data' / 'rule_sources.json').read_bytes())
 _OTHER_SUBTYPES = {s.lower() for kind in ('artifact_types', 'enchantment_types') for s in _SOURCES[kind]}
-_KEYWORDS = {name.lower() for rule, name in _SOURCES['headings'].items() if rule.startswith('702.')}
+# Use the same single-token spelling as graph properties for multiword CR headings.
+_KEYWORDS = {name.lower().replace(' ', '-') for rule, name in _SOURCES['headings'].items() if rule.startswith('702.')}
 _HEAD_TERMS = _CARD_TYPES | _SUPERTYPES | {'token'}
 _TYPES = _CARD_TYPES | _SUPERTYPES | _LAND_TYPES | _SPELL_TYPES | _OTHER_SUBTYPES | _CREATURE_TYPES_BY_LOWER.keys()
 _FIELDS = {'mv': 'cmc', 'pow': 'power', 'tou': 'toughness'}
@@ -75,7 +76,7 @@ def _has_keyword(keywords: object, term: str) -> bool | None:
     """An explicit empty keyword list establishes absence. Missing evidence cannot."""
     if not isinstance(keywords, list) or not all(isinstance(k, str) and k.strip() for k in keywords):
         return None
-    return any(k.strip().lower() == term for k in keywords)
+    return any(k.strip().lower().replace(' ', '-') == term for k in keywords)
 
 
 def _has_name(name: object, term: str) -> bool | None:

@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
     from pipeline.transforms.strategy.event_evidence import Ability as Edge
+    from pipeline.transforms.strategy.event_evidence import Observation
     from pipeline.transforms.strategy.participant_assignments import Member
 
 
@@ -211,6 +212,56 @@ class ResolutionMove:
     choose_exile: bool | None
     exile_occurrence: str | None = None
 
+    def _default(self, spell: Member) -> bool | None:
+        """Bind the proposed ordinary departure before any replacement."""
+        return conjunction(
+            (
+                compare_values('eq', spell.identity, self.spell),
+                compare_values('eq', self.origin, 'stack'),
+                compare_values('eq', self.destination, 'graveyard'),
+                compare_values('eq', self.owner, self.destination_owner),
+                compare_values('eq', spell.owner, self.owner) if spell.owner is not None else True,
+                compare_values('eq', self.is_card, True),
+                compare_values('eq', self.cause, 'resolution'),
+            )
+        )
+
+    def pending(self, graph: CompiledGraph, spell: Member) -> Observation | None:
+        """CR 608.2. Only a resolving instant or sorcery card proposes this default move."""
+        from pipeline.transforms.strategy.combat_events import _identity
+        from pipeline.transforms.strategy.event_evidence import Observation
+
+        pos = spell.position
+        identity = _identity(spell.identity)
+        if (
+            spell.kind != 'spell'
+            or spell.zone != 'stack'
+            or not identity
+            or not _identity(spell.owner)
+            or spell.facts.get('copy') is not False
+            or spell.facts.get('is_card') is not True
+            or spell.token is True
+            or self._default(spell) is not True
+            or type(pos) is not int
+            or not any(e.position == pos and p.event == 'spell-cast' for e, p in graph.native)
+        ):
+            return None
+        face = graph._cards[pos]
+        eligible = compile_fragment('t:instant or t:sorcery')
+        if not eligible(face) or (spell.resolution is not None and not eligible(spell.resolution)):
+            return None
+        facts = {
+            'object': spell.identity,
+            'kind': spell.kind,
+            'origin': self.origin,
+            'destination': self.destination,
+            'owner': self.owner,
+            'destination_owner': self.destination_owner,
+            'is_card': True,
+            'copy': False,
+        }
+        return Observation('card-enters-graveyard', facts, {identity: deepcopy(face)})
+
 
 @dataclass(frozen=True)
 class PaymentResolution:
@@ -279,13 +330,7 @@ def payment_resolution(
     applied = conjunction(
         (
             linked,
-            compare_values('eq', payment.spell, move.spell),
-            compare_values('eq', move.origin, 'stack'),
-            compare_values('eq', move.destination, 'graveyard'),
-            compare_values('eq', move.owner, move.destination_owner),
-            compare_values('eq', spell.owner, move.owner) if spell.owner is not None else True,
-            compare_values('eq', move.is_card, True),
-            compare_values('eq', move.cause, 'resolution'),
+            move._default(spell),
             compare_values('eq', move.trigger_resolved, True),
             compare_values('eq', move.choose_exile, True),
         )

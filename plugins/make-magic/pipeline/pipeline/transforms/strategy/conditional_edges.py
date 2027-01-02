@@ -68,6 +68,7 @@ from pipeline.transforms.strategy.trigger_links import result_key as _result_key
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.ability_provisions import BoundProvision
     from pipeline.transforms.strategy.ability_restrictions import RestrictionCheck, RestrictionFacts
+    from pipeline.transforms.strategy.casting_payments import Assessment
     from pipeline.transforms.strategy.combat_events import CombatMatches, EntryEvidence
     from pipeline.transforms.strategy.counted_choices import CountProposal
     from pipeline.transforms.strategy.damage_rules import NextPrevention
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
     from pipeline.transforms.strategy.payment_selection import PaymentRoles
     from pipeline.transforms.strategy.regulation_discovery import Proposal, Route
     from pipeline.transforms.strategy.regulations import Action, Regulation
+    from pipeline.transforms.strategy.regulations import Source as RegulationSource
     from pipeline.transforms.strategy.target_responses import ResponseResult
     from pipeline.transforms.strategy.trigger_quantities import QuantityEvidence
     from pipeline.transforms.strategy.typed_guards import PredicateContext
@@ -1548,6 +1550,7 @@ class CompiledGraph:
         scalars: Mapping[tuple[str, str], int] | None = None,
         uses: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
         actor: str | None = None,
+        affiliations: RegulationSource | None = None,
         context: PredicateContext | None = None,
         stack_identity: str | None = None,
     ) -> AssignmentResult:
@@ -1555,6 +1558,7 @@ class CompiledGraph:
 
         Supply the spell or ability's own occurrence ID, including for copies.
         The holder, cast and player identities are separate evidence.
+        A controller roster qualifies opponent slots even in a pool of all seats.
         """
         from pipeline.transforms.strategy.participant_assignments import evaluate_participants
 
@@ -1568,6 +1572,7 @@ class CompiledGraph:
             uses=uses,
             stack_identity=stack_identity,
             actor=actor,
+            affiliations=affiliations,
             context=context,
         )
 
@@ -1620,9 +1625,11 @@ class CompiledGraph:
             and any(t.maker == edge.key and t.original == key for t in self.tokens)
         )
 
-    def bind_pending(self, producer: Ability, pending: Observation) -> tuple[bool | None, Observation]:
+    def bind_pending(
+        self, producer: Ability, pending: Observation, *, upkeep: Upkeep | None = None
+    ) -> tuple[bool | None, Observation]:
         """Check one graph occurrence and bind its original producer before any change."""
-        return self._bind_pending(producer, pending, payment=None)
+        return self._bind_pending(producer, pending, payment=None, upkeep=upkeep)
 
     def _bind_pending(
         self,
@@ -1631,6 +1638,7 @@ class CompiledGraph:
         *,
         payment: PaymentRoles | None,
         payments: Sequence[Observation] = (),
+        upkeep: Upkeep | None = None,
     ) -> tuple[bool | None, Observation]:
         """Only a joint price can supply the payer and owners of sibling components."""
         if not any(producer is a for a in self.abilities):
@@ -1657,6 +1665,14 @@ class CompiledGraph:
             observed = pending.objects.get(obj, {})
             actual = observed.get('type_line')
             expected_type = producer.output.token_type
+            known = self._subjects.get(producer.key, {})
+            from pipeline.transforms.strategy.entrant_copy import CopyObservation, last_self
+
+            if isinstance(pending, CopyObservation) and replacement_rules.copied_source(producer) == producer.position:
+                matched, known = last_self(producer, pending)
+                if matched is not True:
+                    return matched, pending
+                expected_type = known['type_line']
             if (
                 actual
                 and producer.rule == 'copy'
@@ -1681,7 +1697,6 @@ class CompiledGraph:
                 return False, pending
             # Observational evidence can narrow a token definition but
             # cannot replace its known characteristics with another token's.
-            known = self._subjects.get(producer.key, {})
             for name in ('cmc', 'power', 'toughness', 'colors'):
                 observed_value, expected = observed.get(name), known.get(name)
                 if observed_value is None or expected is None:
@@ -1718,7 +1733,9 @@ class CompiledGraph:
             eligible = aftermath_rules.target_evidence(self, producer, pending)
             if eligible is not True:
                 return eligible, pending
-        valid, occurrence = replacement_rules.bind_pending(self, producer, pending, payment=payment, payments=payments)
+        valid, occurrence = replacement_rules.bind_pending(
+            self, producer, pending, payment=payment, payments=payments, upkeep=upkeep
+        )
         if producer.keyword_rule == 'battle-cry' and producer.output.event == 'power-toughness-changed':
             from pipeline.transforms.strategy.battle_cry import bound_change
 
@@ -1754,13 +1771,23 @@ class CompiledGraph:
         *,
         payments: Sequence[Observation] = (),
         preventions: Sequence[NextPrevention] = (),
+        upkeep: Upkeep | None = None,
+        cast: Assessment | None = None,
+        exiles: Sequence[replacement_rules.ReplacementOutcome] | None = None,
+        counter: replacement_rules.ReplacementOutcome | None = None,
     ) -> replacement_rules.ReplacementOutcome:
         """Check one proposed result under the supplied rules in the supplied order.
 
         Pass selected price objects as pending observations keyed by the
-        corresponding graph payment. Do not supply completed receipts.
+        corresponding graph payment. Do not supply completed payments.
+        For a linked return, exiles supplies the original move outcomes.
+        A scheduled draw takes the creator's upkeep and a stack departure
+        can carry its verified cast allocation. Supply a counter receipt
+        to test a result of that stack use independently of its payments.
         """
-        outcome = self._replace_pending(producer, pending, modifiers, None, payments, preventions)
+        outcome = self._replace_pending(
+            producer, pending, modifiers, None, payments, preventions, upkeep, cast, exiles, counter
+        )
         if CANONICAL and producer.payment_component and outcome.permitted:
             from pipeline.transforms.strategy.payment_receipts import snapshot
 
@@ -1780,11 +1807,24 @@ class CompiledGraph:
         payment: PaymentRoles | None,
         payments: Sequence[Observation] = (),
         preventions: Sequence[NextPrevention] = (),
+        upkeep: Upkeep | None = None,
+        cast: Assessment | None = None,
+        exiles: Sequence[replacement_rules.ReplacementOutcome] | None = None,
+        counter: replacement_rules.ReplacementOutcome | None = None,
     ) -> replacement_rules.ReplacementOutcome:
         """Use the same evidence and modifier checks for allocation and retained observations."""
         if any(not any(m is member for member in self.modifiers) for m in modifiers):
             raise ValueError('Each modifier must belong to this graph')
-        valid, occurrence = self._bind_pending(producer, pending, payment=payment, payments=payments)
+        valid, occurrence = self._bind_pending(producer, pending, payment=payment, payments=payments, upkeep=upkeep)
+        if counter is not None:
+            if not any(a is counter.producer for a in self.abilities):
+                raise ValueError('Counter must belong to this graph')
+            if producer.payment_component is not None:
+                raise ValueError('A counter concerns resolution, never payment')
+            excluded = counter.excludes_resolution(occurrence.facts.get('stack_identity'))
+            valid = conjunction((valid, None if excluded is None else not excluded))
+        if exiles is not None:
+            valid = conjunction((valid, replacement_rules.exile_receipt(self, producer, occurrence, exiles)))
         if valid is False or not replacement_rules.distinct_modifiers(modifiers):
             return replacement_rules.ReplacementOutcome(producer, occurrence, None, False, (), 'rejected')
         allowed, blocked = replacement_rules.payment_permission(self, producer, occurrence, modifiers, payments)
@@ -1797,10 +1837,24 @@ class CompiledGraph:
             return replacement_rules.ReplacementOutcome(
                 producer, occurrence, None, None, (), 'unknown', unresolved_result=possible
             )
+        if CANONICAL and occurrence.event == 'mana-produced' and producer.kind == 'activated':
+            # A permission-only check may omit sibling prices. Preserve that
+            # distinction on both sides of the receipt, even without a cast.
+            activation = occurrence.facts.get('activation_id')
+            components = {p.key for p in self.payment_components if p.payment_id == producer.payment_id}
+            funded = (
+                isinstance(activation, str)
+                and bool(activation.strip())
+                and components == {p.producer_key for p in payments}
+                and all(p.facts.get('activation_id') == activation for p in payments)
+            )
+            occurrence = replace(occurrence, funded_by=(producer.key, activation) if funded else None)
         if occurrence.event in ('damage-dealt', 'combat-damage-dealt'):
             from pipeline.transforms.strategy.damage_rules import resolve_damage
 
             return resolve_damage(self, producer, occurrence, modifiers, preventions=preventions)
+        if cast is not None:
+            return replacement_rules.cast_departure(self, producer, occurrence, modifiers, cast)
         return replacement_rules.apply_pending(producer, occurrence, modifiers)
 
     def external_damage(
@@ -1930,6 +1984,18 @@ def compile_graph(
                     card['aftermath'] = True
                     supplies = [(a, p) for a, p in supplies if a.position != pos or p.event != 'spell-cast']
             _extend_direct(primary_edges, lines, events | EXTRA_EVENTS, card, abilities, causes)
+            if CANONICAL and 'Saga' in (card.get('type_line') or '').split():
+                from pipeline.transforms.strategy.chapter_grants import intrinsic_operations
+
+                supplies.extend(
+                    intrinsic_operations(
+                        card,
+                        pos,
+                        primary_edges,
+                        lines={n: record.lines[n - 1] for n in lines},
+                        complete=not lines.intersection(unsupported),
+                    )
+                )
         else:
             extraction = record.extraction
             extraction.validate_source(record.lines, events | EXTRA_EVENTS)
@@ -2061,6 +2127,37 @@ def compile_graph(
                 )
             )
 
+    if direct and CANONICAL:
+        # CR 602.2a. Announcement identifies a hidden source before paying
+        # its own discard. This shared disclosure is not a reveal cost.
+        for part in tuple(abilities):
+            if (
+                part.kind == 'activated'
+                and part.payment_component
+                and part.action_id
+                and part.output
+                and part.output.event == 'discard'
+                and part.output.subject == 'self'
+                and part.output.origin == 'hand'
+                and not part.holder
+            ):
+                reveal = replace(
+                    part,
+                    branch=f'{part.branch}-announce',
+                    kind=None,
+                    payment_id=None,
+                    payment_component=None,
+                    cost=None,
+                    payment_evidence=None,
+                    quantity=None,
+                    activation=None,
+                    output=Endpoint(
+                        event='card-revealed', actor=part.output.actor, subject='self', fragment='', origin='hand'
+                    ),
+                )
+                causes[reveal.key] = part
+                abilities.append(reveal)
+
     # A payment and all its outcomes share one activation on the same holder.
     activations = {ref.payment_id for ref in abilities if ref.output and ref.output.event == 'ability-activated'}
     for ref in abilities:
@@ -2166,17 +2263,21 @@ def compile_graph(
             # checks readiness, using the original prepayment snapshot.
             abilities.extend(token_mana_payments(ref))
 
-    # A player-only Aura retains its Enchant property. Neither of these
-    # object Events can represent an attachment to a player.
+    # A player can be targeted by an Aura spell without a permanent attachment port.
     player_auras = {
         ref.object_id for ref in abilities if ref.property_name == 'enchant' and enchant_eligible(ref, None)
     }
     supplies.extend(aura_entries(ref for ref in abilities if ref.object_id not in player_auras))
     # A spell with multiple Enchant clauses selects one recipient.
+    object_auras = {
+        ref.object_id for ref in abilities if ref.property_name == 'enchant' and not enchant_eligible(ref, None)
+    }
     seen_auras: set[str] = set()
     for ref in abilities:
         if ref.property_name == 'enchant':
-            if ref.object_id in player_auras or ref.object_id in seen_auras or ref.holder:
+            if ref.object_id in seen_auras or ref.holder:
+                continue
+            if ref.object_id in player_auras and (ref.object_id in object_auras or ref.object_id in missing_enchant):
                 continue
             seen_auras.add(ref.object_id)
         supplies.extend((ref, port) for port in selections(ref))

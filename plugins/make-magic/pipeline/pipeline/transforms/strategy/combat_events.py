@@ -11,8 +11,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
-from pipeline.transforms.strategy.fragments import PERMANENT, compile_fragment
+from pipeline.transforms.strategy.cel_predicates import adjust, compare_values, conjunction
+from pipeline.transforms.strategy.fragments import PERMANENT, _number, compile_fragment
 from pipeline.transforms.strategy.typed_guards import PredicateContext
 
 if TYPE_CHECKING:
@@ -66,6 +66,11 @@ def _identity(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip() or value in ('either', 'player', 'opponent'):
         return None
     return value
+
+
+def flying_prohibition(attacker: dict, blocker: dict) -> bool | None:
+    """CR 702.9b. Use both effective snapshots of the proposed pair at declaration."""
+    return conjunction((compile_fragment('kw:flying')(attacker), compile_fragment('-kw:flying -kw:reach')(blocker)))
 
 
 def attack_evidence(facts: dict, *, declaration: bool | None) -> bool | None:
@@ -375,6 +380,30 @@ def attacking_entry(graph: CompiledGraph, edge: Ability, entrant: Member, entry:
     return EntryEvidence(enters, attacking, defender if valid else None, entrant.identity, combat)
 
 
+def _combat_threshold(dealer: dict, victim: dict) -> int | None:
+    """CR 702.2c, 702.19b. Compare one offer against a supplied creature snapshot.
+
+    The mark belongs to this recipient before the hit. Missing marks, effective
+    keywords or variable toughness cannot establish an ordinary lethal amount.
+    A separate concurrent assignment needs an explicit residual instead.
+    """
+    if compile_fragment('t:creature')(victim) is not True:
+        return None
+    marked = victim.get('marked')
+    toughness = _number(victim.get('toughness'), 'toughness')
+    if type(marked) is not int or not 0 <= marked < 1 << 63:
+        return None
+    # Fragment numbers read printed strings through a double. Above the
+    # exact integer range (53 bits), rounding could change the comparison.
+    if toughness is None or not toughness.is_integer() or not 0 < toughness < 1 << 53:
+        return None
+    remaining = adjust(int(toughness), -marked)
+    if remaining <= 1:
+        return remaining
+    touch = compile_fragment('kw:deathtouch')(dealer)
+    return None if touch is None else 1 if touch else remaining
+
+
 def trample_assignment(
     graph: CompiledGraph,
     edge: Ability,
@@ -387,8 +416,9 @@ def trample_assignment(
     """CR 702.19a-b, f. Check a split before damage prevention or replacement.
 
     Supply all current blockers and their remaining lethal thresholds, including
-    simultaneous assignments from other creatures. Keep a missing threshold
-    on its blocker. A controller may leave all the damage on blockers.
+    simultaneous assignments from other creatures. For a single assignment,
+    an explicit prior mark and current blocker toughness can witness the
+    comparison directly. A controller may leave all the damage on blockers.
     """
     if not any(edge is member for member in graph.abilities):
         raise ValueError('A trample assignment needs an admitted property')
@@ -419,5 +449,65 @@ def trample_assignment(
         checks.append(compare_values('eq', recipient, target))
         checks.append(None if kind is None else kind in ('player', 'planeswalker', 'battle'))
         if assigned[recipient]:
-            checks.extend(compare_values('gte', assigned.get(obj, 0), amount) for obj, amount in lethal.items())
+            for obj, amount in lethal.items():
+                if amount is None:
+                    amount = _combat_threshold(attack.objects.get(edge.object_id, {}), attack.objects.get(obj, {}))
+                checks.append(compare_values('gte', assigned.get(obj, 0), amount))
+    return conjunction(checks)
+
+
+def attack_declaration(attack: Observation, matches: CombatMatches) -> bool | None:
+    """Use the same declaration evidence at resolution and during pending checks."""
+    kind = attack.facts.get('attack_target_kind')
+    return conjunction(
+        (
+            None if matches.unresolved else bool(matches.triggers),
+            None if kind is None else kind in ('player', 'planeswalker', 'battle'),
+            compare_values('eq', attack.facts.get('declared'), True),
+            compare_values('eq', attack.facts.get('attacking', True), True),
+        )
+    )
+
+
+def attack_order(
+    graph: CompiledGraph, order: Sequence[tuple[Ability, Observation]] | None, *, chooser: str | None
+) -> bool | None:
+    """CR 603.3a-b. Check relative stack order for one controller's self-attack triggers.
+
+    Multiple results from one trigger don't create a second ordering choice.
+    Different attackers can share a declaration step. Each must independently
+    witness the same chooser then, even if control later changes.
+    """
+    if order is None:
+        return None
+    if len(order) < 2 or len({edge.source_id for edge, _ in order}) != len(order):
+        return False
+    combat = _identity(order[0][1].facts.get('occurrence'))
+    checks: list[bool | None] = []
+    declarations: dict[str, tuple] = {}
+    for edge, attack in order:
+        port = edge.trigger
+        if edge.kind != 'triggered' or not port or port.subject != 'self' or port.event != 'creature-attacks':
+            return False
+        # The declaration is shared, listener-specific action stamps and later
+        # resolution snapshots need not be. Each listener checks its own port.
+        declaration = tuple(
+            attack.facts.get(name) for name in ('object_controller', 'attack_target', 'attack_target_kind')
+        )
+        if edge.object_id and declarations.setdefault(edge.object_id, declaration) != declaration:
+            return False
+        # A supplied declaration snapshot can corroborate or disprove the
+        # attacking seat. A later resolution image cannot change that seat.
+        body = attack.objects.get(edge.object_id, {})
+        for name, expected in (('controller', attack.facts.get('object_controller')), ('zone', 'battlefield')):
+            if name in body:
+                checks.append(compare_values('eq', body[name], expected))
+        matches = graph.combat_triggers(edge, [attack])
+        checks.extend(
+            (
+                attack_declaration(attack, matches),
+                compare_values('eq', _identity(attack.facts.get('occurrence')), combat),
+                compare_values('eq', _identity(chooser), _identity(attack.facts.get('object_controller'))),
+            )
+        )
     return conjunction(checks)

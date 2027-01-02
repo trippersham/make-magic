@@ -607,6 +607,31 @@ def returned_subject(move: Edge, context: PredicateContext | None, proposed: str
 
 def pending_use(graph: CompiledGraph, edge: Edge, pending: Observation) -> bool | None:
     """Check the current recipient separately from the creator receipt, when supplied."""
+    from pipeline.transforms.strategy.replacement_rules import _same_seat
+
+    facts = pending.facts
+    controller = facts.get('source_controller')
+    delayed = CANONICAL and pending.event == 'permanent-sacrificed' and 'source_controller' in facts
+    if delayed and any(
+        isinstance(bound.rule, AuraOffTimingCleanup)
+        and bound.declaration is edge.declaration
+        and bound.edge.source_id == edge.source_id
+        and edge.printed_result
+        and bound.rule.sacrifice.origin == edge.printed_result.result_id
+        for bound in graph.provisions
+    ):
+        # The static ability creates this delay on the actual cast. Changing
+        # who controls the resulting permanent changes only who sacrifices it.
+        cast = pending.cast_payment
+        if not cast:
+            return None
+        return conjunction(
+            (
+                cast.matches(spell=edge.object_id, cast_id=facts.get('cast_id'), caster=facts.get('caster')),
+                _same(cast.cast_id, facts.get('cast_id')),
+                _same_seat(controller, cast.caster),
+            )
+        )
     move = linked_return(graph, edge)
     if not move:
         return True
@@ -621,6 +646,19 @@ def pending_use(graph: CompiledGraph, edge: Edge, pending: Observation) -> bool 
     trigger = pending.trigger
     if pending.event == 'permanent-attached':
         tests.append(_creature(row.get('type_line')))
+    if delayed:
+        # CR 603.7e. The completed return identifies the creating entry
+        # ability. The departing Aura's last controller is a different role.
+        returned = trigger.trigger if trigger else None
+        entry = returned.trigger if returned else None
+        if not returned or not entry or not move.trigger:
+            tests.append(None)
+        else:
+            tests.append(entry.check(move.trigger, holder=move.object_id))
+            creator = returned.facts.get(
+                'source_controller', entry.facts.get('object_controller', entry.facts.get('actor'))
+            )
+            tests.append(_same_seat(controller, creator))
     if trigger and edge.trigger:
         tests.append(trigger.check(edge.trigger, holder=edge.object_id))
         if pending.event == 'permanent-sacrificed' and trigger.trigger:

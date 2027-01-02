@@ -100,6 +100,17 @@ def packet(*abilities, **kw):
     return Extraction.model_validate(dict(EMPTY, abilities=list(abilities), **kw))
 
 
+def archived_packet(*abilities, **kw):
+    """Project hand-authored legacy fixtures through the production migrations."""
+    from pipeline.transforms.strategy.graph_builder import CANONICAL
+
+    if not CANONICAL:
+        return packet(*abilities, **kw)
+    from pipeline.transforms.strategy.tests.test_wc_action_permissions import migrate
+
+    return Extraction.model_validate(migrate(dict(EMPTY, abilities=list(abilities), **kw)))
+
+
 def live_reply(document: Extraction) -> str:
     """Present historical mechanics to a fresh author using the current wire contract."""
     import json
@@ -129,7 +140,7 @@ def graph(*pairs):
 
 
 def watcher(event, **params):
-    return card('Listener', 'Enchantment', 'Whenever this happens, draw a card.'), packet(
+    return card('Listener', 'Enchantment', 'Whenever this happens, draw a card.'), archived_packet(
         dict(TRIGGER, triggers=[trigger(event, **params)], effects=[DRAW])
     )
 

@@ -140,6 +140,10 @@ def test_same_holder_controls_the_offer_only_until_resolution(zone):
         )
 
     good = check()
+    assert check(price=replace(paid, units=('C', 'W'))).possible is True
+    assert check(price=replace(paid, units=('C',))).possible is False
+    assert check(price=replace(paid, units=('C', None))).possible is None
+    assert check(price=replace(paid, units=('C', 'W'), occurrence='foreign')).possible is False
     assert good.triggered is True and good.available is True and good.created
     assert good.created.objects['new']['type_line'] == 'Artifact'
     assert good.created.producer_key == maker.key and good.grant is grant and good.delayed is exile

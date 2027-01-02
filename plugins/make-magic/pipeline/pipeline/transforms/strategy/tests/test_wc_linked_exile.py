@@ -71,7 +71,11 @@ def declarations(*, seed='seed', payment='deposit', fragment='', eligibility='or
 
 
 def issuer(name='Reservoir', **changes):
-    return card(name, 'Artifact', f'{ENTRY}\n{PRICE} If the player does, {OFFER}'), packet(*declarations(**changes))
+    from pipeline.transforms.strategy.tests.test_ability_compiler import archived_packet
+
+    return card(name, 'Artifact', f'{ENTRY}\n{PRICE} If the player does, {OFFER}'), archived_packet(
+        *declarations(**changes)
+    )
 
 
 def test_triggering_spell_moves_from_stack_without_target_or_counter():
