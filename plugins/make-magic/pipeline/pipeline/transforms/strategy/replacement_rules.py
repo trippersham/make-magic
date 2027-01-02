@@ -2406,6 +2406,12 @@ def bind_pending(
         checks.append(proof.possible)
         amount = proof.amount
     result = producer.printed_result
+    from pipeline.transforms.strategy.counted_choices import life_action_amount, uses_life_x
+
+    variable_life = uses_life_x(result)
+    if variable_life:
+        valid, amount = life_action_amount(graph, producer, occurrence)
+        checks.append(valid)
     factor = result.x_factor if isinstance(result, ev.DamageResult) else None
     variable_creation = (
         isinstance(result, ev.TokenResult) and port.event == result.event and ev.is_effective_x(result.quantity)
@@ -2458,6 +2464,7 @@ def bind_pending(
             checks.append(compare_values('eq', supplied, amount, strict=True))
         elif (
             producer.trigger_amount
+            or variable_life
             or factor is not None
             or (isinstance(result, ev.PlacementResult) and isinstance(result.quantity, ev.CounterBalance))
         ):
@@ -3152,6 +3159,12 @@ def apply_pending(producer: Ability | None, pending: Observation, modifiers: Seq
             # A verified damage receipt requires the damage-specific rules.
             return ReplacementOutcome(producer, pending, None, True, applied, 'unknown')
         applied = (*applied, modifier.key)
+    # A possible life change can survive all prohibitions without establishing
+    # a positive occurrence. Zero still rules out a change outright.
+    if CANONICAL and current.event in ('life-loss-drain', 'lifegain'):
+        amount = current.facts.get('amount')
+        if type(amount) is not int or amount < 0:
+            return ReplacementOutcome(producer, pending, None, True, applied, 'unknown')
     observed = None if current.facts.get('amount') == 0 else replace(current, facts=dict(current.facts), completed=True)
     if CANONICAL and producer and observed and observed.event == 'life-total-set' and not applied:
         return _life_change(producer, pending, observed, modifiers)

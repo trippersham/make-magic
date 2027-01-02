@@ -440,9 +440,11 @@ def selection_slots(
                 ),
             )
             continue
-        if option.kind == 'player' and (guards := option.fields['guards']):
+        if option.kind == 'player' and (guards := [g for g in option.fields['guards'] if not g.unavailable]):
             # A referenced destination belongs to this trigger alone. A player
             # selection has no card snapshot on which to run a generic filter.
+            # An explicit unknown needs no snapshot. It stays on the supply
+            # and cannot discharge the other tests on this player.
             trigger = scope.names.get('trigger', [])
             if not (
                 isinstance(slot, p.NamedSlot)

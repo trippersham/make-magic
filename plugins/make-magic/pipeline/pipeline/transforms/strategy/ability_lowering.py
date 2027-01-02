@@ -431,8 +431,14 @@ def _trigger_amount(scope: Scope, value: ev.Incoming) -> None:
     """Resolve the supplier in each alternative before admitting the dependent output."""
     if value.property == 'amount':
         source = p.DirectRef.model_validate({'from': value.origin, 'role': 'source', 'via': None})
-        if not scope.damage_source(source):
-            raise ValueError('A hit amount requires a damage trigger')
+        if scope.damage_source(source):
+            return
+        if CANONICAL:
+            player = p.DirectRef.model_validate({'from': value.origin, 'role': None, 'via': None})
+            if scope.single(player, {'player'}).event in ('life-loss-drain', 'lifegain'):
+                return
+            raise ValueError('An amount requires a damage or life change trigger')
+        raise ValueError('A hit amount requires a damage trigger')
     else:
         spell = p.DirectRef.model_validate({'from': value.origin, 'role': None, 'via': None})
         if scope.single(spell, {'spell'}).event != 'spell-cast':
@@ -489,7 +495,7 @@ def _second_role(scope: Scope, value: ev.DamageResult | ev.AttachmentResult, gua
     return (source.receipt,) if source.receipt else ()
 
 
-def _kinds(value: ev.EventResult) -> set[str]:
+def _kinds(value: ev.Effect) -> set[str]:
     if isinstance(value, (ev.PlayerResult, ev.CountedResult, ev.LifeTotalResult, ev.VoteResult)):
         return {'player'}
     if isinstance(value, ev.SpellResult) and value.event == 'spell-cast' and isinstance(value.subject, p.Ref):
@@ -714,6 +720,37 @@ def _response(value: ev.ResponseOnly, scope: Scope, extra: dict) -> Effect:
     return Effect(response=response, output=port, **extra)
 
 
+def damage_assignments(scope: Scope, value: ev.Effect) -> list[Scope]:
+    """Bind a result and its success test to the same alternative of a mixed hit.
+
+    Each route has one receipt. An independent success test may follow either
+    hit, while a use of the recipient must keep its kind and identity.
+    Leave incompatible references intact for the ordinary scope diagnostics.
+    """
+    if value.result_id and value.result_id in scope.names:
+        return []
+    subject = (
+        value.recipient
+        if isinstance(value, (ev.DamageResult, ev.AttachmentResult))
+        else getattr(value, 'subject', None)
+    )
+    if isinstance(subject, p.Ref) and isinstance(subject.origin, str) and not subject.via:
+        name = subject.origin
+        if (
+            isinstance(value, ev.DamageResult)
+            and value.result_id
+            and subject.role in (None, 'subject')
+            and (choices := scope.mixed_damage(name, selection=True))
+        ):
+            return [replace(scope, names={**scope.names, name: [choice]}) for choice in choices]
+        if subject.role == 'recipient' and (hits := scope.mixed_damage(name)):
+            return [replace(scope, names={**scope.names, name: [hit]}) for hit in hits if hit.kind in _kinds(value)]
+    if value.after:
+        name = value.after[0].origin
+        return [replace(scope, names={**scope.names, name: [hit]}) for hit in scope.mixed_damage(name)]
+    return []
+
+
 def prerequisite(value: ev.Effect, scope: Scope, *, independent: bool) -> tuple[str, ...]:
     """Resolve success separately from assignment of the result's participant.
 
@@ -931,6 +968,9 @@ def lower(
         guards.append(Guard(condition='event.subject_player == event.trigger_destination'))
     elif isinstance(value, ev.SearchResult):
         fields = _search(value, scope, player_link, text)
+        # A missing prerequisite on the search applies even if no card is
+        # found. Keep it distinct from a missing filter on the found object.
+        guards = [g.model_copy(update={'slot': 'player'}) if g.unavailable else g for g in guards]
         if exile_route:
             # The search selects in the library. Only the linked move proves exile.
             fields.pop('destination')
@@ -1216,8 +1256,13 @@ def lower(
                 if not selected.selection or not selected.at_most_one:
                     raise ValueError('A quantity needs one selected object on this route')
             elif isinstance(value.quantity, p.BoundedCount):
-                # The bound remains on the declaration. Its upper limit is never a fixed output.
-                if not isinstance(value, ev.CountedResult) or not cites_quantity(value, _printed(text).casefold()):
+                from pipeline.transforms.strategy.counted_choices import uses_life_x
+
+                # Keep the bound on the declaration until the action supplies its value.
+                if uses_life_x(value):
+                    if kind not in ('spell', 'activated'):
+                        raise ValueError('A resolving amount needs a cast or activation')
+                elif not isinstance(value, ev.CountedResult) or not cites_quantity(value, _printed(text).casefold()):
                     raise ValueError('Unverified draw bound')
             elif player_link and isinstance(value, ev.CountedResult):
                 if not cites_quantity(value, _printed(text).casefold(), third_person=True):

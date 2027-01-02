@@ -5,8 +5,11 @@ citations. Derivation can combine declarations, so a line alone cannot
 identify the failed operand.
 """
 
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Literal
+
+from pydantic import BaseModel, RootModel
 
 # The declaration may be valid even when a single edge cannot represent the joint check.
 # Retain the diagnostic and avoid asking the author to discard that restriction.
@@ -59,6 +62,26 @@ class Diagnostic:
         """An uncovered local line has source text but no declaration to cite."""
         fallback = f'/lines/{self.line - 1}' if self.code == 'uncovered-line' else ''
         return replace(self, pointer=prefix + (self.pointer or fallback))
+
+
+def unresolved_guards(value: object, line: int, pointer: str) -> Iterator[Diagnostic]:
+    """Locate author-declared gaps even when an earlier failure kept the port from compiling."""
+    from pipeline.transforms.strategy.ability_participants import UnresolvedGuard
+
+    if isinstance(value, UnresolvedGuard):
+        yield Diagnostic('unresolved-guard', line, pointer, value.unavailable, '', '', 'author')
+    elif isinstance(value, RootModel):
+        yield from unresolved_guards(value.root, line, pointer)
+    elif isinstance(value, BaseModel):
+        citation = getattr(value, 'line', None) or line
+        for name, field in type(value).model_fields.items():
+            child = getattr(value, name)
+            if isinstance(child, (BaseModel, list, tuple)):
+                key = field.serialization_alias or name
+                yield from unresolved_guards(child, citation, f'{pointer}/{key}')
+    elif isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            yield from unresolved_guards(item, line, f'{pointer}/{i}')
 
 
 class IncompleteToken(ValueError):

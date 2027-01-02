@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pipeline.transforms.strategy import ability_events as ev
@@ -11,6 +11,7 @@ from pipeline.transforms.strategy import ability_participants as p
 from pipeline.transforms.strategy.ability_resolution import _DAMAGE
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
 from pipeline.transforms.strategy.combat_events import _identity as player_identity
+from pipeline.transforms.strategy.combat_events import _supplier_matches
 from pipeline.transforms.strategy.command_holders import CommandObservation
 from pipeline.transforms.strategy.damage_rules import PreventionReceipt, listens
 from pipeline.transforms.strategy.event_evidence import Ability, Observation
@@ -37,6 +38,60 @@ def _identity(value: object) -> bool | None:
     return True if isinstance(value, str) and value.strip() and value != 'player' else None
 
 
+def _life_amount(
+    graph: CompiledGraph, edge: Ability, incoming: Observation, actor: str | None, holder: str | None
+) -> tuple[bool | None, int | None]:
+    """Read the surviving life change. A pending offer cannot supply its own completion."""
+    port = edge.trigger
+    assert port
+    facts = incoming.facts
+    amount = facts.get('amount')
+    if (
+        not incoming.completed
+        or incoming.pending_damage
+        or incoming.cast_payment is not None
+        or incoming.event != port.event
+        or incoming.action not in (None, edge.source_id, incoming.cause)
+        or (amount is not None and (type(amount) is not int or amount <= 0))
+    ):
+        return False, None
+    player = player_identity(facts.get('object'))
+    checks = [
+        _identity(player),
+        compare_values('gt', amount, 0, strict=True),
+        replace(incoming, action=edge.source_id).check(port, holder=holder),
+    ]
+    if actor is not None:
+        checks.append(_side(port.actor, player, actor))
+    if facts.get('quantity') is not None:
+        checks.append(type(facts['quantity']) is int and compare_values('eq', facts['quantity'], amount, strict=True))
+    if incoming.producer_key is not None:
+        producer = next((a for a in graph.abilities if a.key == incoming.producer_key), None)
+        if not producer or producer.source_id != incoming.cause or not graph._available(producer):
+            return False, None
+        if producer.output and producer.output.event == incoming.event:
+            checks.append(_supplier_matches(edge, incoming, (producer, producer.output)))
+        else:
+            # Damage and setting life totals supply a separate consequence.
+            # An exchange supplies both changes without a primary output.
+            from pipeline.transforms.strategy.provision_exchange import ExchangeLife
+
+            parent = incoming.trigger
+            if producer.output:
+                checks.append(
+                    parent is not None
+                    and parent.completed
+                    and parent.producer_key == producer.key
+                    and parent.event == producer.output.event
+                    and parent.event in ('damage-dealt', 'combat-damage-dealt', 'life-total-set')
+                )
+            else:
+                checks.append(any(p.edge is producer and isinstance(p.rule, ExchangeLife) for p in graph.provisions))
+    elif edge.trigger_from:
+        checks.append(None)
+    return conjunction(checks), amount
+
+
 def _supply(
     graph: CompiledGraph, edge: Ability, incoming: Observation, actor: str | None, holder: str | None
 ) -> tuple[bool | None, int | None]:
@@ -46,6 +101,8 @@ def _supply(
     facts = incoming.facts
     checks: list[bool | None] = [_identity(facts.get('object'))]
     if read.property == 'amount':
+        if edge.trigger.event in ('life-loss-drain', 'lifegain'):
+            return _life_amount(graph, edge, incoming, actor, holder)
         # A completed receipt names its producer. Only a separately bound
         # observation requires the caller to identify this listening action.
         # A static amount read can bind a nonnegative literal without
@@ -154,6 +211,13 @@ def evaluate(
         result.check(edge.output, holder=holder, producer=True),
         _identity(recipient),
     ]
+    if (
+        incoming
+        and edge.trigger.event in ('life-loss-drain', 'lifegain')
+        and edge.trigger.actor == edge.output.actor == 'you'
+        and edge.output.subject == 'player'
+    ):
+        checks.append(compare_values('eq', recipient, incoming.facts.get('object')))
     if isinstance(incoming, PreventionReceipt) and edge.prevention_from is not None and incoming.scope:
         protected = incoming.scope.protected
         if actor is not None:

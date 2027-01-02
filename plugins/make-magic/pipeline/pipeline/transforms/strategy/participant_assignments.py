@@ -29,7 +29,12 @@ from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.joint_selection import JointParticipant, operands
 from pipeline.transforms.strategy.joint_selection import evaluate as evaluate_joint
 from pipeline.transforms.strategy.library_selection import evaluate_library
-from pipeline.transforms.strategy.player_bindings import attacking, trigger_player, trigger_witness
+from pipeline.transforms.strategy.player_bindings import (
+    attack_destination_guard,
+    attacking,
+    trigger_player,
+    trigger_witness,
+)
 from pipeline.transforms.strategy.typed_guards import PredicateContext, supply
 
 if TYPE_CHECKING:
@@ -326,8 +331,9 @@ def _eligible(
         return False
     if not member.identity or (member.kind in ('ability', 'spell') and _identity(member.identity) is None):
         return None
-    if isinstance(option, (p.Player, p.PlayerSelection)):
-        return _side(option.player, member.identity, actor, affiliations)
+    if isinstance(option, p.Player):
+        side = _side(option.player, member.identity, actor, affiliations)
+        return _all((side, None)) if any(isinstance(g, p.UnresolvedGuard) for g in option.guards) else side
     facts = {**(context.facts if context else {}), **member.facts, 'object': member.identity}
     # A candidate cannot choose the action occurrence that checks it.
     for key in ('cast_id', 'activation_id', 'actor'):
@@ -604,6 +610,11 @@ def fixed_group_port(edge: Ability, pending: Observation, port: Endpoint) -> End
     return port
 
 
+def _uses_attack(group: p.Player) -> bool:
+    """Only the admitted attack comparison calls for combat evidence."""
+    return any(g.as_guard().same_constraints(attack_destination_guard()) for g in group.guards)
+
+
 def attacking_recipient(graph: CompiledGraph, edge: Ability, pending: Observation) -> bool | None:
     """Check the same combat and resolution assignment for a guarded player reward."""
     from pipeline.transforms.strategy.ability_resolution import player_group
@@ -613,7 +624,7 @@ def attacking_recipient(graph: CompiledGraph, edge: Ability, pending: Observatio
     if not evidence or not isinstance(edge.declaration, ac.Selecting) or not result or edge.result_index is None:
         return None
     group = player_group(edge.declaration, result)
-    if not group or not group.guards:
+    if not group or not _uses_attack(group):
         return None
     if evidence.edge is not edge:
         return False
@@ -658,7 +669,7 @@ def selected_target(graph: CompiledGraph, edge: Ability, pending: Observation) -
         return False if pending.announcement is not None else None
     if edge.unresolved_actor and isinstance(result, (ev.TokenResult, ev.CountedResult)):
         group = player_group(action, result)
-        if group and group.guards:
+        if group and _uses_attack(group):
             # Both roles are checked by attacking_recipient during pending binding.
             return True
     # A local replacement of a counter's graveyard move uses the very
@@ -1800,7 +1811,7 @@ def evaluate_participants(
         if isinstance(slot.eligible, p.Player):
             if 'trigger' in slot.distinct_from:
                 return _all((allowed, compare_values('ne', member.identity, player)))
-            if slot.eligible.guards:
+            if _uses_attack(slot.eligible):
                 return _all((allowed, attacking(member.identity, player, attackers)))
         return allowed
 
@@ -1875,7 +1886,7 @@ def evaluate_participants(
         ids = [m.identity for m in selected]
         tests: list[bool | None] = [None if None in ids else len(set(ids)) == len(ids)]
         player = None
-        if isinstance(decl.eligible, p.Player) and ('trigger' in decl.distinct_from or decl.eligible.guards):
+        if isinstance(decl.eligible, p.Player) and ('trigger' in decl.distinct_from or _uses_attack(decl.eligible)):
             exclude_victim = 'trigger' in decl.distinct_from
             valid, player = trigger_player(edge, context, damage=exclude_victim)
             tests.append(valid)
@@ -2158,7 +2169,7 @@ def evaluate_participants(
         from pipeline.transforms.strategy.ability_resolution import player_group
 
         players = player_group(action, printed) if printed else None
-        if players and players.guards and context.trigger.event and (witness := trigger_witness(edge, context)):
+        if players and _uses_attack(players) and context.trigger.event and (witness := trigger_witness(edge, context)):
             matches = graph.combat_triggers(edge, [witness])
             if matches.triggers:
                 selected_groups = MappingProxyType({name: tuple(group) for name, group in assignments.items()})

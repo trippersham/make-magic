@@ -218,7 +218,37 @@ else:
     ResultGuard = Guard
 
 
-Guards = Annotated[list[Guard], Field(max_length=8)]
+class UnresolvedGuard(Guard):
+    """When an eligibility test cannot be expressed, add an unavailable guard at its binding.
+    Keep each known fragment and CEL condition in a separate ordinary guard.
+    Use the trigger for a shared trigger restriction,
+    the participant for selection eligibility, or the result for a local prerequisite.
+    A line warning alone cannot restrict an interaction. Do not repeat this guard in unsupported.
+    """
+
+    if not TYPE_CHECKING:
+        fragment: Literal[''] = Field(description='Keep known filters in the participant or an ordinary guard.')
+        condition: None = Field(description='Keep known CEL conditions in their own guards.')
+
+    unavailable: Text = Field(
+        pattern=r'\S',
+        description=(
+            'Identify the missing eligibility condition on this exact participant, trigger or result. '
+            'An empty fragment alone allows every subject. A missing runtime value for a known test '
+            'still uses the ordinary CEL condition.'
+        ),
+        examples=['The required relationship to the earlier choice has no available binding.'],
+    )
+
+    def as_guard(self) -> bindings.Guard:
+        return bindings.Guard(slot=self.slot, snapshot=self.snapshot, unavailable=self.unavailable)
+
+
+if TYPE_CHECKING or not CANONICAL:
+    GuardEvidence = Guard
+else:
+    type GuardEvidence = Guard | UnresolvedGuard
+Guards = Annotated[list[GuardEvidence], Field(max_length=8)]
 
 
 class Filter[K](Closed):

@@ -59,6 +59,12 @@ class PaidCast(Endpoint):
     """A cast filter that also requires a verified allocation from the creating activation."""
 
 
+class DoubledMana(Endpoint):
+    """The producing permanent and the player whose mana doubles have different bindings."""
+
+    doubling: Endpoint
+
+
 class SourceAbilityId(NamedTuple):
     """A citation in one deck snapshot. Face lines are numbered across the entire card."""
 
@@ -473,6 +479,12 @@ class Observation:
     def check(self, port: Endpoint, *, holder: str | None, producer: bool = False) -> bool | None:
         """Return True only when all predicates hold on the same subject."""
         matched = self._check_predicates(port, holder=holder, producer=producer)
+        if isinstance(port, DoubledMana) and port.doubling.guards:
+            # The original guard must see the player, never the source
+            # permanent's characteristics. The action evidence is shared.
+            facts = dict(self.facts, object=self.facts.get('actor'))
+            original = replace(self, event=port.doubling.event, facts=facts)
+            return conjunction((matched, original.check(port.doubling, holder=holder, producer=producer)))
         # Even complete Event facts cannot identify the activation that paid.
         return conjunction((matched, None)) if isinstance(port, PaidCast) else matched
 
@@ -609,6 +621,13 @@ class Observation:
         if self.payment_roles:
             supplied = self.payment_roles.project(supplied)
         facts = {**supplied, 'listener': holder}
+        if CANONICAL and producer and self.event == 'discard':
+            # CR 400.3, 701.9a. The discarding player owns the card in
+            # hand, regardless of who instructed the discard. As for a
+            # payment, compare relative sides here, never a seat to a side.
+            for key in ('owner', 'object_owner'):
+                if facts.get(key) in ('you', 'opponent'):
+                    results.append(compare_values('eq', facts[key], facts.get('actor')))
         if (
             self.event == 'became-target'
             and facts.get('actor') is not None

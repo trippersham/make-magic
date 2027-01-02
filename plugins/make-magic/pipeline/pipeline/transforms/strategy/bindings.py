@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -32,6 +32,13 @@ class Guard(BaseModel):
     condition: str | None = Field(default=None, min_length=1, max_length=2048)
     selection: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_]*$')
     any_of: list[list[Guard]] = Field(default_factory=list, max_length=64)
+    if TYPE_CHECKING or CANONICAL:
+        unavailable: str | None = Field(default=None, min_length=1)
+    else:
+
+        @property
+        def unavailable(self) -> None:
+            return None
 
     @field_validator('any_of')
     @classmethod
@@ -110,10 +117,21 @@ class Guard(BaseModel):
         return program is not None and program.requires_same('event.' + left, 'event.' + right, different=different)
 
     @property
+    def needs_evidence(self) -> bool:
+        """Every alternative lacks a declared test, even before choosing a subject."""
+        return bool(
+            self.unavailable or (self.any_of and all(any(g.needs_evidence for g in arm) for arm in self.any_of))
+        )
+
+    @property
     def only_facts(self) -> bool:
         """True when an exact conjunction can be projected without losing any other test."""
         program = self.program
-        return not self.any_of and (not program or (program.exact and len(program.mandatory) == len(self.requirements)))
+        return (
+            not self.unavailable
+            and not self.any_of
+            and (not program or (program.exact and len(program.mandatory) == len(self.requirements)))
+        )
 
     @classmethod
     def equals(cls, key: str, value: str, **kwargs: Any) -> Self:
@@ -147,6 +165,10 @@ class Guard(BaseModel):
         subject = facts.get(self.slot)
         card = snapshot.get(subject) if snapshot is not None and isinstance(subject, str) and subject.strip() else None
         results = [compile_fragment(self.fragment)(card if isinstance(card, Mapping) else {})]
+        # An unresolved conjunct cannot authorize a match. A known exclusion
+        # still rules it out, and another complete alternative can still win.
+        if self.unavailable:
+            results.append(None)
         if self.program:
             binding = context or PredicateContext(facts, objects, resolution)
             scoped = facts

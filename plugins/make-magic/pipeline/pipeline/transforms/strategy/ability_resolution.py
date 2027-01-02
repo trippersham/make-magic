@@ -507,6 +507,24 @@ class Scope:
             raise ValueError(f'Duplicate declaration {name}')
         self.names[name] = values
 
+    def mixed_damage(self, name: str, *, selection: bool = False) -> list[Supply]:
+        """Only split a player/permanent choice or the two receipts of its named hit."""
+        options = self.names.get(name, [])
+        if len(options) != 2 or {s.kind for s in options} != {'object', 'player'}:
+            return []
+        if selection:
+            return options if all(s.selection for s in options) else []
+        if not all(s.event == 'damage-dealt' and s.role == 'recipient' and s.receipt for s in options):
+            return []
+        return options
+
+    def publish_result(self, name: str, supply: Supply, exports: dict[str, list[Supply]]) -> None:
+        """Collect the admitted arms of one name checked before splitting the assignment."""
+        supplies = self.names.setdefault(name, [])
+        supplies.append(supply)
+        if not supply.mode and not supply.row:
+            exports[name] = supplies
+
     def resolve(self, value: p.Ref | p.Participant, kinds: set[str]) -> list[Supply]:
         if not isinstance(value, p.Ref):
             values = [participant(value)]
@@ -674,7 +692,10 @@ class Scope:
             player = self.single(effect.subject, {'player'})
             if not player.selection:
                 raise ValueError('A group reward needs an admitted player selection')
-            return effect.model_copy(update={'subject': group.model_copy(update={'guards': []})})
+            # The attack relation is evaluated on the group witness. An
+            # unresolved test has no witness and must also gate the result.
+            missing = [g for g in group.guards if isinstance(g, p.UnresolvedGuard)]
+            return effect.model_copy(update={'subject': group.model_copy(update={'guards': missing})})
         return effect
 
     def player_link(self, effect: ev.Effect, moved: set[str]) -> PlayerLink | None:

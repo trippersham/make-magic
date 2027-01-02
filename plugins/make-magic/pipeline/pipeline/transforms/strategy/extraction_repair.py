@@ -20,7 +20,7 @@ from pipeline.transforms.strategy.ability_contract import (
     participant_key,
 )
 from pipeline.transforms.strategy.ability_events import Effect, GrantResult, MissingResult, RuleResult, TokenResult
-from pipeline.transforms.strategy.compiler_diagnostics import GRAPH_LIMITATIONS, Diagnostic
+from pipeline.transforms.strategy.compiler_diagnostics import GRAPH_LIMITATIONS, Diagnostic, unresolved_guards
 from pipeline.transforms.strategy.event_evidence import Ability, after_parent
 from pipeline.transforms.strategy.graph_builder import CANONICAL, direct_enabled
 from pipeline.transforms.strategy.instructions import CardRecord
@@ -261,6 +261,9 @@ def _omissions(packet: Extraction) -> Iterator[tuple[tuple, Diagnostic]]:
         references = _References(actions)
         for i, action in enumerate(actions):
             origin = holder, action.kind, action.line, action.source_clause, action.occurrence
+            if CANONICAL:
+                for issue in unresolved_guards(action, action.line, f'{prefix}/{i}'):
+                    yield origin, issue
             if isinstance(action, TriggeredAbility) and action.missing_trigger:
                 yield (
                     origin,

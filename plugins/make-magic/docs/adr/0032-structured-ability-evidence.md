@@ -44,6 +44,21 @@ evidence and report the gap. Some historical checks still operate at line
 granularity. Keep that limitation visible until the evidence for each
 dependent effect can replace them.
 
+For canonical extraction 45 and derivation 71, keep a known operation
+when only one eligibility test is unavailable. Attach that test to its
+binding as described in [0033](0033-card-filters-and-bound-predicates.md).
+The compiler reports its source line and JSON pointer. The card remains
+incomplete. A warning in `unsupported` documents a limitation and has no
+executable meaning. A refresh that introduces a new unresolved restriction
+needs review even if the same line already had a warning.
+
+Distinguish a possible interaction from a completed occurrence. A loss
+of life can supply a trigger. To read how much life was lost, require
+the positive amount on the matching occurrence. Zero produces no loss.
+An absent amount supplies no completed loss. A cast's effective X can
+specify the loss for each opponent without establishing the sum of the
+losses across opponents.
+
 A shared mechanical rule can expand a declared operation. A land-play
 allowance is evidence of permission. It cannot serve as the land entering
 the battlefield. A redirection to the source still needs an original action

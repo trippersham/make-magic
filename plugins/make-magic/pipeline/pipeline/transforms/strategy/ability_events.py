@@ -883,6 +883,11 @@ class DiscardObject(Object[DiscardOrigin, DiscardDestination]):
 class DiscardResult(Outcome, _Event[Literal['discard']]):
     """Identify the discarded cards independently of who ordered the discard."""
 
+    if CANONICAL:
+        __doc__ = """A random discard still produces discard. Keep the hand, owner and count.
+        Cite the random method in conditions and report its limitation in unsupported.
+        Never assert that a player can choose that card."""
+
     subject: DiscardObject | DirectRef = Field(description='Card in hand or reference to that selection.')
     quantity: Line | Power | None = Field(description='Number to discard, or null for an unresolved count.')
 

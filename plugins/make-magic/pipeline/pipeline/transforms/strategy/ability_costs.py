@@ -134,7 +134,7 @@ if TYPE_CHECKING or CANONICAL:
     class SacrificeObject(PaymentObject[Literal['battlefield'], bool | None]):
         """Apply the restrictions to the permanents selected for this payment."""
 
-        guards: Annotated[tuple[p.Guard, ...], BeforeValidator(_array)] = Field(
+        guards: Annotated[tuple[p.GuardEvidence, ...], BeforeValidator(_array)] = Field(
             max_length=8,
             description='In subject.guards use object for the first permanent and second for its partner.',
         )

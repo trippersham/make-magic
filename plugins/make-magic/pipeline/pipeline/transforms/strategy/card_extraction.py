@@ -403,6 +403,7 @@ def ability_prompt(data: dict[str, Any]) -> str:
         Guard,
         LibraryCard,
         Object,
+        UnresolvedGuard,
     )
     from pipeline.transforms.strategy.cel_program import compile_condition
     from pipeline.transforms.strategy.joint_selection import JointParticipant
@@ -492,7 +493,25 @@ def ability_prompt(data: dict[str, Any]) -> str:
         items = example if isinstance(example, list) else [example]
         rows = '\n'.join(json.dumps(item, separators=(',', ':')) for item in items)
         rules = rules.replace('{{' + marker + '_examples}}', rows)
+    shape = 'Supply all four fields on every guard.'
+    gap = 'Mark an unrepresentable eligibility rule unavailable.'
     fields = '\n'.join(f'- **{name}** {info.description}' for name, info in Guard.model_fields.items())
+    if CANONICAL:
+        shape = 'Supply all four fields on each ordinary guard.'
+        gap = (
+            'Use a separate unavailable guard only for an eligibility rule that lacks a binding or test. '
+            'If the operation itself cannot be represented, mark the operation unavailable.'
+        )
+        examples = UnresolvedGuard.model_fields['unavailable'].examples
+        assert isinstance(examples, list)
+        missing = UnresolvedGuard(
+            fragment='', slot='object', snapshot='objects', condition=None, unavailable=examples[0]
+        )
+        fields += (
+            f'\n\n{inspect.getdoc(UnresolvedGuard)}\n{missing.model_dump_json()}\n'
+            f'{inspect.getdoc(ability_events.DiscardResult)}'
+        )
+    rules = rules.replace('{{guard_shape}}', shape).replace('{{eligibility_gap}}', gap)
     rules = rules.replace('{{guard_fields}}', fields)
     examples = Guard.model_fields['condition'].examples
     assert examples

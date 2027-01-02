@@ -47,7 +47,7 @@ from pipeline.transforms.strategy.casting_costs import (
     mana_symbols,
     symbolic_payment,
 )
-from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, describe
+from pipeline.transforms.strategy.compiler_diagnostics import Diagnostic, describe, unresolved_guards
 from pipeline.transforms.strategy.event_evidence import Ability, ActionId, PaidCast
 from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.instructions import Effect
@@ -1413,6 +1413,13 @@ class _Graph(Routes):
                 ]
                 if len(creators) == 1:
                     resolved[index] = _delayed_result(edge, creators[0])
+        if CANONICAL:
+            # A bound guard already limits precisely the affected path. Report
+            # it after qualification so it cannot suppress a same-line sibling.
+            for index, action in enumerate(self.doc.abilities):
+                for issue in unresolved_guards(action, action.line, f'/abilities/{index}'):
+                    gaps.add(issue.line)
+                    self.diagnostics.append(issue)
         return resolved, gaps
 
     def _classify_activations(self, edges: list[Ability], gaps: set[int]) -> list[Ability]:

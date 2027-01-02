@@ -273,7 +273,7 @@ sibling. Never omit a restriction to make an operation representable.
   unsupported effect as unavailable.
 - Encode counts, thresholds, durations and retained mana restrictions
   with the available typed fields. {{count_evidence}}
-  Mark an unrepresentable eligibility rule unavailable. Leave an unknown
+  {{eligibility_gap}} Leave an unknown
   quantity null. A dynamic count alone does
   not prevent recording a result. For an amount based on a payment such
   as the sacrificed creature’s power, preserve the expression verbatim in
@@ -298,7 +298,7 @@ sibling. Never omit a restriction to make an operation representable.
 
 ## Guards on bound participants
 
-Supply all four fields on every guard. The filter and condition must
+{{guard_shape}} The filter and condition must
 both hold on the same binding.
 
 {{guard_fields}}

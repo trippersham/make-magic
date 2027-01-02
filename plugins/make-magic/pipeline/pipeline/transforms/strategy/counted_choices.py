@@ -3,16 +3,49 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from pipeline.transforms.strategy.ability_events import CountedResult
-from pipeline.transforms.strategy.ability_participants import BoundedCount
+from pipeline.transforms.strategy.ability_events import CountedResult, is_effective_x
+from pipeline.transforms.strategy.ability_participants import BoundedCount, Offset
 from pipeline.transforms.strategy.cel_predicates import compare_values, conjunction
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 
 if TYPE_CHECKING:
     from pipeline.transforms.strategy.conditional_edges import CompiledGraph
-    from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, SourceAbilityId
+    from pipeline.transforms.strategy.event_evidence import Ability, AbilityKey, Observation, SourceAbilityId
+
+
+def uses_life_x(result: object) -> bool:
+    """Only a direct, exact read supplies the per-player change at resolution."""
+    return (
+        CANONICAL
+        and isinstance(result, CountedResult)
+        and result.event in ('life-loss-drain', 'lifegain')
+        and isinstance(result.quantity, BoundedCount)
+        and result.quantity.kind == 'exact'
+        and not isinstance(result.quantity.amount, Offset)
+        and is_effective_x(result.quantity.amount)
+    )
+
+
+def life_action_amount(graph: CompiledGraph, edge: Ability, occurrence: Observation) -> tuple[bool | None, int | None]:
+    """The life Event names its recipient. Bind X in the acting player's frame only."""
+    from pipeline.transforms.strategy.action_values import ActionValues, result_x
+
+    use = occurrence.announcement
+    if not isinstance(use, ActionValues) or use.graph is not graph:
+        return None, None
+    facts = occurrence.facts
+    if not use.owns(graph, edge) or facts.get(use.identity_field) not in (None, use.identity):
+        return False, None
+    controller = facts.get('source_controller')
+    actor = facts.get('caster') if use.identity_field == 'cast_id' else controller
+    if actor not in (None, use.actor) or controller not in (None, use.actor):
+        return False, None
+    if actor in (None, 'player'):
+        return None, None
+    return result_x(graph, edge, replace(occurrence, facts=dict(facts, actor=actor)))
 
 
 @dataclass(frozen=True)

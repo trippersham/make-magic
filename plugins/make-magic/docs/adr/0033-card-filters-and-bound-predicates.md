@@ -44,6 +44,19 @@ characteristic stays unknown under negation. Never substitute the printed
 face for an absent resolution snapshot. Keep references to other objects
 and invented query fields out of Scryfall fragments.
 
+When the test is expressible but the current inquiry lacks a value,
+keep the ordinary fragment or CEL condition. When the author cannot
+express an eligibility test, add a separate `unavailable` guard at its
+binding. Keep the known tests. The description explains what is missing
+and never runs as a predicate. A known exclusion still excludes. A
+complete alternative can still qualify.
+
+Place a shared restriction on the trigger or payment and a local one
+on the affected selection or result. For example, South Pole Voyager's
+life gain can qualify while its conditional draw remains unresolved.
+A search can qualify without finding a card. A restriction on the
+searching player still applies to that search.
+
 A Participant can denote a collection. Keep eligibility, count, grouping
 and targeting independent. For a selection from each player's library,
 [the library rules](../../pipeline/pipeline/transforms/strategy/library_selection.py)
@@ -199,6 +212,9 @@ Run these controls when extending the boundary.
   exercise supported subjects, invalid terms and missing characteristics.
 - [Assignments](../../pipeline/pipeline/transforms/strategy/tests/test_participant_assignments.py)
   test split choices, incomplete pools, wrong suppliers and exact budgets.
+- [Scoped evidence](../../pipeline/pipeline/transforms/strategy/tests/test_wc_scoped_evidence.py)
+  checks incoming and outgoing paths, payment eligibility, independent
+  results, refresh review and exact diagnostics.
 - [Authored programs](../../pipeline/pipeline/transforms/strategy/tests/test_cel_program.py)
   check the admission boundary, required relationships and cast provenance.
 - [Offline migration](../../pipeline/pipeline/transforms/strategy/tests/test_guard_migration.py)

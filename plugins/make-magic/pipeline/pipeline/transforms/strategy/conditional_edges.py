@@ -44,7 +44,13 @@ from pipeline.transforms.strategy.copy_holders import CopySource, bind_actions
 from pipeline.transforms.strategy.derive_card_attributes import derive_full_card_attributes
 from pipeline.transforms.strategy.enablement import Enablement, counter_goal, enablements
 from pipeline.transforms.strategy.event_evidence import Ability as Ability
-from pipeline.transforms.strategy.event_evidence import AbilityKey, ActionId, after_parent, graveyard_listener_facts
+from pipeline.transforms.strategy.event_evidence import (
+    AbilityKey,
+    ActionId,
+    DoubledMana,
+    after_parent,
+    graveyard_listener_facts,
+)
 from pipeline.transforms.strategy.event_evidence import Observation as Observation
 from pipeline.transforms.strategy.fragments import PERMANENT as _PERMANENT
 from pipeline.transforms.strategy.fragments import compile_fragment, has_positive_type
@@ -518,6 +524,20 @@ def _occurrence(path: Path, subject: dict) -> dict:
     return {}
 
 
+def _path_evidence(path: Path, receipts: _Receipts | None) -> bool | None:
+    """Check required bindings outside the two ports joined by this occurrence."""
+    if receipts and receipts.unresolved_payments:
+        for edge in (path.source, path.target):
+            if edge.payment_id and edge.payment_id in receipts.unresolved_payments:
+                return None
+    # Never evaluate a source trigger or a subsequent result on the
+    # joining subject. A declared gap still limits the whole route.
+    for endpoint in (path.source.trigger, path.target.output):
+        if endpoint and any(g.needs_evidence for g in endpoint.guards):
+            return None
+    return True
+
+
 def _qualifies(
     path: Path,
     subject: dict[str, Any],
@@ -905,6 +925,7 @@ def _qualifies(
         result = conjunction(
             (
                 base,
+                _path_evidence(path, receipts),
                 # Check known exclusions on both sides before deferring
                 # eligibility to the allocation of a specific mana unit.
                 None if path.source.requires_spent_mana else True,
@@ -2408,9 +2429,10 @@ def compile_graph(
                 supplies.append((ref, _searcher(ref.output)))
             if ref.output.event == 'mana-doubled':
                 # CR 701.10f. This projection supplies no fixed amount. The source determines activation timing.
-                supplies.append(
-                    (ref, Endpoint(event='mana-produced', subject='self', actor=ref.output.actor, fragment=''))
+                port = DoubledMana(
+                    event='mana-produced', subject='self', actor=ref.output.actor, fragment='', doubling=ref.output
                 )
+                supplies.append((ref, port))
             if ref.keyword_rule == 'cycling':
                 if ref.output.event == 'discard':
                     supplies.append((ref, ref.output.model_copy(update={'event': 'card-cycled'})))
@@ -2732,6 +2754,13 @@ def _traverse(
     subjects, makers = deck._subjects, deck._makers
     observed, opposing_targeters = deck._observed, deck._opposing
     abilities = tuple(a for a in deck.abilities if a.key not in deck._withheld) if deck._withheld else deck.abilities
+    # All dependent results share the exact price, including a component
+    # whose eligibility was left unresolved by the author.
+    unresolved_payments = frozenset(
+        cost.payment_id
+        for cost in deck.payment_components
+        if cost.payment_id and cost.output and any(g.needs_evidence for g in cost.output.guards)
+    )
     # Crew requires the granted type on the attacker, never an ordinary attack by the printed Vehicle.
     supplies = deck._ordinary
     consumers: dict[str, list[Port]] = defaultdict(list)
@@ -2771,13 +2800,19 @@ def _traverse(
         # per maker. A cycle without an independent input cannot seed itself.
         while True:
             count = sum(map(len, pending.values()))
-            trial = _Receipts(dict(relevant), creators=pending, movements=deck._movements)
+            trial = _Receipts(
+                dict(relevant), creators=pending, movements=deck._movements, unresolved_payments=unresolved_payments
+            )
             for _ in _joins(deck, rules, linked, trial, None, preparing=True):
                 pass
             if count == sum(map(len, pending.values())):
                 break
     receipts = _Receipts(
-        selections, creators=pending, movements=deck._movements, draws={draw.ability.key: draw for draw in draws}
+        selections,
+        creators=pending,
+        movements=deck._movements,
+        draws={draw.ability.key: draw for draw in draws},
+        unresolved_payments=unresolved_payments,
     )
     # A native input can precede the listener's prerequisite or mana
     # source in deck order. A reflexive supplier needs its own trigger
@@ -2977,6 +3012,7 @@ class _Receipts:
     """Evidence scoped to this walk, never cached on a card or shared across decks."""
 
     selections: dict[_ResultKey, _Receipt | None]
+    unresolved_payments: frozenset[ActionId] = frozenset()
     triggers: TriggerWitnesses = field(default_factory=TriggerWitnesses)
     creators: dict[AbilityKey, set[str]] = field(default_factory=dict)
     draws: dict[AbilityKey, DelayedDraw] = field(default_factory=dict)

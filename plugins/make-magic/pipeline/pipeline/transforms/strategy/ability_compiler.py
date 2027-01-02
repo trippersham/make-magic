@@ -22,6 +22,7 @@ from pipeline.transforms.strategy.ability_lowering import (
     DealerEndpoint,
     _commands,
     activation_guard,
+    damage_assignments,
     declined_payment,
     explicit_selection_copy,
     lower,
@@ -387,7 +388,7 @@ def _instruction_cost(fields: dict[str, Any], bindings: PaymentBindings | None =
                     if guard.requirements.get(name) is not False:
                         raise ValueError('Conflicting sacrifice of another permanent')
                     guard = guard.renamed({name: 'self'}, replacement='(event.object == event.source)')
-            if guard.condition or guard.fragment or guard.any_of:
+            if guard.condition or guard.fragment or guard.any_of or guard.unavailable:
                 normalized.append(guard)
         other = Guard(condition='event.object != event.source')
         if CANONICAL:
@@ -902,6 +903,10 @@ def _assignments(scope: Scope, values: list[tuple[int, ev.Effect]]) -> Iterator[
                 for route in routes:
                     yield i, e, replace(scope, names={**scope.names, key: [route]})
                 continue
+        if CANONICAL and (arms := damage_assignments(scope, e)):
+            for arm in arms:
+                yield i, e, arm
+            continue
         if isinstance(e, ev.DamageResult) and not e.result_id and isinstance(e.recipient, p.Ref):
             key = e.recipient.origin
             if isinstance(key, str):
@@ -1658,7 +1663,7 @@ class Routes(ABC):
                 continue
             n = value.line or a.line
             try:
-                if value.result_id and (self.results[value.result_id] > 1 or value.result_id in scope.names):
+                if value.result_id and (self.results[value.result_id] > 1 or value.result_id in assignment.names):
                     # A later reference would be ambiguous. It must not fall
                     # back to a built-in participant or a previous result.
                     was_visible = value.result_id in scope.names
@@ -1871,10 +1876,10 @@ class Routes(ABC):
                     fields = output.model_dump(include={'actor', 'subject', 'origin', 'destination'})
                     if isinstance(value, ev.SearchResult) and value.found:
                         fields['destination'] = value.found.destination
-                    supply = Supply(kind, fields, role, value.mode, scope.row, key, output.event, selected_by=selectors)
-                    scope.put(value.result_id, [supply])
-                    if not value.mode and not scope.row:
-                        exports[value.result_id] = [supply]
+                    supply = Supply(
+                        kind, fields, role, value.mode, assignment.row, key, output.event, selected_by=selectors
+                    )
+                    scope.publish_result(value.result_id, supply, exports)
             except immediate_exile.MovementViolations as error:
                 # The independent operand diagnostics already exist. Preserve
                 # the original gap and reference blocking at the failed port.
