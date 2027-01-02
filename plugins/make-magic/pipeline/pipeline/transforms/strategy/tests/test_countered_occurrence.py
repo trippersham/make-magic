@@ -2,7 +2,10 @@
 
 from dataclasses import replace
 
+import pytest
+
 from pipeline.transforms.strategy.event_evidence import Observation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.tests.test_ability_compiler import RESULT, SPELL, card, ref
 from pipeline.transforms.strategy.tests.test_combat_evidence import packet
@@ -38,15 +41,11 @@ def test_counter_and_proposal_disjointness():
     assert answer.excludes_resolution('first') is True
 
 
+@pytest.mark.skipif(not CANONICAL, reason='Canonical activation prices')
 def test_counter_can_exclude_a_result_without_undoing_the_activation_cost():
-    import pytest
-
-    from pipeline.transforms.strategy.graph_builder import CANONICAL
     from pipeline.transforms.strategy.tests.test_cost_events import BASE, TAP
     from pipeline.transforms.strategy.tests.test_wc_payment_contract import activate
 
-    if not CANONICAL:
-        pytest.skip('Canonical activation prices')
     group = named('pending', eligible=ABILITY, count=EACH)
     effect = dict(RESULT, event='ability-countered', subject=ref('pending'), unrestricted=True, optional=False)
     stop = card('Clear', 'Instant', 'Counter all abilities.'), packet(dict(SPELL, targets=[group], effects=[effect]))

@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from pipeline.transforms.strategy.event_evidence import Observation
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.graph_observation import Selector
 from pipeline.transforms.strategy.participant_assignments import Member, ParticipantEvidence
 from pipeline.transforms.strategy.tests.test_ability_compiler import (
@@ -138,12 +139,10 @@ def test_return_checks_the_chosen_aura_before_entry_and_at_listener(graph, alias
     assert graph.bind_pending(edge, conflict)[0] is False
 
 
+@pytest.mark.skipif(not CANONICAL, reason='Canonical assignments')
 def test_linked_attachment_respects_original_graveyard_target(monkeypatch):
-    from pipeline.transforms.strategy.graph_builder import CANONICAL
     from pipeline.transforms.strategy.tests.test_reanimation_evidence import choice, edge, linked
 
-    if not CANONICAL:
-        pytest.skip('Canonical assignments')
     monkeypatch.setenv('MAKE_MAGIC_GRAPH_BUILDER', 'direct')
     board, rows, entry = linked(False)
     attach = edge(board, ATTACH)

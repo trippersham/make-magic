@@ -2,9 +2,12 @@
 
 from dataclasses import replace
 
+import pytest
+
 from pipeline.transforms.strategy.card_rules import Endpoint
 from pipeline.transforms.strategy.event_evidence import Ability
 from pipeline.transforms.strategy.fragments import compile_fragment
+from pipeline.transforms.strategy.graph_builder import CANONICAL
 from pipeline.transforms.strategy.token_derivation import Death, expand_tokens
 
 
@@ -56,17 +59,13 @@ def test_keyword_comes_from_the_victims_intrinsic_property_only():
     assert copied(body, prop)[0].keywords == ('deathtouch',)
 
 
+@pytest.mark.skipif(not CANONICAL, reason='Canonical direct author')
 def test_self_tap_mana_copy_keeps_its_payment_and_rejects_partial_actions():
-    from pipeline.transforms.strategy.graph_builder import CANONICAL
     from pipeline.transforms.strategy.tests.test_ability_compiler import card, packet
     from pipeline.transforms.strategy.tests.test_direct_prerequisites import deck
     from pipeline.transforms.strategy.tests.test_wc_grant_shapes import ACTIVATE
     from pipeline.transforms.strategy.tests.test_wc_mana_quantity import mana
 
-    if not CANONICAL:
-        import pytest
-
-        pytest.skip('Canonical direct author')
     elf = card('Llanowar Elves', 'Creature — Elf Druid', '{T}: Add {G}.')
     action = dict(ACTIVATE, participants=[], effects=[mana('G', 1)])
     graph = deck((card('Issuer', 'Artifact'), packet()), (elf, packet(action)))

@@ -45,6 +45,8 @@ if [ -z "$fast" ]; then
   version pytest uv run --extra dev pytest --version
   uv run --extra dev pyright
   uv run --extra dev pytest -q
+  # The author schema is fixed at import. Exercise the direct contract separately.
+  MAKE_MAGIC_AUTHOR_CONTRACT=canonical MAKE_MAGIC_GRAPH_BUILDER=direct uv run --extra dev python -m tools.check_canonical
 else
   echo "fast: skipped pyright and the full pytest suite (run ./scripts/check before pushing)"
 fi
